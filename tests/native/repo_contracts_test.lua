@@ -1,0 +1,766 @@
+-- 仓库机械契约：只验证通用的工程结构与边界，不引用任何业务模块或业务符号。
+local lfs = require("lfs")
+local json = require("dkjson")
+local sha256 = require("tools.sha256")
+
+local textCache = {}
+local luaScanCache = {}
+local BYTE_DASH = string.byte("-")
+local BYTE_DQUOTE = string.byte('"')
+local BYTE_SQUOTE = string.byte("'")
+local BYTE_BACKSLASH = string.byte("\\")
+local BYTE_LBRACKET = string.byte("[")
+
+local function read_text(path)
+  local cached = textCache[path]
+  if cached ~= nil then
+    return cached
+  end
+  local f, err = io.open(path, "rb")
+  assert(f, "无法读取文件 " .. path .. ": " .. tostring(err))
+  local content = f:read("*a")
+  f:close()
+  textCache[path] = content
+  return content
+end
+
+local function count_newlines(src, a, b)
+  if b < a then
+    return 0
+  end
+  local _, count = src:sub(a, b):gsub("\n", "")
+  return count
+end
+
+-- 轻量 Lua 词法扫描：分别产出剔除注释与字符串后的代码、仅剔除注释的代码、字符串字面量与注释块。
+local function scan_lua(src)
+  local cached = luaScanCache[src]
+  if cached ~= nil then
+    return cached
+  end
+  local both = {}
+  local noComments = {}
+  local literals = {}
+  local comments = {}
+  local i, n = 1, #src
+  local plain = 1
+  local line = 1
+
+  local function flush(upto)
+    if upto >= plain then
+      local text = src:sub(plain, upto)
+      both[#both + 1] = text
+      noComments[#noComments + 1] = text
+      line = line + count_newlines(src, plain, upto)
+    end
+  end
+
+  while i <= n do
+    local b = src:byte(i)
+    if b == BYTE_DASH and i < n and src:byte(i + 1) == BYTE_DASH then
+      flush(i - 1)
+      local eq = src:match("^%-%-%[(=*)%[", i)
+      local e
+      local isBlock = eq ~= nil
+      if isBlock then
+        local close = "]" .. eq .. "]"
+        local _, found = src:find(close, i + 4 + #eq, true)
+        e = found or n
+      else
+        local nl = src:find("\n", i, true)
+        e = nl and (nl - 1) or n
+      end
+      local raw = src:sub(i, e)
+      local startLine = line
+      local endLine = line + count_newlines(src, i, e)
+      local body = isBlock and raw:gsub("^%-%-%[=*%[", ""):gsub("%]=*%]$", "") or raw
+      comments[#comments + 1] = {
+        line = startLine,
+        endLine = endLine,
+        block = isBlock,
+        raw = raw,
+        text = body,
+      }
+      line = endLine
+      local masked = raw:gsub("[^\n]", " ")
+      both[#both + 1] = masked
+      noComments[#noComments + 1] = masked
+      i = e + 1
+      plain = i
+    elseif b == BYTE_DQUOTE or b == BYTE_SQUOTE then
+      flush(i - 1)
+      local j = i + 1
+      local closed = false
+      while j <= n do
+        local sb = src:byte(j)
+        if sb == BYTE_BACKSLASH then
+          j = j + 2
+        elseif sb == b then
+          closed = true
+          break
+        else
+          j = j + 1
+        end
+      end
+      if closed then
+        literals[#literals + 1] = src:sub(i + 1, j - 1)
+      end
+      local stop = closed and j or n
+      line = line + count_newlines(src, i, stop)
+      both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
+      noComments[#noComments + 1] = src:sub(i, stop)
+      i = stop + 1
+      plain = i
+    elseif b == BYTE_LBRACKET then
+      local eq = src:match("^%[(=*)%[", i)
+      if eq ~= nil then
+        flush(i - 1)
+        local close = "]" .. eq .. "]"
+        local s, e = src:find(close, i + 2 + #eq, true)
+        if e ~= nil then
+          literals[#literals + 1] = src:sub(i + 2 + #eq, s - 1)
+        end
+        local stop = e or n
+        line = line + count_newlines(src, i, stop)
+        both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
+        noComments[#noComments + 1] = src:sub(i, stop)
+        i = stop + 1
+        plain = i
+      else
+        i = i + 1
+      end
+    else
+      i = i + 1
+    end
+  end
+  flush(n)
+
+  local res = {
+    code = table.concat(both),
+    noComments = table.concat(noComments),
+    literals = literals,
+    comments = comments,
+  }
+  luaScanCache[src] = res
+  return res
+end
+
+local function strip_comments_only(src)
+  return scan_lua(src).noComments
+end
+
+local function walk_files_recursive(root, opts)
+  opts = opts or {}
+  local out = {}
+  local function visit(path)
+    local attr = lfs.attributes(path)
+    if not attr then
+      return
+    end
+    if attr.mode == "file" then
+      local name = path:match("[^/]+$")
+      if not opts.extension or name:match(opts.extension) then
+        if opts.relative_to then
+          out[#out + 1] = path:sub(#opts.relative_to + 2)
+        else
+          out[#out + 1] = path
+        end
+      end
+      return
+    end
+    if attr.mode ~= "directory" then
+      return
+    end
+    for entry in lfs.dir(path) do
+      if entry ~= "." and entry ~= ".." then
+        visit(path .. "/" .. entry)
+      end
+    end
+  end
+  visit(root)
+  table.sort(out)
+  return out
+end
+
+local function list_lua_files_recursive(root)
+  return walk_files_recursive(root, { extension = "%.lua$" })
+end
+
+local SANDBOX_LIBRARIES = { "os", "io", "package", "debug" }
+local UTF8_BOM = string.char(239, 187, 191)
+
+local function find_sandbox_library_violations(path, src)
+  local scanned = scan_lua(src)
+  local violations = {}
+  for _, lib in ipairs(SANDBOX_LIBRARIES) do
+    if scanned.code:find("%f[%w_]" .. lib .. "%s*%.") then
+      violations[#violations + 1] = path .. ": 禁止调用沙箱裁剪库 " .. lib
+    end
+    if scanned.noComments:find('require%s*%(?%s*["\']' .. lib .. '["\']') then
+      violations[#violations + 1] = path .. ": 禁止 require 沙箱裁剪库 " .. lib
+    end
+  end
+  return violations
+end
+
+local function find_text_format_violations(path, content)
+  local violations = {}
+  if content:sub(1, 3) == UTF8_BOM then
+    violations[#violations + 1] = path .. ": 不得包含 UTF-8 BOM"
+  end
+  if content:find(string.char(13), 1, true) then
+    violations[#violations + 1] = path .. ": 必须使用 LF，不得包含 CR 或 CRLF"
+  end
+  return violations
+end
+
+local function is_text_format_path(path)
+  return path == ".busted"
+    or path == ".luacheckrc"
+    or path:match("%.lua$") ~= nil
+    or path:match("%.md$") ~= nil
+    or path:match("%.json$") ~= nil
+end
+
+local function should_scan_text_format(path)
+  return is_text_format_path(path)
+    and not path:match("^server/_trigger/")
+    and not path:match("/packages/")
+end
+
+local function collect_text_format_files()
+  local files = {}
+  for _, root in ipairs({ "common", "server", "client", "tests", "tools", "docs", "data", "types" }) do
+    for _, path in ipairs(walk_files_recursive(root)) do
+      if should_scan_text_format(path) then
+        files[#files + 1] = path
+      end
+    end
+  end
+  for entry in lfs.dir(".") do
+    if entry ~= "." and entry ~= ".." then
+      local attr = lfs.attributes(entry)
+      if attr and attr.mode == "file" and should_scan_text_format(entry) then
+        files[#files + 1] = entry
+      end
+    end
+  end
+  table.sort(files)
+  return files
+end
+
+local function collect_first_party_lua_files()
+  local files = {}
+  for _, root in ipairs({ "common", "server", "client", "tests", "tools" }) do
+    for _, path in ipairs(list_lua_files_recursive(root)) do
+      if not path:match("/packages/") and not path:match("^server/_trigger/") then
+        files[#files + 1] = path
+      end
+    end
+  end
+  table.sort(files)
+  return files
+end
+
+local function collect_runtime_lua_files()
+  local files = {}
+  for _, root in ipairs({ "common", "server", "client" }) do
+    for _, path in ipairs(list_lua_files_recursive(root)) do
+      if not path:match("/packages/") and not path:match("^server/_trigger/") then
+        files[#files + 1] = path
+      end
+    end
+  end
+  table.sort(files)
+  return files
+end
+
+local function is_comment_directive(raw)
+  local trimmed = raw:gsub("^%s+", "")
+  return trimmed:match("^%-%-%-+%s*@") ~= nil
+    or trimmed:match("^%-%-%s*luacheck:") ~= nil
+end
+
+local function has_cjk_utf8(text)
+  return text:find("[\228-\233][\128-\191][\128-\191]") ~= nil
+end
+
+local function find_comment_language_violations(path, src)
+  local comments = scan_lua(src).comments
+  local blocks = {}
+  for _, c in ipairs(comments) do
+    if not is_comment_directive(c.raw) then
+      local prev = blocks[#blocks]
+      if prev and (not prev.block) and (not c.block) and c.line == prev.endLine + 1 then
+        prev.endLine = c.endLine
+        prev.texts[#prev.texts + 1] = c.text
+      else
+        blocks[#blocks + 1] = {
+          line = c.line,
+          endLine = c.endLine,
+          block = c.block,
+          texts = { c.text },
+        }
+      end
+    end
+  end
+
+  local violations = {}
+  for _, blk in ipairs(blocks) do
+    local combined = table.concat(blk.texts, "\n"):gsub("^%s+", ""):gsub("%s+$", "")
+    if #combined > 0 and (not has_cjk_utf8(combined)) and combined:match("%a%a%a") then
+      violations[#violations + 1] = string.format("%s:%d: 注释须使用中文", path, blk.line)
+    end
+  end
+  return violations
+end
+
+-- spoke 引用边界：只有宿主适配入口与 tests/ 可以 require spoke.api，任何文件都不得深层引用其内部模块。
+local SPOKE_API = "common.packages.spoke.api"
+local SPOKE_PREFIX = "common.packages.spoke."
+local SPOKE_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
+
+local function is_spoke_importer(path)
+  return path == "server/app/host.lua"
+    or path == "client/app/bootstrap.lua"
+    or path:match("^tests/") ~= nil
+end
+
+local function find_spoke_reference_violations(path, src)
+  local violations = {}
+  local code = strip_comments_only(src)
+  for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
+    if dst == SPOKE_API then
+      if not is_spoke_importer(path) then
+        violations[#violations + 1] = path .. ": 只有宿主适配入口与 tests/ 可引用 " .. SPOKE_API
+      end
+    elseif dst:sub(1, #SPOKE_PREFIX) == SPOKE_PREFIX then
+      violations[#violations + 1] = path .. ": 禁止绕过 api.lua 深层引用 " .. dst
+    end
+  end
+  return violations
+end
+
+local function collect_spoke_reference_violations()
+  local violations = {}
+  for _, path in ipairs(collect_first_party_lua_files()) do
+    if not SPOKE_SCAN_EXCLUDED[path] then
+      for _, message in ipairs(find_spoke_reference_violations(path, read_text(path))) do
+        violations[#violations + 1] = message
+      end
+    end
+  end
+  table.sort(violations)
+  return violations
+end
+
+local function tarjan_cycles(nodes, adj)
+  local index, stack, onStack, indices, lowlink, cycles = 0, {}, {}, {}, {}, {}
+  local function strongconnect(v)
+    index = index + 1
+    indices[v] = index
+    lowlink[v] = index
+    stack[#stack + 1] = v
+    onStack[v] = true
+    for _, w in ipairs(adj[v] or {}) do
+      if not indices[w] then
+        strongconnect(w)
+        if lowlink[w] < lowlink[v] then lowlink[v] = lowlink[w] end
+      elseif onStack[w] then
+        if indices[w] < lowlink[v] then lowlink[v] = indices[w] end
+      end
+    end
+    if lowlink[v] == indices[v] then
+      local comp = {}
+      while true do
+        local w = table.remove(stack)
+        onStack[w] = false
+        comp[#comp + 1] = w
+        if w == v then break end
+      end
+      if #comp > 1 then
+        table.sort(comp)
+        cycles[#cycles + 1] = comp
+      else
+        local only = comp[1]
+        for _, w in ipairs(adj[only] or {}) do
+          if w == only then cycles[#cycles + 1] = comp end
+        end
+      end
+    end
+  end
+  table.sort(nodes)
+  for _, v in ipairs(nodes) do
+    if not indices[v] then strongconnect(v) end
+  end
+  return cycles
+end
+
+local function realm_of(module_name)
+  return module_name:match("^([^.]+)%.") or module_name
+end
+
+-- 深模块边界：跨目录只能经 api.lua 门面；禁止 server<->client 与 common 反向依赖；文件级与模块级零环。
+local function check_module_boundaries(edges, module_of)
+  local violations = {}
+  local fileNodesSet, modNodesSet = {}, {}
+  local fileAdj, modAdj, modEdgeSeen = {}, {}, {}
+
+  local function ensure_node(set, adj, n)
+    if not set[n] then set[n] = true; adj[n] = {} end
+  end
+
+  for _, e in ipairs(edges) do
+    local src, dst = e.src, e.dst
+    local sm = module_of[src]
+    local dm = module_of[dst]
+    if sm and dm then
+      ensure_node(fileNodesSet, fileAdj, src)
+      ensure_node(fileNodesSet, fileAdj, dst)
+      fileAdj[src][#fileAdj[src] + 1] = dst
+
+      ensure_node(modNodesSet, modAdj, sm)
+      ensure_node(modNodesSet, modAdj, dm)
+
+      if sm ~= dm then
+        if dst ~= dm .. ".api" then
+          violations[#violations + 1] = string.format(
+            "facade_bypass: %s -> %s (must require %s.api)", src, dst, dm
+          )
+        end
+        local sr, dr = realm_of(sm), realm_of(dm)
+        local forbidden_realm = (sr == "server" and dr == "client")
+          or (sr == "client" and dr == "server")
+          or (sr == "common" and dr ~= "common")
+        if forbidden_realm then
+          violations[#violations + 1] = string.format(
+            "forbidden_realm: %s (%s) -> %s (%s)", src, sm, dst, dm
+          )
+        end
+        local mkey = sm .. "->" .. dm
+        if not modEdgeSeen[mkey] then
+          modEdgeSeen[mkey] = true
+          modAdj[sm][#modAdj[sm] + 1] = dm
+        end
+      end
+    end
+  end
+
+  local fileNodes, modNodes = {}, {}
+  for n in pairs(fileNodesSet) do fileNodes[#fileNodes + 1] = n end
+  for n in pairs(modNodesSet) do modNodes[#modNodes + 1] = n end
+
+  for _, c in ipairs(tarjan_cycles(fileNodes, fileAdj)) do
+    violations[#violations + 1] = "file_cycle: " .. table.concat(c, " <-> ")
+  end
+  for _, c in ipairs(tarjan_cycles(modNodes, modAdj)) do
+    violations[#violations + 1] = "module_cycle: " .. table.concat(c, " <-> ")
+  end
+  table.sort(violations)
+  return violations
+end
+
+describe("repo mechanical contracts", function()
+  it("工程配置契约：eggy.json / policy.edn / uml-quality.json / .busted / .gitignore / .emmyrc.json 自洽", function()
+    local eggy = assert(json.decode(read_text("eggy.json")))
+    local eggyKeys = {}
+    for key in pairs(eggy) do eggyKeys[#eggyKeys + 1] = key end
+    table.sort(eggyKeys)
+    assert.are.same({ "isSEMap" }, eggyKeys)
+    assert.is_true(eggy.isSEMap)
+
+    local policy = read_text("policy.edn")
+    for _, root in ipairs({ "client", "common", "server" }) do
+      assert.is_not_nil(policy:find(':root "' .. root .. '"', 1, true), "policy.edn 缺 :root " .. root)
+    end
+    assert.is_not_nil(policy:find(':out "docs/uml/se-snake.edn"', 1, true))
+
+    local uq = assert(json.decode(read_text("uml-quality.json")))
+    assert.are.same({ "client", "common", "server" }, uq.standardTools.sourceRoots)
+    local exclude = {}
+    for _, item in ipairs(uq.standardTools.exclude) do exclude[item] = true end
+    for _, item in ipairs({ "server/_trigger", "client/packages", "common/packages", "server/packages" }) do
+      assert.is_true(exclude[item] == true, "uml-quality.json 缺 exclude: " .. item)
+    end
+
+    local bustedCfg = dofile(".busted")
+    assert.is_false(bustedCfg._all.recursive)
+    assert.are.equal("tests/native/helper.lua", bustedCfg._all.helper)
+    for _, lane in ipairs({ "default", "fast", "mutate", "full" }) do
+      local hasUnit, hasSlow = false, false
+      for _, root in ipairs(bustedCfg[lane].ROOT) do
+        if root == "tests/unit/snake" then hasUnit = true end
+        if root == "tests/native/slow" then hasSlow = true end
+      end
+      assert.is_true(hasUnit, lane .. " 车道缺 tests/unit/snake")
+      if lane == "fast" or lane == "mutate" then
+        assert.is_false(hasSlow, lane .. " 车道不得包含 slow 测试")
+      else
+        assert.is_true(hasSlow, lane .. " 车道应包含 slow 测试")
+      end
+    end
+
+    local gitignore = read_text(".gitignore")
+    for _, entry in ipairs({ "/.eggy-workspace", "/EggyEditorAPI.lua", "/docs/uml/", "/.metrics/", "/target/", "/.toolcache/" }) do
+      assert.is_not_nil(gitignore:find(entry, 1, true), ".gitignore 必须忽略 " .. entry)
+    end
+
+    local emmy = assert(json.decode(read_text(".emmyrc.json")))
+    assert.are.equal("Lua5.4", emmy.runtime.version)
+    local libs = {}
+    for _, item in ipairs(emmy.workspace.library) do libs[item] = true end
+    assert.is_true(libs.types == true, ".emmyrc.json 的 workspace.library 必须包含 types")
+    local ignoreDir = {}
+    for _, item in ipairs(emmy.workspace.ignoreDir) do ignoreDir[item] = true end
+    for _, item in ipairs({ "tests", "data", "docs", "tools", "common/packages", "server/packages", "server/_trigger" }) do
+      assert.is_true(ignoreDir[item] == true, ".emmyrc.json ignoreDir 缺 " .. item)
+    end
+    local ignoreGlobs = {}
+    for _, item in ipairs(emmy.workspace.ignoreGlobs) do ignoreGlobs[item] = true end
+    for _, item in ipairs({ "tests/**", "common/packages/**", "server/packages/**", "client/packages/**", "**/_trigger/**" }) do
+      assert.is_true(ignoreGlobs[item] == true, ".emmyrc.json ignoreGlobs 缺 " .. item)
+    end
+
+    local luacheckrc = read_text(".luacheckrc")
+    assert.is_not_nil(luacheckrc:find('std = "lua54"', 1, true))
+    assert.is_not_nil(luacheckrc:find('"**/packages/**"', 1, true))
+    assert.is_not_nil(luacheckrc:find('"server/_trigger/**"', 1, true))
+  end)
+
+  it("spoke 供应链契约：35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
+    local manifest = assert(json.decode(read_text("docs/spoke_vendor_manifest.json")))
+    assert.is_string(manifest.upstream_commit)
+    assert.is_not_nil(manifest.upstream_commit:match("^[0-9a-f]+$"))
+    assert.are.equal(40, #manifest.upstream_commit)
+    assert.are.equal("common/packages/spoke", manifest.package_root)
+    assert.are.equal(35, manifest.file_count)
+    assert.are.equal(35, #manifest.files)
+
+    local expectedFiles, byPath = {}, {}
+    for _, item in ipairs(manifest.files) do
+      expectedFiles[#expectedFiles + 1] = item.path
+      byPath[item.path] = item
+      assert.is_false(item.path == "init.lua" or item.path:match("/init%.lua$") ~= nil, "spoke 包内禁止 init.lua: " .. item.path)
+    end
+    table.sort(expectedFiles)
+
+    local actualFiles = walk_files_recursive(manifest.package_root, { relative_to = manifest.package_root })
+    assert.are.same(expectedFiles, actualFiles)
+
+    local violations = {}
+    for _, rel in ipairs(actualFiles) do
+      local raw = read_text(manifest.package_root .. "/" .. rel)
+      if raw:find("\r", 1, true) then violations[#violations + 1] = rel .. ": spoke 文件必须使用 LF" end
+      if raw:sub(1, 3) == UTF8_BOM then violations[#violations + 1] = rel .. ": spoke 文件不得包含 UTF-8 BOM" end
+      if #raw ~= byPath[rel].bytes then
+        violations[#violations + 1] = rel .. ": 字节数与 manifest 不一致 " .. tostring(#raw) .. " != " .. tostring(byPath[rel].bytes)
+      end
+      if sha256.hex(raw) ~= byPath[rel].sha256 then
+        violations[#violations + 1] = rel .. ": SHA-256 与 manifest 不一致"
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("spoke 引用边界契约：仅宿主适配入口与 tests/ 可 require spoke.api，禁止深层引用内部模块", function()
+    assert.are.same({}, collect_spoke_reference_violations())
+  end)
+
+  it("spoke 引用边界契约负例自测：拦截泄漏给非入口文件与绕过 api.lua 的深层引用", function()
+    local allowed = 'local s = require("common.packages.spoke.api")\nreturn s\n'
+    assert.are.same({}, find_spoke_reference_violations("server/app/host.lua", allowed))
+    assert.are.same({}, find_spoke_reference_violations("client/app/bootstrap.lua", allowed))
+    assert.are.same({}, find_spoke_reference_violations("tests/unit/snake/probe_test.lua", allowed))
+
+    local leaked = find_spoke_reference_violations("common/kernel/api.lua", allowed)
+    assert.are.equal(1, #leaked)
+    assert.is_truthy(leaked[1]:find("spoke.api", 1, true))
+
+    local deep = find_spoke_reference_violations("server/app/host.lua",
+      'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
+    assert.are.equal(1, #deep)
+    assert.is_truthy(deep[1]:find("深层引用", 1, true))
+  end)
+
+  it("目录即深模块边界契约：三端业务源码零环、无跨端 require、无 init.lua、跨目录必经 api.lua", function()
+    local files = collect_runtime_lua_files()
+    local moduleDirs, dirSeen = {}, {}
+    for _, path in ipairs(files) do
+      local dir = path:match("^(.*)/[^/]+$")
+      if dir and dir ~= "common" and dir ~= "server" and dir ~= "client" and not dirSeen[dir] then
+        dirSeen[dir] = true
+        moduleDirs[#moduleDirs + 1] = dir
+      end
+    end
+    table.sort(moduleDirs)
+    assert.is_true(#moduleDirs >= 4, "深模块目录数异常偏少: " .. tostring(#moduleDirs))
+
+    local moduleOf = {}
+    local initViolations = {}
+    for _, dir in ipairs(moduleDirs) do
+      local modName = dir:gsub("/", ".")
+      local hasApi = false
+      for _, path in ipairs(files) do
+        local d = path:match("^(.*)/[^/]+$")
+        if d == dir then
+          moduleOf[path:gsub("%.lua$", ""):gsub("/", ".")] = modName
+          if path == dir .. "/api.lua" then hasApi = true end
+        end
+      end
+      assert.is_true(hasApi, dir .. " 缺少模块门面 api.lua")
+    end
+    for _, path in ipairs(files) do
+      if path:match("init%.lua$") then
+        initViolations[#initViolations + 1] = path .. ": 业务模块禁止使用 init.lua，请使用 api.lua"
+      end
+    end
+    assert.are.same({}, initViolations)
+
+    for _, realm in ipairs({ "server", "client" }) do
+      local mainPath = realm .. "/main.lua"
+      if read_text(mainPath) then
+        moduleOf[realm .. ".main"] = realm .. ".entry"
+      end
+    end
+
+    local edges = {}
+    for _, path in ipairs(files) do
+      local src = path:gsub("%.lua$", ""):gsub("/", ".")
+      assert.is_not_nil(moduleOf[src], "业务文件未归属任何模块: " .. path)
+      local code = strip_comments_only(read_text(path))
+      for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
+        if moduleOf[dst] then
+          edges[#edges + 1] = { src = src, dst = dst }
+        end
+      end
+    end
+    assert.is_true(#edges > 0, "未提取到任何 require 边")
+    assert.are.same({}, check_module_boundaries(edges, moduleOf))
+  end)
+
+  it("深模块边界契约负例自测：精准拦截循环依赖、绕过门面穿透与违规跨端方向", function()
+    local fakeModOf = {
+      ["server.alpha.api"] = "server.alpha",
+      ["server.alpha.inner"] = "server.alpha",
+      ["server.beta.api"] = "server.beta",
+      ["server.beta.inner"] = "server.beta",
+      ["client.gamma.api"] = "client.gamma",
+      ["client.gamma.inner"] = "client.gamma",
+      ["common.kernel.api"] = "common.kernel",
+      ["common.kernel.inner"] = "common.kernel",
+    }
+
+    local vBypass = check_module_boundaries({
+      { src = "server.alpha.inner", dst = "server.beta.inner" },
+    }, fakeModOf)
+    assert.is_true(#vBypass == 1 and vBypass[1]:find("facade_bypass:", 1, true) ~= nil)
+
+    local vRealm = check_module_boundaries({
+      { src = "server.alpha.inner", dst = "client.gamma.api" },
+      { src = "client.gamma.inner", dst = "server.beta.api" },
+      { src = "common.kernel.inner", dst = "server.alpha.api" },
+    }, fakeModOf)
+    assert.are.equal(3, #vRealm)
+    for _, msg in ipairs(vRealm) do
+      assert.is_truthy(msg:find("forbidden_realm:", 1, true), msg)
+    end
+
+    local vCycle = check_module_boundaries({
+      { src = "server.alpha.inner", dst = "server.beta.api" },
+      { src = "server.beta.api", dst = "server.beta.inner" },
+      { src = "server.beta.inner", dst = "server.alpha.api" },
+      { src = "server.alpha.api", dst = "server.alpha.inner" },
+    }, fakeModOf)
+    local hasFileCycle, hasModCycle = false, false
+    for _, msg in ipairs(vCycle) do
+      if msg:find("file_cycle:", 1, true) then hasFileCycle = true end
+      if msg:find("module_cycle:", 1, true) then hasModCycle = true end
+    end
+    assert.is_true(hasFileCycle, "应拦截文件级循环依赖")
+    assert.is_true(hasModCycle, "应拦截模块级循环依赖")
+  end)
+
+  it("SE 沙箱契约：三端运行时（排除 packages/ 与 _trigger/）禁止调用被裁剪的标准库", function()
+    local violations = {}
+    for _, path in ipairs(collect_runtime_lua_files()) do
+      for _, message in ipairs(find_sandbox_library_violations(path, read_text(path))) do
+        violations[#violations + 1] = message
+      end
+    end
+    table.sort(violations)
+    assert.are.same({}, violations)
+  end)
+
+  it("文本格式契约：一方 Lua、Markdown 与 JSON 使用 LF 且不含 UTF-8 BOM", function()
+    local violations = {}
+    for _, path in ipairs(collect_text_format_files()) do
+      for _, message in ipairs(find_text_format_violations(path, read_text(path))) do
+        violations[#violations + 1] = message
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("沙箱库与文本格式契约负例自测：屏蔽注释字符串并拦截注入违规", function()
+    local sample = table.concat({
+      "-- os.time()",
+      "local note = 'debug.traceback()'",
+      "local a = os.time()",
+      "local b = io.open('x')",
+      "local c = package.path",
+      "local d = debug.traceback()",
+      [[local e = require("os")]],
+      "local f = require 'io'",
+      "return note, a, b, c, d, e, f",
+    }, string.char(10))
+    local sandboxHits = find_sandbox_library_violations("fixture.lua", sample)
+    assert.are.equal(6, #sandboxHits)
+    local cleanSample = table.concat({
+      "-- os.time()",
+      "local note = 'debug.traceback()'",
+      "return note",
+    }, string.char(10))
+    assert.are.same({}, find_sandbox_library_violations("fixture.lua", cleanSample))
+
+    assert.are.same(
+      { "fixture.lua: 不得包含 UTF-8 BOM", "fixture.lua: 必须使用 LF，不得包含 CR 或 CRLF" },
+      find_text_format_violations("fixture.lua", UTF8_BOM .. "local value = 1" .. string.char(13, 10))
+    )
+    assert.are.same({}, find_text_format_violations("fixture.lua", "local value = 1" .. string.char(10)))
+    assert.is_false(should_scan_text_format("server/_trigger/GlobalVars.lua"))
+    assert.is_false(should_scan_text_format("common/packages/spoke/init.lua"))
+    assert.is_false(should_scan_text_format("types/packages/spoke.lua"))
+    assert.is_true(should_scan_text_format("data/OfficialAsset.lua"))
+    assert.is_true(should_scan_text_format(".luacheckrc"))
+  end)
+
+  it("一方 Lua 注释语言契约：非指令类注释块须使用中文", function()
+    local violations = {}
+    for _, path in ipairs(collect_first_party_lua_files()) do
+      for _, message in ipairs(find_comment_language_violations(path, read_text(path))) do
+        violations[#violations + 1] = message
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("中文注释契约负例自测：指令注释豁免，纯英文行注释与块注释被拦截", function()
+    local cleanLua = table.concat({
+      "-- 中文注释与指令注释都应被豁免",
+      "---@param x number",
+      "-- luacheck: ignore",
+      "local x = 1",
+      "return x",
+    }, "\n")
+    assert.are.same({}, find_comment_language_violations("fixture.lua", cleanLua))
+
+    local badEnglishCommentLua = table.concat({
+      "-- initialize player state before tick",
+      "local x = 1",
+      "--[[ fallback branch when target is missing ]]",
+      "return x",
+    }, "\n")
+    local langHits = find_comment_language_violations("fixture.lua", badEnglishCommentLua)
+    assert.are.equal(2, #langHits)
+  end)
+end)

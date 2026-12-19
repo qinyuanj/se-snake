@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "standardTools": {
+    "sourceRoots": ["client", "common", "server"],
+    "exclude": [
+      "server/_trigger",
+      "client/packages",
+      "common/packages",
+      "server/packages"
+    ],
+    "mutatorOptions": ["--busted-task", "mutate", "--select-specs", "--max-workers", "6"],
+    "dryerOptions": ["--threshold", "0.82"]
+  }
+}

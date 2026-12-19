@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/EmmyLuaLs/emmylua-analyzer-rust/main/crates/emmylua_code_analysis/resources/schema.json",
+  "runtime": {
+    "version": "Lua5.4"
+  },
+  "diagnostics": {
+    "disable": [
+      "unnecessary-if"
+    ],
+    "globals": [
+      "RemoteEvent"
+    ]
+  },
+  "workspace": {
+    "library": [
+      "types"
+    ],
+    "ignoreDir": [
+      ".git", ".dsh", ".claude", ".agents", ".teamai",
+      "tmp", "target", ".toolcache", "evidence", "learn", "data", "docs", "tools",
+      "tests", "client/packages", "common/packages", "common/test", "server/packages", "server/_trigger"
+    ],
+    "ignoreGlobs": [
+      "EggyEditorAPI.lua",
+      "tests/**",
+      "client/packages/**",
+      "common/packages/**",
+      "common/test/**",
+      "server/packages/**",
+      "**/_trigger/**",
+      "server/_trigger/**",
+      "tools/**",
+      "data/**",
+      "docs/**"
+    ]
+  }
+}

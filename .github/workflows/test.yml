@@ -1,0 +1,81 @@
+name: test
+
+on:
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  full:
+    name: busted-full
+    runs-on: windows-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v7
+
+      - name: 缓存固定 Lua 与 busted 工具链
+        id: lua-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/se-snake-hererocks
+          key: se-snake-hererocks-${{ runner.os }}-${{ runner.arch }}-ec31d070ae0076415c0175a2006b29496494d37a-lua-5.4.6-luarocks-3.12.2-busted-2.3.0-1-lfs-1.9.0-1-dkjson-2.11-1-luacheck-1.2.0-1
+
+      - name: 配置 MSVC
+        if: steps.lua-cache.outputs.cache-hit != 'true'
+        uses: step-security/msvc-dev-cmd@v1
+
+      - name: 安装固定 Lua 与 busted 工具链
+        if: steps.lua-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install "hererocks @ https://github.com/luarocks/hererocks/archive/ec31d070ae0076415c0175a2006b29496494d37a.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "se-snake-hererocks"
+          python -m hererocks $dest --lua 5.4.6 --luarocks 3.12.2 --target vs
+          $bin = Join-Path $dest "bin"
+          $env:PATH = "$bin;$env:PATH"
+          luarocks install busted 2.3.0-1
+          luarocks install luafilesystem 1.9.0-1
+          luarocks install dkjson 2.11-1
+          luarocks install luacheck 1.2.0-1
+
+      - name: 配置 Lua 环境
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP "se-snake-hererocks"
+          $bin = Join-Path $dest "bin"
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LUA_PATH=$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LUA_CPATH=$dest\lib\lua\5.4\?.dll;.\?.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 检查 Lua 语法
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path client,common,server,tools,tests,data -Recurse -Filter *.lua
+          foreach ($file in $files) {
+            & luac -p $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Lua 语法检查失败: $($file.FullName)" }
+          }
+          Write-Host "luac -p: $($files.Count) 个文件通过"
+
+      - name: 运行 Luacheck 静态检查
+        run: luacheck . --no-color --codes
+
+      - name: 运行完整测试
+        run: lua tools/cli.lua test full --compact

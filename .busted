@@ -1,0 +1,16 @@
+-- fast 只跑离线单元与 CLI 测试；full 追加临时目录中的真实子进程/robocopy 测试。
+-- recursive=false 防止 tests/native 吞掉 slow 车道；裸 busted 等同 full。
+return {
+  _all = {
+    pattern = "_test",
+    recursive = false,
+    helper = "tests/native/helper.lua",
+    ["sort-files"] = true,
+    ["auto-insulate"] = true,
+    output = "plainTerminal",
+  },
+  default = { ROOT = { "tests/native", "tests/native/slow", "tests/unit/snake" } },
+  fast = { ROOT = { "tests/native", "tests/unit/snake" } },
+  mutate = { ROOT = { "tests/native", "tests/unit/snake" } },
+  full = { ROOT = { "tests/native", "tests/native/slow", "tests/unit/snake" } },
+}

@@ -1,0 +1,2 @@
+# 文本文件按 LF 存进仓库、也按 LF 检出，防止 Windows 侧工具碰过文件后产生换行噪音。
+* text=auto eol=lf

@@ -1,0 +1,2 @@
+-- EmmyLua 诊断基线（ADR-0038）：由 lua tools/cli.lua emmylua --update-baseline 写入。
+-- 逐行格式：相对路径:诊断码:计数；棘轮只许减少，超额诊断由门禁拦住。

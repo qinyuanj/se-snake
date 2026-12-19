@@ -1,0 +1,143 @@
+# se-snake 术语表
+
+蛋仔派对世界版百人贪吃蛇大战地图 Lua 源码的统一工程术语表。程序命名与英文沟通以英文名为准。
+
+## 分层架构
+
+**Realm / 端**：
+按代码归属与运行边界划分的三个顶层目录：common、server 与 client。
+_Avoid_: 层域、分区、zone
+
+**Kernel / 内核**：
+双端共享、零引擎依赖的纯 Lua 规则与配置主体。
+_Avoid_: 核心层
+
+**Protocol / 协议**：
+双端共享的协议版本与通道定义。
+_Avoid_: 通道表、通道名
+
+**Server / 服务端**：
+拥有权威状态并执行权威逻辑的端。
+_Avoid_: 后端
+
+**Client / 客户端**：
+运行视图与输入、只读投影状态的端。
+_Avoid_: 前端、frontend
+
+**Authority / 权威**：
+对状态结果拥有最终决定权的唯一一方，本仓归服务端。
+_Avoid_: 权限、所有权
+
+**View / 视图**：
+客户端由状态投影出的可渲染表现。
+_Avoid_: 界面层、UI 层
+
+## 模块边界
+
+**Deep module / 深模块**：
+以整个目录为边界、只经唯一门面与外界交互的模块。
+_Avoid_: 组件、component、分模块
+
+**Public facade / 公开门面**：
+目录下唯一对外入口 api.lua，跨目录调用只准经过它。
+_Avoid_: 入口文件、barrel
+
+**Spoke**：
+本仓以只读镜像引入的上游纯核心响应式原语库，提供 State、Memo 与 Epoch 等编排原语。
+_Avoid_: 框架、SDK
+
+**Spoke mirror / Spoke 镜像**：
+common/packages/spoke/ 下与上游提交逐字节一致的只读副本。
+_Avoid_: 拷贝仓、fork
+
+**Vendor manifest / 镜像清单**：
+docs/spoke_vendor_manifest.json，记录镜像每个文件的字节数与 SHA-256。
+_Avoid_: 校验表、checksum 清单
+
+**StaticScope / 静态作用域**：
+只执行一次初始化块、随后释放闭包引用的作用域对象。
+_Avoid_: 单例、全局作用域
+
+**Epoch / 纪元**：
+Spoke 的调度期对象，一次运行期演进为一个纪元。
+_Avoid_: 轮回、周期
+
+**State / 状态**：
+Spoke 的响应式状态单元。
+_Avoid_: store、数据源
+
+**Memo / 派生值**：
+Spoke 由依赖计算的缓存派生值。
+_Avoid_: 缓存值、派生缓存
+
+## 宿主与工具链
+
+**Host / 宿主**：
+承载本仓 Lua 代码的蛋仔派对世界版（SE）编辑器工程与运行环境。
+_Avoid_: 服务器、后端环境
+
+**Host workspace / 宿主工程**：
+本机 SE 编辑器的地图 LuaSource 目录，含 EggyAPI.lua 与 data/。
+_Avoid_: 宿主文件夹、工作区
+
+**Host adapter / 宿主适配**：
+把本仓纯逻辑接到 SE 引擎的编排层，入口为 server/app/host.lua 与 client/app/bootstrap.lua。
+_Avoid_: 驱动层、driver
+
+**Toolchain / 工具链**：
+tools/ 下的仓库命令行与开发工具。
+_Avoid_: 脚本集、工具集
+
+**Deploy / 部署**：
+把仓库三端的 .lua 文件镜像到宿主目录的流程。
+_Avoid_: 发布、publish
+
+**Sync / 回同步**：
+把宿主根文件与 data/ 回写进仓库的流程。
+_Avoid_: 拉取、pull
+
+**Dry-run / 预演**：
+只显示计划、不写磁盘的缺省模式；写入需显式 --apply。
+_Avoid_: 空跑、试运行
+
+**Workspace config / 工作区配置**：
+仓库根 .eggy-workspace，记录本机宿主 LuaSource 的绝对路径，不入库。
+_Avoid_: 环境文件、路径配置
+
+## 质量门禁
+
+**Mechanical contract / 机械契约**：
+tests/native/ 中以断言强制、可确定性判定的仓库约束。
+_Avoid_: 自动断言、单元测试
+
+**Mechanical gate / 机械门禁**：
+由 tests/native/lint_test.lua、tests/native/repo_contracts_test.lua 与 CI 组成的确定性检查。
+_Avoid_: 自动门禁、检查队列
+
+**Judge rule / 判规**：
+CODING_STANDARD.md 中供 LLM-as-Judge 语义审查使用的 JUD-* 判断规则。
+_Avoid_: 评分规则、标准答案
+
+**Hard violation / 硬违规**：
+阻断合并的 JUD-* 发现。
+_Avoid_: 严重错误、blocker
+
+**Judgement item / 判断项**：
+不自动阻断、须给出依据的 JUD-* 发现。
+_Avoid_: 警告、警报
+
+**Single source of truth / 单一真源**：
+同一语义只有一个有资格定义的归属位置。
+_Avoid_: 权威源、唯一来源
+
+**Hot path / 热路径**：
+每个 tick 或每帧都会执行的高频代码路径。
+_Avoid_: 热点、频繁路径
+
+**Tick / 拍**：
+服务端固定 30Hz 的一次模拟推进。
+_Avoid_: 拍子、时钟节拍
+
+**Tick rate / 拍频**：
+每秒推进的 tick 数，真源为 Config.TICK_RATE（30）。
+_Avoid_: 帧率、fps

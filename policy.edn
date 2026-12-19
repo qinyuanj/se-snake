@@ -1,0 +1,5 @@
+{:sources [{:lang :lua :root "client" :prefix "client"}
+          {:lang :lua :root "common" :prefix "common"}
+          {:lang :lua :root "server" :prefix "server"}]
+ :hierarchical true
+ :out "docs/uml/se-snake.edn"}

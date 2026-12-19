@@ -1,0 +1,183 @@
+{
+  "upstream_repo": "https://github.com/qinyuanj/spoke.git",
+  "upstream_commit": "a665942afaeba7ac1d798d5c250c548f67d9b5c9",
+  "package_root": "common/packages/spoke",
+  "file_count": 35,
+  "files": [
+    {
+      "path": "api.lua",
+      "bytes": 1872,
+      "sha256": "5b86d9e5a98013376ffdad99acea52efe4fe863c0bea739db0c89f2cd25e131e"
+    },
+    {
+      "path": "reactive/computation.lua",
+      "bytes": 7663,
+      "sha256": "e29ee77fc8fed7022a5b025fba92bc1645d10d10fd9e271566bc5f31bb7ccf20"
+    },
+    {
+      "path": "reactive/effect.lua",
+      "bytes": 4192,
+      "sha256": "e91b4597b21609a70ab6229b58bd7b0eeed0c0e59edac9c194523d8260c9076f"
+    },
+    {
+      "path": "reactive/effect_builder.lua",
+      "bytes": 8795,
+      "sha256": "48d516ea0a82e8f462809d004f88d8085392ca08cf9765d5716e67ae729a336d"
+    },
+    {
+      "path": "reactive/memo.lua",
+      "bytes": 2911,
+      "sha256": "ea993f26460c36266ed01a6a286dd939ba8f4df8c4f103c14a1b4cba377cb8a1"
+    },
+    {
+      "path": "reactive/phase.lua",
+      "bytes": 1679,
+      "sha256": "7759a4bb2d38ed4e0b9213d4ca3cc491f0ef3821560029251f211257c8b34fe3"
+    },
+    {
+      "path": "reactive/reaction.lua",
+      "bytes": 1271,
+      "sha256": "fb6ee8621806a363d73e679d8651eb210147af80332974f0f70e587d0c1560fa"
+    },
+    {
+      "path": "reactive/state.lua",
+      "bytes": 2615,
+      "sha256": "940adc94751d4633b97f97fbb78cb79a10f0a3aae2a945a5725f69da966adc5e"
+    },
+    {
+      "path": "reactive/trigger.lua",
+      "bytes": 6321,
+      "sha256": "33174eb3e20829378985399ea6639847b8c59e2e03cb56ec3bf62b8f8fc251a9"
+    },
+    {
+      "path": "runtime/dock.lua",
+      "bytes": 4719,
+      "sha256": "3af66a76ccc3bb60c369ed15a7588368049e3ad873c1082ede7da8db28df3ee6"
+    },
+    {
+      "path": "runtime/dock_slots.lua",
+      "bytes": 3335,
+      "sha256": "bce489ac84d5c248d3b14d39103ff0cbc5cce2e434d6f8ebdc60feb914e0116b"
+    },
+    {
+      "path": "runtime/epoch.lua",
+      "bytes": 8695,
+      "sha256": "e657aa454b87f36be1a6595d2202be24c2fa0a084dae7d4986e36a8de1682403"
+    },
+    {
+      "path": "runtime/epoch_attach.lua",
+      "bytes": 3165,
+      "sha256": "b7e573fba968158c1865a9816c1fc144181c01a93c7cf328e74ba9ff7b961e99"
+    },
+    {
+      "path": "runtime/epoch_builder.lua",
+      "bytes": 6142,
+      "sha256": "dbc9f7f156cdd8a6a5eff70f626f01626bf119ed48b17728a31092e825df46e7"
+    },
+    {
+      "path": "runtime/epoch_class.lua",
+      "bytes": 1826,
+      "sha256": "7072ea065b30824db9161c04fe0b4bc091ed1680bce703686b641a3883fcdb3c"
+    },
+    {
+      "path": "runtime/epoch_cursor.lua",
+      "bytes": 2393,
+      "sha256": "6f7c930150e29cd7c014fbb7ee2807e7825c6c0913fd5587b762cc61081001a5"
+    },
+    {
+      "path": "runtime/epoch_frame.lua",
+      "bytes": 2859,
+      "sha256": "002a8c162f0a21f04f7c09350024067c484bdcc8c3117a6f56a438aa3985e173"
+    },
+    {
+      "path": "runtime/epoch_scheduling.lua",
+      "bytes": 1485,
+      "sha256": "c3f2ebe5d1f7f6daa92c90ad041b0b9c552727b2ecb64f51ad2ea38e9e3cd010"
+    },
+    {
+      "path": "runtime/epoch_teardown.lua",
+      "bytes": 2010,
+      "sha256": "b2f37e69111cd4bbfef0af4afcd1f113d814ae72eab1641e949dd3c07276e8e3"
+    },
+    {
+      "path": "runtime/heap.lua",
+      "bytes": 3777,
+      "sha256": "ee3a1256b6494a5214a055d038982a1496e3a2659e1102e5fd5f4c364f135f13"
+    },
+    {
+      "path": "runtime/introspect_labels.lua",
+      "bytes": 1416,
+      "sha256": "a35c8778c29cf4ed4fdb4c0f0eb8d8479c4d579e420815156967f39f9f5ab84d"
+    },
+    {
+      "path": "runtime/introspect_tree.lua",
+      "bytes": 3497,
+      "sha256": "052a6e504d0ff054113196d7dd9ffdb8c256f860bcb69b8670fbf732c2fd6ad1"
+    },
+    {
+      "path": "runtime/lambda_epoch.lua",
+      "bytes": 944,
+      "sha256": "14f3653e96b691342b85fbba767874fcf48d12f34ba1023d6187087f6c3e0845"
+    },
+    {
+      "path": "runtime/ordering.lua",
+      "bytes": 970,
+      "sha256": "34f8bfb7634bec38a71d3aa44a7ed1ca9f44893c5e832db12e61cb17776f900d"
+    },
+    {
+      "path": "runtime/packed_tree_coords.lua",
+      "bytes": 2455,
+      "sha256": "08733dba9285d4269f8846cf9b3eeaa45968ff1e20f890899e984416d4cf583a"
+    },
+    {
+      "path": "runtime/runtime_frames.lua",
+      "bytes": 3601,
+      "sha256": "8b510afc4a5a8c1faff4d2e6e9ccfc9d816c18cd81dcd7219d42c764ac6128a1"
+    },
+    {
+      "path": "runtime/spoke_error.lua",
+      "bytes": 1069,
+      "sha256": "a28474afed9c5d73ba68e83f09a937e48cfa6231ec283c264019513ee78321d9"
+    },
+    {
+      "path": "runtime/spoke_exception.lua",
+      "bytes": 1526,
+      "sha256": "38b187646dd90701b6ca2d35129e8017b7cbd8ed080c224c84941ca67feb0f2a"
+    },
+    {
+      "path": "runtime/spoke_handle.lua",
+      "bytes": 1050,
+      "sha256": "d479bfaad813ee50c6670adeb6aa7acafb284ac297c2153b609f2dcd428763b2"
+    },
+    {
+      "path": "runtime/spoke_introspect.lua",
+      "bytes": 1995,
+      "sha256": "122fd6355e2bddac58adea3e37b579cd6a37688f0df2b569a77037693da732cc"
+    },
+    {
+      "path": "runtime/spoke_runtime.lua",
+      "bytes": 6840,
+      "sha256": "25ed8354110ba39e78329a85818ea12e3fde01f336fd0e4b029f9ac5797872ab"
+    },
+    {
+      "path": "runtime/spoke_tree.lua",
+      "bytes": 8435,
+      "sha256": "496c5d45b03e3f1262a59c71e2d4fe1be6c673301694862c47a1fb84e2bd0046"
+    },
+    {
+      "path": "runtime/spoke_tree_flush.lua",
+      "bytes": 1320,
+      "sha256": "577c87fdce23f77c163eb4d9441c4861ec8f7746d8ed8d7e65ba85f383df2859"
+    },
+    {
+      "path": "runtime/ticker.lua",
+      "bytes": 18535,
+      "sha256": "444751a1a8fa4883106cb2d0c16e58fe8aaf3d46a04b119b414a70c19f79af02"
+    },
+    {
+      "path": "runtime/tree_queue.lua",
+      "bytes": 1684,
+      "sha256": "518b2eeb28e14b190ea4a4c3c0f0b01656e10c49759470c72796dd58b79db8a6"
+    }
+  ]
+}

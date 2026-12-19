@@ -1,0 +1,46 @@
+# ===== 编辑器与试玩产物 =====
+/log.txt
+*.log
+/EggyEditorAPI.lua
+/evidence/
+/.eggy-workspace
+
+# ===== AI 助手 / teamai 分发文件（工具自动下发，可重新生成）=====
+/.agents/
+/.claude/
+/.codemaker/
+/.codex/
+/.dsh/
+/.kimi-code/
+/.pi/
+/.teamai/
+/.zcode/
+
+# ===== IDE =====
+.vscode/*
+!.vscode/launch.json
+.idea/
+*.swp
+*~
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== Python 缓存与本地虚拟环境 =====
+__pycache__/
+*.py[co]
+/.venv/
+/venv/
+
+# ===== 工具链临时文件与缓存 =====
+/.scratch/
+/tmp/
+/build/
+/target/
+/.toolcache/
+/.metrics/
+/docs/uml/
+/luacov.stats.out
+/luacov.report.out

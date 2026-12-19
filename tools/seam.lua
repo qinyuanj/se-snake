@@ -1,0 +1,549 @@
+local lfs = require("lfs")
+
+local M = {}
+
+local BACKSLASH = string.char(92)
+local DQUOTE = string.char(34)
+
+local EDITOR_CLI_ENV = "EGGITOR_CLI"
+local EDITOR_CLI_REL = ".eggitor/cli/editor-cli.exe"
+M.EDITOR_CLI_ENV = EDITOR_CLI_ENV
+M.EDITOR_CLI_REL = EDITOR_CLI_REL
+M.EDITOR_CLI_HINT = "启动一次蛋仔 PC 编辑器以准备 CLI，或设置环境变量 " .. EDITOR_CLI_ENV
+  .. " 指向 editor-cli.exe"
+
+local CMD_LINE_LIMIT = 8191
+-- Windows 上编辑器或杀软会短暂持有文件句柄，写入与删除遇锁时按此退避重试。
+local RETRY_TIMES = 5
+local RETRY_MS = 50
+
+function M.normalize(path)
+  if path == nil then return nil end
+  return (tostring(path):gsub(BACKSLASH, "/"))
+end
+
+function M.is_absolute(path)
+  if path == nil then return false end
+  local p = M.normalize(path)
+  return p:match("^%a:/") ~= nil or p:sub(1, 2) == "//"
+end
+
+local function collapse(path)
+  local unc = path:sub(1, 2) == "//"
+  local leading = path:sub(1, 1) == "/"
+  local segs = {}
+  for seg in path:gmatch("[^/]+") do
+    if seg == ".." then
+      if #segs > 0 and segs[#segs] ~= ".." then
+        segs[#segs] = nil
+      elseif not leading then
+        segs[#segs + 1] = ".."
+      end
+    elseif seg ~= "." then
+      segs[#segs + 1] = seg
+    end
+  end
+  local body = table.concat(segs, "/")
+  if unc then return "//" .. body end
+  -- 盘符根的尾斜杠不能丢：Windows 上 "C:" 是「该盘的当前目录」，不是根。
+  if body:match("^%a:$") then return body .. "/" end
+  return body
+end
+
+function M.absolute(path)
+  if path == nil then return nil, "路径为空" end
+  local p = M.normalize(tostring(path))
+  if p == "" then return nil, "路径为空" end
+  if not M.is_absolute(p) then
+    local cwd = lfs.currentdir()
+    if not cwd then return nil, "无法读取当前工作目录" end
+    p = M.normalize(cwd) .. "/" .. p
+  end
+  return collapse(p)
+end
+
+function M.strip_utf8_bom(text)
+  if type(text) ~= "string" then return text end
+  return (text:gsub("^\239\187\191", ""))
+end
+
+function M.exists(path)
+  if path == nil then return false end
+  return lfs.attributes(tostring(path)) ~= nil
+end
+
+-- 名字是否被占用：存在，或是 symlink（含断开的——它也占着名字）。
+function M.lexists(path)
+  if path == nil then return false end
+  local name = tostring(path)
+  local ok, mode = pcall(lfs.symlinkattributes, name, "mode")
+  if ok and mode ~= nil then return true end
+  return M.exists(name)
+end
+
+function M.is_dir(path)
+  if path == nil then return false end
+  return lfs.attributes(tostring(path), "mode") == "directory"
+end
+
+local function is_file(path)
+  return lfs.attributes(tostring(path), "mode") == "file"
+end
+
+function M.size(path)
+  if path == nil then return nil end
+  return lfs.attributes(tostring(path), "size")
+end
+
+function M.mtime(path)
+  if path == nil then return nil end
+  return lfs.attributes(tostring(path), "modification")
+end
+
+local function open_dir(path)
+  local ok, iter, state, ctrl = pcall(lfs.dir, path)
+  if not ok then
+    error(string.format("seam: 读取目录失败 %s（lfs.dir 报错：%s）",
+      tostring(path), tostring(iter)), 0)
+  end
+  return iter, state, ctrl
+end
+
+function M.list_entries(dir)
+  local out = {}
+  if not M.is_dir(dir) then return out end
+  local iter, state, ctrl = open_dir(dir)
+  for name in iter, state, ctrl do
+    if name ~= "." and name ~= ".." then
+      out[#out + 1] = { name = name, dir = M.is_dir(dir .. "/" .. name) }
+    end
+  end
+  table.sort(out, function(a, b) return a.name < b.name end)
+  return out
+end
+
+local function walk_files(dir, prefix, acc)
+  local iter, state, ctrl = open_dir(dir)
+  for name in iter, state, ctrl do
+    if name ~= "." and name ~= ".." then
+      local full = dir .. "/" .. name
+      local mode = lfs.attributes(full, "mode")
+      if mode == "directory" then
+        walk_files(full, prefix .. name .. "/", acc)
+      elseif mode == "file" then
+        acc[#acc + 1] = prefix .. name
+      end
+    end
+  end
+end
+
+function M.list_files(dir)
+  if not M.is_dir(dir) then return nil end
+  local acc = {}
+  walk_files(tostring(dir), "", acc)
+  table.sort(acc)
+  return acc
+end
+
+function M.ensure_dir(path)
+  path = M.normalize(path)
+  if path == "" then return end
+  if M.is_dir(path) then return end
+  if path:match("^%a:/?$") then return end
+  local parent = path:match("^(.*)/[^/]*$")
+  if parent and parent ~= "" and parent ~= path then
+    M.ensure_dir(parent)
+  end
+  lfs.mkdir(path)
+end
+
+function M.read_file(path)
+  if path == nil then return nil, "路径为空" end
+  local file, err = io.open(tostring(path), "rb")
+  if not file then return nil, err end
+  local body = file:read("a") or ""
+  file:close()
+  return body
+end
+
+local function try_write(path, body)
+  local file, err = io.open(path, "wb")
+  if not file then return nil, err end
+  local ok, write_err = file:write(body)
+  local closed, close_err = file:close()
+  if not ok then return nil, write_err end
+  if not closed then return nil, close_err end
+  return true
+end
+
+function M.write_file(path, body, opts)
+  if path == nil or path == "" then return nil, "路径为空" end
+  path = M.normalize(path)
+  local dir = path:match("^(.*)/[^/]*$")
+  if dir and dir ~= "" then M.ensure_dir(dir) end
+  local tries = (opts and opts.retries) or RETRY_TIMES
+  local err
+  for i = 1, tries do
+    local ok
+    ok, err = try_write(path, body)
+    if ok then return true end
+    if i < tries then M.sleep(RETRY_MS) end
+  end
+  return nil, string.format("写入 %s 失败（已试 %d 次）：%s", path, tries, tostring(err))
+end
+
+local function remove_file(path)
+  for i = 1, RETRY_TIMES do
+    if os.remove(path) or not M.exists(path) then return end
+    if i < RETRY_TIMES then M.sleep(RETRY_MS) end
+  end
+end
+
+-- 符号链接只删链接本身不进目录；symlinkattributes 在部分 Windows lfs 构建上对目录会抛错，回退到 attributes。
+local function path_mode(path)
+  local ok, mode = pcall(lfs.symlinkattributes, path, "mode")
+  if ok and mode ~= nil then return mode end
+  return lfs.attributes(path, "mode")
+end
+
+local function rmrf(path)
+  local mode = path_mode(path)
+  if mode == nil then return end
+  if mode == "directory" then
+    local names = {}
+    local ok, iter, state, ctrl = pcall(lfs.dir, path)
+    if ok then
+      for name in iter, state, ctrl do
+        if name ~= "." and name ~= ".." then names[#names + 1] = name end
+      end
+    end
+    for _, name in ipairs(names) do rmrf(path .. "/" .. name) end
+    lfs.rmdir(path)
+  else
+    remove_file(path)
+  end
+end
+
+function M.remove(path)
+  if type(path) == "table" then path = path.dst end
+  if type(path) ~= "string" or path == "" then return true end
+  path = M.normalize(path)
+  rmrf(path)
+  if M.exists(path) then return nil, "删不掉: " .. path end
+  return true
+end
+
+function M.rmdir(path)
+  if path == nil or path == "" then return nil, "路径为空" end
+  return lfs.rmdir(M.normalize(path))
+end
+
+function M.find_on_path(names, env_fn, exists_fn)
+  if type(names) == "string" then names = { names } end
+  local env = env_fn or os.getenv
+  local exists = exists_fn or is_file
+  local result = {}
+  local raw = env("PATH") or ""
+  for entry in (raw .. ";"):gmatch("([^;]*);") do
+    entry = entry:gsub("^" .. DQUOTE, ""):gsub(DQUOTE .. "$", "")
+    if entry ~= "" then
+      local dir = M.normalize(entry):gsub("/+$", "")
+      for _, name in ipairs(names) do
+        local full = dir .. "/" .. name
+        if exists(full) then result[#result + 1] = full end
+      end
+    end
+  end
+  return result
+end
+
+-- 对尾随反斜杠加倍：CRT 会把引号前的反斜杠当转义，尾随反斜杠跟着闭合引号会被吃掉。
+local function double_trailing_backslashes(s)
+  local n = #s
+  local i = n
+  while i >= 1 and s:sub(i, i) == BACKSLASH do i = i - 1 end
+  local trailing = n - i
+  if trailing > 0 then return s .. string.rep(BACKSLASH, trailing) end
+  return s
+end
+
+-- cmd 语法引用：整段双引号包裹，内部引号双写成 ""（cmd + CRT 两层都能还原）。
+-- 始终加引号还能让 & | < > ( ) 等 cmd 元字符在引号内保持字面。
+local function quote(value)
+  local s = tostring(value)
+  s = s:gsub(DQUOTE, DQUOTE .. DQUOTE)
+  s = double_trailing_backslashes(s)
+  return DQUOTE .. s .. DQUOTE
+end
+M.quote = quote
+
+local dir_counter = 0
+
+local function unique_dir(base, prefix, label)
+  for _ = 1, 1000 do
+    dir_counter = dir_counter + 1
+    local dir = string.format("%s/%s-%d-%06d", base, prefix, os.time(), dir_counter)
+    if lfs.mkdir(dir) then return dir end
+  end
+  error(string.format("%s: 无法在 %s 下创建临时目录", label, base), 0)
+end
+
+local function capture_dir(spec, label)
+  assert(type(spec) == "table", label .. " 需要一个 table 参数")
+  local base, base_err = M.absolute(spec.tmp_dir or "tmp")
+  assert(base, label .. ".tmp_dir 无效: " .. tostring(base_err))
+  M.ensure_dir(base)
+  return unique_dir(base, "seam-capture", label)
+end
+
+function M.capture(spec)
+  local dir = capture_dir(spec, "seam.capture")
+  local out = dir .. "/out.log"
+  local code = M.spawn({ argv = spec.argv, cwd = spec.cwd, env = spec.env, stdout = out, stderr = out })
+  local body = M.read_file(out) or ""
+  M.remove(dir)
+  return code, body
+end
+
+function M.capture_split(spec)
+  local dir = capture_dir(spec, "seam.capture_split")
+  local out, err = dir .. "/out.log", dir .. "/err.log"
+  local code = M.spawn({ argv = spec.argv, cwd = spec.cwd, env = spec.env, stdout = out, stderr = err })
+  local stdout, stderr = M.read_file(out) or "", M.read_file(err) or ""
+  M.remove(dir)
+  return code, stdout, stderr
+end
+
+local function has_output(text)
+  return (text:gsub("%s", "")) ~= ""
+end
+
+-- 一次真实调用验证：--version 有非空输出且退 0；Lua 5.4 只认 -v，故回退 -v。
+-- 两者都不满足即判不可用（防止 0 字节假壳 python3）。
+local function version_ok(exe)
+  local code, out = M.capture({ argv = { exe, "--version" } })
+  if code == 0 and has_output(out) then return true end
+  code, out = M.capture({ argv = { exe, "-v" } })
+  return code == 0 and has_output(out)
+end
+
+function M.which(name)
+  local names
+  if name:match("%.[%a]+$") then
+    names = { name }
+  else
+    names = { name .. ".exe", name .. ".bat" }
+  end
+  for _, exe in ipairs(M.find_on_path(names, nil, M.exists)) do
+    if version_ok(exe) then return exe end
+  end
+  return nil
+end
+
+local function env_assignments(env)
+  local parts = {}
+  if not env then return parts end
+  local keys = {}
+  for k in pairs(env) do keys[#keys + 1] = k end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    parts[#parts + 1] = "set " .. quote(tostring(k) .. "=" .. tostring(env[k]))
+  end
+  return parts
+end
+
+local function render_argv(argv)
+  local rendered = {}
+  for i = 1, #argv do rendered[i] = quote(argv[i]) end
+  return table.concat(rendered, " ")
+end
+
+local function assert_line_limit(text, label)
+  if #text > CMD_LINE_LIMIT then
+    error(string.format("%s：命令行超过 cmd %d 字符上限（实际 %d 字符）：%s...",
+      label, CMD_LINE_LIMIT, #text, text:sub(1, 160)), 0)
+  end
+end
+
+local function resolve_redirect_path(path, label)
+  if not path then return nil end
+  local abs_path, err = M.absolute(path)
+  if not abs_path then error(label .. " 无效: " .. tostring(err), 0) end
+  return abs_path
+end
+
+function M.spawn(spec)
+  assert(type(spec) == "table", "spawn 需要一个 table 参数")
+  local argv = spec.argv
+  assert(type(argv) == "table" and #argv > 0, "spawn.argv 必须是非空字符串数组")
+
+  local stdout_path = resolve_redirect_path(spec.stdout, "spawn.stdout")
+  local stderr_path = resolve_redirect_path(spec.stderr, "spawn.stderr")
+
+  local parts = {}
+  if spec.cwd then
+    parts[#parts + 1] = "cd /d " .. quote(spec.cwd) .. " &&"
+  end
+  for _, assign in ipairs(env_assignments(spec.env)) do parts[#parts + 1] = assign .. " &&" end
+
+  local command = render_argv(argv)
+
+  if stdout_path and stderr_path and stdout_path == stderr_path then
+    command = command .. " > " .. quote(stdout_path) .. " 2>&1"
+  else
+    if stdout_path then command = command .. " > " .. quote(stdout_path) end
+    if stderr_path then command = command .. " 2> " .. quote(stderr_path) end
+  end
+  parts[#parts + 1] = command
+
+  local line = "@" .. table.concat(parts, " ")
+  assert_line_limit(line, "seam.spawn")
+  local _, _, code = os.execute(line)
+  return tonumber(code) or 1
+end
+
+-- 目标是不是「cmd 会把控制权交给它」的那种：批处理要 call，否则 run.cmd 后面的退出码与
+-- 完成标记一行都不会执行；没有扩展名的命令同样要 call（PATH 上命中的往往正是 .bat）。
+local function needs_call(cmd)
+  if cmd:match("%.[Bb][Aa][Tt]$") or cmd:match("%.[Cc][Mm][Dd]$") then return true end
+  return not cmd:match("%.[%w]+$")
+end
+
+function M.spawn_bg(spec)
+  assert(type(spec) == "table", "spawn_bg 需要一个 table 参数")
+  local argv = spec.argv
+  assert(type(argv) == "table" and #argv > 0, "spawn_bg.argv 必须是非空字符串数组")
+
+  -- Windows cmd 的 start 传相对路径不会查当前目录而会静默退 0，且 run.cmd 会先 cd /d spec.cwd，故临时目录须先绝对化。
+  local base, base_err = M.absolute(spec.tmp_dir or "tmp")
+  assert(base, "spawn_bg.tmp_dir 无效: " .. tostring(base_err))
+  M.ensure_dir(base)
+  local dir = unique_dir(base, "seam-bg", "seam.spawn_bg")
+
+  local handle = {
+    dir = dir,
+    cmd = dir .. "/run.cmd",
+    out = dir .. "/out.log",
+    code = dir .. "/code.txt",
+    done = dir .. "/done.txt",
+  }
+
+  local command = render_argv(argv)
+
+  local lines = { "@echo off" }
+  for _, assign in ipairs(env_assignments(spec.env)) do lines[#lines + 1] = assign end
+  local lead = needs_call(argv[1]) and "call " or ""
+  local prefix = ""
+  if spec.cwd then prefix = "cd /d " .. quote(spec.cwd) .. " && " end
+  lines[#lines + 1] = prefix .. lead .. command .. " > " .. quote(handle.out) .. " 2>&1"
+  lines[#lines + 1] = ">" .. quote(handle.code) .. " echo %ERRORLEVEL%"
+  lines[#lines + 1] = ">" .. quote(handle.done) .. " echo ok"
+  lines[#lines + 1] = "exit"
+
+  local longest = ""
+  for _, text in ipairs(lines) do
+    if #text > #longest then longest = text end
+  end
+  if #longest > CMD_LINE_LIMIT then
+    rmrf(dir)
+    assert_line_limit(longest, "seam.spawn_bg")
+  end
+
+  local file = assert(io.open(handle.cmd, "wb"), handle.cmd .. " 建不出来")
+  file:write(table.concat(lines, "\r\n") .. "\r\n")
+  file:close()
+
+  -- start 跑 .cmd 默认用 cmd /K 会残留子壳并占住父进程管道句柄，显式 cmd /c + 末尾 exit 彻底退出。
+  local _, _, code = os.execute("@start /B " .. quote("") .. " cmd /c " .. quote(handle.cmd) .. " > nul 2>&1")
+  if code ~= 0 then
+    local output = M.read_file(handle.out) or ""
+    error(string.format("seam.spawn_bg: start 起不来（退出码 %s）：%s\n%s",
+      tostring(code), handle.cmd, output), 0)
+  end
+  local BG_LAUNCH_POLL_MAX_ATTEMPTS = 2000
+  local BG_LAUNCH_POLL_INTERVAL_MS = 5
+  local BG_LAUNCH_TIMEOUT_MS = BG_LAUNCH_POLL_MAX_ATTEMPTS * BG_LAUNCH_POLL_INTERVAL_MS
+  -- start 找不到目标时退出码仍是 0（静默什么都不做），所以还要求证据：子进程一启动就建 out.log
+  -- （重定向在命令跑之前就建好）。窗口给到 10 秒：8 路同起、叠上杀软扫描时，
+  -- 进程真正起来可能要几秒，宁可多等也别误判成没起来。
+  for _ = 1, BG_LAUNCH_POLL_MAX_ATTEMPTS do
+    if M.exists(handle.out) or M.exists(handle.done) then return handle end
+    M.sleep(BG_LAUNCH_POLL_INTERVAL_MS)
+  end
+  error(string.format("seam.spawn_bg: start 之后 %g 秒内没有生成 %s，子进程没起来：%s",
+    BG_LAUNCH_TIMEOUT_MS / 1000, handle.out, handle.cmd), 0)
+end
+
+function M.bg_done(handle)
+  assert(type(handle) == "table" and handle.done, "bg_done 需要一个 spawn_bg 返回的句柄")
+  if not M.exists(handle.done) then return nil end
+  return tonumber(((M.read_file(handle.code) or ""):gsub("%s", ""))) or 1
+end
+
+function M.bg_output(handle)
+  assert(type(handle) == "table" and handle.out, "bg_output 需要一个 spawn_bg 返回的句柄")
+  return M.read_file(handle.out) or ""
+end
+
+-- 不能只删一次：完成标记由子进程最后一行写，我们读到时它往往还没退出，句柄没关，
+-- 这时 lfs.dir 或 os.remove 会撞上共享冲突、整轮什么都没删掉（实测留下过完整的 run.cmd/out.log）。
+-- 所以中间退避再试。
+function M.bg_close(handle)
+  if type(handle) ~= "table" or not handle.dir then return true end
+  for _ = 1, 10 do
+    rmrf(handle.dir)
+    if not M.exists(handle.dir) then return true end
+    M.sleep(50)
+  end
+  return false
+end
+
+-- Windows 无内置亚秒级 sleep（timeout/ping 最小粒度 1s）且拉起子进程更贵；
+-- 此处占单核忙等，仅限毫秒级子进程轮询与短锁退避。
+function M.sleep(ms)
+  local deadline = os.clock() + (tonumber(ms) or 0) / 1000
+  while os.clock() < deadline do end
+end
+
+function M.windows_env(name)
+  local value = os.getenv(name)
+  if value == nil then return nil end
+  return M.normalize(value)
+end
+
+-- editor-cli 可执行文件解析顺序：环境变量 EGGITOR_CLI（存在且是文件）→
+-- <USERPROFILE>/.eggitor/cli/editor-cli.exe → PATH 上的 editor-cli.exe / editor-cli。
+-- 都找不到时返回 nil 与可操作原因。deps = { env = function(name), exists = function(path) }
+-- 可注入，默认读真实环境与磁盘——测试靠它钉住优先级，不依赖本机安装。
+function M.editor_cli(deps)
+  deps = deps or {}
+  local env = deps.env or os.getenv
+  local exists = deps.exists or is_file
+
+  local explicit = env(EDITOR_CLI_ENV)
+  if explicit and explicit ~= "" then
+    explicit = M.normalize(explicit)
+    if exists(explicit) then return explicit end
+  end
+
+  local home = env("USERPROFILE") or env("HOME")
+  local default
+  if home and home ~= "" then
+    default = M.normalize(home) .. "/" .. EDITOR_CLI_REL
+    if exists(default) then return default end
+  end
+
+  local found = M.find_on_path({ "editor-cli.exe", "editor-cli" }, env, exists)[1]
+  if found then return found end
+
+  return nil, string.format(
+    "找不到 editor-cli（已查 EGGITOR_CLI、默认路径 %s、PATH）：%s",
+    default or "（USERPROFILE 未设置）", M.EDITOR_CLI_HINT)
+end
+
+-- 返回 %TEMP% 目录。
+function M.windows_temp()
+  return M.windows_env("TEMP")
+end
+
+return M
