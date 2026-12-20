@@ -116,14 +116,14 @@ describe("client.app Bootstrap HUD 宿主适配入口", function()
     assert.is_true(#ui.created >= 31, "HUD 应经宿主适配入口创建全部 EUI 节点")
     local first = ui.created[1]
     assert.are.equal("EUITextLabel", first.unit_type)
-    assert.are.same({ x = 16, y = 683 }, first.Position)
+    assert.are.same({ x = 16, y = 576 }, first.Position)
     assert.are.same({ x = 64, y = 21 }, first.Size)
     assert.are.equal(16, first.FontSize)
 
     local before_count = #ui.created
     assert.is_true(panel:Relayout(1920, 1080))
     assert.are.equal(before_count, #ui.created)
-    assert.are.same({ x = 24, y = 1024 }, first.Position)
+    assert.are.same({ x = 24, y = 864 }, first.Position)
     assert.are.same({ x = 96, y = 32 }, first.Size)
     assert.are.equal(24, first.FontSize)
   end)

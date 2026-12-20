@@ -264,6 +264,25 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(engine.camera)
   end)
 
+  it("client 启动时 ENTER_ROOM 早于 Host 挂载丢失后会自动重试并进入房间", function()
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    fake:add_player(fake.local_player)
+    assert.is_true(ServerApp.Host.mount())
+    local projection = assert(ClientApp.Bootstrap.projection())
+    assert.is_nil(projection:view().local_player)
+
+    fake:advance_frame(0.7)
+    local input = assert(ClientApp.Bootstrap.input())
+    local selected, select_err = input:select_color(4)
+    assert.is_true(selected, select_err)
+    fake:advance_time(FIXED_STEP_S)
+
+    local view = projection:view()
+    assert.is_not_nil(view.local_player)
+    assert.are.equal("acc-1", view.local_player.account_id)
+    assert.is_true(#view.snakes >= 50)
+  end)
+
   it("Host.mount 补齐在线玩家并在 PlayerAdding/PlayerRemoving 中经函数形态幂等清理且不掉落", function()
     fake:add_player(fake.local_player)
     local account_store = fake:account_store()
@@ -305,6 +324,42 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(drop_before, #snap.pickups)
     assert.are.equal(0, fake.local_player.LoseClient:listener_count())
     assert.are.equal(0, fake.local_player:GetCustomEventSignal(Config.EVENTS.GM):listener_count())
+  end)
+
+  it("Host 接受引擎特有 Player 类型对象并把真实 UserId 规范为协议安全 token", function()
+    local fields = {
+      UserId = "aV4hRPE8g+TBOOTX",
+      LoseClient = FakeServices.Signal.new(),
+      GetCustomEventSignal = function()
+        return FakeServices.Signal.new()
+      end,
+    }
+    local engine_player = coroutine.create(function() end)
+    debug.setmetatable(engine_player, { __index = fields })
+    assert.are.equal("thread", type(engine_player))
+    assert.are.equal("aV4hRPE8g+TBOOTX", engine_player.UserId)
+
+    fake:set_player(engine_player)
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(engine_player)
+    assert.is_true(ClientApp.Bootstrap.init())
+    local snap = enter_and_select(fake, 4)
+    assert.is_not_nil(snap.local_player)
+    assert.are.equal("_b64_YVY0aFJQRThnK1RCT09UWA", snap.local_player.account_id)
+    local found_local_snake = false
+    for i = 1, #snap.snakes do
+      local snake = snap.snakes[i]
+      if snake.kind == Protocol.ENTITY_KINDS.PLAYER
+        and snake.account_id == "_b64_YVY0aFJQRThnK1RCT09UWA"
+      then
+        found_local_snake = true
+        assert.are.equal(snap.local_player.entity_id, snake.entity_id)
+      end
+    end
+    assert.is_true(found_local_snake)
+    local view = assert(ClientApp.Bootstrap.projection()):view()
+    assert.is_true(#view.snakes >= 1)
+    assert.is_not_nil(view.local_player)
   end)
 
   it("DataStore 与 OrderedDataStore 的真实调用全部发生在 Task:Spawn 协程内", function()
@@ -604,8 +659,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(first.Anchor)
     assert.are.equal(0, first.Anchor.x)
     assert.are.equal(0, first.Anchor.y)
-    -- HUD 首行原设计为左上角 (16, 16)、尺寸 64×21，在 1280×720 左下原点下 y=720-16-21=683。
-    assert.are.same({ x = 16, y = 683 }, first.Position)
+    -- HUD 首行让出顶部平台控件区后为 (16, 123)、尺寸 64×21，左下原点下 y=720-123-21=576。
+    assert.are.same({ x = 16, y = 576 }, first.Position)
     assert.are.same({ x = 64, y = 21 }, first.Size)
     assert.is_not_nil(first.TextColor)
 
@@ -671,6 +726,35 @@ describe("真实引擎宿主接入与入口启动", function()
     local row_value = find_node(engine, "leaderboard_revives_row_1_value")
     assert.is_not_nil(row_value)
     assert.are.equal("1", row_value.Text)
+  end)
+
+  it("client 榜单默认隐藏、可经 EUI 按钮切换并在选色与复活期间让位", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(fake.local_player)
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+
+    local leaderboard_title = find_node(engine, "leaderboard_title")
+    local toggle = find_node(engine, "btn_toggle_leaderboard")
+    assert.is_not_nil(leaderboard_title)
+    assert.is_not_nil(toggle)
+    assert.is_false(leaderboard_title.Visible)
+
+    enter_and_select(fake, 3)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.is_false(leaderboard_title.Visible)
+    assert.is_true(toggle.Visible)
+
+    toggle.OnClicked:Fire(fake.local_player)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.is_true(leaderboard_title.Visible)
+
+    drive_until_revive_waiting(fake)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.is_true(find_node(engine, "revive_countdown_caption").Visible)
+    assert.is_false(leaderboard_title.Visible)
+    assert.is_false(toggle.Visible)
   end)
 
   it("ReviveShop 满级条目在界面禁用且不会发送购买请求", function()

@@ -1,5 +1,6 @@
 local spoke = require("common.packages.spoke.api")
 local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.kernel.api")
 local UiKit = require("client.ui_kit.api")
 local Channel = require("client.app.channel")
 local Input = require("client.app.input")
@@ -35,12 +36,17 @@ local active_session = nil
 -- 占位世界换算：待实机探针校准，不视为已证实的米与引擎单位换算事实。
 local PLACEHOLDER_METERS_TO_UNITS = 1
 local RESOLUTION_POLL_INTERVAL_FRAMES = 30
+local ENTER_ROOM_RETRY_INTERVAL_S = 0.6
 local MOBILE_MARGIN_BASE = 24
 local MOBILE_MIN_MARGIN = 12
 local JOYSTICK_SIZE_BASE = 160
 local JOYSTICK_MIN_SIZE = 120
 local SKILL_BUTTON_SIZE_BASE = 96
 local SKILL_BUTTON_MIN_SIZE = 72
+local LEADERBOARD_TOGGLE_WIDTH_BASE = 128
+local LEADERBOARD_TOGGLE_HEIGHT_BASE = 48
+local LEADERBOARD_TOGGLE_TOP_BASE = 160 + 144 + 12
+local LEADERBOARD_TOGGLE_MIN_HEIGHT = 36
 
 ---@param service_name string
 ---@return any?
@@ -521,12 +527,17 @@ function WorldRenderFactory:create(descriptor)
 end
 
 function EuiUiFactory:create_button(name)
+  local text_color = nil
+  if Color ~= nil and Color.New ~= nil then
+    text_color = Color.New(28, 32, 44, 255)
+  end
   local node = self:_create_unit("EUIButton", {
     Name = name,
     Parent = self._parent,
     Anchor = Vector2.New(0, 0),
     ButtonText = "",
     ButtonTextFontSize = 16,
+    ButtonTextColor = text_color,
     Disabled = false,
     TouchEnabled = true,
     Visible = false,
@@ -569,7 +580,7 @@ local function resolve_local_account_id()
   if #account_id == 0 then
     return nil
   end
-  return account_id
+  return Kernel.AccountToken.encode(account_id)
 end
 
 ---@return number?, number?
@@ -696,11 +707,30 @@ local function sync_visible_panels(session)
   if session.hud_panel ~= nil then
     session.hud_panel:Update(view)
   end
+  local color_visible = false
   if session.color_panel ~= nil then
     session.color_panel:Update(view)
+    local color_view = session.color_panel:view()
+    color_visible = color_view ~= nil and color_view.visible == true
   end
+  local revive_visible = false
   if session.revive_panel ~= nil then
     session.revive_panel:Update(view)
+    local revive_view = session.revive_panel:view()
+    revive_visible = revive_view ~= nil and revive_view.visible == true
+  end
+  if session.leaderboard_panel ~= nil then
+    local leaderboard_visible = session.leaderboard_visible == true
+      and not color_visible
+      and not revive_visible
+    session.leaderboard_panel:set_visible(leaderboard_visible)
+  end
+  if session.leaderboard_toggle ~= nil then
+    local toggle_visible = not color_visible and not revive_visible
+    session.leaderboard_toggle:set_visible(toggle_visible)
+    session.leaderboard_toggle:set_text(
+      session.leaderboard_visible == true and "关闭榜单" or "榜单"
+    )
   end
   update_skill_button(session, view)
 end
@@ -735,6 +765,19 @@ local function relayout_mobile_controls(session, screen_width, screen_height)
       screen_height - margin - skill_size
     )
     session.skill_button:set_size(skill_size, skill_size)
+  end
+  if session.leaderboard_toggle ~= nil then
+    local toggle_width = round_value(LEADERBOARD_TOGGLE_WIDTH_BASE * scale)
+    if toggle_width < 1 then
+      toggle_width = 1
+    end
+    local toggle_height = round_value(LEADERBOARD_TOGGLE_HEIGHT_BASE * scale)
+    if toggle_height < LEADERBOARD_TOGGLE_MIN_HEIGHT then
+      toggle_height = LEADERBOARD_TOGGLE_MIN_HEIGHT
+    end
+    local toggle_top = margin + round_value(LEADERBOARD_TOGGLE_TOP_BASE * scale)
+    session.leaderboard_toggle:set_position(screen_width - margin - toggle_width, toggle_top)
+    session.leaderboard_toggle:set_size(toggle_width, toggle_height)
   end
   return true
 end
@@ -866,6 +909,33 @@ local function create_skill_button(session)
 end
 
 ---@param session ClientBootstrapSession
+---@return table?
+local function create_leaderboard_toggle(session)
+  local factory = Bootstrap.create_ui_factory(nil)
+  if factory == nil then
+    return nil
+  end
+  local button = factory:create_button("btn_toggle_leaderboard")
+  if button == nil then
+    return nil
+  end
+  button:set_text("榜单")
+  button:set_font_size(18)
+  button:set_disabled(false)
+  button:set_visible(false)
+  button:on_click(function()
+    if active_session ~= session then
+      return
+    end
+    session.leaderboard_visible = not session.leaderboard_visible
+    sync_visible_panels(session)
+  end)
+  session.leaderboard_toggle = button
+  relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
+  return button
+end
+
+---@param session ClientBootstrapSession
 local function auto_mount_session(session)
   local ok, panel = pcall(Bootstrap.create_leaderboard_panel)
   if ok and panel ~= nil then
@@ -894,6 +964,7 @@ local function auto_mount_session(session)
   end
   create_joystick(session)
   create_skill_button(session)
+  create_leaderboard_toggle(session)
   relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   sync_visible_panels(session)
 end
@@ -910,6 +981,7 @@ end
 
 ---@class ClientBootstrapSession
 ---@field command_remote ClientBootstrapRemoteEvent?
+---@field inbound_remotes ClientBootstrapRemoteEvent[]
 ---@field connections ClientBootstrapConnection[]
 ---@field projection ClientProjection?
 ---@field input ClientInput?
@@ -930,7 +1002,11 @@ end
 ---@field leaderboard_panel table?
 ---@field joystick any?
 ---@field skill_button table?
+---@field leaderboard_toggle table?
 ---@field held_skill string?
+---@field leaderboard_visible boolean
+---@field auto_enter_room boolean
+---@field enter_room_elapsed_s number
 ---@field frame_counter integer
 
 ---@type string[]
@@ -985,6 +1061,8 @@ function Bootstrap.init(options)
   end
   if local_account_id == nil then
     local_account_id = resolve_local_account_id()
+  else
+    local_account_id = Kernel.AccountToken.encode(local_account_id)
   end
   local projection = Projection.new({ local_account_id = local_account_id })
   local visual_model = VisualFeedback.Model.new({ config = visual_config })
@@ -997,6 +1075,7 @@ function Bootstrap.init(options)
   ---@type ClientBootstrapSession
   local session = {
     command_remote = command_remote,
+    inbound_remotes = {},
     connections = {},
     projection = projection,
     input = input,
@@ -1015,7 +1094,11 @@ function Bootstrap.init(options)
     leaderboard_panel = nil,
     joystick = nil,
     skill_button = nil,
+    leaderboard_toggle = nil,
     held_skill = nil,
+    leaderboard_visible = false,
+    auto_enter_room = auto_mount,
+    enter_room_elapsed_s = 0,
     frame_counter = 0,
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
@@ -1026,6 +1109,7 @@ function Bootstrap.init(options)
       disconnect_all(session)
       return false, "remote_event_unavailable"
     end
+    session.inbound_remotes[#session.inbound_remotes + 1] = remote
     local connection = remote.OnClientEvent:Connect(function(payload)
       if active_session ~= session then
         return
@@ -1071,6 +1155,17 @@ function Bootstrap.init(options)
       end
       if session.input ~= nil then
         session.input:advance(delta_seconds)
+      end
+      if session.auto_enter_room
+        and session.projection ~= nil
+        and session.input ~= nil
+        and session.projection:view().local_player == nil
+      then
+        session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
+        if session.enter_room_elapsed_s >= ENTER_ROOM_RETRY_INTERVAL_S then
+          session.enter_room_elapsed_s = 0
+          session.input:enter_room()
+        end
       end
       sync_world_entities(session)
       sync_camera(session)
@@ -1130,6 +1225,7 @@ function Bootstrap.dispose()
       session.mobile_nodes = {}
     end
     session.command_remote = nil
+    session.inbound_remotes = {}
     session.projection = nil
     session.input = nil
     session.projection_listener = nil
@@ -1144,7 +1240,11 @@ function Bootstrap.dispose()
     session.leaderboard_panel = nil
     session.joystick = nil
     session.skill_button = nil
+    session.leaderboard_toggle = nil
     session.held_skill = nil
+    session.leaderboard_visible = false
+    session.auto_enter_room = false
+    session.enter_room_elapsed_s = 0
   end
   channel:dispose()
   channel = Channel.new()

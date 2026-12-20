@@ -137,13 +137,13 @@ local function apply_view(panel, view)
     for r = 1, #rows do
       local row = rows[r]
       local entry = entries[r]
-      if visible and entry ~= nil then
+      if entry ~= nil then
         row.rank:set_text(entry.rank_text)
         row.player:set_text(entry.account_id)
         row.value:set_text(entry.value_text)
-        row.rank:set_visible(true)
-        row.player:set_visible(true)
-        row.value:set_visible(true)
+        row.rank:set_visible(visible)
+        row.player:set_visible(visible)
+        row.value:set_visible(visible)
       else
         row.rank:set_text(EMPTY_TEXT)
         row.player:set_text(EMPTY_TEXT)
@@ -547,6 +547,17 @@ end
 ---@return table
 function LeaderboardPanel:view()
   return self._model:view()
+end
+
+---@param visible boolean
+---@return boolean
+function LeaderboardPanel:set_visible(visible)
+  if not self._initialized then
+    error("LeaderboardPanel 需先调用 Init", 2)
+  end
+  local view = self._model:set_visible(visible)
+  apply_view(self, view)
+  return true
 end
 
 return LeaderboardPanel

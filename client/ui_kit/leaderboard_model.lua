@@ -87,6 +87,7 @@ local function build_board_state(definition)
 end
 
 ---@class ClientLeaderboardModel
+---@field _backing table
 ---@field _board_states table<string, table>
 ---@field _view table
 local LeaderboardModel = {}
@@ -126,9 +127,17 @@ function LeaderboardModel.new()
     platform_boards = ReadOnly.wrap(platform_views),
   }
   return setmetatable({
+    _backing = backing,
     _board_states = board_states,
     _view = ReadOnly.wrap(backing),
   }, LeaderboardModel)
+end
+
+---@param visible boolean
+---@return table
+function LeaderboardModel:set_visible(visible)
+  self._backing.visible = visible == true
+  return self._view
 end
 
 ---@param message table?

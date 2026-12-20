@@ -87,6 +87,7 @@ local Host = {
 ---@field players table<string, any>
 ---@field player_order string[]
 ---@field player_connections table<string, ServerHostConnection[]>
+---@field command_remote ServerHostRemoteEvent?
 ---@field outbound table<string, ServerHostRemoteEvent>
 ---@field connections ServerHostConnection[]
 ---@field gm_seq integer
@@ -129,19 +130,17 @@ local function resolve_account_id(player)
   if player == nil then
     return nil
   end
-  local player_type = type(player)
-  if player_type ~= "table" and player_type ~= "userdata" then
-    return nil
-  end
-  local user_id = player.UserId
-  if user_id == nil then
+  local ok, user_id = pcall(function()
+    return player.UserId
+  end)
+  if not ok or user_id == nil then
     return nil
   end
   local text = tostring(user_id)
   if #text == 0 then
     return nil
   end
-  return text
+  return Kernel.AccountToken.encode(text)
 end
 
 ---@param session ServerHostSession
@@ -666,6 +665,7 @@ function Host.mount()
     players = {},
     player_order = {},
     player_connections = {},
+    command_remote = command_remote,
     outbound = {},
     connections = {},
     gm_seq = 0,
@@ -926,6 +926,7 @@ function Host.dispose()
   session.player_order = {}
   session.player_connections = {}
   session.outbound = {}
+  session.command_remote = nil
   session.task_service = nil
   session.players_service = nil
   if session.purchase ~= nil then
