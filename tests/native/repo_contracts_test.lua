@@ -318,14 +318,17 @@ end
 -- JUD-10 UI 原地重排扫描列表：新增动态 UI 面板须登记在此，由下方机械契约验证。
 local UI_INPLACE_REFLOW_FILES = {
   "client/ui_kit/hud_panel.lua",
+  "client/ui_kit/revive_panel.lua",
 }
 
 local UI_REFLOW_CREATION_PATTERNS = {
   "%f[%w_]create_label%f[^%w_]",
   "%f[%w_]create_image%f[^%w_]",
+  "%f[%w_]create_button%f[^%w_]",
   "%f[%w_]create_unit%f[^%w_]",
   "%f[%w_]CreateLabel%f[^%w_]",
   "%f[%w_]CreateImage%f[^%w_]",
+  "%f[%w_]CreateButton%f[^%w_]",
   "%f[%w_]CreateUnit%f[^%w_]",
 }
 
@@ -336,8 +339,10 @@ local UI_REFLOW_FORBIDDEN_CALLS = {
   { pattern = "%f[%w_]create_unit%f[^%w_]", label = "create_unit" },
   { pattern = "%f[%w_]create_label%f[^%w_]", label = "create_label" },
   { pattern = "%f[%w_]create_image%f[^%w_]", label = "create_image" },
+  { pattern = "%f[%w_]create_button%f[^%w_]", label = "create_button" },
   { pattern = "%f[%w_]CreateLabel%f[^%w_]", label = "CreateLabel" },
   { pattern = "%f[%w_]CreateImage%f[^%w_]", label = "CreateImage" },
+  { pattern = "%f[%w_]CreateButton%f[^%w_]", label = "CreateButton" },
   { pattern = "%f[%w_]find_first_child%f[^%w_]", label = "find_first_child" },
   { pattern = "%f[%w_]get_nodes_by_type%f[^%w_]", label = "get_nodes_by_type" },
   { pattern = "%f[%w_]string%s*%.%s*format%f[^%w_]", label = "string.format" },

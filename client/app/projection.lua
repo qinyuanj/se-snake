@@ -188,6 +188,23 @@ local function valid_local_player(player)
       end
     end
   end
+  local shop = player.shop
+  if shop ~= nil then
+    if type(shop) ~= "table" then
+      return false
+    end
+    for i = 1, #UPGRADE_KEYS do
+      local item = shop[UPGRADE_KEYS[i]]
+      if type(item) ~= "table"
+        or not is_integer_in_range(item.level, 0, LIMITS.MAX_UPGRADE_LEVEL)
+        or not is_integer_in_range(item.max_level, 1, LIMITS.MAX_UPGRADE_LEVEL)
+        or not is_integer_in_range(item.price_gold_beans, 0, LIMITS.MAX_SCORE)
+        or type(item.at_max_level) ~= "boolean"
+      then
+        return false
+      end
+    end
+  end
   return true
 end
 

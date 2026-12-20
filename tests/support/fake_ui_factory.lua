@@ -7,22 +7,30 @@ local function new_node(kind, name, position, size)
     kind = kind,
     name = name,
     Text = "",
+    ButtonText = "",
     Image = "",
     Visible = false,
+    Disabled = false,
     FontSize = 0,
+    ButtonTextFontSize = 0,
     Position = position,
     Size = size,
     set_text_calls = 0,
     set_image_calls = 0,
     set_visible_calls = 0,
+    set_disabled_calls = 0,
     set_position_calls = 0,
     set_size_calls = 0,
     set_font_size_calls = 0,
+    _on_click = nil,
   }, FakeNode)
 end
 
 function FakeNode:set_text(text)
   self.Text = text
+  if self.kind == "EUIButton" then
+    self.ButtonText = text
+  end
   self.set_text_calls = self.set_text_calls + 1
 end
 
@@ -34,6 +42,11 @@ end
 function FakeNode:set_visible(visible)
   self.Visible = visible
   self.set_visible_calls = self.set_visible_calls + 1
+end
+
+function FakeNode:set_disabled(disabled)
+  self.Disabled = disabled == true
+  self.set_disabled_calls = self.set_disabled_calls + 1
 end
 
 function FakeNode:set_position(x, y)
@@ -50,7 +63,25 @@ end
 
 function FakeNode:set_font_size(size)
   self.FontSize = size
+  if self.kind == "EUIButton" then
+    self.ButtonTextFontSize = size
+  end
   self.set_font_size_calls = self.set_font_size_calls + 1
+end
+
+function FakeNode:on_click(callback)
+  self._on_click = callback
+end
+
+function FakeNode:simulate_click()
+  if self.Disabled or not self.Visible then
+    return false
+  end
+  if self._on_click ~= nil then
+    self._on_click()
+    return true
+  end
+  return false
 end
 
 function FakeNode:FindFirstChild(name)
@@ -82,6 +113,10 @@ end
 
 function FakeUiFactory:create_image(name)
   return self:_create("EUIImage", name)
+end
+
+function FakeUiFactory:create_button(name)
+  return self:_create("EUIButton", name)
 end
 
 return FakeUiFactory
