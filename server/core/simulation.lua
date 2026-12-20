@@ -14,6 +14,7 @@ local Skills = require("server.core.skills")
 local DropPool = require("server.core.drop_pool")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local AutoTurret = require("server.core.auto_turret")
 local Shop = require("server.core.shop")
 
 ---@class SnakeSimulation
@@ -33,7 +34,9 @@ end
 local function step_absorption_pickup_growth(sim, _tick)
   Absorption.step(sim._state, sim._events)
 end
-local function step_entity_settlement(_sim, _tick) end
+local function step_entity_settlement(sim, _tick)
+  AutoTurret.step(sim._state, sim._events)
+end
 local function step_collision_kill(sim, _tick)
   Collision.step(sim._state, sim._events)
 end
@@ -109,6 +112,7 @@ function Simulation:step()
   Spawn.advance_protection(state)
   DropPool.advance_timers(state)
   MudSwamp.advance(state, self._events)
+  AutoTurret.advance(state, self._events)
   AreaSkills.advance(state, self._events)
   for i = 1, #Phases do
     local phase_name = Phases[i]
