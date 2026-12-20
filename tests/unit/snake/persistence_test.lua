@@ -25,6 +25,29 @@ local function make_account_port(store)
   }
 end
 
+local function collect_sorted_entries(store, ascending, page_size)
+  local pages = store:GetSortedAsync(ascending, page_size)
+  local entries = {}
+  while pages ~= nil do
+    local page = pages:GetCurrentPage()
+    for index = 1, #page do
+      local item = page[index]
+      entries[#entries + 1] = {
+        account_id = item.Key,
+        value = item.Value,
+      }
+    end
+    if pages.IsFinished then
+      break
+    end
+    local advanced = pages:AdvanceToNextPageAsync()
+    if not advanced then
+      break
+    end
+  end
+  return entries
+end
+
 local function make_ordered_port(store)
   return {
     set_async = function(key, value)
@@ -33,6 +56,13 @@ local function make_ordered_port(store)
         return false, nil, tostring(version_or_err)
       end
       return true, version_or_err, nil
+    end,
+    list_async = function(ascending, page_size)
+      local ok, entries_or_err = pcall(collect_sorted_entries, store, ascending, page_size)
+      if not ok then
+        return false, nil, tostring(entries_or_err)
+      end
+      return true, entries_or_err, nil
     end,
   }
 end
@@ -275,5 +305,276 @@ describe("server.app Persistence 持久化端口与重试", function()
     )
     assert.is_true(sync_ok)
     assert.are.equal(1, revives_store.data["acc-1"])
+  end)
+
+  it("同一 delta_id 重复写入保持幂等，账号真源与榜单投影不重复累加", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+
+    local persistence = ServerApp.Persistence.new({
+      account_store = make_account_port(account_store),
+      kills_store = make_ordered_port(kills_store),
+      revives_store = make_ordered_port(revives_store),
+      max_retries = 1,
+    })
+
+    assert.is_true(persistence:load_account("acc-1"))
+    local first_ok, first_total = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:kills:100:1"
+    )
+    assert.is_true(first_ok)
+    assert.are.equal(1, first_total)
+
+    local second_ok, second_total = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:kills:100:1"
+    )
+    assert.is_true(second_ok)
+    assert.are.equal(1, second_total)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_kill_count)
+    assert.are.equal(1, kills_store.data["acc-1"])
+  end)
+
+  it("榜单投影失败后保留待重试记录，修复存储后可幂等补写", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+
+    local persistence = ServerApp.Persistence.new({
+      account_store = make_account_port(account_store),
+      kills_store = make_ordered_port(kills_store),
+      revives_store = make_ordered_port(revives_store),
+      max_retries = 1,
+    })
+
+    assert.is_true(persistence:load_account("acc-1"))
+    kills_store.set_failures = 10
+    local ok, total, err = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:kills:300:1"
+    )
+    assert.is_false(ok)
+    assert.are.equal(1, total)
+    assert.is_string(err)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_kill_count)
+    assert.is_nil(kills_store.data["acc-1"])
+
+    kills_store.set_failures = 0
+    local retry_ok, retry_err = persistence:retry_pending_leaderboards()
+    assert.is_true(retry_ok, tostring(retry_err))
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_kill_count)
+    assert.are.equal(1, kills_store.data["acc-1"])
+  end)
+
+  it("UpdateAsync 写入成功但响应失败后重试同一 delta_id 不重复累加", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+
+    local persistence = ServerApp.Persistence.new({
+      account_store = make_account_port(account_store),
+      kills_store = make_ordered_port(kills_store),
+      revives_store = make_ordered_port(revives_store),
+      max_retries = 1,
+    })
+
+    assert.is_true(persistence:load_account("acc-1"))
+    account_store.update_failures_after_write = 1
+    local ok, total = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:kills:400:1"
+    )
+    assert.is_true(ok)
+    assert.are.equal(1, total)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_kill_count)
+    assert.are.equal(1, kills_store.data["acc-1"])
+    assert.is_true(#persistence:get_errors() >= 1)
+  end)
+
+  it("同一 delta_id 携带不同增量时按冲突拒绝且不污染真源、投影与版本", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+
+    local persistence = ServerApp.Persistence.new({
+      account_store = make_account_port(account_store),
+      kills_store = make_ordered_port(kills_store),
+      revives_store = make_ordered_port(revives_store),
+      max_retries = 1,
+    })
+
+    assert.is_true(persistence:load_account("acc-1"))
+    local first_ok, first_total = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:conflict:1"
+    )
+    assert.is_true(first_ok)
+    assert.are.equal(1, first_total)
+
+    local conflict_ok, conflict_total, conflict_err = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      2,
+      "ld:conflict:1"
+    )
+    assert.is_false(conflict_ok)
+    assert.are.equal(1, conflict_total)
+    assert.are.equal("delta_id_conflict", conflict_err)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_kill_count)
+    assert.are.equal(1, kills_store.data["acc-1"])
+
+    local snapshot_ok, snapshot, snapshot_err = persistence:read_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.KILLS
+    )
+    assert.is_true(snapshot_ok, tostring(snapshot_err))
+    assert.are.equal(1, snapshot.data_version)
+
+    local invalid_ok, _, invalid_err = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "",
+      1,
+      "ld:invalid"
+    )
+    assert.is_false(invalid_ok)
+    assert.are.equal("invalid_account_id", invalid_err)
+    local no_pending_ok = persistence:retry_pending_leaderboards()
+    assert.is_true(no_pending_ok)
+  end)
+
+  it("数据版本更新写入成功但响应失败后重试只推进一次", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+
+    local persistence = ServerApp.Persistence.new({
+      account_store = make_account_port(account_store),
+      kills_store = make_ordered_port(kills_store),
+      revives_store = make_ordered_port(revives_store),
+      max_retries = 1,
+    })
+
+    assert.is_true(persistence:load_account("acc-1"))
+    local update_calls = 0
+    account_store.on_call = function(op)
+      if op == "UpdateAsync" then
+        update_calls = update_calls + 1
+        if update_calls == 2 then
+          account_store.update_failures_after_write = 1
+        end
+      end
+    end
+
+    local ok, total = persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:meta:1"
+    )
+    assert.is_true(ok)
+    assert.are.equal(1, total)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_kill_count)
+    assert.are.equal(1, kills_store.data["acc-1"])
+    assert.is_true(#persistence:get_errors() >= 1)
+    assert.is_true(update_calls >= 2)
+
+    account_store.on_call = nil
+    local snapshot_ok, snapshot, snapshot_err = persistence:read_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.KILLS
+    )
+    assert.is_true(snapshot_ok, tostring(snapshot_err))
+    assert.are.equal(1, snapshot.data_version)
+  end)
+
+  it("集群榜单按数值降序与 account_id 升序确定性排序并携带持久化数据版本", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+    kills_store.reverse_ties = true
+    kills_store.max_page_size = 2
+
+    local account_port = make_account_port(account_store)
+    local kills_port = make_ordered_port(kills_store)
+    local revives_port = make_ordered_port(revives_store)
+    local persistence = ServerApp.Persistence.new({
+      account_store = account_port,
+      kills_store = kills_port,
+      revives_store = revives_port,
+      max_retries = 1,
+    })
+
+    assert.is_true(persistence:load_account("acc-1"))
+    assert.is_true(persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:kills:500:1"
+    ))
+    assert.is_true(persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-1",
+      1,
+      "ld:kills:500:1"
+    ))
+    assert.is_true(persistence:load_account("acc-2"))
+    assert.is_true(persistence:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      "acc-2",
+      2,
+      "ld:kills:501:1"
+    ))
+    kills_store.data["acc-z"] = 5
+    kills_store.data["acc-b"] = 5
+    kills_store.data["acc-a"] = 5
+    kills_store.data["acc-top"] = 9
+
+    local ok, snapshot, err = persistence:read_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      4
+    )
+    assert.is_true(ok, tostring(err))
+    assert.are.equal(Protocol.LEADERBOARD_BOARDS.KILLS, snapshot.board)
+    assert.are.equal(2, snapshot.data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-top", value = 9 },
+      { rank = 2, account_id = "acc-a", value = 5 },
+      { rank = 3, account_id = "acc-b", value = 5 },
+      { rank = 4, account_id = "acc-z", value = 5 },
+    }, snapshot.entries)
+
+    local reloaded = ServerApp.Persistence.new({
+      account_store = account_port,
+      kills_store = kills_port,
+      revives_store = revives_port,
+      max_retries = 1,
+    })
+    local reload_ok, reloaded_snapshot, reload_err = reloaded:read_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      10
+    )
+    assert.is_true(reload_ok, tostring(reload_err))
+    assert.are.equal(2, reloaded_snapshot.data_version)
+    assert.are.equal(6, #reloaded_snapshot.entries)
+    assert.are.equal("acc-2", reloaded_snapshot.entries[5].account_id)
+    assert.are.equal(2, reloaded_snapshot.entries[5].value)
+    assert.are.equal("acc-1", reloaded_snapshot.entries[6].account_id)
+    assert.are.equal(1, reloaded_snapshot.entries[6].value)
   end)
 end)

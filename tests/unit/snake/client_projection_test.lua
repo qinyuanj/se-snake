@@ -606,4 +606,93 @@ describe("client.app Projection 快照消费", function()
     assert.are.equal(10, view.snakes[1].score)
     assert.are.equal(1, #view.snakes[1].segments)
   end)
+
+  it("原样投影 local_player.shop 五种永久强化目录并拒绝非法 shop 字段", function()
+    local projection = ClientApp.Projection.new({ local_account_id = "acc-1" })
+    local shop = {
+      SNAKE_BODY = { level = 2, max_level = 20, price_gold_beans = 5, at_max_level = false },
+      SPEED = { level = 30, max_level = 30, price_gold_beans = 15, at_max_level = true },
+      SIZE = { level = 1, max_level = 30, price_gold_beans = 10, at_max_level = false },
+      MAGNET = { level = 0, max_level = 30, price_gold_beans = 20, at_max_level = false },
+      REVIVE_TIME_CARD = { level = 12, max_level = 12, price_gold_beans = 5, at_max_level = true },
+    }
+    local message = make_snapshot(1, 10, {}, {}, {
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 40,
+        paradise_coins = 120,
+        lifetime_revive_count = 3,
+        session_revive_count = 1,
+        upgrades = {
+          SNAKE_BODY = 2,
+          SPEED = 30,
+          SIZE = 1,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 12,
+        },
+        shop = shop,
+      },
+    })
+
+    assert.is_true(projection:receive_message(message))
+    local view = projection:view()
+    assert.is_not_nil(view.local_player.shop)
+    assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
+    assert.are.equal(20, view.local_player.shop.SNAKE_BODY.max_level)
+    assert.are.equal(5, view.local_player.shop.SNAKE_BODY.price_gold_beans)
+    assert.is_false(view.local_player.shop.SNAKE_BODY.at_max_level)
+    assert.is_true(view.local_player.shop.SPEED.at_max_level)
+    assert.is_true(view.local_player.shop.REVIVE_TIME_CARD.at_max_level)
+
+    shop.SNAKE_BODY.level = 19
+    assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
+    assert.has_error(function()
+      view.local_player.shop.SNAKE_BODY.level = 9
+    end)
+
+    local bad_shop = make_snapshot(2, 11, {}, {}, {
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 40,
+        paradise_coins = 120,
+        lifetime_revive_count = 3,
+        session_revive_count = 1,
+        upgrades = {
+          SNAKE_BODY = 2,
+          SPEED = 30,
+          SIZE = 1,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 12,
+        },
+        shop = {
+          SNAKE_BODY = { level = 2, max_level = 0, price_gold_beans = 5, at_max_level = false },
+        },
+      },
+    })
+    local ok, err = projection:receive_message(bad_shop)
+    assert.is_false(ok)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    local no_shop = make_snapshot(2, 12, {}, {}, {
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 35,
+        paradise_coins = 120,
+        lifetime_revive_count = 3,
+        session_revive_count = 1,
+        upgrades = {
+          SNAKE_BODY = 3,
+          SPEED = 30,
+          SIZE = 1,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 12,
+        },
+      },
+    })
+    assert.is_true(projection:receive_message(no_shop))
+    assert.is_nil(projection:view().local_player.shop)
+  end)
 end)
