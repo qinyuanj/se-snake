@@ -41,6 +41,13 @@ function EuiNodeAdapter:set_image(image)
   self._node.Image = image
 end
 
+function EuiNodeAdapter:set_color(r, g, b)
+  if Color == nil or Color.New == nil then
+    return
+  end
+  self._node.Color = Color.New(r / 255, g / 255, b / 255, 1)
+end
+
 function EuiNodeAdapter:set_visible(visible)
   self._node.Visible = visible
 end
@@ -402,6 +409,57 @@ function Bootstrap.create_hud(parent)
   local panel = UiKit.HudPanel.new(factory)
   panel:Init()
   layout_and_sync_panel(panel, active_session)
+  return panel
+end
+
+---@param parent any?
+---@return table?, string?
+function Bootstrap.create_color_panel(parent)
+  local factory, err = Bootstrap.create_ui_factory(parent)
+  if factory == nil then
+    return nil, err
+  end
+  local session = active_session
+  ---@type table?
+  local panel
+  panel = UiKit.ColorPanel.new(factory, {
+    on_select = function(color_index)
+      if session == nil or active_session ~= session or session.input == nil then
+        return
+      end
+      local ok, _, message = session.input:select_color(color_index)
+      if ok and panel ~= nil and message ~= nil and message.request_id ~= nil then
+        panel:begin_select(color_index, message.request_id)
+      end
+    end,
+  })
+  panel:Init()
+  layout_and_sync_panel(panel, session)
+  return panel
+end
+
+---@param parent any?
+---@return table?, string?
+function Bootstrap.create_leaderboard_panel(parent)
+  local factory, err = Bootstrap.create_ui_factory(parent)
+  if factory == nil then
+    return nil, err
+  end
+  local session = active_session
+  local panel = UiKit.LeaderboardPanel.new(factory)
+  panel:Init()
+  if session ~= nil then
+    local listener = channel:on_message(function(message)
+      if active_session ~= session then
+        return
+      end
+      panel:apply_message(message)
+    end)
+    if listener ~= nil then
+      session.panel_listeners[#session.panel_listeners + 1] = listener
+    end
+  end
+  layout_and_sync_panel(panel, session)
   return panel
 end
 

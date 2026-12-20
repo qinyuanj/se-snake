@@ -15,8 +15,10 @@ local function new_node(kind, name, position, size)
     ButtonTextFontSize = 0,
     Position = position,
     Size = size,
+    Color = { r = 0, g = 0, b = 0 },
     set_text_calls = 0,
     set_image_calls = 0,
+    set_color_calls = 0,
     set_visible_calls = 0,
     set_disabled_calls = 0,
     set_position_calls = 0,
@@ -37,6 +39,13 @@ end
 function FakeNode:set_image(image)
   self.Image = image
   self.set_image_calls = self.set_image_calls + 1
+end
+
+function FakeNode:set_color(r, g, b)
+  self.Color.r = r
+  self.Color.g = g
+  self.Color.b = b
+  self.set_color_calls = self.set_color_calls + 1
 end
 
 function FakeNode:set_visible(visible)
