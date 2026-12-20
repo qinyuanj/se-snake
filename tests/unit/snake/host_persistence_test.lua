@@ -12,6 +12,85 @@ local function send_command(fake, message)
   fake:remote(Protocol.CHANNELS.COMMAND):FireServer(wire)
 end
 
+local function send_command_as(fake, player, message)
+  local wire = assert(Protocol.encode(message))
+  fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Fire(player, wire)
+end
+
+local function latest_snapshot_for(fake, player)
+  local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+  for i = #out, 1, -1 do
+    local entry = out[i]
+    if entry.player == player or entry.broadcast == true then
+      return assert(Protocol.decode(entry.payload))
+    end
+  end
+  return nil
+end
+
+local function find_snake_by_account(snapshot, account_id)
+  if snapshot == nil or type(snapshot.snakes) ~= "table" then
+    return nil
+  end
+  for i = 1, #snapshot.snakes do
+    local snake = snapshot.snakes[i]
+    if snake.account_id == account_id then
+      return snake
+    end
+  end
+  return nil
+end
+
+local function steer_towards(fake, player, seq, from_x, from_y, target_x, target_y)
+  local dx = target_x - from_x
+  local dy = target_y - from_y
+  local dist = math.sqrt(dx * dx + dy * dy)
+  if dist <= 1e-6 then
+    return seq
+  end
+  send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, seq, {
+    direction_x = dx / dist,
+    direction_y = dy / dist,
+  }))
+  return seq + 1
+end
+
+local function install_deferred_task_queue(fake)
+  local base_spawn = fake.task_service.Spawn
+  local deferred = false
+  local queue = {}
+  fake.task_service.Spawn = function(service, fn)
+    if not deferred then
+      return base_spawn(service, fn)
+    end
+    queue[#queue + 1] = fn
+    return true
+  end
+  return {
+    pause = function()
+      deferred = true
+    end,
+    resume = function()
+      deferred = false
+    end,
+    pending_count = function()
+      return #queue
+    end,
+    flush = function()
+      local prev = deferred
+      deferred = false
+      local executed = 0
+      while #queue > 0 do
+        local fn = table.remove(queue, 1)
+        base_spawn(fake.task_service, fn)
+        executed = executed + 1
+      end
+      deferred = prev
+      return executed
+    end,
+  }
+end
+
 local function make_account_record(gold_beans, paradise_coins, levels, revives, kills)
   return {
     schema_version = ServerApp.Persistence.SCHEMA_VERSION,
@@ -392,6 +471,450 @@ describe("server.app Host 持久化与商业化集成", function()
     assert.are.equal(1, message.data_version)
     assert.are.same({
       { rank = 1, account_id = "acc-1", value = 1 },
+    }, message.entries)
+  end)
+
+  it("经 Host 购买写入后超时重试，随后玩家已复活导致战场应用失败时完成本地补偿并保留人工复核", function()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local initial_balance = body_price * 2
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(
+      initial_balance,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+
+    local receipts = {}
+    fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(wire)
+      receipts[#receipts + 1] = assert(Protocol.decode(wire))
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "host-to-enter-1",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "host-to-color-1",
+      color_index = 2,
+    }))
+    local max_wait_ticks = math.ceil(
+      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
+    )
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local snap = latest_snapshot_for(fake, player)
+      if snap ~= nil and #snap.revive_waiting == 1 then
+        break
+      end
+    end
+    assert.are.equal(1, #latest_snapshot_for(fake, player).revive_waiting)
+
+    local request_id = "host-timeout-apply-fail-1"
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(0, #receipts)
+
+    -- Host 默认 max_retries = 3（共 4 次尝试），前 3 次前置失败，第 4 次落盘后超时进入 PERSIST_FAILED。
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    assert.are.equal(0, #receipts)
+    assert.are.equal(initial_balance - body_price, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_not_nil(account_store.data["acc-1"].processed_requests[request_id])
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+      request_id = "host-to-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(0, #latest_snapshot_for(fake, player).revive_waiting)
+
+    local retry_ok, retry_reason = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_false(retry_ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, retry_reason)
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(1, #receipts)
+    assert.is_false(receipts[1].ok)
+    assert.are.equal(request_id, receipts[1].request_id)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipts[1].reason)
+    assert.are.equal(0, receipts[1].cost)
+    assert.are.equal(initial_balance, receipts[1].balance)
+    assert.are.equal(0, receipts[1].level)
+    assert.are.equal(initial_balance, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_nil(account_store.data["acc-1"].processed_requests[request_id])
+
+    local purchase_errors = ServerApp.Host.get_account_errors().purchase
+    local saw_persist = false
+    local saw_apply_core = false
+    for i = 1, #purchase_errors do
+      if purchase_errors[i].stage == "persist" then
+        saw_persist = true
+      elseif purchase_errors[i].stage == "apply_core" then
+        saw_apply_core = true
+      end
+    end
+    assert.is_true(saw_persist)
+    assert.is_true(saw_apply_core)
+
+    local second_retry_ok, second_retry_err = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_false(second_retry_ok)
+    assert.are.equal("pending_not_retryable", second_retry_err)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
+      request_id = "host-blocked-by-manual-review",
+      product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(2, #receipts)
+    assert.is_false(receipts[2].ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[2].reason)
+  end)
+
+  it("同账号同榜同拍两条不同增量 ID 经 Host 均被计入人屠榜与账号真源", function()
+    local account_store = fake:account_store()
+    local kills_store = fake:ordered_store("snake_kills")
+    account_store.data["acc-killer"] = make_account_record(0, 0, {
+      SNAKE_BODY = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS,
+      SPEED = 0,
+      SIZE = Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS,
+      MAGNET = 0,
+      REVIVE_TIME_CARD = 0,
+    }, 0, 0)
+    account_store.data["acc-victim-1"] = make_account_record(0, 0, {
+      SNAKE_BODY = 0,
+      SPEED = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS,
+      SIZE = 0,
+      MAGNET = 0,
+      REVIVE_TIME_CARD = 0,
+    }, 0, 0)
+    account_store.data["acc-victim-2"] = make_account_record(0, 0, {
+      SNAKE_BODY = 0,
+      SPEED = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS,
+      SIZE = 0,
+      MAGNET = 0,
+      REVIVE_TIME_CARD = 0,
+    }, 0, 0)
+
+    local event_packets = {}
+    fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(wire)
+      event_packets[#event_packets + 1] = assert(Protocol.decode(wire))
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local killer = fake:make_player("acc-killer")
+    local victim_1 = fake:make_player("acc-victim-1")
+    local victim_2 = fake:make_player("acc-victim-2")
+    fake:add_player(killer)
+    fake:add_player(victim_1)
+    fake:add_player(victim_2)
+
+    local players = { killer, victim_1, victim_2 }
+    for i = 1, #players do
+      local player = players[i]
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+        request_id = "dk-enter-" .. tostring(i),
+      }))
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+        request_id = "dk-color-" .. tostring(i),
+        color_index = i,
+      }))
+    end
+
+    local seq_killer = 3
+    local seq_v1 = 3
+    local seq_v2 = 3
+    local protection_ticks = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+    local post_protection_margin_ticks = 15
+    local center_hold_radius_m = 10
+    local killer_target_segment_first = 6
+    local killer_target_segment_second = 16
+    local total_rounds = math.ceil(
+      (protection_ticks + post_protection_margin_ticks) / Protocol.SNAPSHOT.INTERVAL_TICKS
+    )
+    local same_tick_double_kill_tick = nil
+
+    for _ = 1, total_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local killer_snap = latest_snapshot_for(fake, killer)
+      local v1_snap = latest_snapshot_for(fake, victim_1)
+      local v2_snap = latest_snapshot_for(fake, victim_2)
+      local killer_snake = find_snake_by_account(killer_snap, "acc-killer")
+      local v1_snake = find_snake_by_account(v1_snap, "acc-victim-1")
+      local v2_snake = find_snake_by_account(v2_snap, "acc-victim-2")
+
+      for idx = 1, #event_packets do
+        local packet = event_packets[idx]
+        local kills_by_tick = {}
+        for ev_idx = 1, #packet.events do
+          local ev = packet.events[ev_idx]
+          if ev.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA
+            and ev.board == Protocol.LEADERBOARD_BOARDS.KILLS
+            and ev.account_id == "acc-killer"
+          then
+            kills_by_tick[ev.tick] = (kills_by_tick[ev.tick] or 0) + 1
+            if kills_by_tick[ev.tick] >= 2 then
+              same_tick_double_kill_tick = ev.tick
+            end
+          end
+        end
+      end
+      if same_tick_double_kill_tick ~= nil then
+        break
+      end
+
+      if killer_snake ~= nil then
+        local target_kx = 0
+        local target_ky = 0
+        local dist_sq_m = killer_snake.x_m * killer_snake.x_m
+          + killer_snake.y_m * killer_snake.y_m
+        if dist_sq_m < center_hold_radius_m * center_hold_radius_m then
+          target_kx = killer_snake.x_m - killer_snake.y_m
+          target_ky = killer_snake.y_m + killer_snake.x_m + center_hold_radius_m
+        end
+        seq_killer = steer_towards(
+          fake,
+          killer,
+          seq_killer,
+          killer_snake.x_m,
+          killer_snake.y_m,
+          target_kx,
+          target_ky
+        )
+        local segs = killer_snake.segments or {}
+        local target_seg_1 = segs[killer_target_segment_first] or killer_snake
+        local target_seg_2 = segs[killer_target_segment_second] or segs[#segs] or killer_snake
+        if v1_snake ~= nil then
+          seq_v1 = steer_towards(
+            fake,
+            victim_1,
+            seq_v1,
+            v1_snake.x_m,
+            v1_snake.y_m,
+            target_seg_1.x_m,
+            target_seg_1.y_m
+          )
+        end
+        if v2_snake ~= nil then
+          seq_v2 = steer_towards(
+            fake,
+            victim_2,
+            seq_v2,
+            v2_snake.x_m,
+            v2_snake.y_m,
+            target_seg_2.x_m,
+            target_seg_2.y_m
+          )
+        end
+      end
+    end
+
+    assert.is_not_nil(same_tick_double_kill_tick)
+    assert.are.equal(2, account_store.data["acc-killer"].lifetime_kill_count)
+    assert.are.equal(2, kills_store.data["acc-killer"])
+
+    local refresh_ok, message, refresh_err = ServerApp.Host.refresh_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.KILLS
+    )
+    assert.is_true(refresh_ok, tostring(refresh_err))
+    assert.are.equal(2, message.data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-killer", value = 2 },
+    }, message.entries)
+  end)
+
+  it("异步榜单补写实际执行时校验会话有效性：dispose 或重建会话后旧任务不写回", function()
+    local tasks = install_deferred_task_queue(fake)
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE * 2,
+      nil,
+      0,
+      0
+    )
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "async-sess-enter-1",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "async-sess-color-1",
+      color_index = 1,
+    }))
+    local max_wait_ticks = math.ceil(
+      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
+    )
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local snap = latest_snapshot_for(fake, player)
+      if snap ~= nil and #snap.revive_waiting == 1 then
+        break
+      end
+    end
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "async-sess-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, tasks.pending_count())
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+
+    tasks.resume()
+    assert.is_true(ServerApp.Host.dispose())
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+    local calls_before_flush = #account_store.calls
+    assert.are.equal(1, tasks.flush())
+    assert.are.equal(calls_before_flush, #account_store.calls)
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+
+    tasks.resume()
+    revives_store.set_failures = 10
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "async-retry-enter-1",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "async-retry-color-1",
+      color_index = 2,
+    }))
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local snap = latest_snapshot_for(fake, player)
+      if snap ~= nil and #snap.revive_waiting == 1 then
+        break
+      end
+    end
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "async-retry-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+
+    revives_store.set_failures = 0
+    tasks.pause()
+    assert.is_true(ServerApp.Host.retry_pending_leaderboards())
+    assert.are.equal(1, tasks.pending_count())
+    assert.is_true(ServerApp.Host.dispose())
+    assert.are.equal(1, tasks.flush())
+    assert.is_nil(revives_store.data["acc-1"])
+  end)
+
+  it("异步榜单补写实际执行时校验玩家在线资格：仅离场玩家被跳过，同拍在线玩家仍正常写回", function()
+    local tasks = install_deferred_task_queue(fake)
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+    account_store.data["acc-2"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+
+    assert.is_true(ServerApp.Host.mount())
+    local player_1 = fake:make_player("acc-1")
+    local player_2 = fake:make_player("acc-2")
+    fake:add_player(player_1)
+    fake:add_player(player_2)
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-2"))
+
+    send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "online-enter-1",
+    }))
+    send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "online-color-1",
+      color_index = 1,
+    }))
+    send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "online-enter-2",
+    }))
+    send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "online-color-2",
+      color_index = 2,
+    }))
+
+    local max_wait_ticks = math.ceil(
+      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
+    )
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local snap_1 = latest_snapshot_for(fake, player_1)
+      local snap_2 = latest_snapshot_for(fake, player_2)
+      if snap_1 ~= nil and snap_1.local_player ~= nil and snap_1.local_player.revive ~= nil
+        and snap_2 ~= nil and snap_2.local_player ~= nil and snap_2.local_player.revive ~= nil
+      then
+        break
+      end
+    end
+    assert.is_not_nil(latest_snapshot_for(fake, player_1).local_player.revive)
+    assert.is_not_nil(latest_snapshot_for(fake, player_2).local_player.revive)
+
+    send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "online-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "online-revive-2",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, tasks.pending_count())
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(0, account_store.data["acc-2"].lifetime_revive_count)
+
+    fake:remove_player(player_1)
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-2"))
+    assert.are.equal(1, tasks.flush())
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+    assert.are.equal(1, account_store.data["acc-2"].lifetime_revive_count)
+    assert.are.equal(1, revives_store.data["acc-2"])
+
+    tasks.resume()
+    local refresh_ok, message, refresh_err = ServerApp.Host.refresh_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.REVIVES
+    )
+    assert.is_true(refresh_ok, tostring(refresh_err))
+    assert.are.equal(1, message.data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-2", value = 1 },
     }, message.entries)
   end)
 end)
