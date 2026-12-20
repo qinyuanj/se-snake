@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Movement = require("server.core.movement")
+local Collision = require("server.core.collision")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -204,19 +205,7 @@ end
 ---@param snake table?
 ---@return boolean
 function Spawn.is_invulnerable(snake)
-  if snake == nil or snake.in_use == false then
-    return false
-  end
-  local buffs = snake.buffs
-  local protection_ticks = snake.protection_ticks
-  if protection_ticks == nil and buffs ~= nil then
-    protection_ticks = buffs.protection_ticks
-  end
-  local golden_bell_ticks = snake.golden_bell_ticks
-  if golden_bell_ticks == nil and buffs ~= nil then
-    golden_bell_ticks = buffs.golden_bell_ticks
-  end
-  return (protection_ticks or 0) > 0 or (golden_bell_ticks or 0) > 0
+  return Collision.is_invulnerable(snake)
 end
 
 return Spawn
