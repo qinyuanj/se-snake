@@ -28,6 +28,7 @@ local function install_fake_ui(fake, resolution)
     root = root,
     created = {},
     buttons = {},
+    by_name = {},
   }
   local prev_world = _G.World
   local prev_vector2 = _G.Vector2
@@ -36,7 +37,9 @@ local function install_fake_ui(fake, resolution)
       local handlers = {}
       local node = {
         unit_type = unit_type,
+        Name = values.Name,
         Parent = values.Parent,
+        Anchor = values.Anchor,
         Text = values.Text,
         ButtonText = values.ButtonText,
         Image = values.Image,
@@ -46,6 +49,7 @@ local function install_fake_ui(fake, resolution)
         ButtonTextFontSize = values.ButtonTextFontSize,
         Position = values.Position,
         Size = values.Size,
+        Enabled = values.Enabled,
         OnClicked = {
           Connect = function(_, callback)
             handlers[#handlers + 1] = callback
@@ -60,6 +64,17 @@ local function install_fake_ui(fake, resolution)
             }
           end,
         },
+        OnValueChanged = {
+          Connect = function()
+            return { Disconnect = function() end }
+          end,
+        },
+        RemoveFromParent = function(self)
+          self.removed_from_parent = true
+        end,
+        Destroy = function(self)
+          self.destroyed = true
+        end,
         fire_click = function()
           for i = 1, #handlers do
             if handlers[i] ~= nil then
@@ -69,6 +84,9 @@ local function install_fake_ui(fake, resolution)
         end,
       }
       ui.created[#ui.created + 1] = node
+      if values.Name ~= nil then
+        ui.by_name[values.Name] = node
+      end
       if unit_type == "EUIButton" then
         ui.buttons[#ui.buttons + 1] = node
       end
@@ -86,16 +104,82 @@ local function install_fake_ui(fake, resolution)
   end
 end
 
-local function make_waiting_snapshot(seq, tick)
-  local function shop_item(product, level)
-    local spec = Config.PERMANENT_UPGRADES[product]
-    return {
-      level = level,
-      max_level = spec.MAX_LEVELS,
-      price_gold_beans = spec.PRICE_GOLD_BEANS,
-      at_max_level = level >= spec.MAX_LEVELS,
-    }
+local function make_shop_item(product, level)
+  local spec = Config.PERMANENT_UPGRADES[product]
+  return {
+    level = level,
+    max_level = spec.MAX_LEVELS,
+    price_gold_beans = spec.PRICE_GOLD_BEANS,
+    at_max_level = level >= spec.MAX_LEVELS,
+  }
+end
+
+local function make_alive_snapshot(seq, tick, options)
+  options = options or {}
+  local snake_body_level = options.snake_body_level or 0
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
+    tick = tick,
+    snakes = {
+      {
+        entity_id = 7,
+        kind = Protocol.ENTITY_KINDS.PLAYER,
+        account_id = "acc-1",
+        color_index = 3,
+        x_m = 0,
+        y_m = 0,
+        heading_rad = 0,
+        score = 30,
+        segments = {},
+        attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+        buffs = {
+          speed_boots_ticks = 0,
+          giantize_ticks = 0,
+          vacuum_ticks = 0,
+          golden_bell_ticks = 0,
+          protection_ticks = 0,
+          mud_slowed = false,
+        },
+        leaving = false,
+      },
+    },
+    pickups = {},
+    placed = {},
+    projectiles = {},
+    effects = {},
+    revive_waiting = {},
+    local_player = {
+      entity_id = 7,
+      account_id = "acc-1",
+      gold_beans = options.gold_beans or 20,
+      paradise_coins = options.paradise_coins or 100,
+      lifetime_revive_count = options.lifetime_revive_count or 0,
+      session_revive_count = options.session_revive_count or 0,
+      upgrades = {
+        SNAKE_BODY = snake_body_level,
+        SPEED = 0,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+      shop = {
+        SNAKE_BODY = make_shop_item("SNAKE_BODY", snake_body_level),
+        SPEED = make_shop_item("SPEED", 0),
+        SIZE = make_shop_item("SIZE", 0),
+        MAGNET = make_shop_item("MAGNET", 0),
+        REVIVE_TIME_CARD = make_shop_item("REVIVE_TIME_CARD", 0),
+      },
+    },
+  })
+end
+
+local function make_waiting_snapshot(seq, tick, options)
+  options = options or {}
+  local remaining_ticks = options.remaining_ticks
+  if remaining_ticks == nil then
+    remaining_ticks = 180
   end
+  local total_ticks = options.total_ticks or 240
+  local snake_body_level = options.snake_body_level or 0
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
     tick = tick,
     snakes = {},
@@ -107,9 +191,9 @@ local function make_waiting_snapshot(seq, tick)
       {
         entity_id = 7,
         account_id = "acc-1",
-        remaining_ticks = 180,
-        total_ticks = 240,
-        session_revive_count = 0,
+        remaining_ticks = remaining_ticks,
+        total_ticks = total_ticks,
+        session_revive_count = options.session_revive_count or 0,
         death_x_m = 0,
         death_y_m = 0,
       },
@@ -117,27 +201,27 @@ local function make_waiting_snapshot(seq, tick)
     local_player = {
       entity_id = 7,
       account_id = "acc-1",
-      gold_beans = 20,
-      paradise_coins = 100,
-      lifetime_revive_count = 0,
-      session_revive_count = 0,
+      gold_beans = options.gold_beans or 20,
+      paradise_coins = options.paradise_coins or 100,
+      lifetime_revive_count = options.lifetime_revive_count or 0,
+      session_revive_count = options.session_revive_count or 0,
       upgrades = {
-        SNAKE_BODY = 0,
+        SNAKE_BODY = snake_body_level,
         SPEED = 0,
         SIZE = 0,
         MAGNET = 0,
         REVIVE_TIME_CARD = 0,
       },
       shop = {
-        SNAKE_BODY = shop_item("SNAKE_BODY", 0),
-        SPEED = shop_item("SPEED", 0),
-        SIZE = shop_item("SIZE", 0),
-        MAGNET = shop_item("MAGNET", 0),
-        REVIVE_TIME_CARD = shop_item("REVIVE_TIME_CARD", 0),
+        SNAKE_BODY = make_shop_item("SNAKE_BODY", snake_body_level),
+        SPEED = make_shop_item("SPEED", 0),
+        SIZE = make_shop_item("SIZE", 0),
+        MAGNET = make_shop_item("MAGNET", 0),
+        REVIVE_TIME_CARD = make_shop_item("REVIVE_TIME_CARD", 0),
       },
       revive = {
-        remaining_ticks = 180,
-        total_ticks = 240,
+        remaining_ticks = remaining_ticks,
+        total_ticks = total_ticks,
         available_modes = {
           Protocol.REVIVE_MODES.FREE,
           Protocol.REVIVE_MODES.PARADISE_COIN,
@@ -274,5 +358,86 @@ describe("client.app Bootstrap 复活与商城面板宿主适配", function()
     assert.is_true(ClientApp.Bootstrap.dispose())
     keep_button.fire_click()
     assert.are.equal(2, #sent_to_server)
+  end)
+
+  it("阵亡后隐藏的复活面板仍消费最新接受快照并在条件满足时显示", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    local snapshot_remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local revive_caption = assert(ui.by_name.revive_countdown_caption)
+    local revive_countdown = assert(ui.by_name.revive_countdown_value)
+    local gold_beans_value = assert(ui.by_name.revive_gold_beans_value)
+    local paradise_coins_value = assert(ui.by_name.revive_paradise_coins_value)
+    local snake_body_level = assert(ui.by_name.revive_shop_SNAKE_BODY_level)
+    local free_button = assert(ui.by_name.revive_mode_free_button)
+    local keep_button = assert(ui.by_name.revive_mode_keep_revive_button)
+    local leaderboard_title = assert(ui.by_name.leaderboard_title)
+    local leaderboard_toggle = assert(ui.by_name.btn_toggle_leaderboard)
+
+    assert.is_false(revive_caption.Visible)
+    assert.is_false(free_button.Visible)
+    assert.is_false(keep_button.Visible)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(1, 100))))
+    assert.is_false(revive_caption.Visible)
+    assert.is_true(leaderboard_toggle.Visible)
+
+    leaderboard_toggle.fire_click()
+    assert.is_true(leaderboard_title.Visible)
+
+    -- 乱序/过旧阵亡快照被投影拒绝，隐藏的复活面板不应被未接受快照唤醒。
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 99, {
+      remaining_ticks = 180,
+      gold_beans = 99,
+    }))))
+    assert.are.equal(100, ClientApp.Bootstrap.projection():latest_tick())
+    assert.is_false(revive_caption.Visible)
+    assert.is_true(leaderboard_title.Visible)
+
+    -- 最新接受阵亡快照到达后，即使面板此前处于隐藏态也应直接消费并转为可见。
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 110, {
+      remaining_ticks = 180,
+      gold_beans = 25,
+      paradise_coins = 80,
+      snake_body_level = 2,
+    }))))
+    assert.is_true(revive_caption.Visible)
+    assert.is_true(revive_countdown.Visible)
+    assert.are.equal("6.0s", revive_countdown.Text)
+    assert.are.equal("25", gold_beans_value.Text)
+    assert.are.equal("80", paradise_coins_value.Text)
+    assert.are.equal("2/20", snake_body_level.Text)
+    assert.is_true(free_button.Visible)
+    assert.is_true(free_button.Disabled)
+    assert.is_true(keep_button.Visible)
+    assert.is_false(keep_button.Disabled)
+    assert.is_false(leaderboard_title.Visible)
+    assert.is_false(leaderboard_toggle.Visible)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(3, 290, {
+      remaining_ticks = 0,
+      gold_beans = 20,
+      paradise_coins = 80,
+      snake_body_level = 2,
+    }))))
+    assert.are.equal("0.0s", revive_countdown.Text)
+    assert.are.equal("20", gold_beans_value.Text)
+    assert.is_false(free_button.Disabled)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(4, 300))))
+    assert.is_false(revive_caption.Visible)
+    assert.is_false(free_button.Visible)
+    assert.is_true(leaderboard_toggle.Visible)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(5, 330, {
+      remaining_ticks = 150,
+      gold_beans = 20,
+      paradise_coins = 80,
+      snake_body_level = 2,
+    }))))
+    assert.is_true(revive_caption.Visible)
+    assert.are.equal("5.0s", revive_countdown.Text)
   end)
 end)
