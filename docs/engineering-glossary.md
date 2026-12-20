@@ -4,6 +4,8 @@
 
 ## 分层架构
 
+领域目录提案、迁移顺序与行为验收见[百人贪吃蛇大战的模块架构](design/architecture.md)。
+
 **Realm / 端**：
 按代码归属与运行边界划分的三个顶层目录：common、server 与 client。
 _Avoid_: 层域、分区、zone
