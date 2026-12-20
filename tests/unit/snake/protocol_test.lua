@@ -27,7 +27,7 @@ end
 
 describe("双端协议与安全编解码", function()
   it("协议版本与通道契约向双端公开", function()
-    assert.are.equal(1, Protocol.VERSION)
+    assert.are.equal(2, Protocol.VERSION)
     assert.are.equal("snake:command", Protocol.CHANNELS.COMMAND)
     assert.are.equal("snake:snapshot", Protocol.CHANNELS.SNAPSHOT)
     assert.are.equal("snake:event", Protocol.CHANNELS.EVENT)
@@ -698,38 +698,38 @@ describe("双端协议与安全编解码", function()
     local enter_wire = encode_ok(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
       request_id = "r1",
     }))
-    local wrong_version = enter_wire:gsub('"version":1', '"version":2', 1)
+    local wrong_version = enter_wire:gsub('"version":2', '"version":3', 1)
     local decoded, err = Protocol.decode(wrong_version)
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.VERSION_MISMATCH, err)
 
     local cases = {
       {
-        '{"version":1,"channel":"snake:unknown","type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":2,"channel":"snake:unknown","type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.UNKNOWN_CHANNEL,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"not_a_message","seq":1}',
+        '{"version":2,"channel":"snake:command","type":"not_a_message","seq":1}',
         Protocol.ERRORS.UNKNOWN_TYPE,
       },
       {
-        '{"version":1,"channel":"snake:snapshot","type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":2,"channel":"snake:snapshot","type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.CHANNEL_MISMATCH,
       },
       {
-        '{"version":1,"channel":"snake:command","seq":1,"request_id":"r"}',
+        '{"version":2,"channel":"snake:command","seq":1,"request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":1,"type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":2,"type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"enter_room","request_id":"r"}',
+        '{"version":2,"channel":"snake:command","type":"enter_room","request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":"1","channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":"2","channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
@@ -747,27 +747,27 @@ describe("双端协议与安全编解码", function()
   it("解码拒绝缺字段、未知字段、错误类型与显式 null", function()
     local cases = {
       {
-        '{"version":1,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r"}',
+        '{"version":2,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r","extra":1}',
+        '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r","extra":1}',
         Protocol.ERRORS.UNKNOWN_FIELD,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":123}',
+        '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":123}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":null}',
+        '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":null}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r","color_index":"3"}',
+        '{"version":2,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r","color_index":"3"}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
-        '{"version":1,"channel":"snake:command","type":"direction_input","seq":1,"direction_x":1}',
+        '{"version":2,"channel":"snake:command","type":"direction_input","seq":1,"direction_x":1}',
         Protocol.ERRORS.MISSING_FIELD,
       },
     }
@@ -779,7 +779,7 @@ describe("双端协议与安全编解码", function()
   end)
 
   it("解码在原始线格式上钳制坐标、归一化角度并拒绝非有限数值", function()
-    local raw = '{"version":1,"channel":"snake:command","type":"gm_command","seq":1,'
+    local raw = '{"version":2,"channel":"snake:command","type":"gm_command","seq":1,'
       .. '"request_id":"gm","action":"spawn","x_m":250.5,"y_m":-250.5}'
     local decoded, err = Protocol.decode(raw)
     assert.is_nil(err, tostring(err))
@@ -824,10 +824,10 @@ describe("双端协议与安全编解码", function()
       "",
       "not json",
       "{",
-      '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}x',
-      '{"version":1,"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
-      '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"bad\nraw"}',
-      '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"\\u12"}',
+      '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}x',
+      '{"version":2,"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
+      '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"bad\nraw"}',
+      '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"\\u12"}',
       '{"version":NaN}',
       "[",
       string.rep("[", Protocol.LIMITS.MAX_JSON_DEPTH + 5),
@@ -851,7 +851,7 @@ describe("双端协议与安全编解码", function()
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.MESSAGE_TOO_LARGE, err)
 
-    decoded, err = Protocol.decode('{"version":1e999}')
+    decoded, err = Protocol.decode('{"version":2e999}')
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.MALFORMED_WIRE, err)
   end)
@@ -865,7 +865,7 @@ describe("双端协议与安全编解码", function()
     })
     assert.are.same(message, round_trip(message))
 
-    local raw = '{"version":1,"channel":"snake:command","type":"gm_command","seq":1,'
+    local raw = '{"version":2,"channel":"snake:command","type":"gm_command","seq":1,'
       .. '"request_id":"gm-unicode","action":"notify","text":"\\u4e2d\\u6587\\ud83d\\ude00"}'
     local decoded, err = Protocol.decode(raw)
     assert.is_nil(err, tostring(err))

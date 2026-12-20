@@ -5,6 +5,7 @@ local Events = require("server.core.events")
 local Collision = require("server.core.collision")
 local DropPool = require("server.core.drop_pool")
 local Movement = require("server.core.movement")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -27,6 +28,8 @@ local ATTACK_INTERVAL_HALF_TICKS = assert(math.tointeger(
 local SHORT_INTERVAL_TICKS = ATTACK_INTERVAL_HALF_TICKS // 2
 local LONG_INTERVAL_TICKS = SHORT_INTERVAL_TICKS + (ATTACK_INTERVAL_HALF_TICKS % 2)
 local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
+local GRID_COLS = SpatialGrid.GRID_COLS
+local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 
 local AutoTurret = {}
 
@@ -77,14 +80,20 @@ end
 
 ---@param state SimulationState
 ---@param entity table
+---@param grid SpatialGrid
 ---@return table?, number?, number?
-local function find_target(state, entity)
+local function find_target(state, entity, grid)
   local snakes = state.snakes
-  local capacity = state.snake_capacity
   local x_m = entity.x_m
   local y_m = entity.y_m
   local radius_m = entity.radius_m
   local radius_sq = radius_m * radius_m
+  local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+    x_m,
+    y_m,
+    radius_m
+  )
+  local segment_head = grid.segment_head
 
   ---@type table?
   local best_segment_owner = nil
@@ -94,38 +103,48 @@ local function find_target(state, entity)
   local best_segment_index = math.huge
   local best_segment_dist_sq = math.huge
 
-  for i = 1, capacity do
-    local snake = snakes[i]
-    if snake ~= nil and is_enemy_snake(entity, snake) then
-      local segment_count = snake.segment_count or 0
-      local segment_x_m = snake.segment_x_m
-      local segment_y_m = snake.segment_y_m
-      if segment_x_m ~= nil and segment_y_m ~= nil then
-        for segment_index = 1, segment_count do
-          local sx = segment_x_m[segment_index]
-          local sy = segment_y_m[segment_index]
-          if sx ~= nil and sy ~= nil then
-            local dx_m = sx - x_m
-            local dy_m = sy - y_m
-            local dist_sq = dx_m * dx_m + dy_m * dy_m
-            if dist_sq <= radius_sq then
-              local entity_id = snake.entity_id
-              if dist_sq < best_segment_dist_sq
-                or (dist_sq == best_segment_dist_sq
-                  and (entity_id < best_segment_owner_id
-                    or (entity_id == best_segment_owner_id
-                      and segment_index < best_segment_index)))
-              then
-                best_segment_dist_sq = dist_sq
-                best_segment_owner_id = entity_id
-                best_segment_index = segment_index
-                best_segment_owner = snake
-                best_segment_x_m = sx
-                best_segment_y_m = sy
+  for row = min_row, max_row do
+    local row_offset = (row - 1) * GRID_COLS
+    for column = min_column, max_column do
+      local entry = segment_head[row_offset + column] or 0
+      while entry ~= 0 do
+        local snake_slot = (entry - 1) // SEGMENT_STRIDE + 1
+        local segment_index = (entry - 1) % SEGMENT_STRIDE + 1
+        local snake = snakes[snake_slot]
+        local snake_grid_next = snake ~= nil and snake.segment_grid_next or nil
+        local next_entry = snake_grid_next ~= nil
+          and (snake_grid_next[segment_index] or 0) or 0
+        if snake ~= nil and is_enemy_snake(entity, snake) then
+          local segment_count = snake.segment_count or 0
+          if segment_index <= segment_count then
+            local segment_x_m = snake.segment_x_m
+            local segment_y_m = snake.segment_y_m
+            local sx = segment_x_m ~= nil and segment_x_m[segment_index] or nil
+            local sy = segment_y_m ~= nil and segment_y_m[segment_index] or nil
+            if sx ~= nil and sy ~= nil then
+              local dx_m = sx - x_m
+              local dy_m = sy - y_m
+              local dist_sq = dx_m * dx_m + dy_m * dy_m
+              if dist_sq <= radius_sq then
+                local entity_id = snake.entity_id
+                if dist_sq < best_segment_dist_sq
+                  or (dist_sq == best_segment_dist_sq
+                    and (entity_id < best_segment_owner_id
+                      or (entity_id == best_segment_owner_id
+                        and segment_index < best_segment_index)))
+                then
+                  best_segment_dist_sq = dist_sq
+                  best_segment_owner_id = entity_id
+                  best_segment_index = segment_index
+                  best_segment_owner = snake
+                  best_segment_x_m = sx
+                  best_segment_y_m = sy
+                end
               end
             end
           end
         end
+        entry = next_entry
       end
     end
   end
@@ -138,19 +157,28 @@ local function find_target(state, entity)
   local best_head = nil
   local best_head_id = math.huge
   local best_head_dist_sq = math.huge
-  for i = 1, capacity do
-    local snake = snakes[i]
-    if snake ~= nil and is_enemy_snake(entity, snake) then
-      local dx_m = snake.x_m - x_m
-      local dy_m = snake.y_m - y_m
-      local dist_sq = dx_m * dx_m + dy_m * dy_m
-      if dist_sq <= radius_sq
-        and (dist_sq < best_head_dist_sq
-          or (dist_sq == best_head_dist_sq and snake.entity_id < best_head_id))
-      then
-        best_head = snake
-        best_head_id = snake.entity_id
-        best_head_dist_sq = dist_sq
+  local head_head = grid.head_head
+  local head_next = grid.head_next
+  for row = min_row, max_row do
+    local row_offset = (row - 1) * GRID_COLS
+    for column = min_column, max_column do
+      local snake_slot = head_head[row_offset + column] or 0
+      while snake_slot ~= 0 do
+        local snake = snakes[snake_slot]
+        if snake ~= nil and is_enemy_snake(entity, snake) then
+          local dx_m = snake.x_m - x_m
+          local dy_m = snake.y_m - y_m
+          local dist_sq = dx_m * dx_m + dy_m * dy_m
+          if dist_sq <= radius_sq
+            and (dist_sq < best_head_dist_sq
+              or (dist_sq == best_head_dist_sq and snake.entity_id < best_head_id))
+          then
+            best_head = snake
+            best_head_id = snake.entity_id
+            best_head_dist_sq = dist_sq
+          end
+        end
+        snake_slot = head_next[snake_slot] or 0
       end
     end
   end
@@ -353,6 +381,8 @@ function AutoTurret.step(state, events)
   if placed == nil then
     return
   end
+  local grid = SpatialGrid.ensure(state)
+  SpatialGrid.rebuild_snakes(grid, state)
   for i = 1, #placed do
     local entity = placed[i]
     if entity ~= nil
@@ -362,7 +392,7 @@ function AutoTurret.step(state, events)
     then
       entity.cooldown_ticks = next_interval_ticks(entity)
       advance_attack_phase(entity)
-      local victim, hit_x_m, hit_y_m = find_target(state, entity)
+      local victim, hit_x_m, hit_y_m = find_target(state, entity, grid)
       if victim ~= nil and hit_x_m ~= nil and hit_y_m ~= nil then
         apply_hit(state, entity, events, victim, hit_x_m, hit_y_m)
       end

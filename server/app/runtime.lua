@@ -5,6 +5,7 @@ local Core = require("server.core.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
 local ACCUMULATOR_EPSILON_S = 1e-9
+local SNAPSHOT_INTERVAL_TICKS = Protocol.SNAPSHOT.INTERVAL_TICKS
 
 ---@class SnakeRuntimeTransport
 ---@field broadcast fun(channel_name: string, wire: string): boolean, string?
@@ -18,6 +19,7 @@ local ACCUMULATOR_EPSILON_S = 1e-9
 ---@field _transport SnakeRuntimeTransport?
 ---@field _purchase_handler (fun(account_id: string, message: table): boolean, string?)?
 ---@field _event_observer (fun(events: table[]))?
+---@field _snapshot_encoder table?
 local Runtime = {}
 Runtime.__index = Runtime
 
@@ -33,6 +35,7 @@ function Runtime.new(options)
     _transport = nil,
     _purchase_handler = nil,
     _event_observer = nil,
+    _snapshot_encoder = Protocol.SnapshotEncoder.new(),
   }, Runtime)
 end
 
@@ -148,12 +151,14 @@ function Runtime:snapshot_wire(local_account_id)
   if simulation == nil then
     return nil, "not_mounted"
   end
-  local wire, encode_err = self:_encode_outbound(
-    Protocol.MESSAGE_TYPES.SNAPSHOT,
-    simulation:snapshot(local_account_id)
-  )
-  if wire == nil then
-    return nil, encode_err
+  local seq = self:_next_seq()
+  local encoder = self._snapshot_encoder
+  if encoder == nil then
+    return nil, "not_mounted"
+  end
+  local wire = simulation:write_snapshot_wire(seq, local_account_id, encoder)
+  if #wire > Protocol.LIMITS.MAX_WIRE_BYTES then
+    return nil, Protocol.ERRORS.MESSAGE_TOO_LARGE
   end
   return wire, nil
 end
@@ -200,7 +205,7 @@ function Runtime:_step_once()
   if simulation == nil then
     return false, "not_mounted"
   end
-  simulation:step()
+  local tick = simulation:step()
   local events = simulation:drain_events()
   local observer = self._event_observer
   if #events > 0 and observer ~= nil then
@@ -214,7 +219,10 @@ function Runtime:_step_once()
   if not results_ok then
     return false, results_err
   end
-  return self:_send_snapshot()
+  if tick % SNAPSHOT_INTERVAL_TICKS == 0 then
+    return self:_send_snapshot()
+  end
+  return true
 end
 
 ---@param account_id string
@@ -308,6 +316,7 @@ function Runtime:dispose()
   self._event_observer = nil
   self._simulation = nil
   self._accumulator_s = 0
+  self._snapshot_encoder = nil
 end
 
 return Runtime

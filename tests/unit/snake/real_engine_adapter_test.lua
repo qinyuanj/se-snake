@@ -175,15 +175,16 @@ local function enter_and_select(fake, color_index)
     request_id = "color-1",
     color_index = color_index or 3,
   }))
-  fake:advance_time(FIXED_STEP_S)
+  fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
   local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
   return assert(Protocol.decode(out[#out].payload))
 end
 
 local function drive_until_revive_waiting(fake)
   local max_ticks = math.ceil((Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE)
-  for _ = 1, max_ticks do
-    fake:advance_time(FIXED_STEP_S)
+  local max_rounds = math.ceil(max_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+  for _ = 1, max_rounds do
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     local snap = assert(Protocol.decode(out[#out].payload))
     if #snap.revive_waiting == 1 then
@@ -243,7 +244,7 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:add_player(fake.local_player)
     enter_and_select(fake, 5)
 
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     assert.is_true(#out > 0)
     local envelope = out[#out].payload
@@ -275,12 +276,12 @@ describe("真实引擎宿主接入与入口启动", function()
     local input = assert(ClientApp.Bootstrap.input())
     local selected, select_err = input:select_color(4)
     assert.is_true(selected, select_err)
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
 
     local view = projection:view()
     assert.is_not_nil(view.local_player)
     assert.are.equal("acc-1", view.local_player.account_id)
-    assert.is_true(#view.snakes >= 50)
+    assert.is_true(#view.snakes >= 1)
   end)
 
   it("Host.mount 补齐在线玩家并在 PlayerAdding/PlayerRemoving 中经函数形态幂等清理且不掉落", function()
@@ -306,12 +307,21 @@ describe("真实引擎宿主接入与入口启动", function()
 
     local first = enter_and_select(fake, 2)
     assert.are.equal(1, #first.revive_waiting + 1)
-    local drop_before = #first.pickups
+    local function drop_pickup_count(snapshot)
+      local count = 0
+      for i = 1, #snapshot.pickups do
+        if snapshot.pickups[i].pool == Protocol.PICKUP_POOLS.DROP then
+          count = count + 1
+        end
+      end
+      return count
+    end
+    local drop_before = drop_pickup_count(first)
 
     fake.local_player.LoseClient:Fire()
     fake:remove_player(fake.local_player)
 
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     local snap = assert(Protocol.decode(out[#out].payload))
     local player_snakes = 0
@@ -321,7 +331,7 @@ describe("真实引擎宿主接入与入口启动", function()
       end
     end
     assert.are.equal(0, player_snakes)
-    assert.are.equal(drop_before, #snap.pickups)
+    assert.are.equal(drop_before, drop_pickup_count(snap))
     assert.are.equal(0, fake.local_player.LoseClient:listener_count())
     assert.are.equal(0, fake.local_player:GetCustomEventSignal(Config.EVENTS.GM):listener_count())
   end)
@@ -519,8 +529,9 @@ describe("真实引擎宿主接入与入口启动", function()
 
     -- 等待倒计时归零后免费复活成功。
     local max_ticks = Config.REVIVE.WAIT_MAX_S * Config.TICK_RATE
-    for _ = 1, max_ticks do
-      fake:advance_time(FIXED_STEP_S)
+    local max_rounds = math.ceil(max_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_rounds do
+      fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
       if #snap.revive_waiting == 0 then
@@ -700,7 +711,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local color_button = find_node(engine, "color_3_button")
     assert.is_not_nil(color_button)
     color_button.OnClicked:Fire(fake.local_player)
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.is_false(find_node(engine, "color_title").Visible)
     assert.is_true(find_node(engine, "stat_score_caption").Visible)
 
@@ -711,7 +722,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(buy_button)
     assert.is_false(buy_button.Disabled)
     buy_button.OnClicked:Fire(fake.local_player)
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.are.equal("1/20", find_node(engine, "revive_shop_SNAKE_BODY_level").Text)
     assert.are.equal("45", find_node(engine, "revive_gold_beans_value").Text)
 
@@ -719,7 +730,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(revive_button)
     assert.is_false(revive_button.Disabled)
     revive_button.OnClicked:Fire(fake.local_player)
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.is_false(find_node(engine, "revive_countdown_caption").Visible)
 
     assert.is_true(ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES))

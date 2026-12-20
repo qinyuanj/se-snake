@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Collision = require("server.core.collision")
 local DropPool = require("server.core.drop_pool")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -15,6 +16,9 @@ local HALF_WIDTH_M = SKILL_CONFIG.HALF_WIDTH_M
 local SLASH_EFFECT_TICKS = assert(math.tointeger(
   SKILL_CONFIG.SLASH_EFFECT_DURATION_S * Config.TICK_RATE
 ))
+local SLASH_QUERY_RADIUS_M = math.sqrt(LENGTH_M * LENGTH_M + HALF_WIDTH_M * HALF_WIDTH_M)
+local GRID_COLS = SpatialGrid.GRID_COLS
+local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 
 local Scalpel = {}
 
@@ -123,9 +127,49 @@ function Scalpel.cast(state, snake, events)
   local origin_y_m = snake.y_m
   local dir_x_m = math.cos(snake.heading_rad)
   local dir_y_m = math.sin(snake.heading_rad)
+  local grid = SpatialGrid.ensure(state)
+  SpatialGrid.rebuild_snakes(grid, state)
+  local snakes = state.snakes
+  local token = SpatialGrid.begin_candidates(grid)
+  local head_head = grid.head_head
+  local head_next = grid.head_next
+  local segment_head = grid.segment_head
+  local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+    origin_x_m,
+    origin_y_m,
+    SLASH_QUERY_RADIUS_M
+  )
+  for row = min_row, max_row do
+    local row_offset = (row - 1) * GRID_COLS
+    for column = min_column, max_column do
+      local cell_index = row_offset + column
+      local head_slot = head_head[cell_index] or 0
+      while head_slot ~= 0 do
+        SpatialGrid.add_candidate(grid, head_slot, token)
+        head_slot = head_next[head_slot] or 0
+      end
+      local entry = segment_head[cell_index] or 0
+      while entry ~= 0 do
+        local snake_slot = assert(math.tointeger((entry - 1) // SEGMENT_STRIDE + 1))
+        local segment_index = assert(math.tointeger((entry - 1) % SEGMENT_STRIDE + 1))
+        local victim_snake = snakes[snake_slot]
+        local victim_next = victim_snake ~= nil and victim_snake.segment_grid_next or nil
+        local next_entry = victim_next ~= nil and (victim_next[segment_index] or 0) or 0
+        if victim_snake ~= nil
+          and victim_snake.in_use
+          and segment_index <= (victim_snake.segment_count or 0)
+        then
+          SpatialGrid.add_candidate(grid, snake_slot, token)
+        end
+        entry = next_entry
+      end
+    end
+  end
+  local candidates, candidate_count = SpatialGrid.sort_candidates(grid)
   local has_death = false
-  for i = 1, state.snake_capacity do
-    local victim = state.snakes[i]
+  for candidate_index = 1, candidate_count do
+    local candidate_slot = candidates[candidate_index] or 0
+    local victim = snakes[candidate_slot]
     if victim ~= nil
       and victim.in_use
       and victim.entity_id ~= snake.entity_id

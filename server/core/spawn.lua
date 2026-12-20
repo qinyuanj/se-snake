@@ -154,8 +154,16 @@ local function place_at_safe_point(state, snake, rng)
   if segment_x_m == nil or segment_y_m == nil then
     segment_x_m = {}
     segment_y_m = {}
+    local segment_grid_next = {}
+    -- 蛇身槽位按协议上限一次预分配，避免成长时在 tick 内逐节扩容。
+    for i = 1, MAX_SEGMENTS do
+      segment_x_m[i] = 0
+      segment_y_m[i] = 0
+      segment_grid_next[i] = 0
+    end
     snake.segment_x_m = segment_x_m
     snake.segment_y_m = segment_y_m
+    snake.segment_grid_next = segment_grid_next
   end
   for i = 1, segment_count do
     segment_x_m[i] = snake.x_m - dir_x * spacing_m * i

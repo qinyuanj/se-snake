@@ -44,12 +44,27 @@ function Session.enter(state, account_id)
     return existing
   end
   Accounts.ensure(state, account_id)
+  local waiting_buf = {
+    entity_id = 0,
+    total_ticks = 0,
+    ready_tick = 0,
+    death_x_m = 0,
+    death_y_m = 0,
+    preserved = {
+      score = 0,
+      speed_pickup_count = 0,
+      size_pickup_count = 0,
+      magnet_pickup_count = 0,
+      held_skill = false,
+    },
+  }
   local session = {
     status = STATUS_WAITING,
     color_index = nil,
     entity_id = nil,
     session_revive_count = 0,
     revive_waiting = nil,
+    revive_waiting_buf = waiting_buf,
   }
   state.sessions[account_id] = session
   state.session_order[#state.session_order + 1] = account_id

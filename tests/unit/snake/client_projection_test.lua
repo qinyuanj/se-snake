@@ -132,7 +132,7 @@ describe("client.app Projection 快照消费", function()
     local valid_wire = assert(Protocol.encode(make_snapshot(2, 11, {
       make_snake({ entity_id = 7, x_m = 13.5, y_m = -3 }),
     })))
-    ok, err = projection:receive_wire(valid_wire:gsub('"version":1', '"version":2', 1))
+    ok, err = projection:receive_wire(valid_wire:gsub('"version":2', '"version":3', 1))
     assert.is_false(ok)
     assert.are.equal(Protocol.ERRORS.VERSION_MISMATCH, err)
 

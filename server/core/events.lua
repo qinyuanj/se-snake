@@ -99,7 +99,11 @@ function Events.new_queue(capacity)
   local max_events = capacity or Protocol.LIMITS.MAX_EVENTS
   local slots = {}
   for i = 1, max_events do
-    slots[i] = {}
+    local slot = {}
+    for j = 1, #EVENT_FIELDS do
+      slot[EVENT_FIELDS[j]] = false
+    end
+    slots[i] = slot
   end
   return setmetatable({
     _slots = slots,

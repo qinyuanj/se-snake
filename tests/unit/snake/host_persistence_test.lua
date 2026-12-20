@@ -5,6 +5,7 @@ local ServerApp = require("server.app.api")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
+local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
 
 local function send_command(fake, message)
   local wire = assert(Protocol.encode(message))
@@ -85,7 +86,7 @@ describe("server.app Host 持久化与商业化集成", function()
       request_id = "host-color-1",
       color_index = 2,
     }))
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(SNAPSHOT_STEP_S)
 
     -- 玩家先存活时购买，必须校验失败且不唤起平台面板。
     send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
@@ -99,8 +100,9 @@ describe("server.app Host 持久化与商业化集成", function()
 
     -- 推进直至撞墙阵亡进入复活等待态（含 3 秒出生保护）。
     local max_wait_ticks = math.ceil((Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE)
-    for _ = 1, max_wait_ticks do
-      fake:advance_time(FIXED_STEP_S)
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
       if #snap.revive_waiting == 1 then
@@ -176,8 +178,9 @@ describe("server.app Host 持久化与商业化集成", function()
       color_index = 3,
     }))
     local max_wait_ticks = math.ceil((Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE)
-    for _ = 1, max_wait_ticks do
-      fake:advance_time(FIXED_STEP_S)
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
       if #snap.revive_waiting == 1 then
@@ -227,8 +230,9 @@ describe("server.app Host 持久化与商业化集成", function()
       color_index = 1,
     }))
     local max_wait_ticks = math.ceil((Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE)
-    for _ = 1, max_wait_ticks do
-      fake:advance_time(FIXED_STEP_S)
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
       if #snap.revive_waiting == 1 then
@@ -279,8 +283,9 @@ describe("server.app Host 持久化与商业化集成", function()
     local max_wait_ticks = math.ceil(
       (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
     )
-    for _ = 1, max_wait_ticks do
-      fake:advance_time(FIXED_STEP_S)
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
       if #snap.revive_waiting == 1 then
@@ -355,8 +360,9 @@ describe("server.app Host 持久化与商业化集成", function()
     local max_wait_ticks = math.ceil(
       (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
     )
-    for _ = 1, max_wait_ticks do
-      fake:advance_time(FIXED_STEP_S)
+    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    for _ = 1, max_wait_rounds do
+      fake:advance_time(SNAPSHOT_STEP_S)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
       if #snap.revive_waiting == 1 then
