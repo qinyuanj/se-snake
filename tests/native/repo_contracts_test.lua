@@ -315,6 +315,145 @@ local function find_comment_language_violations(path, src)
   return violations
 end
 
+-- JUD-10 UI 原地重排扫描列表：新增动态 UI 面板须登记在此，由下方机械契约验证。
+local UI_INPLACE_REFLOW_FILES = {
+  "client/ui_kit/hud_panel.lua",
+}
+
+local UI_REFLOW_CREATION_PATTERNS = {
+  "%f[%w_]create_label%f[^%w_]",
+  "%f[%w_]create_image%f[^%w_]",
+  "%f[%w_]create_unit%f[^%w_]",
+  "%f[%w_]CreateLabel%f[^%w_]",
+  "%f[%w_]CreateImage%f[^%w_]",
+  "%f[%w_]CreateUnit%f[^%w_]",
+}
+
+local UI_REFLOW_FORBIDDEN_CALLS = {
+  { pattern = "%f[%w_]CreateUnit%f[^%w_]", label = "CreateUnit" },
+  { pattern = "%f[%w_]FindFirstChild%f[^%w_]", label = "FindFirstChild" },
+  { pattern = "%f[%w_]GetNodesByType%f[^%w_]", label = "GetNodesByType" },
+  { pattern = "%f[%w_]create_unit%f[^%w_]", label = "create_unit" },
+  { pattern = "%f[%w_]create_label%f[^%w_]", label = "create_label" },
+  { pattern = "%f[%w_]create_image%f[^%w_]", label = "create_image" },
+  { pattern = "%f[%w_]CreateLabel%f[^%w_]", label = "CreateLabel" },
+  { pattern = "%f[%w_]CreateImage%f[^%w_]", label = "CreateImage" },
+  { pattern = "%f[%w_]find_first_child%f[^%w_]", label = "find_first_child" },
+  { pattern = "%f[%w_]get_nodes_by_type%f[^%w_]", label = "get_nodes_by_type" },
+  { pattern = "%f[%w_]string%s*%.%s*format%f[^%w_]", label = "string.format" },
+}
+
+local UI_REFLOW_ADAPT_TOKENS = {
+  { token = "AdaptMode", label = "声明式适配字段 AdaptMode" },
+  { token = "Adaption", label = "声明式适配字段 Adaption" },
+  { token = "Adaptive", label = "声明式适配字段 Adaptive" },
+}
+
+local function find_function_body(code, function_name)
+  local patterns = {
+    "function%s+[%w_%.]+%s*[:%.]%s*" .. function_name .. "%s*%(",
+    "[%w_%.]+%s*[:%.]%s*" .. function_name .. "%s*=%s*function%s*%(",
+  }
+  local paren_start = nil
+  for _, pattern in ipairs(patterns) do
+    local match_end = select(2, code:find(pattern))
+    if match_end ~= nil then
+      paren_start = match_end
+      break
+    end
+  end
+  if paren_start == nil then
+    return nil
+  end
+
+  local depth = 0
+  local body_start = nil
+  local i = paren_start
+  while i <= #code do
+    local ch = code:sub(i, i)
+    if ch == "(" then
+      depth = depth + 1
+    elseif ch == ")" then
+      depth = depth - 1
+      if depth == 0 then
+        body_start = i + 1
+        break
+      end
+    end
+    i = i + 1
+  end
+  if body_start == nil then
+    return nil
+  end
+
+  depth = 1
+  local pos = body_start
+  while pos <= #code do
+    local s, e = code:find("[%a_][%w_]*", pos)
+    if not s then
+      return nil
+    end
+    local word = code:sub(s, e)
+    if word == "function" or word == "if" or word == "repeat" or word == "do" then
+      depth = depth + 1
+    elseif word == "end" or word == "until" then
+      depth = depth - 1
+      if depth == 0 then
+        return code:sub(body_start, s - 1)
+      end
+    end
+    pos = e + 1
+  end
+  return nil
+end
+
+local function find_ui_reflow_violations(path, src)
+  local code = scan_lua(src).code
+  local violations = {}
+  for _, item in ipairs(UI_REFLOW_ADAPT_TOKENS) do
+    if code:find(item.token, 1, true) then
+      violations[#violations + 1] = path .. ": 禁止" .. item.label
+    end
+  end
+
+  local init_body = find_function_body(code, "Init")
+  if init_body == nil then
+    violations[#violations + 1] = path .. ": 缺少 Init 生命周期函数"
+  else
+    local creates_node = false
+    for _, pattern in ipairs(UI_REFLOW_CREATION_PATTERNS) do
+      if init_body:find(pattern) then
+        creates_node = true
+        break
+      end
+    end
+    if not creates_node then
+      violations[#violations + 1] = path .. ": Init 未创建节点"
+    end
+  end
+
+  local function_names = { "Update", "Relayout" }
+  for _, function_name in ipairs(function_names) do
+    local body = find_function_body(code, function_name)
+    if body == nil then
+      violations[#violations + 1] = path .. ": 缺少 " .. function_name .. " 生命周期函数"
+    else
+      for _, item in ipairs(UI_REFLOW_FORBIDDEN_CALLS) do
+        if body:find(item.pattern) then
+          violations[#violations + 1] = path .. ": " .. function_name .. " 禁止 " .. item.label
+        end
+      end
+      if body:find("{", 1, true) then
+        violations[#violations + 1] = path .. ": " .. function_name .. " 禁止热路径临时表"
+      end
+      if body:find("..", 1, true) then
+        violations[#violations + 1] = path .. ": " .. function_name .. " 禁止热路径字符串拼接"
+      end
+    end
+  end
+  return violations
+end
+
 -- spoke 引用边界：只有宿主适配入口与 tests/ 可以 require spoke.api，任何文件都不得深层引用其内部模块。
 local SPOKE_API = "common.packages.spoke.api"
 local SPOKE_PREFIX = "common.packages.spoke."
@@ -762,5 +901,77 @@ describe("repo mechanical contracts", function()
     }, "\n")
     local langHits = find_comment_language_violations("fixture.lua", badEnglishCommentLua)
     assert.are.equal(2, #langHits)
+  end)
+
+  it("UI 原地重排契约：扫描列表内面板 Init 创建并缓存节点，Update/Relayout 零新建、零查找、零声明式适配与零临时表", function()
+    assert.is_true(#UI_INPLACE_REFLOW_FILES >= 1, "UI 原地重排扫描列表不能为空")
+    local violations = {}
+    for _, path in ipairs(UI_INPLACE_REFLOW_FILES) do
+      local src = read_text(path)
+      for _, message in ipairs(find_ui_reflow_violations(path, src)) do
+        violations[#violations + 1] = message
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("UI 原地重排契约负例自测：拦截运行期建节点、查找、声明式适配、临时表与字符串拼接", function()
+    local badUi = table.concat({
+      "local M = {}",
+      "function M:Init(factory)",
+      "  self.score = factory:create_label('score')",
+      "end",
+      "function M:Update(view)",
+      "  local cache = {}",
+      "  self.score:set_text('积分' .. tostring(view.score))",
+      "  self.score:set_text(string.format('%d', view.score))",
+      "  local child = self.score:FindFirstChild('x')",
+      "  local node = World:CreateUnit('EUITextLabel', {})",
+      "  return cache, child, node",
+      "end",
+      "function M:Relayout(sw, sh)",
+      "  self.score.TopAdaptMode = 1",
+      "  self.score:set_position(sw, sh)",
+      "end",
+      "return M",
+    }, "\n")
+    local hits = find_ui_reflow_violations("fixture.lua", badUi)
+    local joined = table.concat(hits, "\n")
+    assert.is_truthy(joined:find("CreateUnit", 1, true), joined)
+    assert.is_truthy(joined:find("FindFirstChild", 1, true), joined)
+    assert.is_truthy(joined:find("AdaptMode", 1, true), joined)
+    assert.is_truthy(joined:find("临时表", 1, true), joined)
+    assert.is_truthy(joined:find("字符串拼接", 1, true), joined)
+    assert.is_truthy(joined:find("string.format", 1, true), joined)
+
+    local missingUpdate = table.concat({
+      "function M:Init(factory)",
+      "  self.score = factory:create_label('score')",
+      "end",
+      "function M:Relayout(sw, sh)",
+      "  self.score:set_position(sw, sh)",
+      "end",
+    }, "\n")
+    local missingHits = find_ui_reflow_violations("fixture.lua", missingUpdate)
+    assert.is_truthy(table.concat(missingHits, "\n"):find("Update", 1, true))
+
+    local cleanUi = table.concat({
+      "local M = {}",
+      "function M:Init(factory)",
+      "  self.score = factory:create_label('score')",
+      "  self.score:set_text('')",
+      "end",
+      "function M:Update(view)",
+      "  self.score:set_text(view.score_text)",
+      "  self.score:set_visible(true)",
+      "end",
+      "function M:Relayout(sw, sh)",
+      "  self.score:set_position(sw, sh)",
+      "  self.score:set_size(sw, sh)",
+      "  self.score:set_font_size(20)",
+      "end",
+      "return M",
+    }, "\n")
+    assert.are.same({}, find_ui_reflow_violations("fixture.lua", cleanUi))
   end)
 end)
