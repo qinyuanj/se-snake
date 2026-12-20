@@ -3,6 +3,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Session = require("server.core.session")
 local Movement = require("server.core.movement")
+local Skills = require("server.core.skills")
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 
 ---@class SnakeCommands
@@ -92,6 +93,17 @@ local function select_color(state, events, entry, tick)
   push_spawn_event(events, snake, tick)
 end
 
+---@param state SimulationState
+---@param events SnakeEventQueue
+---@param entry table
+local function cast_skill(state, events, entry)
+  local snake = state:find_snake_by_account(entry.account_id)
+  if snake == nil then
+    return
+  end
+  Skills.cast(state, snake, entry.message.skill, events)
+end
+
 ---@param events SnakeEventQueue
 ---@param entry table
 ---@param tick integer
@@ -132,6 +144,8 @@ function Commands:_apply(state, events, entry, tick)
         entry.message.direction_y
       )
     end
+  elseif message_type == Protocol.MESSAGE_TYPES.CAST_SKILL then
+    cast_skill(state, events, entry)
   elseif message_type == Protocol.MESSAGE_TYPES.GM_COMMAND then
     gm_inject(events, entry, tick)
   end

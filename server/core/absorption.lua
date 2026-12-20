@@ -5,11 +5,13 @@ local Movement = require("server.core.movement")
 local Events = require("server.core.events")
 local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
+local Skills = require("server.core.skills")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local FORWARD_ARC_COS = math.cos(math.rad(Config.ABSORPTION.FORWARD_ARC_DEG / 2))
+local DISGUISE_MINE = Protocol.SKILLS.DISGUISE_MINE
 -- 半圆边界取闭区间，容忍 90° 三角函数在浮点运算下的微小误差。
 local ARC_BOUNDARY_EPSILON_M = 1e-9
 
@@ -19,12 +21,24 @@ local function is_active_snake(snake)
   return snake ~= nil and snake.in_use and not snake.leaving
 end
 
--- 后续 #14 在此接入已持技能防误顶与 DisguiseMine 豁免；本票保持所有在场拾取物可吸。
 ---@param snake table?
 ---@param pickup table?
 ---@return boolean
 function Absorption.can_absorb(snake, pickup)
-  return snake ~= nil and pickup ~= nil
+  if snake == nil or pickup == nil then
+    return false
+  end
+  local pickup_kind = pickup.pickup_kind
+  if pickup_kind == nil then
+    pickup_kind = pickup.kind
+  end
+  if type(pickup_kind) ~= "string" or pickup_kind == DISGUISE_MINE then
+    return false
+  end
+  if Config.FOOD[pickup_kind] ~= nil or Config.STAT_PICKUPS[pickup_kind] ~= nil then
+    return true
+  end
+  return Skills.is_skill(pickup_kind) and snake.held_skill == nil
 end
 
 ---@param snake table?
@@ -93,7 +107,9 @@ local function apply_pickup(snake, pickup_kind)
     end
     return 0, stat_pickup_count
   end
-  -- 后续 #14 按 pickup_kind 在此接入 SkillPickup 效果。
+  if Skills.pickup(snake, pickup_kind) then
+    return 0, nil
+  end
   local food = Config.FOOD[pickup_kind]
   if food == nil then
     return 0, nil
@@ -172,7 +188,7 @@ local function find_absorbing_snake(state, pickup)
   local owner_id = pickup.absorbed_by_entity_id or 0
   if owner_id ~= 0 then
     local owner = find_snake_by_entity_id(state, owner_id)
-    if is_active_snake(owner) then
+    if is_active_snake(owner) and Absorption.can_absorb(owner, pickup) then
       return owner
     end
     pickup.absorbed_by_entity_id = 0

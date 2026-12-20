@@ -9,6 +9,7 @@ local Session = require("server.core.session")
 local Movement = require("server.core.movement")
 local Absorption = require("server.core.absorption")
 local Collision = require("server.core.collision")
+local Skills = require("server.core.skills")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -91,7 +92,8 @@ function Simulation:step()
   local state = self._state
   state.tick = state.tick + 1
   local tick = state.tick
-  -- 在 tick 边界先推进既有保护计时，保证本 tick 新出生的蛇获得完整保护时长。
+  -- 在 tick 边界先推进既有保护与 Buff 计时，保证本 tick 新获得的状态拥有完整时长。
+  Skills.advance_buffs(state)
   Spawn.advance_protection(state)
   for i = 1, #Phases do
     local phase_name = Phases[i]

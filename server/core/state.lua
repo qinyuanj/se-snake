@@ -21,6 +21,7 @@ local DEFAULT_SEED = 1
 ---@field sessions table<string, table>
 ---@field pickups PickupState
 ---@field natural_spawn NaturalSpawnState
+---@field placed table?
 local State = {}
 State.__index = State
 

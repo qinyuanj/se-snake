@@ -6,6 +6,7 @@ local Spawn = require("server.core.spawn")
 local Absorption = require("server.core.absorption")
 local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
+local Skills = require("server.core.skills")
 
 return {
   Simulation = Simulation,
@@ -42,5 +43,11 @@ return {
     is_invulnerable = Collision.is_invulnerable,
     is_wall_contact = Collision.is_wall_contact,
     is_wall_lethal = Collision.is_wall_lethal,
+  },
+  Skills = {
+    can_cast = Skills.can_cast,
+    clear_placed_on_leave = Skills.clear_placed_on_leave,
+    duration_ticks = Skills.duration_ticks,
+    is_skill = Skills.is_skill,
   },
 }
