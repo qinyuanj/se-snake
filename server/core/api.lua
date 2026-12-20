@@ -8,6 +8,7 @@ local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
 local Npc = require("server.core.npc")
+local NpcAi = require("server.core.npc_ai")
 local DropPool = require("server.core.drop_pool")
 
 return {
@@ -54,6 +55,16 @@ return {
   },
   NPC = {
     target_count = Npc.target_count,
+    AI = {
+      decision_interval_ticks = NpcAi.decision_interval_ticks,
+      is_near_boundary = NpcAi.is_near_boundary,
+      visible_pickup_kind = NpcAi.visible_pickup_kind,
+      is_in_ink_bomb_range = NpcAi.is_in_ink_bomb_range,
+      is_in_mud_swamp_range = NpcAi.is_in_mud_swamp_range,
+      is_in_fire_ring_range = NpcAi.is_in_fire_ring_range,
+      is_in_scalpel_slash = NpcAi.is_in_scalpel_slash,
+      should_cast = NpcAi.should_cast,
+    },
   },
   DropPool = {
     food10_drop_count = DropPool.food10_drop_count,

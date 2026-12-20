@@ -75,6 +75,10 @@ local function new_snake_slot()
     pending_killer_id = 0,
     pending_killer_kind = nil,
     pending_killer_account_id = nil,
+    ai_target_id = 0,
+    ai_target_is_placed = false,
+    ai_next_decision_tick = 0,
+    ai_decision_phase = 0,
   }
 end
 
@@ -112,6 +116,10 @@ local function reset_snake_runtime(snake)
   snake.pending_killer_id = 0
   snake.pending_killer_kind = nil
   snake.pending_killer_account_id = nil
+  snake.ai_target_id = 0
+  snake.ai_target_is_placed = false
+  snake.ai_next_decision_tick = 0
+  snake.ai_decision_phase = 0
 end
 
 ---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }
