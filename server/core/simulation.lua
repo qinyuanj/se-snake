@@ -4,6 +4,8 @@ local Commands = require("server.core.commands")
 local Events = require("server.core.events")
 local Snapshot = require("server.core.snapshot")
 local Phases = require("server.core.phases")
+local Spawn = require("server.core.spawn")
+local Session = require("server.core.session")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -78,6 +80,8 @@ function Simulation:step()
   local state = self._state
   state.tick = state.tick + 1
   local tick = state.tick
+  -- 在 tick 边界先推进既有保护计时，保证本 tick 新出生的蛇获得完整保护时长。
+  Spawn.advance_protection(state)
   for i = 1, #Phases do
     local phase_name = Phases[i]
     local handler = PHASE_HANDLERS[phase_name]
@@ -93,6 +97,17 @@ end
 ---@return table
 function Simulation:snapshot()
   return Snapshot.create(self._state)
+end
+
+-- 会话内复活入口：沿用已选配色重新安全出生，供后续复活流程在清理蛇体后调用。
+---@param account_id string
+---@return boolean, string?
+function Simulation:revive(account_id)
+  local snake, err = Session.revive(self._state, account_id)
+  if snake == nil then
+    return false, err
+  end
+  return true
 end
 
 -- 取走自上次调用以来的事件副本；宿主应每个 tick 调用一次，队列容量等于单条事件消息上限。
