@@ -29,7 +29,7 @@ local SPEED_BOOTS_ROLL = 941
 local GIANTIZE_ROLL = 961
 local DISGUISE_MINE_ROLL = 981
 local FOOD1_ROLL = 1
-local INK_BOMB_ROLL = 801
+local MUD_SWAMP_ROLL = 841
 
 local function unit_for_x(x_m)
   return (x_m - MIN_X_M) / (MAX_X_M - MIN_X_M)
@@ -587,7 +587,7 @@ describe("server.core 公开门面：技能持有与自身 Buff", function()
       UNIT_CENTER,
       { unit_for_x(pickup_x_m) },
       { unit_for_y(0) },
-      { INK_BOMB_ROLL }
+      { MUD_SWAMP_ROLL }
     ))
     local sim = Core.Simulation.new({ rng = rng })
     spawn_snake(sim)
@@ -603,7 +603,7 @@ describe("server.core 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(0, sim:snapshot().snakes[1].buffs.golden_bell_ticks)
 
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
-    assert.are.equal(Protocol.SKILLS.INK_BOMB, sim:snapshot().snakes[1].held_skill)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, sim:snapshot().snakes[1].held_skill)
     sim:drain_events()
 
     assert.are.equal(true, sim:submit(
@@ -613,16 +613,16 @@ describe("server.core 公开门面：技能持有与自身 Buff", function()
     ))
     step_to(sim, 8)
     assert.are.same({}, sim:drain_events())
-    assert.are.equal(Protocol.SKILLS.INK_BOMB, sim:snapshot().snakes[1].held_skill)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, sim:snapshot().snakes[1].held_skill)
 
     assert.are.equal(true, sim:submit(
       "acc-1",
-      cast_skill_message(5, "acc-1:cast-unimplemented", Protocol.SKILLS.INK_BOMB),
+      cast_skill_message(5, "acc-1:cast-unimplemented", Protocol.SKILLS.MUD_SWAMP),
       9
     ))
     step_to(sim, 9)
     assert.are.same({}, sim:drain_events())
-    assert.are.equal(Protocol.SKILLS.INK_BOMB, sim:snapshot().snakes[1].held_skill)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, sim:snapshot().snakes[1].held_skill)
 
     assert.are.equal(true, sim:submit(
       "acc-1",
@@ -632,7 +632,7 @@ describe("server.core 公开门面：技能持有与自身 Buff", function()
     step_to(sim, 10)
     assert.are.same({}, sim:drain_events())
     local final = sim:snapshot().snakes[1]
-    assert.are.equal(Protocol.SKILLS.INK_BOMB, final.held_skill)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, final.held_skill)
     assert.are.equal(0, final.buffs.golden_bell_ticks)
     assert.are.equal(0, final.buffs.speed_boots_ticks)
     assert.are.equal(0, final.buffs.giantize_ticks)

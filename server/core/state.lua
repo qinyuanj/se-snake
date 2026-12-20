@@ -3,6 +3,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Rng = require("server.core.rng")
 local Pickups = require("server.core.pickups")
 local NaturalSpawn = require("server.core.natural_spawn")
+local AreaSkills = require("server.core.area_skills")
 
 local MAX_SNAKES = Protocol.LIMITS.MAX_SNAKES
 local MAX_ENTITY_ID = Protocol.LIMITS.MAX_ENTITY_ID
@@ -21,6 +22,8 @@ local DEFAULT_SEED = 1
 ---@field sessions table<string, table>
 ---@field pickups PickupState
 ---@field natural_spawn NaturalSpawnState
+---@field projectiles ProjectilePool
+---@field effects EffectPool
 ---@field placed table?
 local State = {}
 State.__index = State
@@ -135,6 +138,8 @@ function State.new(options)
     sessions = {},
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
+    projectiles = AreaSkills.new_projectile_pool(),
+    effects = AreaSkills.new_effect_pool(),
   }, State)
 end
 

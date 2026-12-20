@@ -90,8 +90,8 @@ function Snapshot.create(state)
     snakes = snakes,
     pickups = state.pickups:snapshot(),
     placed = {},
-    projectiles = {},
-    effects = {},
+    projectiles = state.projectiles:snapshot(),
+    effects = state.effects:snapshot(),
     revive_waiting = {},
   })
 end

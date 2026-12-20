@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
+local AreaSkills = require("server.core.area_skills")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -15,6 +16,10 @@ local BUFF_TICK_FIELDS = {
   "speed_boots_ticks",
   "giantize_ticks",
   "vacuum_ticks",
+}
+local AREA_SKILLS = {
+  [Protocol.SKILLS.INK_BOMB] = true,
+  [Protocol.SKILLS.FIRE_RING] = true,
 }
 
 local Skills = {}
@@ -64,7 +69,7 @@ function Skills.can_cast(snake, skill)
   if snake.held_skill == nil or snake.held_skill ~= skill then
     return false
   end
-  return BUFF_FIELDS[skill] ~= nil
+  return BUFF_FIELDS[skill] ~= nil or AREA_SKILLS[skill] == true
 end
 
 ---@param state SimulationState
@@ -75,6 +80,12 @@ end
 function Skills.cast(state, snake, skill, events)
   if not Skills.can_cast(snake, skill) then
     return false
+  end
+  if skill == Protocol.SKILLS.INK_BOMB then
+    return AreaSkills.cast_ink_bomb(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.FIRE_RING then
+    return AreaSkills.cast_fire_ring(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
