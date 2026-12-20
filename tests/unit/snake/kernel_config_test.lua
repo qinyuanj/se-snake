@@ -194,6 +194,7 @@ describe("common.kernel 公开门面：Config 只读与基础战场配置", func
     assert.are.equal(0.5, pool.STAT_PICKUP_DROP_RATIO)
     assert.are.equal(5, pool.STAT_PICKUP_DROP_CAP_PER_TYPE)
     assert.are.equal(1, pool.HELD_SKILL_DROP_COUNT)
+    assert.are.equal(2.0, pool.STAT_PICKUP_SCATTER_RADIUS_M)
   end)
 
   it("吸附半圆与吸附速度基础参数符合 v1.00", function()

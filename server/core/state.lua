@@ -46,6 +46,7 @@ local function new_snake_slot()
     segment_count = 0,
     segment_x_m = nil,
     segment_y_m = nil,
+    permanent_body_levels = 0,
     permanent_speed_levels = 0,
     permanent_size_levels = 0,
     permanent_magnet_levels = 0,
@@ -85,6 +86,7 @@ local function reset_snake_runtime(snake)
   snake.heading_rad = 0
   snake.score = 0
   snake.segment_count = 0
+  snake.permanent_body_levels = 0
   snake.permanent_speed_levels = 0
   snake.permanent_size_levels = 0
   snake.permanent_magnet_levels = 0
