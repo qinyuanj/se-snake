@@ -68,21 +68,21 @@ local PICKUP_POOLS = {
 
 local REVIVE_MODES = {
   FREE = "free",
-  PARK_COIN = "park_coin",
+  PARADISE_COIN = "paradise_coin",
   KEEP_REVIVE = "keep_revive",
 }
 
 local UPGRADES = {
-  SNAKE_BODY = "snake_body",
-  SPEED = "speed",
-  SIZE = "size",
-  MAGNET = "magnet",
-  TIME_CARD = "time_card",
+  SNAKE_BODY = "SNAKE_BODY",
+  SPEED = "SPEED",
+  SIZE = "SIZE",
+  MAGNET = "MAGNET",
+  REVIVE_TIME_CARD = "REVIVE_TIME_CARD",
 }
 
 local CURRENCIES = {
   GOLD_BEANS = "gold_beans",
-  PARK_COINS = "park_coins",
+  PARADISE_COINS = "paradise_coins",
 }
 
 local LEADERBOARD_BOARDS = {
@@ -369,11 +369,11 @@ local REVIVE_WAITING_SCHEMA = schema.object({
 })
 
 local UPGRADES_STATE_SCHEMA = schema.object({
-  field("snake_body", level_spec()),
-  field("speed", level_spec()),
-  field("size", level_spec()),
-  field("magnet", level_spec()),
-  field("time_card", level_spec()),
+  field("SNAKE_BODY", level_spec()),
+  field("SPEED", level_spec()),
+  field("SIZE", level_spec()),
+  field("MAGNET", level_spec()),
+  field("REVIVE_TIME_CARD", level_spec()),
 })
 
 local LOCAL_REVIVE_SCHEMA = schema.object({
@@ -386,7 +386,7 @@ local LOCAL_PLAYER_SCHEMA = schema.object({
   field("entity_id", entity_id_spec()),
   field("account_id", account_id_spec()),
   field("gold_beans", count_spec()),
-  field("park_coins", count_spec()),
+  field("paradise_coins", count_spec()),
   field("lifetime_revive_count", count_spec()),
   field("session_revive_count", count_spec()),
   field("upgrades", UPGRADES_STATE_SCHEMA),

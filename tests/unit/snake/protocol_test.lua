@@ -18,8 +18,8 @@ local SKILL_NAMES = {
   "InkBomb", "FireRing", "MudSwamp", "AutoTurret", "Scalpel",
   "GoldenBell", "Vacuum", "SpeedBoots", "Giantize", "DisguiseMine",
 }
-local REVIVE_MODES = { "free", "park_coin", "keep_revive" }
-local UPGRADE_PRODUCTS = { "snake_body", "speed", "size", "magnet", "time_card" }
+local REVIVE_MODES = { "free", "paradise_coin", "keep_revive" }
+local UPGRADE_PRODUCTS = { "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }
 
 local function round_trip(message)
   return decode_ok(encode_ok(message))
@@ -363,14 +363,14 @@ describe("双端协议与安全编解码", function()
         entity_id = 50,
         account_id = "acc-50",
         gold_beans = 120,
-        park_coins = 300,
+        paradise_coins = 300,
         lifetime_revive_count = 7,
         session_revive_count = 2,
-        upgrades = { snake_body = 2, speed = 5, size = 3, magnet = 4, time_card = 1 },
+        upgrades = { SNAKE_BODY = 2, SPEED = 5, SIZE = 3, MAGNET = 4, REVIVE_TIME_CARD = 1 },
         revive = {
           remaining_ticks = 240,
           total_ticks = 300,
-          available_modes = { "free", "park_coin", "keep_revive" },
+          available_modes = { "free", "paradise_coin", "keep_revive" },
         },
       },
     })
@@ -480,7 +480,7 @@ describe("双端协议与安全编解码", function()
           entity_id = 50,
           account_id = "acc-50",
           request_id = "buy-1",
-          product = "time_card",
+          product = "REVIVE_TIME_CARD",
           ok = true,
           level = 2,
           max_level = 12,
@@ -545,7 +545,7 @@ describe("双端协议与安全编解码", function()
       request_id = "rev-1",
       entity_id = 50,
       account_id = "acc-50",
-      mode = "park_coin",
+      mode = "paradise_coin",
       ok = false,
       reason = "insufficient_funds",
     })
@@ -565,7 +565,7 @@ describe("双端协议与安全编解码", function()
       request_id = "buy-1",
       entity_id = 50,
       account_id = "acc-50",
-      product = "time_card",
+      product = "REVIVE_TIME_CARD",
       ok = true,
       level = 2,
       max_level = 12,
@@ -579,7 +579,7 @@ describe("双端协议与安全编解码", function()
     local failure = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, 23, {
       request_id = "buy-2",
       entity_id = 50,
-      product = "snake_body",
+      product = "SNAKE_BODY",
       ok = false,
       reason = "max_level",
       level = 20,
@@ -856,12 +856,12 @@ describe("双端协议与安全编解码", function()
       })
     end
 
-    local first = purchase(1, "buy-1", "snake_body")
+    local first = purchase(1, "buy-1", "SNAKE_BODY")
     assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", first, 0))
     assert.are.equal(Protocol.VERDICTS.DUPLICATE, gate:check("acc-1", first, 0))
     assert.are.equal(
       Protocol.VERDICTS.DUPLICATE,
-      gate:check("acc-1", purchase(2, "buy-1", "snake_body"), 0)
+      gate:check("acc-1", purchase(2, "buy-1", "SNAKE_BODY"), 0)
     )
 
     local conflict = Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
@@ -870,8 +870,8 @@ describe("双端协议与安全编解码", function()
     })
     assert.are.equal(Protocol.VERDICTS.REQUEST_ID_CONFLICT, gate:check("acc-1", conflict, 0))
 
-    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", purchase(4, "buy-2", "speed"), 0))
-    local verdict = gate:check("acc-1", purchase(5, "buy-3", "size"), 0)
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", purchase(4, "buy-2", "SPEED"), 0))
+    local verdict = gate:check("acc-1", purchase(5, "buy-3", "SIZE"), 0)
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, verdict)
     assert.are.equal(Protocol.VERDICTS.DUPLICATE, gate:check("acc-1", first, 0))
   end)
@@ -913,7 +913,7 @@ describe("双端协议与安全编解码", function()
       revive_waiting = {},
     })
     local missing_request = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 1, {
-      product = "size",
+      product = "SIZE",
     })
 
     assert.are.equal(Protocol.VERDICTS.INVALID_MESSAGE, gate:check(nil, enter, 0))
@@ -1064,5 +1064,26 @@ describe("双端协议与安全编解码", function()
     Protocol.LIMITS.MAX_ENTITY_ID = original_max_entity
     Protocol.RATE_LIMITS[rate_key].capacity = original_capacity
     assert.is_true(ok, tostring(failure))
+  end)
+
+  it("协议边界与枚举同内核配置真源保持一致", function()
+    local Kernel = require("common.kernel.api")
+    assert.are.equal(Kernel.Config.ARENA.WIDTH_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
+    assert.are.equal(Kernel.Config.ARENA.HEIGHT_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
+    assert.are.equal(Kernel.Config.PALETTE.COLOR_COUNT, Protocol.LIMITS.MAX_COLOR_INDEX)
+    assert.are.equal(Kernel.Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, Protocol.LIMITS.MAX_TIER)
+
+    for _, skill in ipairs(SKILL_NAMES) do
+      assert.is_not_nil(Kernel.Config.SKILLS[skill], "内核缺少技能: " .. skill)
+    end
+    for _, product in ipairs(UPGRADE_PRODUCTS) do
+      assert.is_not_nil(Kernel.Config.PERMANENT_UPGRADES[product], "内核缺少永久强化: " .. product)
+    end
+    for _, food in ipairs({ "Food1", "Food3", "Food5", "Food10" }) do
+      assert.is_not_nil(Kernel.Config.FOOD[food], "内核缺少食物: " .. food)
+    end
+    for _, pickup in ipairs({ "SpeedPickup", "SizePickup", "MagnetPickup" }) do
+      assert.is_not_nil(Kernel.Config.STAT_PICKUPS[pickup], "内核缺少属性道具: " .. pickup)
+    end
   end)
 end)
