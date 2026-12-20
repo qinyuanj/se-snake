@@ -13,6 +13,7 @@ local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
 local DropPool = require("server.core.drop_pool")
 local MudSwamp = require("server.core.mud_swamp")
+local DisguiseMine = require("server.core.disguise_mine")
 local AreaSkills = require("server.core.area_skills")
 local Npc = require("server.core.npc")
 local AutoTurret = require("server.core.auto_turret")
@@ -37,6 +38,7 @@ local function step_absorption_pickup_growth(sim, _tick)
 end
 local function step_entity_settlement(sim, _tick)
   AutoTurret.step(sim._state, sim._events)
+  DisguiseMine.resolve_triggers(sim._state, sim._events)
 end
 local function step_collision_kill(sim, _tick)
   Collision.step(sim._state, sim._events)
@@ -117,6 +119,7 @@ function Simulation:step()
   DropPool.advance_timers(state)
   MudSwamp.advance(state, self._events)
   AutoTurret.advance(state, self._events)
+  DisguiseMine.advance(state, self._events)
   AreaSkills.advance(state, self._events)
   for i = 1, #Phases do
     local phase_name = Phases[i]
