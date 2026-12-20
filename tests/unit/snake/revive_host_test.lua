@@ -191,7 +191,7 @@ describe("client.app Bootstrap 复活与商城面板宿主适配", function()
     assert.are.equal(20, raw.ButtonTextFontSize)
     assert.is_true(raw.Disabled)
     assert.is_true(raw.Visible)
-    assert.are.same({ x = 100, y = 200 }, raw.Position)
+    assert.are.same({ x = 100, y = 476 }, raw.Position)
     assert.are.same({ x = 120, y = 44 }, raw.Size)
 
     raw.fire_click()

@@ -188,4 +188,62 @@ function M.decode(encoded)
   return result
 end
 
+-- RemoteEvent 传输信封：固定 { version, wire } 单表负载，版本与 wire 类型都在共用协议层校验。
+function M.wrap_wire(encoded_wire)
+  if type(encoded_wire) ~= "string" then
+    return nil, ERRORS.INVALID_PAYLOAD
+  end
+  return {
+    version = constants.VERSION,
+    wire = encoded_wire,
+  }, nil
+end
+
+function M.unwrap_payload(payload)
+  if type(payload) == "string" then
+    return payload, nil
+  end
+  if type(payload) ~= "table" then
+    return nil, ERRORS.INVALID_PAYLOAD
+  end
+  for key in pairs(payload) do
+    if key ~= "version" and key ~= "wire" then
+      return nil, ERRORS.UNKNOWN_FIELD
+    end
+  end
+  local version = payload.version
+  if version == nil then
+    return nil, ERRORS.MISSING_FIELD
+  end
+  if type(version) ~= "number" or not wire.is_finite_number(version) or math.floor(version) ~= version then
+    return nil, ERRORS.INVALID_FIELD
+  end
+  if version ~= constants.VERSION then
+    return nil, ERRORS.VERSION_MISMATCH
+  end
+  if type(payload.wire) ~= "string" then
+    return nil, ERRORS.INVALID_FIELD
+  end
+  return payload.wire, nil
+end
+
+function M.encode_envelope(message)
+  local encoded, err = M.encode(message)
+  if encoded == nil then
+    return nil, err
+  end
+  return {
+    version = constants.VERSION,
+    wire = encoded,
+  }, nil
+end
+
+function M.decode_payload(payload)
+  local encoded, unwrap_err = M.unwrap_payload(payload)
+  if encoded == nil then
+    return nil, unwrap_err
+  end
+  return M.decode(encoded)
+end
+
 return M

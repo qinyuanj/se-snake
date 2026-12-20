@@ -49,6 +49,7 @@ local EMPTY_TEXT = ""
 ---@class ClientHudUiFactory
 ---@field create_label fun(self: ClientHudUiFactory, name: string): ClientHudNodeAdapter?
 ---@field create_image fun(self: ClientHudUiFactory, name: string): ClientHudNodeAdapter?
+---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientHudStatRow
 ---@field caption ClientHudNodeAdapter
@@ -292,6 +293,9 @@ function HudPanel:Relayout(sw, sh)
   end
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
+  end
+  if self._factory.set_layout_size ~= nil then
+    self._factory:set_layout_size(sw, sh)
   end
   local scale = math.min(sw / REFERENCE_WIDTH, sh / REFERENCE_HEIGHT)
   local margin = round(MARGIN * scale)

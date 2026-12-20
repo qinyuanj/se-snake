@@ -72,7 +72,7 @@ function Channel:receive_wire(wire, expected_channel)
   if self._disposed then
     return nil, "disposed"
   end
-  local message, decode_err = Protocol.decode(wire)
+  local message, decode_err = Protocol.decode_payload(wire)
   if message == nil then
     return nil, decode_err
   end
@@ -110,11 +110,11 @@ function Channel:send(remote, message)
   if message.channel ~= Protocol.CHANNELS.COMMAND then
     return false, Protocol.ERRORS.CHANNEL_MISMATCH
   end
-  local wire, encode_err = Protocol.encode(message)
-  if wire == nil then
+  local envelope, encode_err = Protocol.encode_envelope(message)
+  if envelope == nil then
     return false, encode_err
   end
-  remote:FireServer(wire)
+  remote:FireServer(envelope)
   return true
 end
 

@@ -29,8 +29,93 @@ local Bootstrap = {
   StaticScope = StaticScope,
 }
 
+---@type ClientBootstrapSession?
+local active_session = nil
+
+-- 占位世界换算：待实机探针校准，不视为已证实的米与引擎单位换算事实。
+local PLACEHOLDER_METERS_TO_UNITS = 1
+local RESOLUTION_POLL_INTERVAL_FRAMES = 30
+local MOBILE_MARGIN_BASE = 24
+local MOBILE_MIN_MARGIN = 12
+local JOYSTICK_SIZE_BASE = 160
+local JOYSTICK_MIN_SIZE = 120
+local SKILL_BUTTON_SIZE_BASE = 96
+local SKILL_BUTTON_MIN_SIZE = 72
+
+---@param service_name string
+---@return any?
+local function get_game_service(service_name)
+  if game == nil or type(game.GetService) ~= "function" then
+    return nil
+  end
+  local ok, service = pcall(game.GetService, game, service_name)
+  if not ok then
+    return nil
+  end
+  return service
+end
+
+---@return any?
+local function resolve_world_for_create()
+  if World ~= nil and type(World.CreateUnit) == "function" then
+    return World
+  end
+  local service = get_game_service("World")
+  if service ~= nil and type(service.CreateUnit) == "function" then
+    return service
+  end
+  return World
+end
+
+---@return any?
+local function resolve_current_camera()
+  if World ~= nil and World.CurrentCamera ~= nil then
+    return World.CurrentCamera
+  end
+  local service = get_game_service("World")
+  if service ~= nil then
+    return service.CurrentCamera
+  end
+  return nil
+end
+
+local function valid_resolution(value)
+  return type(value) == "number"
+    and value == value
+    and value > 0
+    and value ~= math.huge
+end
+
+local function apply_adapter_position(adapter)
+  local layout = adapter._factory._layout
+  local screen_height = layout ~= nil and layout.height or 0
+  local y = adapter._logical_y
+  if screen_height > 0 then
+    y = screen_height - adapter._logical_y - adapter._height
+  end
+  adapter._node.Position = Vector2.New(adapter._logical_x, y)
+end
+
+local function adapter_set_position(self, x, y)
+  self._logical_x = x
+  self._logical_y = y
+  apply_adapter_position(self)
+end
+
+local function adapter_set_size(self, width, height)
+  self._width = width
+  self._height = height
+  self._node.Size = Vector2.New(width, height)
+  apply_adapter_position(self)
+end
+
 ---@class ClientEuiNodeAdapter
+---@field _factory table
 ---@field _node any
+---@field _logical_x number
+---@field _logical_y number
+---@field _width number
+---@field _height number
 local EuiNodeAdapter = {}
 EuiNodeAdapter.__index = EuiNodeAdapter
 
@@ -46,27 +131,27 @@ function EuiNodeAdapter:set_color(r, g, b)
   if Color == nil or Color.New == nil then
     return
   end
-  self._node.Color = Color.New(r / 255, g / 255, b / 255, 1)
+  self._node.Color = Color.New(r, g, b, 255)
 end
 
 function EuiNodeAdapter:set_visible(visible)
   self._node.Visible = visible
 end
 
-function EuiNodeAdapter:set_position(x, y)
-  self._node.Position = Vector2.New(x, y)
-end
-
-function EuiNodeAdapter:set_size(width, height)
-  self._node.Size = Vector2.New(width, height)
-end
+EuiNodeAdapter.set_position = adapter_set_position
+EuiNodeAdapter.set_size = adapter_set_size
 
 function EuiNodeAdapter:set_font_size(size)
   self._node.FontSize = size
 end
 
 ---@class ClientEuiButtonAdapter
+---@field _factory table
 ---@field _node any
+---@field _logical_x number
+---@field _logical_y number
+---@field _width number
+---@field _height number
 local EuiButtonAdapter = {}
 EuiButtonAdapter.__index = EuiButtonAdapter
 
@@ -82,13 +167,8 @@ function EuiButtonAdapter:set_disabled(disabled)
   self._node.Disabled = disabled == true
 end
 
-function EuiButtonAdapter:set_position(x, y)
-  self._node.Position = Vector2.New(x, y)
-end
-
-function EuiButtonAdapter:set_size(width, height)
-  self._node.Size = Vector2.New(width, height)
-end
+EuiButtonAdapter.set_position = adapter_set_position
+EuiButtonAdapter.set_size = adapter_set_size
 
 function EuiButtonAdapter:set_font_size(size)
   self._node.ButtonTextFontSize = size
@@ -104,48 +184,108 @@ end
 
 ---@class ClientEuiUiFactory
 ---@field _parent any
+---@field _world any
+---@field _layout { width: number, height: number }
+---@field _nodes any[]
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
 
-local function wrap_eui_node(node)
+local function wrap_eui_node(factory, node)
   if node == nil then
     return nil
   end
-  return setmetatable({ _node = node }, EuiNodeAdapter)
+  factory._nodes[#factory._nodes + 1] = node
+  return setmetatable({
+    _factory = factory,
+    _node = node,
+    _logical_x = 0,
+    _logical_y = 0,
+    _width = 0,
+    _height = 0,
+  }, EuiNodeAdapter)
 end
 
-local function wrap_eui_button(node)
+local function wrap_eui_button(factory, node)
   if node == nil then
     return nil
   end
-  return setmetatable({ _node = node }, EuiButtonAdapter)
+  factory._nodes[#factory._nodes + 1] = node
+  return setmetatable({
+    _factory = factory,
+    _node = node,
+    _logical_x = 0,
+    _logical_y = 0,
+    _width = 0,
+    _height = 0,
+  }, EuiButtonAdapter)
 end
 
-function EuiUiFactory:create_label(_name)
-  local node = World:CreateUnit("EUITextLabel", {
+function EuiUiFactory:_create_unit(unit_type, values)
+  local world = self._world
+  if world == nil or type(world.CreateUnit) ~= "function" then
+    return nil
+  end
+  local ok, node = pcall(world.CreateUnit, world, unit_type, values)
+  if not ok then
+    return nil
+  end
+  return node
+end
+
+function EuiUiFactory:create_label(name)
+  local text_color = nil
+  if Color ~= nil and Color.New ~= nil then
+    text_color = Color.New(255, 255, 255, 255)
+  end
+  local node = self:_create_unit("EUITextLabel", {
+    Name = name,
     Parent = self._parent,
+    Anchor = Vector2.New(0, 0),
     Text = "",
+    TextColor = text_color,
     FontSize = 16,
     Visible = false,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
   })
-  return wrap_eui_node(node)
+  return wrap_eui_node(self, node)
 end
 
-function EuiUiFactory:create_image(_name)
-  local node = World:CreateUnit("EUIImage", {
+function EuiUiFactory:create_image(name)
+  local node = self:_create_unit("EUIImage", {
+    Name = name,
     Parent = self._parent,
+    Anchor = Vector2.New(0, 0),
     Image = "",
     Visible = false,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
   })
-  return wrap_eui_node(node)
+  return wrap_eui_node(self, node)
 end
 
--- 占位世界换算：待实机探针校准，不视为已证实的米与引擎单位换算事实。
-local PLACEHOLDER_METERS_TO_UNITS = 1
+function EuiUiFactory:set_layout_size(screen_width, screen_height)
+  if valid_resolution(screen_width) and valid_resolution(screen_height) then
+    self._layout.width = screen_width
+    self._layout.height = screen_height
+  end
+end
+
+function EuiUiFactory:dispose()
+  local nodes = self._nodes
+  for i = #nodes, 1, -1 do
+    local node = nodes[i]
+    if node ~= nil then
+      if node.RemoveFromParent ~= nil then
+        pcall(node.RemoveFromParent, node)
+      elseif node.Destroy ~= nil then
+        pcall(node.Destroy, node)
+      end
+    end
+  end
+  self._nodes = {}
+  return true
+end
 
 local function apply_render_mesh(unit, descriptor)
   if unit == nil or unit.SetRenderMeshWithDefaultSkin == nil then
@@ -241,7 +381,10 @@ function WorldRenderHandle.new(factory, descriptor)
     if factory._parent ~= nil then
       values.Parent = factory._parent
     end
-    local unit = World:CreateUnit("RenderUnit", values)
+    local ok, unit = pcall(factory._world.CreateUnit, factory._world, "RenderUnit", values)
+    if not ok then
+      unit = nil
+    end
     if unit ~= nil then
       handle._units[#handle._units + 1] = unit
       handle._last_transforms[#handle._units] = {}
@@ -355,7 +498,8 @@ local WorldRenderFactory = {}
 WorldRenderFactory.__index = WorldRenderFactory
 
 function WorldRenderFactory.new(options)
-  if World == nil or type(World.CreateUnit) ~= "function" or Vector3 == nil or Color3 == nil then
+  local world = resolve_world_for_create()
+  if world == nil or type(world.CreateUnit) ~= "function" or Vector3 == nil or Color3 == nil then
     return nil, "visual_unavailable"
   end
   if type(options) ~= "table" then
@@ -367,6 +511,7 @@ function WorldRenderFactory.new(options)
   end
   return setmetatable({
     _parent = options.parent,
+    _world = world,
     _meters_to_units = meters_to_units,
   }, WorldRenderFactory)
 end
@@ -375,26 +520,25 @@ function WorldRenderFactory:create(descriptor)
   return WorldRenderHandle.new(self, descriptor)
 end
 
-function EuiUiFactory:create_button(_name)
-  local node = World:CreateUnit("EUIButton", {
+function EuiUiFactory:create_button(name)
+  local node = self:_create_unit("EUIButton", {
+    Name = name,
     Parent = self._parent,
+    Anchor = Vector2.New(0, 0),
     ButtonText = "",
     ButtonTextFontSize = 16,
     Disabled = false,
+    TouchEnabled = true,
     Visible = false,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
   })
-  return wrap_eui_button(node)
+  return wrap_eui_button(self, node)
 end
 
 ---@return any?
 local function resolve_eui_manager()
-  if game == nil then
-    return nil
-  end
-  ---@type any
-  local players = game:GetService("Players")
+  local players = get_game_service("Players")
   if players == nil then
     return nil
   end
@@ -409,6 +553,349 @@ local function resolve_eui_manager()
     return nil
   end
   return player_gui.EuiManager
+end
+
+---@return string?
+local function resolve_local_account_id()
+  local players = get_game_service("Players")
+  if players == nil then
+    return nil
+  end
+  local local_player = players.LocalPlayer
+  if local_player == nil or local_player.UserId == nil then
+    return nil
+  end
+  local account_id = tostring(local_player.UserId)
+  if #account_id == 0 then
+    return nil
+  end
+  return account_id
+end
+
+---@return number?, number?
+local function read_device_resolution()
+  local manager = resolve_eui_manager()
+  if manager == nil or type(manager.GetDeviceResolution) ~= "function" then
+    return nil, nil
+  end
+  local ok, resolution = pcall(manager.GetDeviceResolution, manager)
+  if not ok or resolution == nil then
+    return nil, nil
+  end
+  local width = resolution.x
+  local height = resolution.y
+  if not valid_resolution(width) or not valid_resolution(height) then
+    return nil, nil
+  end
+  return width, height
+end
+
+local function round_value(value)
+  return math.floor(value + 0.5)
+end
+
+local function apply_camera_properties(camera_unit, mode, pitch, distance, focus, position, cframe)
+  if mode ~= nil then
+    camera_unit.Mode = mode
+  end
+  camera_unit.Pitch = pitch
+  camera_unit.Distance = distance
+  camera_unit.Focus = focus
+  camera_unit.Position = position
+  camera_unit.CFrame = cframe
+end
+
+---@param session ClientBootstrapSession
+---@return boolean
+local function sync_camera(session)
+  if session.projection == nil or Vector3 == nil or type(Vector3.New) ~= "function" then
+    return false
+  end
+  local camera_unit = resolve_current_camera()
+  if camera_unit == nil then
+    return false
+  end
+  local view = session.projection:view()
+  ---@type { has_target: boolean?, x_m: number?, y_m: number?, pitch_deg: number?, distance_m: number? }
+  local camera_view = view.camera
+  if camera_view == nil or not camera_view.has_target then
+    return false
+  end
+  local scale = PLACEHOLDER_METERS_TO_UNITS
+  local focus_x = (camera_view.x_m or 0) * scale
+  local focus_z = (camera_view.y_m or 0) * scale
+  local pitch_deg = camera_view.pitch_deg or 55
+  local distance = (camera_view.distance_m or 0) * scale
+  local pitch_rad = pitch_deg * math.pi / 180
+  local horizontal = distance * math.cos(pitch_rad)
+  local vertical = distance * math.sin(pitch_rad)
+  local focus = Vector3.New(focus_x, 0, focus_z)
+  local position_x = focus_x
+  local position_y = vertical
+  local position_z = focus_z + horizontal
+  local position = Vector3.New(position_x, position_y, position_z)
+  local direction = Vector3.New(focus_x - position_x, -position_y, focus_z - position_z)
+  ---@type any
+  local cframe = position
+  if CFrame ~= nil and type(CFrame.LookAlong) == "function" then
+    local up = Vector3.New(0, 1, 0)
+    local ok, built = pcall(CFrame.LookAlong, position, direction, up)
+    if ok and built ~= nil then
+      cframe = built
+    end
+  end
+  local mode = nil
+  if Enums ~= nil and Enums.CameraMode ~= nil then
+    mode = Enums.CameraMode.SCRIPTABLE
+  end
+  pcall(apply_camera_properties, camera_unit, mode, pitch_deg, distance, focus, position, cframe)
+  return true
+end
+
+---@param session ClientBootstrapSession
+---@param view table
+local function update_skill_button(session, view)
+  local entity_id = view.local_entity_id
+  if entity_id == nil and view.local_player ~= nil then
+    entity_id = view.local_player.entity_id
+  end
+  local held_skill = nil
+  if entity_id ~= nil then
+    local snakes = view.snakes
+    for i = 1, #snakes do
+      if snakes[i].entity_id == entity_id then
+        held_skill = snakes[i].held_skill
+        break
+      end
+    end
+  end
+  session.held_skill = held_skill
+  if session.skill_button ~= nil then
+    session.skill_button:set_disabled(held_skill == nil)
+  end
+end
+
+---@param session ClientBootstrapSession
+local function sync_world_entities(session)
+  if session.entity_model == nil or session.projection == nil then
+    return false
+  end
+  local descriptors = session.entity_model:sync(session.projection:view())
+  if session.entity_renderer ~= nil then
+    session.entity_renderer:sync(descriptors)
+  end
+  return true
+end
+
+---@param session ClientBootstrapSession
+local function sync_visible_panels(session)
+  if session.projection == nil then
+    return
+  end
+  local view = session.projection:view()
+  if session.hud_panel ~= nil then
+    session.hud_panel:Update(view)
+  end
+  if session.color_panel ~= nil then
+    session.color_panel:Update(view)
+  end
+  if session.revive_panel ~= nil then
+    session.revive_panel:Update(view)
+  end
+  update_skill_button(session, view)
+end
+
+---@param session ClientBootstrapSession
+---@param screen_width number
+---@param screen_height number
+local function relayout_mobile_controls(session, screen_width, screen_height)
+  if not valid_resolution(screen_width) or not valid_resolution(screen_height) then
+    return false
+  end
+  local scale = math.min(screen_width / 1920, screen_height / 1080)
+  local margin = round_value(MOBILE_MARGIN_BASE * scale)
+  if margin < MOBILE_MIN_MARGIN then
+    margin = MOBILE_MIN_MARGIN
+  end
+  local joystick_size = round_value(JOYSTICK_SIZE_BASE * scale)
+  if joystick_size < JOYSTICK_MIN_SIZE then
+    joystick_size = JOYSTICK_MIN_SIZE
+  end
+  local skill_size = round_value(SKILL_BUTTON_SIZE_BASE * scale)
+  if skill_size < SKILL_BUTTON_MIN_SIZE then
+    skill_size = SKILL_BUTTON_MIN_SIZE
+  end
+  if session.joystick ~= nil then
+    session.joystick.Position = Vector2.New(margin, margin)
+    session.joystick.Size = Vector2.New(joystick_size, joystick_size)
+  end
+  if session.skill_button ~= nil then
+    session.skill_button:set_position(
+      screen_width - margin - skill_size,
+      screen_height - margin - skill_size
+    )
+    session.skill_button:set_size(skill_size, skill_size)
+  end
+  return true
+end
+
+---@param session ClientBootstrapSession
+---@param screen_width number
+---@param screen_height number
+local function relayout_session_panels(session, screen_width, screen_height)
+  if not valid_resolution(screen_width) or not valid_resolution(screen_height) then
+    return false
+  end
+  session.ui_layout.width = screen_width
+  session.ui_layout.height = screen_height
+  if session.hud_panel ~= nil then
+    session.hud_panel:Relayout(screen_width, screen_height)
+  end
+  if session.color_panel ~= nil then
+    session.color_panel:Relayout(screen_width, screen_height)
+  end
+  if session.revive_panel ~= nil then
+    session.revive_panel:Relayout(screen_width, screen_height)
+  end
+  if session.leaderboard_panel ~= nil then
+    session.leaderboard_panel:Relayout(screen_width, screen_height)
+  end
+  relayout_mobile_controls(session, screen_width, screen_height)
+  return true
+end
+
+---@param session ClientBootstrapSession
+---@param force boolean?
+---@return boolean
+local function refresh_resolution(session, force)
+  local width, height = read_device_resolution()
+  if width == nil or height == nil then
+    return false
+  end
+  local layout = session.ui_layout
+  if force or width ~= layout.width or height ~= layout.height then
+    relayout_session_panels(session, width, height)
+    return true
+  end
+  return false
+end
+
+---@param node any
+local function dispose_node(node)
+  if node == nil then
+    return
+  end
+  if node.RemoveFromParent ~= nil then
+    pcall(node.RemoveFromParent, node)
+  elseif node.Destroy ~= nil then
+    pcall(node.Destroy, node)
+  end
+end
+
+---@param session ClientBootstrapSession
+---@return any?
+local function create_joystick(session)
+  local world = resolve_world_for_create()
+  local manager = resolve_eui_manager()
+  if world == nil
+    or manager == nil
+    or type(manager.GetRootNode) ~= "function"
+    or Vector2 == nil
+  then
+    return nil
+  end
+  local root_ok, root = pcall(manager.GetRootNode, manager)
+  if not root_ok or root == nil then
+    return nil
+  end
+  local ok, joystick = pcall(world.CreateUnit, world, "EUIJoystick", {
+    Parent = root,
+    Name = "joystick_move",
+    Position = Vector2.New(MOBILE_MIN_MARGIN, MOBILE_MIN_MARGIN),
+    Size = Vector2.New(JOYSTICK_MIN_SIZE, JOYSTICK_MIN_SIZE),
+    Enabled = true,
+  })
+  if not ok or joystick == nil then
+    return nil
+  end
+  joystick.Enabled = true
+  if joystick.OnValueChanged ~= nil and joystick.OnValueChanged.Connect ~= nil then
+    local connection = joystick.OnValueChanged:Connect(function(angle, distance)
+      if active_session ~= session or session.input == nil then
+        return
+      end
+      if type(angle) ~= "number" or type(distance) ~= "number" then
+        return
+      end
+      local radians = angle * math.pi / 180
+      session.input:set_direction(math.sin(radians) * distance, math.cos(radians) * distance)
+    end)
+    if connection ~= nil then
+      session.connections[#session.connections + 1] = connection
+    end
+  end
+  session.joystick = joystick
+  session.mobile_nodes[#session.mobile_nodes + 1] = joystick
+  return joystick
+end
+
+---@param session ClientBootstrapSession
+---@return table?
+local function create_skill_button(session)
+  local factory = Bootstrap.create_ui_factory(nil)
+  if factory == nil then
+    return nil
+  end
+  local button = factory:create_button("btn_cast_skill")
+  if button == nil then
+    return nil
+  end
+  button:set_text("释放技能")
+  button:set_font_size(20)
+  button:set_disabled(true)
+  button:set_visible(true)
+  button:on_click(function()
+    if active_session ~= session or session.input == nil or session.held_skill == nil then
+      return
+    end
+    session.input:cast_skill(session.held_skill)
+  end)
+  session.skill_button = button
+  relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
+  return button
+end
+
+---@param session ClientBootstrapSession
+local function auto_mount_session(session)
+  local ok, panel = pcall(Bootstrap.create_leaderboard_panel)
+  if ok and panel ~= nil then
+    session.leaderboard_panel = panel
+  end
+  ok, panel = pcall(Bootstrap.create_hud)
+  if ok and panel ~= nil then
+    session.hud_panel = panel
+  end
+  ok, panel = pcall(Bootstrap.create_color_panel)
+  if ok and panel ~= nil then
+    session.color_panel = panel
+  end
+  ok, panel = pcall(Bootstrap.create_revive_panel)
+  if ok and panel ~= nil then
+    session.revive_panel = panel
+  end
+  local renderer_ok, renderer = pcall(Bootstrap.create_visual_renderer)
+  if renderer_ok and renderer ~= nil then
+    session.visual_renderer = renderer
+  end
+  local factory_ok, factory = pcall(Bootstrap.create_visual_factory)
+  if factory_ok and factory ~= nil then
+    session.entity_model = VisualFeedback.EntityModel.new({ config = session.visual_config })
+    session.entity_renderer = VisualFeedback.Renderer.new(factory)
+  end
+  create_joystick(session)
+  create_skill_button(session)
+  relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
+  sync_visible_panels(session)
 end
 
 ---@class ClientBootstrapConnection
@@ -429,7 +916,22 @@ end
 ---@field projection_listener ClientMessageListener?
 ---@field visual_model table?
 ---@field visual_renderer table?
+---@field entity_model table?
+---@field entity_renderer table?
+---@field visual_config table?
 ---@field panel_listeners ClientMessageListener[]
+---@field local_account_id string?
+---@field ui_layout { width: number, height: number }
+---@field ui_factories table[]
+---@field mobile_nodes any[]
+---@field hud_panel table?
+---@field color_panel table?
+---@field revive_panel table?
+---@field leaderboard_panel table?
+---@field joystick any?
+---@field skill_button table?
+---@field held_skill string?
+---@field frame_counter integer
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -441,8 +943,6 @@ end
 table.sort(SERVER_TO_CLIENT_CHANNELS)
 
 local channel = Channel.new()
----@type ClientBootstrapSession?
-local active_session = nil
 
 ---@param session ClientBootstrapSession
 local function disconnect_all(session)
@@ -463,7 +963,10 @@ function Bootstrap.init(options)
   if active_session ~= nil then
     return true
   end
-  if game == nil or RemoteEvent == nil then
+  if game == nil or type(game.GetService) ~= "function" then
+    return false, "host_unavailable"
+  end
+  if RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
     return false, "host_unavailable"
   end
   ---@type ClientBootstrapRemoteEvent?
@@ -474,9 +977,14 @@ function Bootstrap.init(options)
 
   local local_account_id = nil
   local visual_config = nil
+  local auto_mount = false
   if type(options) == "table" then
     local_account_id = options.local_account_id
     visual_config = options.visual_config
+    auto_mount = options.auto_mount == true
+  end
+  if local_account_id == nil then
+    local_account_id = resolve_local_account_id()
   end
   local projection = Projection.new({ local_account_id = local_account_id })
   local visual_model = VisualFeedback.Model.new({ config = visual_config })
@@ -493,7 +1001,22 @@ function Bootstrap.init(options)
     projection = projection,
     input = input,
     visual_model = visual_model,
+    entity_model = nil,
+    entity_renderer = nil,
+    visual_config = visual_config,
     panel_listeners = {},
+    local_account_id = local_account_id,
+    ui_layout = { width = 0, height = 0 },
+    ui_factories = {},
+    mobile_nodes = {},
+    hud_panel = nil,
+    color_panel = nil,
+    revive_panel = nil,
+    leaderboard_panel = nil,
+    joystick = nil,
+    skill_button = nil,
+    held_skill = nil,
+    frame_counter = 0,
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
@@ -516,12 +1039,16 @@ function Bootstrap.init(options)
     if active_session ~= session then
       return
     end
-    projection:receive_message(message)
+    local accepted = projection:receive_message(message)
     if session.visual_model ~= nil then
       session.visual_model:receive_message(message)
       if session.visual_renderer ~= nil then
         session.visual_renderer:sync(session.visual_model:descriptors())
       end
+    end
+    sync_world_entities(session)
+    if accepted then
+      sync_visible_panels(session)
     end
   end)
   if projection_listener == nil then
@@ -530,7 +1057,38 @@ function Bootstrap.init(options)
   end
   session.projection_listener = projection_listener
 
+  local run_service = get_game_service("RunService")
+  if run_service ~= nil
+    and run_service.FrameUpdate ~= nil
+    and run_service.FrameUpdate.Connect ~= nil
+  then
+    local frame_connection = run_service.FrameUpdate:Connect(function(delta_seconds)
+      if active_session ~= session then
+        return
+      end
+      if session.projection ~= nil then
+        session.projection:advance(delta_seconds)
+      end
+      if session.input ~= nil then
+        session.input:advance(delta_seconds)
+      end
+      sync_world_entities(session)
+      sync_camera(session)
+      session.frame_counter = session.frame_counter + 1
+      if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
+        session.frame_counter = 0
+        refresh_resolution(session, false)
+      end
+    end)
+    session.connections[#session.connections + 1] = frame_connection
+  end
+
   active_session = session
+  refresh_resolution(session, true)
+  if auto_mount then
+    auto_mount_session(session)
+    input:enter_room()
+  end
   return true
 end
 
@@ -554,12 +1112,39 @@ function Bootstrap.dispose()
     if session.visual_renderer ~= nil then
       session.visual_renderer:dispose()
     end
+    if session.entity_renderer ~= nil then
+      session.entity_renderer:dispose()
+    end
+    local ui_factories = session.ui_factories
+    if ui_factories ~= nil then
+      for i = #ui_factories, 1, -1 do
+        ui_factories[i]:dispose()
+      end
+      session.ui_factories = {}
+    end
+    local mobile_nodes = session.mobile_nodes
+    if mobile_nodes ~= nil then
+      for i = #mobile_nodes, 1, -1 do
+        dispose_node(mobile_nodes[i])
+      end
+      session.mobile_nodes = {}
+    end
     session.command_remote = nil
     session.projection = nil
     session.input = nil
     session.projection_listener = nil
     session.visual_model = nil
     session.visual_renderer = nil
+    session.entity_model = nil
+    session.entity_renderer = nil
+    session.visual_config = nil
+    session.hud_panel = nil
+    session.color_panel = nil
+    session.revive_panel = nil
+    session.leaderboard_panel = nil
+    session.joystick = nil
+    session.skill_button = nil
+    session.held_skill = nil
   end
   channel:dispose()
   channel = Channel.new()
@@ -602,6 +1187,8 @@ function Bootstrap.advance(delta_seconds)
   end
   session.projection:advance(delta_seconds)
   session.input:advance(delta_seconds)
+  sync_world_entities(session)
+  sync_camera(session)
   return true
 end
 
@@ -625,32 +1212,63 @@ end
 ---@param parent any?
 ---@return table?, string?
 function Bootstrap.create_ui_factory(parent)
-  if game == nil or World == nil or Vector2 == nil then
+  local world = resolve_world_for_create()
+  if game == nil or world == nil or Vector2 == nil then
     return nil, "ui_unavailable"
   end
   local root = parent
+  local eui_manager = resolve_eui_manager()
   if root == nil then
-    local eui_manager = resolve_eui_manager()
     if eui_manager == nil then
       return nil, "eui_manager_unavailable"
     end
-    root = eui_manager:GetRootNode()
+    local ok, resolved_root = pcall(eui_manager.GetRootNode, eui_manager)
+    if not ok then
+      return nil, "ui_root_unavailable"
+    end
+    root = resolved_root
     if root == nil then
       return nil, "ui_root_unavailable"
     end
   end
-  return setmetatable({ _parent = root }, EuiUiFactory)
+  local session = active_session
+  local layout
+  if session ~= nil then
+    layout = session.ui_layout
+  else
+    layout = { width = 0, height = 0 }
+  end
+  local width, height = read_device_resolution()
+  if width ~= nil then
+    layout.width = width
+    layout.height = height
+  end
+  local factory = setmetatable({
+    _parent = root,
+    _world = world,
+    _layout = layout,
+    _nodes = {},
+  }, EuiUiFactory)
+  if session ~= nil then
+    session.ui_factories[#session.ui_factories + 1] = factory
+  end
+  return factory
 end
 
 ---@param panel table
 ---@param session ClientBootstrapSession?
 local function layout_and_sync_panel(panel, session)
-  local eui_manager = resolve_eui_manager()
-  if eui_manager ~= nil and eui_manager.GetDeviceResolution ~= nil then
-    local resolution = eui_manager:GetDeviceResolution()
-    if resolution ~= nil then
-      panel:Relayout(resolution.x, resolution.y)
+  local width, height = read_device_resolution()
+  if width == nil and session ~= nil and valid_resolution(session.ui_layout.width) then
+    width = session.ui_layout.width
+    height = session.ui_layout.height
+  end
+  if width ~= nil then
+    if session ~= nil then
+      session.ui_layout.width = width
+      session.ui_layout.height = height
     end
+    panel:Relayout(width, height)
   end
   if session ~= nil and session.projection ~= nil then
     panel:Update(session.projection:view())
@@ -665,7 +1283,10 @@ function Bootstrap.create_hud(parent)
     return nil, err
   end
   local panel = UiKit.HudPanel.new(factory)
-  panel:Init()
+  local init_ok, init_err = pcall(panel.Init, panel)
+  if not init_ok then
+    return nil, tostring(init_err)
+  end
   layout_and_sync_panel(panel, active_session)
   return panel
 end
@@ -691,7 +1312,10 @@ function Bootstrap.create_color_panel(parent)
       end
     end,
   })
-  panel:Init()
+  local init_ok, init_err = pcall(panel.Init, panel)
+  if not init_ok then
+    return nil, tostring(init_err)
+  end
   layout_and_sync_panel(panel, session)
   return panel
 end
@@ -705,7 +1329,10 @@ function Bootstrap.create_leaderboard_panel(parent)
   end
   local session = active_session
   local panel = UiKit.LeaderboardPanel.new(factory)
-  panel:Init()
+  local init_ok, init_err = pcall(panel.Init, panel)
+  if not init_ok then
+    return nil, tostring(init_err)
+  end
   if session ~= nil then
     local listener = channel:on_message(function(message)
       if active_session ~= session then
@@ -751,7 +1378,10 @@ function Bootstrap.create_revive_panel(parent)
       end
     end,
   })
-  panel:Init()
+  local init_ok, init_err = pcall(panel.Init, panel)
+  if not init_ok then
+    return nil, tostring(init_err)
+  end
   if session ~= nil then
     local listener = channel:on_message(function(message)
       if active_session ~= session then

@@ -50,6 +50,7 @@ local MIN_FONT_SIZE = 12
 
 ---@class ClientLeaderboardUiFactory
 ---@field create_label fun(self: ClientLeaderboardUiFactory, name: string): ClientLeaderboardNodeAdapter?
+---@field set_layout_size (fun(self: ClientLeaderboardUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientLeaderboardRowNodes
 ---@field rank ClientLeaderboardNodeAdapter
@@ -322,6 +323,9 @@ function LeaderboardPanel:Relayout(sw, sh)
   end
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
+  end
+  if self._factory.set_layout_size ~= nil then
+    self._factory:set_layout_size(sw, sh)
   end
   local portrait = sw < sh
   local scale

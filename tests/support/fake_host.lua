@@ -72,7 +72,7 @@ function FakeHost.new()
     services = {},
     remote_events = {},
     sent = {},
-    local_player = { UserId = "acc-1" },
+    local_player = nil,
     _installed = false,
     _prev_game = nil,
     _prev_remote_event = nil,
@@ -80,8 +80,14 @@ function FakeHost.new()
   }, FakeHost)
 
   self.heartbeat = Signal.new()
-  self.run_service = { Heartbeat = self.heartbeat }
+  self.frame_update = Signal.new()
+  self.run_service = {
+    Heartbeat = self.heartbeat,
+    FrameUpdate = self.frame_update,
+  }
   self.enums = FakeServices.new_enums()
+  self.task_service = FakeServices.TaskService.new()
+  self.players_service = FakeServices.PlayersService.new()
   self.data_store_service = FakeServices.DataStoreService.new()
   self.commodity_service = FakeServices.CommodityService.new()
   for product, raw_id in pairs(DEFAULT_GOODS_IDS) do
@@ -95,6 +101,10 @@ function FakeHost.new()
   self.services.RunService = self.run_service
   self.services.DataStoreService = self.data_store_service
   self.services.CommodityService = self.commodity_service
+  self.services.Task = self.task_service
+  self.services.Players = self.players_service
+  self.local_player = self:make_player("acc-1")
+  self.players_service.LocalPlayer = self.local_player
   self.game = {
     GetService = function(_, service_name)
       return self.services[service_name]
@@ -106,6 +116,35 @@ function FakeHost.new()
     end,
   }
   return self
+end
+
+function FakeHost:make_player(user_id)
+  local signals = {}
+  local player = {
+    UserId = user_id,
+    LoseClient = Signal.new(),
+    _custom_event_signals = signals,
+  }
+  player.GetCustomEventSignal = function(_, event_name)
+    local signal = signals[event_name]
+    if signal == nil then
+      signal = Signal.new()
+      signals[event_name] = signal
+    end
+    return signal
+  end
+  player.GetName = function()
+    return tostring(user_id)
+  end
+  return player
+end
+
+function FakeHost:add_player(player)
+  return self.players_service:add_player(player)
+end
+
+function FakeHost:remove_player(player)
+  self.players_service:remove_player(player)
 end
 
 function FakeHost:remote(event_name)
@@ -175,10 +214,15 @@ end
 
 function FakeHost:set_player(player)
   self.local_player = player
+  self.players_service.LocalPlayer = player
 end
 
 function FakeHost:advance_time(delta_seconds)
   self.heartbeat:Fire(delta_seconds)
+end
+
+function FakeHost:advance_frame(delta_seconds)
+  self.frame_update:Fire(delta_seconds)
 end
 
 function FakeHost:outbound(event_name)

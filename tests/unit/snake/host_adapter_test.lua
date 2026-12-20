@@ -118,11 +118,15 @@ describe("server.app Host 宿主适配", function()
     local events = {}
     local snapshots = {}
     fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(wire)
-      assert.is_string(wire)
+      assert.is_table(wire)
+      assert.are.equal(Protocol.VERSION, wire.version)
+      assert.is_string(wire.wire)
       events[#events + 1] = assert(Protocol.decode(wire))
     end)
     fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent:Connect(function(wire)
-      assert.is_string(wire)
+      assert.is_table(wire)
+      assert.are.equal(Protocol.VERSION, wire.version)
+      assert.is_string(wire.wire)
       snapshots[#snapshots + 1] = assert(Protocol.decode(wire))
     end)
 

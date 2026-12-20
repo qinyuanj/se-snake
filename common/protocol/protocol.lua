@@ -88,6 +88,10 @@ function Protocol.new_message(message_type, seq, fields)
 end
 
 Protocol.encode = codec.encode
-Protocol.decode = codec.decode
+Protocol.encode_envelope = codec.encode_envelope
+Protocol.wrap_wire = codec.wrap_wire
+Protocol.unwrap_payload = codec.unwrap_payload
+Protocol.decode_payload = codec.decode_payload
+Protocol.decode = codec.decode_payload
 
 return Protocol
