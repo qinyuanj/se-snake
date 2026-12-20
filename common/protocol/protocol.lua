@@ -14,6 +14,17 @@ local function copy_map(source)
   return target
 end
 
+local function copy_value(value)
+  if type(value) ~= "table" then
+    return value
+  end
+  local target = {}
+  for key, item in pairs(value) do
+    target[key] = copy_value(item)
+  end
+  return target
+end
+
 local function copy_rate_limits(source)
   local target = {}
   for message_type, limit in pairs(source) do
@@ -39,6 +50,7 @@ local Protocol = {
   UPGRADES = copy_map(messages.UPGRADES),
   CURRENCIES = copy_map(messages.CURRENCIES),
   LEADERBOARD_BOARDS = copy_map(messages.LEADERBOARD_BOARDS),
+  PLATFORM_LEADERBOARD_BOARDS = copy_value(messages.PLATFORM_LEADERBOARD_BOARDS),
   ENTITY_KINDS = copy_map(messages.ENTITY_KINDS),
   DEATH_CAUSES = copy_map(messages.DEATH_CAUSES),
   REJECTION_REASONS = copy_map(messages.REJECTION_REASONS),

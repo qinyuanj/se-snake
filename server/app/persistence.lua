@@ -8,7 +8,13 @@ local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 local DEFAULT_MAX_RETRIES = 3
 local DEFAULT_MAX_ERRORS = 100
 local DEFAULT_MAX_PROCESSED_REQUESTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
-local SCHEMA_VERSION = 1
+local SCHEMA_VERSION = 2
+local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
+-- OrderedDataStore:GetSortedAsync 的 pageSize 平台上限为 100。
+local ORDERED_STORE_PAGE_SIZE = 100
+-- 复用账号 DataStore 保存榜单数据版本与去重记录，不另建存储集合。
+local LEADERBOARD_META_KEY = "__snake_leaderboard_meta__"
+local LEADERBOARD_META_SCHEMA_VERSION = 1
 
 local STATUS = {
   UNLOADED = "unloaded",
@@ -34,6 +40,20 @@ local COUNT_FIELDS = {
   "lifetime_kill_count",
   "lifetime_revive_count",
 }
+
+local LEADERBOARD_FIELD_BY_BOARD = {
+  [Protocol.LEADERBOARD_BOARDS.KILLS] = "lifetime_kill_count",
+  [Protocol.LEADERBOARD_BOARDS.REVIVES] = "lifetime_revive_count",
+}
+
+local LEADERBOARD_BOARDS = {
+  Protocol.LEADERBOARD_BOARDS.KILLS,
+  Protocol.LEADERBOARD_BOARDS.REVIVES,
+}
+
+local function pending_leaderboard_key(account_id, delta_id)
+  return account_id .. "\0" .. delta_id
+end
 
 local function deep_copy(value)
   if type(value) ~= "table" then
@@ -84,6 +104,26 @@ local function new_default_record()
     permanent_levels = new_default_levels(),
     processed_requests = {},
     processed_request_order = {},
+    processed_leaderboard_deltas = {},
+    processed_leaderboard_delta_order = {},
+  }
+end
+
+local function new_board_meta()
+  return {
+    data_version = 0,
+    processed_delta_ids = {},
+    processed_delta_order = {},
+  }
+end
+
+local function new_leaderboard_meta()
+  return {
+    schema_version = LEADERBOARD_META_SCHEMA_VERSION,
+    boards = {
+      [Protocol.LEADERBOARD_BOARDS.KILLS] = new_board_meta(),
+      [Protocol.LEADERBOARD_BOARDS.REVIVES] = new_board_meta(),
+    },
   }
 end
 
@@ -110,6 +150,71 @@ local function normalize_levels(raw)
     end
   end
   return levels
+end
+
+local function normalize_board_meta(raw)
+  if raw == nil then
+    return new_board_meta(), nil
+  end
+  if type(raw) ~= "table" then
+    return nil, "invalid_leaderboard_meta:board"
+  end
+  local data_version = normalize_count(raw.data_version)
+  if data_version == nil then
+    return nil, "invalid_leaderboard_meta:data_version"
+  end
+  local board = new_board_meta()
+  board.data_version = data_version
+  if raw.processed_delta_ids ~= nil then
+    if type(raw.processed_delta_ids) ~= "table" then
+      return nil, "invalid_leaderboard_meta:processed_delta_ids"
+    end
+    board.processed_delta_ids = deep_copy(raw.processed_delta_ids)
+  end
+  if raw.processed_delta_order ~= nil then
+    if type(raw.processed_delta_order) ~= "table" then
+      return nil, "invalid_leaderboard_meta:processed_delta_order"
+    end
+    board.processed_delta_order = deep_copy(raw.processed_delta_order)
+  end
+  return board, nil
+end
+
+local function normalize_leaderboard_meta(raw)
+  if raw == nil then
+    return new_leaderboard_meta(), nil
+  end
+  if type(raw) ~= "table" then
+    return nil, "corrupted_leaderboard_meta"
+  end
+  local version = raw.schema_version
+  if version ~= nil
+    and (math.type(version) ~= "integer"
+      or version < 1
+      or version > LEADERBOARD_META_SCHEMA_VERSION)
+  then
+    return nil, "unsupported_leaderboard_meta_schema_version"
+  end
+  if raw.boards ~= nil and type(raw.boards) ~= "table" then
+    return nil, "invalid_leaderboard_meta:boards"
+  end
+  local meta = new_leaderboard_meta()
+  if raw.boards ~= nil then
+    for board_name in pairs(raw.boards) do
+      if LEADERBOARD_FIELD_BY_BOARD[board_name] == nil then
+        return nil, "invalid_leaderboard_meta:unknown_board"
+      end
+    end
+    for i = 1, #LEADERBOARD_BOARDS do
+      local board_name = LEADERBOARD_BOARDS[i]
+      local board, board_err = normalize_board_meta(raw.boards[board_name])
+      if board == nil then
+        return nil, board_err
+      end
+      meta.boards[board_name] = board
+    end
+  end
+  return meta, nil
 end
 
 -- 归一化与版本校验：未知高版本或损坏记录一律拒载，避免用空数据覆盖已有进度。
@@ -151,6 +256,18 @@ local function normalize_record(raw)
     end
     record.processed_request_order = deep_copy(raw.processed_request_order)
   end
+  if raw.processed_leaderboard_deltas ~= nil then
+    if type(raw.processed_leaderboard_deltas) ~= "table" then
+      return nil, "invalid_field:processed_leaderboard_deltas"
+    end
+    record.processed_leaderboard_deltas = deep_copy(raw.processed_leaderboard_deltas)
+  end
+  if raw.processed_leaderboard_delta_order ~= nil then
+    if type(raw.processed_leaderboard_delta_order) ~= "table" then
+      return nil, "invalid_field:processed_leaderboard_delta_order"
+    end
+    record.processed_leaderboard_delta_order = deep_copy(raw.processed_leaderboard_delta_order)
+  end
   return record, nil
 end
 
@@ -173,13 +290,11 @@ local function to_account_context(record)
   }
 end
 
-local function clamp_processed_requests(record, max_entries)
-  local order = record.processed_request_order
-  local requests = record.processed_requests
+local function clamp_tracked_entries(items, order, max_entries)
   while #order > max_entries do
     local oldest = table.remove(order, 1)
     if oldest ~= nil then
-      requests[oldest] = nil
+      items[oldest] = nil
     end
   end
 end
@@ -192,6 +307,8 @@ end
 ---@field _max_errors integer
 ---@field _max_processed_requests integer
 ---@field _backoff (fun(attempt: integer))?
+---@field _leaderboard_meta table?
+---@field _pending_leaderboard_deltas table<string, SnakePendingLeaderboardDelta>
 ---@field _records table<string, table>
 ---@field _statuses table<string, string>
 ---@field _errors table[]
@@ -202,6 +319,12 @@ local Persistence = {
   to_account_context = to_account_context,
 }
 Persistence.__index = Persistence
+
+---@class SnakePendingLeaderboardDelta
+---@field board string
+---@field account_id string
+---@field delta integer
+---@field delta_id string
 
 ---@param options table?
 ---@return SnakePersistence
@@ -227,6 +350,9 @@ function Persistence.new(options)
     _max_errors = max_errors,
     _max_processed_requests = max_processed_requests,
     _backoff = options.backoff,
+    _auto_delta_seq = 0,
+    _pending_leaderboard_deltas = {},
+    _leaderboard_meta = nil,
     _records = {},
     _statuses = {},
     _errors = {},
@@ -397,7 +523,16 @@ function Persistence:update_account(account_id, transform_fn)
       did_abort = true
       return nil
     end
-    clamp_processed_requests(validated, max_processed_requests)
+    clamp_tracked_entries(
+      validated.processed_requests,
+      validated.processed_request_order,
+      max_processed_requests
+    )
+    clamp_tracked_entries(
+      validated.processed_leaderboard_deltas,
+      validated.processed_leaderboard_delta_order,
+      max_processed_requests
+    )
     return validated
   end
 
@@ -426,6 +561,154 @@ function Persistence:update_account(account_id, transform_fn)
   return true, deep_copy(normalized), nil, false
 end
 
+function Persistence:_leaderboard_store(board)
+  if board == Protocol.LEADERBOARD_BOARDS.KILLS then
+    return self._kills_store
+  elseif board == Protocol.LEADERBOARD_BOARDS.REVIVES then
+    return self._revives_store
+  end
+  return nil
+end
+
+function Persistence:_read_leaderboard_meta(allow_missing_store)
+  local store = self._account_store
+  if store == nil or store.get_async == nil then
+    if allow_missing_store then
+      return true, deep_copy(self._leaderboard_meta or new_leaderboard_meta()), nil
+    end
+    self:_record_error(
+      "get_leaderboard_meta",
+      nil,
+      LEADERBOARD_META_KEY,
+      1,
+      1,
+      "account_store_unavailable"
+    )
+    return false, nil, "account_store_unavailable"
+  end
+  local ok, raw, err = self:_with_retry(
+    "get_leaderboard_meta",
+    nil,
+    LEADERBOARD_META_KEY,
+    function()
+      return store.get_async(LEADERBOARD_META_KEY)
+    end
+  )
+  if not ok then
+    return false, nil, err
+  end
+  local meta, norm_err = normalize_leaderboard_meta(raw)
+  if meta == nil then
+    self:_record_error(
+      "normalize_leaderboard_meta",
+      nil,
+      LEADERBOARD_META_KEY,
+      1,
+      1,
+      norm_err
+    )
+    return false, nil, norm_err
+  end
+  self._leaderboard_meta = meta
+  return true, deep_copy(meta), nil
+end
+
+function Persistence:_update_leaderboard_meta(board, delta_id)
+  local store = self._account_store
+  if store == nil or store.update_async == nil then
+    self:_record_error(
+      "update_leaderboard_meta",
+      nil,
+      LEADERBOARD_META_KEY,
+      1,
+      1,
+      "account_store_unavailable"
+    )
+    return false, "account_store_unavailable"
+  end
+  local transform_err = nil
+  local observed = nil
+  local max_processed = self._max_processed_requests
+  local function transform(current_raw)
+    transform_err = nil
+    observed = nil
+    local meta, norm_err = normalize_leaderboard_meta(current_raw)
+    if meta == nil then
+      transform_err = norm_err
+      return nil
+    end
+    observed = deep_copy(meta)
+    local board_meta = meta.boards[board]
+    if board_meta.processed_delta_ids[delta_id] then
+      return nil
+    end
+    if board_meta.data_version < MAX_SCORE then
+      board_meta.data_version = board_meta.data_version + 1
+    end
+    board_meta.processed_delta_ids[delta_id] = true
+    board_meta.processed_delta_order[#board_meta.processed_delta_order + 1] = delta_id
+    clamp_tracked_entries(
+      board_meta.processed_delta_ids,
+      board_meta.processed_delta_order,
+      max_processed
+    )
+    return meta
+  end
+  local ok, result, err = self:_with_retry(
+    "update_leaderboard_meta",
+    nil,
+    LEADERBOARD_META_KEY,
+    function()
+      return store.update_async(LEADERBOARD_META_KEY, transform)
+    end
+  )
+  if not ok then
+    return false, err
+  end
+  if transform_err ~= nil then
+    self:_record_error(
+      "update_leaderboard_meta_transform",
+      nil,
+      LEADERBOARD_META_KEY,
+      1,
+      1,
+      transform_err
+    )
+    return false, transform_err
+  end
+  local meta
+  if result == nil then
+    meta = observed
+  else
+    local norm_err
+    meta, norm_err = normalize_leaderboard_meta(result)
+    if meta == nil then
+      self:_record_error(
+        "normalize_leaderboard_meta_result",
+        nil,
+        LEADERBOARD_META_KEY,
+        1,
+        1,
+        norm_err
+      )
+      return false, norm_err
+    end
+  end
+  if meta == nil then
+    self:_record_error(
+      "update_leaderboard_meta",
+      nil,
+      LEADERBOARD_META_KEY,
+      1,
+      1,
+      "missing_meta_result"
+    )
+    return false, "missing_meta_result"
+  end
+  self._leaderboard_meta = meta
+  return true, nil
+end
+
 ---@param board string
 ---@param account_id string
 ---@param integer_value integer
@@ -441,14 +724,10 @@ function Persistence:set_leaderboard_value(board, account_id, integer_value)
   if math.type(integer_value) ~= "integer" or integer_value < 0 or integer_value > MAX_SCORE then
     return false, "invalid_leaderboard_value"
   end
-  local store
-  if board == Protocol.LEADERBOARD_BOARDS.KILLS then
-    store = self._kills_store
-  elseif board == Protocol.LEADERBOARD_BOARDS.REVIVES then
-    store = self._revives_store
-  else
+  if LEADERBOARD_FIELD_BY_BOARD[board] == nil then
     return false, "unknown_leaderboard"
   end
+  local store = self:_leaderboard_store(board)
   if store == nil or store.set_async == nil then
     self:_record_error("ordered_set_async", account_id, account_id, 1, 1, "ordered_store_unavailable")
     return false, "ordered_store_unavailable"
@@ -462,43 +741,228 @@ function Persistence:set_leaderboard_value(board, account_id, integer_value)
   return true, nil
 end
 
+function Persistence:_remember_pending_leaderboard_delta(board, account_id, delta, delta_id)
+  local key = pending_leaderboard_key(account_id, delta_id)
+  ---@type SnakePendingLeaderboardDelta?
+  local entry = self._pending_leaderboard_deltas[key]
+  if entry == nil then
+    ---@type SnakePendingLeaderboardDelta
+    entry = {
+      board = board,
+      account_id = account_id,
+      delta = delta,
+      delta_id = delta_id,
+    }
+    self._pending_leaderboard_deltas[key] = entry
+    return
+  end
+  entry.board = board
+  entry.account_id = account_id
+  entry.delta = delta
+  entry.delta_id = delta_id
+end
+
+function Persistence:_clear_pending_leaderboard_delta(account_id, delta_id)
+  self._pending_leaderboard_deltas[pending_leaderboard_key(account_id, delta_id)] = nil
+end
+
+function Persistence:retry_pending_leaderboards()
+  ---@type string[]
+  local keys = {}
+  for key in pairs(self._pending_leaderboard_deltas) do
+    keys[#keys + 1] = key
+  end
+  table.sort(keys)
+  for i = 1, #keys do
+    local key_name = keys[i]
+    ---@type SnakePendingLeaderboardDelta?
+    local entry = self._pending_leaderboard_deltas[key_name]
+    if entry ~= nil then
+      local ok, _, err = self:record_leaderboard_delta(
+        entry.board,
+        entry.account_id,
+        entry.delta,
+        entry.delta_id
+      )
+      if not ok then
+        return false, err
+      end
+    end
+  end
+  return true, nil
+end
+
 -- 先以账号 DataStore 为真源累加计数，再把最新整数投影写入 OrderedDataStore（非跨库原子）。
 ---@param board string
 ---@param account_id string
 ---@param delta integer
+---@param delta_id string?
 ---@return boolean, integer?, string?
-function Persistence:record_leaderboard_delta(board, account_id, delta)
+function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
   if math.type(delta) ~= "integer" or delta < 1 or delta > MAX_SCORE then
     return false, nil, "invalid_delta"
   end
-  local field
-  if board == Protocol.LEADERBOARD_BOARDS.KILLS then
-    field = "lifetime_kill_count"
-  elseif board == Protocol.LEADERBOARD_BOARDS.REVIVES then
-    field = "lifetime_revive_count"
-  else
+  local field = LEADERBOARD_FIELD_BY_BOARD[board]
+  if field == nil then
     return false, nil, "unknown_leaderboard"
   end
+  if not valid_account_id(account_id) then
+    return false, nil, "invalid_account_id"
+  end
+  if delta_id == nil then
+    self._auto_delta_seq = self._auto_delta_seq + 1
+    delta_id = "auto:" .. tostring(self._auto_delta_seq)
+  elseif type(delta_id) ~= "string"
+    or #delta_id < 1
+    or #delta_id > Protocol.LIMITS.MAX_STRING_BYTES
+    or delta_id:find("\0", 1, true)
+  then
+    return false, nil, "invalid_delta_id"
+  end
+
+  self:_remember_pending_leaderboard_delta(board, account_id, delta, delta_id)
+  ---@type { total: integer, duplicate: boolean, conflict: boolean? }?
+  local outcome = nil
   local ok, updated, err = self:update_account(account_id, function(record)
+    outcome = nil
+    local existing = record.processed_leaderboard_deltas[delta_id]
+    if existing ~= nil then
+      if type(existing) ~= "table"
+        or existing.board ~= board
+        or existing.delta ~= delta
+      then
+        outcome = { total = record[field], duplicate = false, conflict = true }
+        return nil
+      end
+      outcome = { total = record[field], duplicate = true }
+      return nil
+    end
     local next_value = record[field] + delta
     if next_value > MAX_SCORE then
       next_value = MAX_SCORE
     end
     record[field] = next_value
+    record.processed_leaderboard_deltas[delta_id] = {
+      board = board,
+      delta = delta,
+      value = next_value,
+    }
+    record.processed_leaderboard_delta_order[#record.processed_leaderboard_delta_order + 1] = delta_id
+    outcome = { total = next_value, duplicate = false }
     return record
   end)
-  if not ok or updated == nil then
+  if not ok or updated == nil or outcome == nil then
     return false, nil, err
+  end
+  local total = outcome.total
+  if outcome.conflict then
+    self:_clear_pending_leaderboard_delta(account_id, delta_id)
+    return false, total, "delta_id_conflict"
   end
   local projection_ok, projection_err = self:set_leaderboard_value(
     board,
     account_id,
-    updated[field]
+    total
   )
   if not projection_ok then
-    return false, updated[field], projection_err
+    return false, total, projection_err
   end
-  return true, updated[field], nil
+  local version_ok, version_err = self:_update_leaderboard_meta(board, delta_id)
+  if not version_ok then
+    return false, total, version_err
+  end
+  self:_clear_pending_leaderboard_delta(account_id, delta_id)
+  return true, total, nil
+end
+
+---@param board string
+---@param limit integer?
+---@return boolean, table?, string?
+function Persistence:read_leaderboard(board, limit)
+  if LEADERBOARD_FIELD_BY_BOARD[board] == nil then
+    return false, nil, "unknown_leaderboard"
+  end
+  if limit == nil then
+    limit = MAX_LEADERBOARD_ENTRIES
+  elseif math.type(limit) ~= "integer" or limit < 1 then
+    return false, nil, "invalid_leaderboard_limit"
+  elseif limit > MAX_LEADERBOARD_ENTRIES then
+    limit = MAX_LEADERBOARD_ENTRIES
+  end
+  local store = self:_leaderboard_store(board)
+  if store == nil or store.list_async == nil then
+    self:_record_error(
+      "ordered_get_sorted",
+      nil,
+      board,
+      1,
+      1,
+      "ordered_store_read_unavailable"
+    )
+    return false, nil, "ordered_store_read_unavailable"
+  end
+  local read_ok, raw_entries, read_err = self:_with_retry(
+    "ordered_get_sorted",
+    nil,
+    board,
+    function()
+      return store.list_async(false, ORDERED_STORE_PAGE_SIZE)
+    end
+  )
+  if not read_ok then
+    return false, nil, read_err
+  end
+  if type(raw_entries) ~= "table" then
+    self:_record_error("ordered_get_sorted", nil, board, 1, 1, "invalid_ordered_entries")
+    return false, nil, "invalid_ordered_entries"
+  end
+  local entries = {}
+  for i = 1, #raw_entries do
+    local raw = raw_entries[i]
+    if type(raw) == "table" then
+      local account_id = raw.account_id or raw.Key or raw.key
+      local value = raw.value
+      if value == nil then
+        value = raw.Value
+      end
+      if valid_account_id(account_id)
+        and math.type(value) == "integer"
+        and value >= 0
+        and value <= MAX_SCORE
+      then
+        entries[#entries + 1] = {
+          account_id = account_id,
+          value = value,
+        }
+      end
+    end
+  end
+  -- 真实 OrderedDataStore 不保证同分稳定顺序，必须在应用层按数值降序、账号 ID 升序重排。
+  table.sort(entries, function(left, right)
+    if left.value ~= right.value then
+      return left.value > right.value
+    end
+    return left.account_id < right.account_id
+  end)
+  if #entries > limit then
+    local trimmed = {}
+    for i = 1, limit do
+      trimmed[i] = entries[i]
+    end
+    entries = trimmed
+  end
+  for i = 1, #entries do
+    entries[i].rank = i
+  end
+  local meta_ok, meta, meta_err = self:_read_leaderboard_meta(true)
+  if not meta_ok then
+    return false, nil, meta_err
+  end
+  return true, {
+    board = board,
+    data_version = meta.boards[board].data_version,
+    entries = entries,
+  }, nil
 end
 
 function Persistence:dispose()
@@ -506,6 +970,9 @@ function Persistence:dispose()
   self._kills_store = nil
   self._revives_store = nil
   self._backoff = nil
+  self._auto_delta_seq = 0
+  self._pending_leaderboard_deltas = {}
+  self._leaderboard_meta = nil
   self._records = {}
   self._statuses = {}
 end

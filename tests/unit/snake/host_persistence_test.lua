@@ -245,4 +245,147 @@ describe("server.app Host 持久化与商业化集成", function()
     assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
     assert.are.equal(3, revives_store.data["acc-1"])
   end)
+
+  it("FakeHost 刷新集群复活榜按同分 account_id 升序确定性排序并携带数据版本", function()
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      2,
+      0
+    )
+    revives_store.reverse_ties = true
+    revives_store.max_page_size = 2
+
+    local messages = {}
+    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Connect(function(wire)
+      messages[#messages + 1] = assert(Protocol.decode(wire))
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = { UserId = "acc-1" }
+    fake:set_player(player)
+    assert.is_true(ServerApp.Host.load_account(player))
+
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "lb-enter-1",
+    }))
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "lb-color-1",
+      color_index = 1,
+    }))
+    local max_wait_ticks = math.ceil(
+      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
+    )
+    for _ = 1, max_wait_ticks do
+      fake:advance_time(FIXED_STEP_S)
+      local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+      local snap = assert(Protocol.decode(out[#out].payload))
+      if #snap.revive_waiting == 1 then
+        break
+      end
+    end
+
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "lb-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(3, revives_store.data["acc-1"])
+
+    revives_store.data["acc-m"] = 5
+    revives_store.data["acc-z"] = 3
+    revives_store.data["acc-a"] = 3
+    local refresh_ok, refresh_message, refresh_err = ServerApp.Host.refresh_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.REVIVES
+    )
+    assert.is_true(refresh_ok, tostring(refresh_err))
+    assert.are.equal(1, #messages)
+    assert.are.same(refresh_message, messages[1])
+    assert.are.equal(Protocol.MESSAGE_TYPES.LEADERBOARD, messages[1].type)
+    assert.are.equal(Protocol.CHANNELS.LEADERBOARD, messages[1].channel)
+    assert.are.equal(Protocol.LEADERBOARD_BOARDS.REVIVES, messages[1].board)
+    assert.are.equal(1, messages[1].data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-m", value = 5 },
+      { rank = 2, account_id = "acc-1", value = 3 },
+      { rank = 3, account_id = "acc-a", value = 3 },
+      { rank = 4, account_id = "acc-z", value = 3 },
+    }, messages[1].entries)
+
+    local keys = {}
+    for key in pairs(revives_store.data) do
+      keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    assert.are.same({ "acc-1", "acc-a", "acc-m", "acc-z" }, keys)
+
+    local platform_ok, _, platform_err = ServerApp.Host.refresh_leaderboard("contribution")
+    assert.is_false(platform_ok)
+    assert.are.equal("unknown_leaderboard", platform_err)
+  end)
+
+  it("榜单投影失败记录错误并可经 Host 幂等补写且数据版本只推进一次", function()
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+    revives_store.set_failures = 10
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = { UserId = "acc-1" }
+    fake:set_player(player)
+    assert.is_true(ServerApp.Host.load_account(player))
+
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "retry-lb-enter-1",
+    }))
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "retry-lb-color-1",
+      color_index = 2,
+    }))
+    local max_wait_ticks = math.ceil(
+      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
+    )
+    for _ = 1, max_wait_ticks do
+      fake:advance_time(FIXED_STEP_S)
+      local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+      local snap = assert(Protocol.decode(out[#out].payload))
+      if #snap.revive_waiting == 1 then
+        break
+      end
+    end
+
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "retry-lb-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+    assert.is_true(#ServerApp.Host.get_account_errors().persistence >= 4)
+
+    revives_store.set_failures = 0
+    local retry_ok, retry_err = ServerApp.Host.retry_pending_leaderboards()
+    assert.is_true(retry_ok, tostring(retry_err))
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(1, revives_store.data["acc-1"])
+
+    local refresh_ok, message, refresh_err = ServerApp.Host.refresh_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.REVIVES
+    )
+    assert.is_true(refresh_ok, tostring(refresh_err))
+    assert.are.equal(1, message.data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-1", value = 1 },
+    }, message.entries)
+  end)
 end)
