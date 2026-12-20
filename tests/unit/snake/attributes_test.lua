@@ -499,4 +499,43 @@ describe("server.core 公开门面：StatPickup 与三层属性上限", function
       Core.Attributes.magnet_radius_m(revived)
     )
   end)
+
+  it("体型档位同步放大蛇头对蛇身与双蛇头碰撞范围", function()
+    local function scaled_snake(entity_id, permanent_size_levels, size_pickup_count, x_m)
+      return {
+        entity_id = entity_id,
+        in_use = true,
+        x_m = x_m,
+        y_m = 0,
+        permanent_size_levels = permanent_size_levels,
+        size_pickup_count = size_pickup_count,
+        speed_boots_ticks = 0,
+        giantize_ticks = 0,
+        vacuum_ticks = 0,
+        golden_bell_ticks = 0,
+        protection_ticks = 0,
+        mud_slowed = false,
+        segment_x_m = { x_m },
+        segment_y_m = { 0 },
+        segment_count = 1,
+      }
+    end
+
+    local big = scaled_snake(1, 5, 1, 0)
+    assert.are.equal(Core.Attributes.head_collision_radius_m(big), Core.Collision.effective_radius_m(big))
+    assert.are.equal(0.8, Core.Collision.effective_radius_m(big))
+
+    local in_contact = scaled_snake(2, 0, 0, 1.25)
+    assert.is_true(Core.Collision.head_on_head_contact(big, in_contact))
+    assert.is_true(Core.Collision.head_on_body_contact(in_contact, big))
+
+    local out_of_contact = scaled_snake(3, 0, 0, 1.35)
+    assert.is_false(Core.Collision.head_on_head_contact(big, out_of_contact))
+    assert.is_false(Core.Collision.head_on_body_contact(out_of_contact, big))
+
+    local base_only = scaled_snake(4, 0, 0, 0)
+    local base_probe = scaled_snake(5, 0, 0, 1.05)
+    assert.is_false(Core.Collision.head_on_head_contact(base_only, base_probe))
+    assert.is_false(Core.Collision.head_on_body_contact(base_probe, base_only))
+  end)
 end)

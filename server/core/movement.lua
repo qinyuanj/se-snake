@@ -1,6 +1,7 @@
 -- 蛇头按固定步长持续推进，蛇身节按当前间距跟随。
 local Kernel = require("common.kernel.api")
 local Attributes = require("server.core.attributes")
+local Collision = require("server.core.collision")
 
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
@@ -250,6 +251,7 @@ local function step_snake(snake)
   local step_m = Movement.effective_speed_mps(snake) / TICK_RATE
   snake.x_m = snake.x_m + math.cos(heading_rad) * step_m
   snake.y_m = snake.y_m + math.sin(heading_rad) * step_m
+  Collision.clamp_to_arena(snake)
 
   local spacing_m = effective_spacing_m(snake)
   append_path_point(snake, snake.x_m, snake.y_m)

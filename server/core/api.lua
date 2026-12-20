@@ -5,6 +5,7 @@ local Phases = require("server.core.phases")
 local Spawn = require("server.core.spawn")
 local Absorption = require("server.core.absorption")
 local Attributes = require("server.core.attributes")
+local Collision = require("server.core.collision")
 
 return {
   Simulation = Simulation,
@@ -33,5 +34,13 @@ return {
     segment_collision_radius_m = Attributes.segment_collision_radius_m,
     follow_spacing_m = Attributes.follow_spacing_m,
     magnet_radius_m = Attributes.magnet_radius_m,
+  },
+  Collision = {
+    effective_radius_m = Collision.effective_radius_m,
+    head_on_body_contact = Collision.head_on_body_contact,
+    head_on_head_contact = Collision.head_on_head_contact,
+    is_invulnerable = Collision.is_invulnerable,
+    is_wall_contact = Collision.is_wall_contact,
+    is_wall_lethal = Collision.is_wall_lethal,
   },
 }

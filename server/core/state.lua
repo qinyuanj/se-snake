@@ -62,7 +62,46 @@ local function new_snake_slot()
     path_start = 0,
     path_count = 0,
     path_total_length_m = 0,
+    pending_death_cause = nil,
+    pending_killer_id = 0,
+    pending_killer_kind = nil,
+    pending_killer_account_id = nil,
   }
+end
+
+local function reset_snake_runtime(snake)
+  snake.kind = nil
+  snake.account_id = nil
+  snake.color_index = 1
+  snake.x_m = 0
+  snake.y_m = 0
+  snake.heading_rad = 0
+  snake.score = 0
+  snake.segment_count = 0
+  snake.permanent_speed_levels = 0
+  snake.permanent_size_levels = 0
+  snake.permanent_magnet_levels = 0
+  snake.speed_pickup_count = 0
+  snake.size_pickup_count = 0
+  snake.magnet_pickup_count = 0
+  snake.speed_boots_ticks = 0
+  snake.giantize_ticks = 0
+  snake.vacuum_ticks = 0
+  snake.golden_bell_ticks = 0
+  snake.protection_ticks = 0
+  snake.mud_slowed = false
+  snake.held_skill = nil
+  snake.leaving = false
+  snake.spawn_tick = 0
+  snake.has_direction_input = false
+  snake.target_heading_rad = 0
+  snake.path_start = 0
+  snake.path_count = 0
+  snake.path_total_length_m = 0
+  snake.pending_death_cause = nil
+  snake.pending_killer_id = 0
+  snake.pending_killer_kind = nil
+  snake.pending_killer_account_id = nil
 end
 
 ---@param options { seed: integer?, rng: SnakeRng? }
@@ -126,36 +165,24 @@ function State:allocate_snake()
   end
   snake.in_use = true
   snake.entity_id = self.next_entity_id
-  snake.kind = nil
-  snake.account_id = nil
-  snake.color_index = 1
-  snake.x_m = 0
-  snake.y_m = 0
-  snake.heading_rad = 0
-  snake.score = 0
-  snake.segment_count = 0
-  snake.permanent_speed_levels = 0
-  snake.permanent_size_levels = 0
-  snake.permanent_magnet_levels = 0
-  snake.speed_pickup_count = 0
-  snake.size_pickup_count = 0
-  snake.magnet_pickup_count = 0
-  snake.speed_boots_ticks = 0
-  snake.giantize_ticks = 0
-  snake.vacuum_ticks = 0
-  snake.golden_bell_ticks = 0
-  snake.protection_ticks = 0
-  snake.mud_slowed = false
-  snake.held_skill = nil
-  snake.leaving = false
-  snake.spawn_tick = 0
-  snake.has_direction_input = false
-  snake.target_heading_rad = 0
-  snake.path_start = 0
-  snake.path_count = 0
-  snake.path_total_length_m = 0
+  reset_snake_runtime(snake)
   self.next_entity_id = self.next_entity_id + 1
   return snake
+end
+
+---@param slot_index integer
+---@return boolean
+function State:release_snake_at(slot_index)
+  local snake = self.snakes[slot_index]
+  if snake == nil or not snake.in_use then
+    return false
+  end
+  snake.in_use = false
+  snake.entity_id = 0
+  reset_snake_runtime(snake)
+  self.snake_free_top = self.snake_free_top + 1
+  self.snake_free_slots[self.snake_free_top] = slot_index
+  return true
 end
 
 return State

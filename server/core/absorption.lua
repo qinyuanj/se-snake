@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Movement = require("server.core.movement")
 local Events = require("server.core.events")
 local Attributes = require("server.core.attributes")
+local Collision = require("server.core.collision")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -16,10 +17,6 @@ local Absorption = {}
 
 local function is_active_snake(snake)
   return snake ~= nil and snake.in_use and not snake.leaving
-end
-
-local function head_contact_radius_m(snake)
-  return Attributes.head_collision_radius_m(snake)
 end
 
 -- 后续 #14 在此接入已持技能防误顶与 DisguiseMine 豁免；本票保持所有在场拾取物可吸。
@@ -79,7 +76,7 @@ function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m)
   local dx_m = snake.x_m - pickup_x_m
   local dy_m = snake.y_m - pickup_y_m
   local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
-  local contact_radius_m = head_contact_radius_m(snake)
+  local contact_radius_m = Collision.effective_radius_m(snake)
   local step_m = Absorption.attraction_speed_mps(snake) / Config.TICK_RATE
   if distance_m <= step_m + contact_radius_m then
     return snake.x_m, snake.y_m, true
@@ -150,7 +147,7 @@ local function step_direct_collision(state, events)
         if is_active_snake(snake) then
           local dx_m = pickup.x_m - snake.x_m
           local dy_m = pickup.y_m - snake.y_m
-          local contact_radius_m = head_contact_radius_m(snake)
+          local contact_radius_m = Collision.effective_radius_m(snake)
           if dx_m * dx_m + dy_m * dy_m <= contact_radius_m * contact_radius_m then
             pick_pickup(state, events, snake, pickup)
             break

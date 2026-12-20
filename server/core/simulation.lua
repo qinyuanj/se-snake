@@ -8,6 +8,7 @@ local Spawn = require("server.core.spawn")
 local Session = require("server.core.session")
 local Movement = require("server.core.movement")
 local Absorption = require("server.core.absorption")
+local Collision = require("server.core.collision")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -27,7 +28,9 @@ local function step_absorption_pickup_growth(sim, _tick)
   Absorption.step(sim._state, sim._events)
 end
 local function step_entity_settlement(_sim, _tick) end
-local function step_collision_kill(_sim, _tick) end
+local function step_collision_kill(sim, _tick)
+  Collision.step(sim._state, sim._events)
+end
 local function step_death_drop(_sim, _tick) end
 local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
