@@ -1,0 +1,236 @@
+-- 吸附、拾取与 Food 积分成长结算。
+local Kernel = require("common.kernel.api")
+local Protocol = require("common.protocol.api").Protocol
+local Movement = require("server.core.movement")
+local Events = require("server.core.events")
+
+local Config = Kernel.Config
+local Formulas = Kernel.Formulas
+local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
+local FORWARD_ARC_COS = math.cos(math.rad(Config.ABSORPTION.FORWARD_ARC_DEG / 2))
+-- 半圆边界取闭区间，容忍 90° 三角函数在浮点运算下的微小误差。
+local ARC_BOUNDARY_EPSILON_M = 1e-9
+
+local Absorption = {}
+
+local function attributes_of(snake)
+  return snake.attributes or snake
+end
+
+local function buffs_of(snake)
+  return snake.buffs or snake
+end
+
+local function is_active_snake(snake)
+  return snake ~= nil and snake.in_use and not snake.leaving
+end
+
+local function head_contact_radius_m(snake)
+  local attributes = attributes_of(snake)
+  local buffs = buffs_of(snake)
+  return Formulas.effectiveDiameterM(
+    0,
+    attributes.size_tier or 0,
+    (buffs.giantize_ticks or 0) > 0
+  ) / 2
+end
+
+-- 后续 #14 在此接入已持技能防误顶与 DisguiseMine 豁免；本票保持所有在场拾取物可吸。
+---@param snake table?
+---@param pickup table?
+---@return boolean
+function Absorption.can_absorb(snake, pickup)
+  return snake ~= nil and pickup ~= nil
+end
+
+---@param snake table?
+---@return number
+function Absorption.effective_radius_m(snake)
+  if snake == nil then
+    return 0
+  end
+  local attributes = attributes_of(snake)
+  local buffs = buffs_of(snake)
+  return Formulas.effectiveMagnetRadiusM(
+    0,
+    attributes.magnet_tier or 0,
+    (buffs.vacuum_ticks or 0) > 0
+  )
+end
+
+---@param snake table
+---@param target_x_m number
+---@param target_y_m number
+---@return boolean
+function Absorption.is_in_forward_semicircle(snake, target_x_m, target_y_m)
+  if snake == nil then
+    return false
+  end
+  local effective_radius_m = Absorption.effective_radius_m(snake)
+  if effective_radius_m <= 0 then
+    return false
+  end
+  local dx_m = target_x_m - snake.x_m
+  local dy_m = target_y_m - snake.y_m
+  local distance_sq = dx_m * dx_m + dy_m * dy_m
+  if distance_sq > effective_radius_m * effective_radius_m then
+    return false
+  end
+  local distance_m = math.sqrt(distance_sq)
+  local forward_dot = dx_m * math.cos(snake.heading_rad) + dy_m * math.sin(snake.heading_rad)
+  return forward_dot + ARC_BOUNDARY_EPSILON_M >= distance_m * FORWARD_ARC_COS
+end
+
+---@param snake table
+---@return number
+function Absorption.attraction_speed_mps(snake)
+  return Formulas.absorptionSpeedMps(Movement.effective_speed_mps(snake))
+end
+
+---@param snake table
+---@param pickup_x_m number
+---@param pickup_y_m number
+---@return number, number, boolean
+function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m)
+  if snake == nil then
+    return pickup_x_m, pickup_y_m, false
+  end
+  local dx_m = snake.x_m - pickup_x_m
+  local dy_m = snake.y_m - pickup_y_m
+  local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
+  local contact_radius_m = head_contact_radius_m(snake)
+  local step_m = Absorption.attraction_speed_mps(snake) / Config.TICK_RATE
+  if distance_m <= step_m + contact_radius_m then
+    return snake.x_m, snake.y_m, true
+  end
+  local ratio = step_m / distance_m
+  return pickup_x_m + dx_m * ratio, pickup_y_m + dy_m * ratio, false
+end
+
+local function apply_pickup(snake, pickup_kind)
+  -- 后续 #12 / #14 按 pickup_kind 在此接入 StatPickup 与 SkillPickup 效果。
+  local food = Config.FOOD[pickup_kind]
+  if food == nil then
+    return 0
+  end
+  local score_delta = food.SCORE
+  snake.score = snake.score + score_delta
+  local segment_count = Formulas.segmentsFromScore(snake.score)
+  if segment_count > MAX_SEGMENTS then
+    segment_count = MAX_SEGMENTS
+  end
+  snake.segment_count = segment_count
+  if snake.segment_x_m == nil or snake.segment_y_m == nil then
+    snake.segment_x_m = snake.segment_x_m or {}
+    snake.segment_y_m = snake.segment_y_m or {}
+  end
+  Movement.sync_segments(snake)
+  return score_delta
+end
+
+local function pick_pickup(state, events, snake, pickup)
+  local pickup_id = pickup.entity_id
+  local pickup_kind = pickup.pickup_kind
+  local x_m = pickup.x_m
+  local y_m = pickup.y_m
+  if not state.pickups:remove(pickup_id) then
+    return false
+  end
+  local score_delta = apply_pickup(snake, pickup_kind)
+  if events ~= nil then
+    local event = Events.push(events, Protocol.EVENT_TYPES.PICKUP, state.tick)
+    if event ~= nil then
+      event.entity_id = snake.entity_id
+      event.pickup_id = pickup_id
+      event.pickup_kind = pickup_kind
+      event.x_m = x_m
+      event.y_m = y_m
+      event.score_delta = score_delta
+    end
+  end
+  return true
+end
+
+local function step_direct_collision(state, events)
+  local pickups = state.pickups
+  for pickup_index = 1, pickups.capacity do
+    local pickup = pickups.slots[pickup_index]
+    if pickup ~= nil and pickup.in_use then
+      for snake_index = 1, state.snake_capacity do
+        local snake = state.snakes[snake_index]
+        if is_active_snake(snake) then
+          local dx_m = pickup.x_m - snake.x_m
+          local dy_m = pickup.y_m - snake.y_m
+          local contact_radius_m = head_contact_radius_m(snake)
+          if dx_m * dx_m + dy_m * dy_m <= contact_radius_m * contact_radius_m then
+            pick_pickup(state, events, snake, pickup)
+            break
+          end
+        end
+      end
+    end
+  end
+end
+
+local function find_snake_by_entity_id(state, entity_id)
+  for snake_index = 1, state.snake_capacity do
+    local snake = state.snakes[snake_index]
+    if snake ~= nil and snake.in_use and snake.entity_id == entity_id then
+      return snake
+    end
+  end
+  return nil
+end
+
+local function find_absorbing_snake(state, pickup)
+  local owner_id = pickup.absorbed_by_entity_id or 0
+  if owner_id ~= 0 then
+    local owner = find_snake_by_entity_id(state, owner_id)
+    if is_active_snake(owner) then
+      return owner
+    end
+    pickup.absorbed_by_entity_id = 0
+  end
+  for snake_index = 1, state.snake_capacity do
+    local snake = state.snakes[snake_index]
+    if is_active_snake(snake)
+      and Absorption.can_absorb(snake, pickup)
+      and Absorption.is_in_forward_semicircle(snake, pickup.x_m, pickup.y_m)
+    then
+      pickup.absorbed_by_entity_id = snake.entity_id
+      return snake
+    end
+  end
+  return nil
+end
+
+local function step_absorption(state, events)
+  local pickups = state.pickups
+  for pickup_index = 1, pickups.capacity do
+    local pickup = pickups.slots[pickup_index]
+    if pickup ~= nil and pickup.in_use then
+      local snake = find_absorbing_snake(state, pickup)
+      if snake ~= nil then
+        local x_m, y_m, picked = Absorption.advance_absorbed_pickup(
+          snake,
+          pickup.x_m,
+          pickup.y_m
+        )
+        pickup.x_m = x_m
+        pickup.y_m = y_m
+        if picked then
+          pick_pickup(state, events, snake, pickup)
+        end
+      end
+    end
+  end
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue
+function Absorption.step(state, events)
+  step_direct_collision(state, events)
+  step_absorption(state, events)
+end
+
+return Absorption

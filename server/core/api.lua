@@ -3,6 +3,7 @@ local Simulation = require("server.core.simulation")
 local Events = require("server.core.events")
 local Phases = require("server.core.phases")
 local Spawn = require("server.core.spawn")
+local Absorption = require("server.core.absorption")
 
 return {
   Simulation = Simulation,
@@ -13,5 +14,12 @@ return {
   Spawn = {
     choose_safe_point = Spawn.choose_safe_point,
     is_invulnerable = Spawn.is_invulnerable,
+  },
+  Absorption = {
+    advance_absorbed_pickup = Absorption.advance_absorbed_pickup,
+    attraction_speed_mps = Absorption.attraction_speed_mps,
+    can_absorb = Absorption.can_absorb,
+    effective_radius_m = Absorption.effective_radius_m,
+    is_in_forward_semicircle = Absorption.is_in_forward_semicircle,
   },
 }

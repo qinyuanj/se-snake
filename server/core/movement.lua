@@ -10,6 +10,14 @@ local PATH_INITIAL_CAPACITY = 16
 
 local Movement = {}
 
+local function attributes_of(snake)
+  return snake.attributes or snake
+end
+
+local function buffs_of(snake)
+  return snake.buffs or snake
+end
+
 local function is_finite_number(value)
   return type(value) == "number"
     and value == value
@@ -25,13 +33,17 @@ local function normalize_angle(rad)
   return normalized
 end
 
-local function effective_speed_mps(snake)
+---@param snake table
+---@return number
+function Movement.effective_speed_mps(snake)
+  local attributes = attributes_of(snake)
+  local buffs = buffs_of(snake)
   return Formulas.effectiveSpeedMps(
     0,
-    snake.speed_tier or 0,
-    (snake.speed_boots_ticks or 0) > 0,
-    snake.mud_slowed == true,
-    (snake.golden_bell_ticks or 0) > 0
+    attributes.speed_tier or 0,
+    (buffs.speed_boots_ticks or 0) > 0,
+    buffs.mud_slowed == true,
+    (buffs.golden_bell_ticks or 0) > 0
   )
 end
 
@@ -189,6 +201,13 @@ local function update_segments_from_path(snake, spacing_m)
   end
 end
 
+---@param snake table
+---@param spacing_m number?
+function Movement.sync_segments(snake, spacing_m)
+  spacing_m = spacing_m or effective_spacing_m(snake)
+  update_segments_from_path(snake, spacing_m)
+end
+
 ---@param state SimulationState
 ---@param snake table
 function Movement.reset(state, snake)
@@ -248,14 +267,14 @@ local function step_snake(snake)
     snake.heading_rad = heading_rad
   end
 
-  local step_m = effective_speed_mps(snake) / TICK_RATE
+  local step_m = Movement.effective_speed_mps(snake) / TICK_RATE
   snake.x_m = snake.x_m + math.cos(heading_rad) * step_m
   snake.y_m = snake.y_m + math.sin(heading_rad) * step_m
 
   local spacing_m = effective_spacing_m(snake)
   append_path_point(snake, snake.x_m, snake.y_m)
   trim_path(snake, spacing_m)
-  update_segments_from_path(snake, spacing_m)
+  Movement.sync_segments(snake, spacing_m)
 end
 
 ---@param state SimulationState
