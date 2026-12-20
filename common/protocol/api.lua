@@ -1,8 +1,5 @@
--- 双端共享的协议版本与通道定义，不依赖任何引擎全局。
-local Protocol = {
-  VERSION = 1,
-  CHANNELS = {},
-}
+-- 双端共享的协议版本、通道与安全编解码，不依赖任何引擎全局。
+local Protocol = require("common.protocol.protocol")
 
 return {
   Protocol = Protocol,
