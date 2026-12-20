@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local Config = Kernel.Config
 local SKILL_CONFIG = Config.SKILLS.MudSwamp
@@ -11,6 +12,8 @@ local LANDING_TICKS = assert(math.tointeger(SKILL_CONFIG.LANDING_S * Config.TICK
 local DURATION_TICKS = assert(math.tointeger(SKILL_CONFIG.DURATION_S * Config.TICK_RATE))
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
+local SWAMP_QUERY_RADIUS_M = Config.SKILLS.MudSwamp.RADIUS_M
+local GRID_COLS = SpatialGrid.GRID_COLS
 
 local MudSwamp = {}
 
@@ -135,39 +138,65 @@ function MudSwamp.update_slowed(state)
   local placed = state.placed
   local snakes = state.snakes
   local capacity = state.snake_capacity
+  local placed_count = placed ~= nil and #placed or 0
+  local grid = nil
+  if placed_count > 0 then
+    grid = SpatialGrid.ensure(state)
+    SpatialGrid.rebuild_placed(grid, state)
+  end
+  local placed_head = grid ~= nil and grid.placed_head or nil
+  local placed_next = grid ~= nil and grid.placed_next or nil
   for i = 1, capacity do
     local snake = snakes[i]
-    if snake ~= nil and snake.in_use then
+    if snake ~= nil then
       local slowed = false
-      if placed ~= nil
-        and #placed > 0
+      if placed_count > 0
+        and placed ~= nil
+        and placed_head ~= nil
+        and placed_next ~= nil
+        and snake.in_use
         and (snake.protection_ticks or 0) <= 0
         and (snake.golden_bell_ticks or 0) <= 0
       then
         local x_m = snake.x_m
         local y_m = snake.y_m
         local entity_id = snake.entity_id
-        for j = 1, #placed do
-          local entity = placed[j]
-          if entity ~= nil
-            and entity.kind == MUD_SWAMP_KIND
-            and entity.activation_ticks == 0
-            and entity.remaining_ticks > 0
-            and entity.owner_id ~= entity_id
-          then
-            local dx_m = x_m - entity.x_m
-            local dy_m = y_m - entity.y_m
-            local radius_m = entity.radius_m
-            if dx_m * dx_m + dy_m * dy_m <= radius_m * radius_m then
-              slowed = true
+        local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+          x_m,
+          y_m,
+          SWAMP_QUERY_RADIUS_M
+        )
+        for row = min_row, max_row do
+          local row_offset = (row - 1) * GRID_COLS
+          for column = min_column, max_column do
+            local entity_index = placed_head[row_offset + column] or 0
+            while entity_index ~= 0 and not slowed do
+              local entity = placed[entity_index]
+              if entity ~= nil
+                and entity.kind == MUD_SWAMP_KIND
+                and entity.activation_ticks == 0
+                and entity.remaining_ticks > 0
+                and entity.owner_id ~= entity_id
+              then
+                local dx_m = x_m - entity.x_m
+                local dy_m = y_m - entity.y_m
+                local radius_m = entity.radius_m
+                if dx_m * dx_m + dy_m * dy_m <= radius_m * radius_m then
+                  slowed = true
+                end
+              end
+              entity_index = placed_next[entity_index] or 0
+            end
+            if slowed then
               break
             end
+          end
+          if slowed then
+            break
           end
         end
       end
       snake.mud_slowed = slowed
-    elseif snake ~= nil then
-      snake.mud_slowed = false
     end
   end
 end

@@ -3,6 +3,7 @@ local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Collision = require("server.core.collision")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local Config = Kernel.Config
 local MAX_PROJECTILES = Protocol.LIMITS.MAX_PROJECTILES
@@ -15,6 +16,7 @@ local INK_BOMB_FLIGHT_TICKS = assert(math.tointeger(Config.SKILLS.InkBomb.FLIGHT
 local FIRE_RING_EFFECT_TICKS = assert(math.tointeger(
   Config.SKILLS.FireRing.EXPAND_EFFECT_DURATION_S * TICK_RATE
 ))
+local GRID_COLS = SpatialGrid.GRID_COLS
 
 local AreaSkills = {}
 
@@ -358,25 +360,42 @@ local function kill_snakes_in_radius(
 )
   local radius_sq = radius_m * radius_m
   local marked = false
-  for i = 1, state.snake_capacity do
-    local victim = state.snakes[i]
-    if victim ~= nil
-      and victim.in_use
-      and victim.entity_id ~= owner_id
-      and victim.pending_death_cause == nil
-      and not Collision.is_invulnerable(victim)
-    then
-      local dx_m = victim.x_m - center_x_m
-      local dy_m = victim.y_m - center_y_m
-      if dx_m * dx_m + dy_m * dy_m <= radius_sq then
-        Collision.mark_death_by(
-          victim,
-          cause,
-          owner_id,
-          owner_kind,
-          owner_account_id
-        )
-        marked = true
+  local grid = SpatialGrid.ensure(state)
+  SpatialGrid.rebuild_snakes(grid, state)
+  local head_head = grid.head_head
+  local head_next = grid.head_next
+  local snakes = state.snakes
+  local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+    center_x_m,
+    center_y_m,
+    radius_m
+  )
+  for row = min_row, max_row do
+    local row_offset = (row - 1) * GRID_COLS
+    for column = min_column, max_column do
+      local snake_slot = head_head[row_offset + column] or 0
+      while snake_slot ~= 0 do
+        local victim = snakes[snake_slot]
+        if victim ~= nil
+          and victim.in_use
+          and victim.entity_id ~= owner_id
+          and victim.pending_death_cause == nil
+          and not Collision.is_invulnerable(victim)
+        then
+          local dx_m = victim.x_m - center_x_m
+          local dy_m = victim.y_m - center_y_m
+          if dx_m * dx_m + dy_m * dy_m <= radius_sq then
+            Collision.mark_death_by(
+              victim,
+              cause,
+              owner_id,
+              owner_kind,
+              owner_account_id
+            )
+            marked = true
+          end
+        end
+        snake_slot = head_next[snake_slot] or 0
       end
     end
   end

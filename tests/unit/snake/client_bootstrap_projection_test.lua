@@ -83,7 +83,7 @@ describe("client.app Bootstrap 投影与输入集成", function()
     assert.are.equal(12, projection:view().latest_tick)
     assert.are.equal(0, projection:view().snakes[1].x_m)
 
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire_one:gsub('"version":1', '"version":2', 1))
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire_one:gsub('"version":2', '"version":3', 1))
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients("not-json")
     assert.are.equal(12, projection:view().latest_tick)
 

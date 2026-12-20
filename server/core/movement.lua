@@ -8,7 +8,7 @@ local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
 local TWO_PI = math.pi * 2
 local MAX_TURN_RAD_PER_TICK = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / TICK_RATE
-local PATH_INITIAL_CAPACITY = 16
+local PATH_INITIAL_CAPACITY = 128
 
 local Movement = {}
 
@@ -55,6 +55,10 @@ local function ensure_path_capacity(snake, needed)
   end
   local new_x = {}
   local new_y = {}
+  for i = 1, new_capacity do
+    new_x[i] = 0
+    new_y[i] = 0
+  end
   local old_x = snake.path_x_m
   local old_y = snake.path_y_m
   local count = snake.path_count

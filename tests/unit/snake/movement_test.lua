@@ -375,27 +375,42 @@ describe("蛇体移动与操控：宿主适配链路", function()
     end)
 
     local fixed_step_s = 1 / Config.TICK_RATE
+    local snapshot_step_s = fixed_step_s * Protocol.SNAPSHOT.INTERVAL_TICKS
+    local snapshot_steps = Protocol.SNAPSHOT.INTERVAL_TICKS
     assert.is_true(ClientApp.Bootstrap.send(enter_message(1, "host-enter")))
+    fake:advance_time(fixed_step_s)
     fake:advance_time(fixed_step_s)
     assert.is_true(ClientApp.Bootstrap.send(select_color_message(2, "host-color", 6)))
     fake:advance_time(fixed_step_s)
+    assert.are.equal(1, #snapshots)
+    assert.are.equal(3, snapshots[#snapshots].tick)
     local born = snapshots[#snapshots].snakes[1]
 
     local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
     local spacing_m = Formulas.effectiveFollowSpacingM(0, 0, false)
-    fake:advance_time(fixed_step_s)
+    local wire_epsilon = 0.01
+    fake:advance_time(snapshot_step_s)
     local straight = snapshots[#snapshots].snakes[1]
-    assert.is_near(born.x_m + math.cos(born.heading_rad) * step_m, straight.x_m, EPSILON)
-    assert.is_near(born.y_m + math.sin(born.heading_rad) * step_m, straight.y_m, EPSILON)
+    assert.are.equal(6, snapshots[#snapshots].tick)
+    assert.is_near(
+      born.x_m + math.cos(born.heading_rad) * step_m * snapshot_steps,
+      straight.x_m,
+      wire_epsilon
+    )
+    assert.is_near(
+      born.y_m + math.sin(born.heading_rad) * step_m * snapshot_steps,
+      straight.y_m,
+      wire_epsilon
+    )
     assert.is_near(
       straight.x_m - math.cos(straight.heading_rad) * spacing_m,
       straight.segments[1].x_m,
-      EPSILON
+      wire_epsilon
     )
     assert.is_near(
       straight.y_m - math.sin(straight.heading_rad) * spacing_m,
       straight.segments[1].y_m,
-      EPSILON
+      wire_epsilon
     )
 
     local target_heading_rad = normalize_angle(born.heading_rad + math.pi / 2)
@@ -404,31 +419,34 @@ describe("蛇体移动与操控：宿主适配链路", function()
       math.cos(target_heading_rad),
       math.sin(target_heading_rad)
     )))
-    fake:advance_time(fixed_step_s)
+    fake:advance_time(snapshot_step_s)
     local after_one_tick = snapshots[#snapshots].snakes[1]
+    assert.are.equal(9, snapshots[#snapshots].tick)
 
     local max_turn_rad = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / Config.TICK_RATE
     assert.is_near(
-      max_turn_rad,
+      max_turn_rad * snapshot_steps,
       normalize_angle(after_one_tick.heading_rad - born.heading_rad),
-      EPSILON
+      wire_epsilon
     )
-    assert.is_near(
-      straight.x_m + math.cos(after_one_tick.heading_rad) * step_m,
-      after_one_tick.x_m,
-      EPSILON
-    )
-    assert.is_near(
-      straight.y_m + math.sin(after_one_tick.heading_rad) * step_m,
-      after_one_tick.y_m,
-      EPSILON
-    )
+    local expected_x_m = straight.x_m
+    local expected_y_m = straight.y_m
+    for turn_step = 1, snapshot_steps do
+      local heading_rad = born.heading_rad + max_turn_rad * turn_step
+      expected_x_m = expected_x_m + math.cos(heading_rad) * step_m
+      expected_y_m = expected_y_m + math.sin(heading_rad) * step_m
+    end
+    assert.is_near(expected_x_m, after_one_tick.x_m, wire_epsilon)
+    assert.is_near(expected_y_m, after_one_tick.y_m, wire_epsilon)
     assert.is_not_nil(after_one_tick.segments[1])
 
-    for _ = 1, 12 do
-      fake:advance_time(fixed_step_s)
+    local align_rounds = math.ceil(
+      math.ceil((math.pi / 2) / max_turn_rad) / snapshot_steps
+    )
+    for _ = 1, align_rounds do
+      fake:advance_time(snapshot_step_s)
     end
     local after_many_ticks = snapshots[#snapshots].snakes[1]
-    assert.is_near(0, normalize_angle(target_heading_rad - after_many_ticks.heading_rad), EPSILON)
+    assert.is_near(0, normalize_angle(target_heading_rad - after_many_ticks.heading_rad), wire_epsilon)
   end)
 end)

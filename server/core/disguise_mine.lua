@@ -3,6 +3,7 @@ local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Collision = require("server.core.collision")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local Config = Kernel.Config
 local SKILL_CONFIG = Config.SKILLS.DisguiseMine
@@ -16,6 +17,8 @@ local MAX_ACTIVE_COUNT = assert(math.tointeger(SKILL_CONFIG.MAX_ACTIVE_COUNT))
 local DISGUISE_AS = SKILL_CONFIG.DISGUISE_AS
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
+local MAX_HEAD_RADIUS_M = Config.ATTRIBUTES.SIZE.TEMP_MAX_DIAMETER_M / 2
+local GRID_COLS = SpatialGrid.GRID_COLS
 
 local DisguiseMine = {}
 
@@ -202,8 +205,11 @@ function DisguiseMine.resolve_triggers(state, events)
   if placed == nil or #placed == 0 then
     return
   end
+  local grid = SpatialGrid.ensure(state)
+  SpatialGrid.rebuild_snakes(grid, state)
+  local head_head = grid.head_head
+  local head_next = grid.head_next
   local snakes = state.snakes
-  local capacity = state.snake_capacity
   local write_index = 0
   local count = #placed
   for read_index = 1, count do
@@ -212,37 +218,57 @@ function DisguiseMine.resolve_triggers(state, events)
       local detonated = false
       if entity.kind == DISGUISE_MINE_KIND and entity.remaining_ticks > 0 then
         local owner_id = entity.owner_id
-        for snake_index = 1, capacity do
-          local snake = snakes[snake_index]
-          if snake ~= nil
-            and snake.in_use
-            and not snake.leaving
-            and snake.pending_death_cause == nil
-            and not belongs_to_owner(entity, snake.entity_id, snake.account_id)
-            and not Collision.is_invulnerable(snake)
-            and is_head_touching_mine(snake, entity)
-          then
-            if events ~= nil then
-              local hit = Events.push(events, Protocol.EVENT_TYPES.SKILL_HIT, state.tick)
-              if hit ~= nil then
-                hit.entity_id = owner_id
-                hit.victim_id = snake.entity_id
-                hit.skill = DISGUISE_MINE_SKILL
-                hit.x_m = entity.x_m
-                hit.y_m = entity.y_m
-                hit.score_delta = -(math.tointeger(snake.score) or 0)
+        local best_slot = 0
+        ---@type table?
+        local best_snake = nil
+        local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+          entity.x_m,
+          entity.y_m,
+          MAX_HEAD_RADIUS_M
+        )
+        for row = min_row, max_row do
+          local row_offset = (row - 1) * GRID_COLS
+          for column = min_column, max_column do
+            local snake_slot = head_head[row_offset + column] or 0
+            while snake_slot ~= 0 do
+              if best_slot == 0 or snake_slot < best_slot then
+                local snake = snakes[snake_slot]
+                if snake ~= nil
+                  and snake.in_use
+                  and not snake.leaving
+                  and snake.pending_death_cause == nil
+                  and not belongs_to_owner(entity, snake.entity_id, snake.account_id)
+                  and not Collision.is_invulnerable(snake)
+                  and is_head_touching_mine(snake, entity)
+                then
+                  best_slot = snake_slot
+                  best_snake = snake
+                end
               end
+              snake_slot = head_next[snake_slot] or 0
             end
-            Collision.mark_death_by(
-              snake,
-              DISGUISE_MINE_DEATH_CAUSE,
-              owner_id,
-              entity.owner_kind,
-              entity.owner_account_id
-            )
-            detonated = true
-            break
           end
+        end
+        if best_snake ~= nil then
+          if events ~= nil then
+            local hit = Events.push(events, Protocol.EVENT_TYPES.SKILL_HIT, state.tick)
+            if hit ~= nil then
+              hit.entity_id = owner_id
+              hit.victim_id = best_snake.entity_id
+              hit.skill = DISGUISE_MINE_SKILL
+              hit.x_m = entity.x_m
+              hit.y_m = entity.y_m
+              hit.score_delta = -(math.tointeger(best_snake.score) or 0)
+            end
+          end
+          Collision.mark_death_by(
+            best_snake,
+            DISGUISE_MINE_DEATH_CAUSE,
+            owner_id,
+            entity.owner_kind,
+            entity.owner_account_id
+          )
+          detonated = true
         end
       end
       if not detonated then

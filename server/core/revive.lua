@@ -36,37 +36,58 @@ function Revive.begin_waiting(state, snake)
   )))
   session.status = Revive.STATUS_REVIVE_WAITING
   session.entity_id = snake.entity_id
-  session.revive_waiting = {
-    entity_id = snake.entity_id,
-    total_ticks = total_ticks,
-    ready_tick = state.tick + total_ticks,
-    death_x_m = snake.x_m,
-    death_y_m = snake.y_m,
-    preserved = {
-      score = snake.score,
-      speed_pickup_count = snake.speed_pickup_count or 0,
-      size_pickup_count = snake.size_pickup_count or 0,
-      magnet_pickup_count = snake.magnet_pickup_count or 0,
-      held_skill = snake.held_skill,
-    },
-  }
+  local waiting = session.revive_waiting_buf
+  if waiting == nil then
+    waiting = {
+      preserved = {},
+    }
+    session.revive_waiting_buf = waiting
+  end
+  waiting.entity_id = snake.entity_id
+  waiting.total_ticks = total_ticks
+  waiting.ready_tick = state.tick + total_ticks
+  waiting.death_x_m = snake.x_m
+  waiting.death_y_m = snake.y_m
+  local preserved = waiting.preserved
+  preserved.score = snake.score
+  preserved.speed_pickup_count = snake.speed_pickup_count or 0
+  preserved.size_pickup_count = snake.size_pickup_count or 0
+  preserved.magnet_pickup_count = snake.magnet_pickup_count or 0
+  preserved.held_skill = snake.held_skill
+  session.revive_waiting = waiting
   return true
+end
+
+---@param state SimulationState
+---@param account_id string
+---@param target table
+---@return integer
+function Revive.fill_modes(state, account_id, target)
+  local count = 1
+  target[1] = Protocol.REVIVE_MODES.FREE
+  local account = state.account_contexts[account_id]
+  if account == nil then
+    return count
+  end
+  if account.paradise_coins >= Config.REVIVE.PARADISE_COIN_REVIVE_PRICE then
+    count = count + 1
+    target[count] = Protocol.REVIVE_MODES.PARADISE_COIN
+  end
+  if account.gold_beans >= Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS then
+    count = count + 1
+    target[count] = Protocol.REVIVE_MODES.KEEP_REVIVE
+  end
+  return count
 end
 
 ---@param state SimulationState
 ---@param account_id string
 ---@return string[]
 function Revive.available_modes(state, account_id)
-  local modes = { Protocol.REVIVE_MODES.FREE }
-  local account = state.account_contexts[account_id]
-  if account == nil then
-    return modes
-  end
-  if account.paradise_coins >= Config.REVIVE.PARADISE_COIN_REVIVE_PRICE then
-    modes[#modes + 1] = Protocol.REVIVE_MODES.PARADISE_COIN
-  end
-  if account.gold_beans >= Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS then
-    modes[#modes + 1] = Protocol.REVIVE_MODES.KEEP_REVIVE
+  local modes = {}
+  local count = Revive.fill_modes(state, account_id, modes)
+  for i = count + 1, #modes do
+    modes[i] = nil
   end
   return modes
 end

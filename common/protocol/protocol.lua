@@ -3,9 +3,13 @@ local codec = require("common.protocol.codec")
 local constants = require("common.protocol.constants")
 local gate = require("common.protocol.gate")
 local messages = require("common.protocol.messages")
+local snapshot_encoder = require("common.protocol.snapshot_encoder")
+local Kernel = require("common.kernel.api")
 
 local RESERVED_KEYS = { version = true, channel = true, type = true, seq = true }
 
+---@param source table
+---@return table<string, any>
 local function copy_map(source)
   local target = {}
   for key, value in pairs(source) do
@@ -14,6 +18,8 @@ local function copy_map(source)
   return target
 end
 
+---@param value any
+---@return any
 local function copy_value(value)
   if type(value) ~= "table" then
     return value
@@ -59,8 +65,14 @@ local Protocol = {
   PROJECTILE_KINDS = copy_map(messages.PROJECTILE_KINDS),
   EFFECT_KINDS = copy_map(messages.EFFECT_KINDS),
   RATE_LIMITS = copy_rate_limits(messages.RATE_LIMITS),
+  SNAPSHOT = copy_map(constants.SNAPSHOT),
   CommandGate = gate.CommandGate,
+  SnapshotEncoder = snapshot_encoder,
 }
+
+Protocol.SNAPSHOT.INTERVAL_TICKS = assert(math.tointeger(
+  Kernel.Config.TICK_RATE / Protocol.SNAPSHOT.BROADCAST_HZ
+))
 
 function Protocol.new_message(message_type, seq, fields)
   local definition = messages.MESSAGE_DEFINITIONS[message_type]

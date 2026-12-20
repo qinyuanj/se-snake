@@ -4,20 +4,9 @@ local Accounts = require("server.core.accounts")
 local Commands = require("server.core.commands")
 local Events = require("server.core.events")
 local Snapshot = require("server.core.snapshot")
-local Phases = require("server.core.phases")
-local Spawn = require("server.core.spawn")
 local Session = require("server.core.session")
-local Movement = require("server.core.movement")
-local Absorption = require("server.core.absorption")
-local Collision = require("server.core.collision")
-local Skills = require("server.core.skills")
-local DropPool = require("server.core.drop_pool")
-local MudSwamp = require("server.core.mud_swamp")
-local DisguiseMine = require("server.core.disguise_mine")
-local AreaSkills = require("server.core.area_skills")
-local Npc = require("server.core.npc")
-local AutoTurret = require("server.core.auto_turret")
 local Shop = require("server.core.shop")
+local Tick = require("server.core.tick")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -25,57 +14,6 @@ local Shop = require("server.core.shop")
 ---@field _events SnakeEventQueue
 local Simulation = {}
 Simulation.__index = Simulation
-
-local function step_commands(sim, tick)
-  sim._commands:apply_due(sim._state, sim._events, tick)
-end
-
-local function step_movement(sim, _tick)
-  Movement.step(sim._state)
-end
-local function step_absorption_pickup_growth(sim, _tick)
-  Absorption.step(sim._state, sim._events)
-end
-local function step_entity_settlement(sim, _tick)
-  AutoTurret.step(sim._state, sim._events)
-  DisguiseMine.resolve_triggers(sim._state, sim._events)
-end
-local function step_collision_kill(sim, _tick)
-  Collision.step(sim._state, sim._events)
-end
-local function step_death_drop(sim, _tick)
-  Collision.settle_deaths(sim._state, sim._events)
-end
-local function step_refresh(sim, _tick)
-  sim._state.natural_spawn:step(sim._state)
-end
-local function step_npc(sim, _tick)
-  Npc.step(sim._state, sim._events)
-end
-local function step_timers(_sim, _tick) end
-
-local function step_snapshot_events(sim, _tick)
-  Snapshot.finalize(sim._state)
-end
-
-local PHASE_HANDLERS = {
-  commands = step_commands,
-  movement = step_movement,
-  absorption_pickup_growth = step_absorption_pickup_growth,
-  entity_settlement = step_entity_settlement,
-  collision_kill = step_collision_kill,
-  death_drop = step_death_drop,
-  refresh = step_refresh,
-  npc = step_npc,
-  timers = step_timers,
-  snapshot_events = step_snapshot_events,
-}
-
-for i = 1, #Phases do
-  if PHASE_HANDLERS[Phases[i]] == nil then
-    error("缺少阶段处理器: " .. Phases[i])
-  end
-end
 
 -- 账号上下文（永久等级、余额、累计复活次数）跨退出重进保留；永久等级支持 options.permanent_upgrades 与 set_account_context 注入。
 ---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }?
@@ -128,26 +66,7 @@ end
 -- 固定步长推进一拍，宿主按 Config.TICK_RATE 驱动调用。
 ---@return integer
 function Simulation:step()
-  local state = self._state
-  state.tick = state.tick + 1
-  local tick = state.tick
-  -- 在 tick 边界先推进保护、Buff、掉落、放置物、飞行物与特效计时，保证本 tick 新获得的状态拥有完整时长。
-  Skills.advance_buffs(state)
-  Spawn.advance_protection(state)
-  DropPool.advance_timers(state)
-  MudSwamp.advance(state, self._events)
-  AutoTurret.advance(state, self._events)
-  DisguiseMine.advance(state, self._events)
-  AreaSkills.advance(state, self._events)
-  for i = 1, #Phases do
-    local phase_name = Phases[i]
-    local handler = PHASE_HANDLERS[phase_name]
-    if handler == nil then
-      error("缺少阶段处理器: " .. phase_name)
-    end
-    handler(self, tick)
-  end
-  return tick
+  return Tick.step(self._state, self._commands, self._events)
 end
 
 -- 返回递归只读副本；传入 local_account_id 时附带该账号的 local_player 投影。
@@ -155,6 +74,15 @@ end
 ---@return table
 function Simulation:snapshot(local_account_id)
   return Snapshot.create(self._state, local_account_id)
+end
+
+-- 热路径广播快照：复用编码器缓冲逐行写出，不创建整棵只读快照树。
+---@param seq integer
+---@param local_account_id string?
+---@param encoder table
+---@return string
+function Simulation:write_snapshot_wire(seq, local_account_id, encoder)
+  return Snapshot.write_wire(self._state, seq, local_account_id, encoder)
 end
 
 -- 退出房间：立即清理蛇体与等待态，重进时视为新会话且会话复活次数归零。

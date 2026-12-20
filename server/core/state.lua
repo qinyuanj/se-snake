@@ -29,6 +29,7 @@ local NPC_RNG_SEED_SALT = 0x9e3779b9
 ---@field projectiles ProjectilePool
 ---@field effects EffectPool
 ---@field placed table?
+---@field spatial_grid table?
 local State = {}
 State.__index = State
 
@@ -47,6 +48,7 @@ local function new_snake_slot()
     segment_count = 0,
     segment_x_m = nil,
     segment_y_m = nil,
+    segment_grid_next = nil,
     permanent_body_levels = 0,
     permanent_speed_levels = 0,
     permanent_size_levels = 0,
@@ -157,6 +159,7 @@ function State.new(options)
     placed = {},
     projectiles = AreaSkills.new_projectile_pool(),
     effects = AreaSkills.new_effect_pool(),
+    spatial_grid = nil,
   }, State)
 end
 

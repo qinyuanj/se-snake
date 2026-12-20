@@ -6,10 +6,14 @@ local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
 local Placed = require("server.core.placed")
 local DropPool = require("server.core.drop_pool")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local Config = Kernel.Config
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
+local MAX_HEAD_RADIUS_M = Config.ATTRIBUTES.SIZE.TEMP_MAX_DIAMETER_M / 2
+local GRID_COLS = SpatialGrid.GRID_COLS
+local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 
 local Collision = {}
 
@@ -250,14 +254,40 @@ function Collision.step(state, events)
       mark_death_fields(snake, Protocol.DEATH_CAUSES.WALL, 0, nil, nil)
     end
   end
+  local grid = SpatialGrid.ensure(state)
+  SpatialGrid.rebuild_snakes(grid, state)
+  local head_head = grid.head_head
+  local head_next = grid.head_next
+  local segment_head = grid.segment_head
+  local head_contact_radius_m = MAX_HEAD_RADIUS_M * 2
   for i = 1, capacity do
     local first = snakes[i]
     if first ~= nil
       and is_active_snake(first)
       and first.pending_death_cause == nil
     then
-      for j = i + 1, capacity do
-        local second = snakes[j]
+      local token = SpatialGrid.begin_candidates(grid)
+      local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+        first.x_m,
+        first.y_m,
+        head_contact_radius_m
+      )
+      for row = min_row, max_row do
+        local row_offset = (row - 1) * GRID_COLS
+        for column = min_column, max_column do
+          local candidate_slot = head_head[row_offset + column] or 0
+          while candidate_slot ~= 0 do
+            if candidate_slot > i then
+              SpatialGrid.add_candidate(grid, candidate_slot, token)
+            end
+            candidate_slot = head_next[candidate_slot] or 0
+          end
+        end
+      end
+      local candidates, candidate_count = SpatialGrid.sort_candidates(grid)
+      for candidate_index = 1, candidate_count do
+        local candidate_slot = candidates[candidate_index] or 0
+        local second = snakes[candidate_slot]
         if second ~= nil
           and is_active_snake(second)
           and second.pending_death_cause == nil
@@ -287,22 +317,58 @@ function Collision.step(state, events)
       and head.pending_death_cause == nil
       and not Collision.is_invulnerable(head)
     then
-      for j = 1, capacity do
-        local owner = snakes[j]
-        if j ~= i
-          and owner ~= nil
-          and is_active_snake(owner)
-          and Collision.head_on_body_contact(head, owner)
-        then
-          mark_death_fields(
-            head,
-            Protocol.DEATH_CAUSES.SNAKE_BODY,
-            owner.entity_id,
-            owner.kind,
-            owner.account_id
-          )
-          break
+      local head_radius_m = Collision.effective_radius_m(head)
+      local query_radius_m = head_radius_m + MAX_HEAD_RADIUS_M
+      local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
+        head.x_m,
+        head.y_m,
+        query_radius_m
+      )
+      local best_owner_slot = 0
+      ---@type table?
+      local best_owner = nil
+      for row = min_row, max_row do
+        local row_offset = (row - 1) * GRID_COLS
+        for column = min_column, max_column do
+          local entry = segment_head[row_offset + column] or 0
+          while entry ~= 0 do
+            local owner_slot = assert(math.tointeger((entry - 1) // SEGMENT_STRIDE + 1))
+            local segment_index = assert(math.tointeger((entry - 1) % SEGMENT_STRIDE + 1))
+            local owner_snake = snakes[owner_slot]
+            local owner_grid_next = owner_snake ~= nil and owner_snake.segment_grid_next or nil
+            local next_entry = owner_grid_next ~= nil
+              and (owner_grid_next[segment_index] or 0) or 0
+            if owner_slot ~= i and (best_owner_slot == 0 or owner_slot < best_owner_slot)
+              and owner_snake ~= nil
+              and is_active_snake(owner_snake)
+            then
+              local owner_radius_m = Collision.effective_radius_m(owner_snake)
+              local threshold_m = head_radius_m + owner_radius_m
+              local segment_x_m = owner_snake.segment_x_m
+              local segment_y_m = owner_snake.segment_y_m
+              local segment_x = segment_x_m ~= nil and segment_x_m[segment_index] or nil
+              local segment_y = segment_y_m ~= nil and segment_y_m[segment_index] or nil
+              if segment_x ~= nil and segment_y ~= nil then
+                local dx_m = segment_x - head.x_m
+                local dy_m = segment_y - head.y_m
+                if dx_m * dx_m + dy_m * dy_m <= threshold_m * threshold_m then
+                  best_owner_slot = owner_slot
+                  best_owner = owner_snake
+                end
+              end
+            end
+            entry = next_entry
+          end
         end
+      end
+      if best_owner ~= nil then
+        mark_death_fields(
+          head,
+          Protocol.DEATH_CAUSES.SNAKE_BODY,
+          best_owner.entity_id,
+          best_owner.kind,
+          best_owner.account_id
+        )
       end
     end
   end
