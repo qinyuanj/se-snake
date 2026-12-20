@@ -6,14 +6,16 @@ status: accepted
 
 满员场景下，权威模拟必须维持 30 Hz 以保证移动、碰撞、吸附与技能判定手感；但若沿用每 tick 全量广播快照，100 条蛇 + 400 个拾取物 + 60 个放置物会同时放大服务端序列化开销与每个客户端的网络负载。本 ADR 依据离线满员压测数据，定标快照广播频率、按本地玩家裁剪策略与坐标精度，并将这些参数收敛为协议层可调配置。
 
+> 路径过渡说明：本 ADR 的 30 Hz 模拟、10 Hz 快照、50 m 裁剪、3 位小数、协议 v2、单播策略与热路径性能基线全部保持有效。受 [ADR-0003](0003-module-directory-layout.md) 影响的实现路径随对应文件迁移切换；在对应文件实际迁移前，文中列出的旧路径继续有效。
+
 ## 决策
 
-- **模拟节拍保持 30 Hz**：`common/kernel/` 的 `Config.TICK_RATE = 30` 不变，`server/core/tick.lua` 作为固定十阶段主循环的单一调度入口；不通过降低模拟频率换取带宽。
-- **快照广播降至 10 Hz**：`common/protocol/constants.lua` 新增 `Protocol.SNAPSHOT` 配置，单一真源为 `common/protocol/constants.lua`，由 `common/protocol/protocol.lua` 暴露并计算 `INTERVAL_TICKS = TICK_RATE / BROADCAST_HZ = 3`；`server/app/runtime.lua` 按 `tick % INTERVAL_TICKS == 0` 触发快照，而不是每 tick 发送。
-- **按本地蛇头 50 m 裁剪**：`CLIP_ENABLED = true`、`CLIP_RADIUS_M = 50`。广播路径 `server/core/snapshot.lua` 的 `Snapshot.write_wire` 以本地玩家 **SnakeHead / 蛇头** 为圆心筛选实体；本地蛇始终保留，非本地蛇只要蛇头或任一 **SnakeSegment / 蛇身节** 落入半径内即保留，拾取物按中心点、放置物/飞行物/特效按中心点加自身半径判定。客户端尚未出生或无本地蛇时退化为全量快照。宿主 `server/app/host.lua` 在存在真人玩家时逐玩家生成裁剪快照并 `FireClient`，无真人玩家时才广播全量快照。
-- **坐标统一保留 3 位小数**：`POSITION_DECIMALS = 3`，由 `common/protocol/snapshot_encoder.lua` 的流式线格式编码器按定点数写出，避免无意义的浮点尾数扩大网络负载。
+- **模拟节拍保持 30 Hz**：`common/kernel/`（迁移目标 `common/arena_rules/`）的 `Config.TICK_RATE = 30` 不变，`server/core/tick.lua`（迁移目标 `server/arena/tick.lua`）作为固定十阶段主循环的单一调度入口；不通过降低模拟频率换取带宽。
+- **快照广播降至 10 Hz**：`common/protocol/constants.lua`（迁移目标 `common/arena_messages/constants.lua`）新增 `Protocol.SNAPSHOT` 配置，单一真源为该文件，由 `common/protocol/protocol.lua`（迁移目标 `common/arena_messages/protocol.lua`）暴露并计算 `INTERVAL_TICKS = TICK_RATE / BROADCAST_HZ = 3`；`server/app/runtime.lua`（迁移目标 `server/gate/runtime.lua`）按 `tick % INTERVAL_TICKS == 0` 触发快照，而不是每 tick 发送。
+- **按本地蛇头 50 m 裁剪**：`CLIP_ENABLED = true`、`CLIP_RADIUS_M = 50`。广播路径 `server/core/snapshot.lua`（迁移目标 `server/arena/snapshot.lua`）的 `Snapshot.write_wire` 以本地玩家 **SnakeHead / 蛇头** 为圆心筛选实体；本地蛇始终保留，非本地蛇只要蛇头或任一 **SnakeSegment / 蛇身节** 落入半径内即保留，拾取物按中心点、放置物/飞行物/特效按中心点加自身半径判定。客户端尚未出生或无本地蛇时退化为全量快照。宿主 `server/app/host.lua`（迁移目标 `server/gate/host.lua`）在存在真人玩家时逐玩家生成裁剪快照并 `FireClient`，无真人玩家时才广播全量快照。
+- **坐标统一保留 3 位小数**：`POSITION_DECIMALS = 3`，由 `common/protocol/snapshot_encoder.lua`（迁移目标 `common/arena_messages/snapshot_encoder.lua`）的流式线格式编码器按定点数写出，避免无意义的浮点尾数扩大网络负载。
 - **协议版本升级为 2**：`Protocol.VERSION = 2`。快照节拍、裁剪语义与线格式精度属于双端协议行为变更，旧版本客户端必须经版本校验被拒绝；相关单元测试与宿主适配测试同步更新。
-- **热路径零新增临时分配的实现基线**：`Protocol.SnapshotEncoder` 与 `Snapshot.write_wire` 复用输出 token 缓冲、行记录与蛇身节数组，不再为每个实体创建整棵快照树；`server/core/spatial_grid.lua` 以 10 m 均匀网格和预分配链表/候选缓冲承接碰撞、吸附、技能范围查询与 NPC 决策，所有 `step_*` 热路径不随实体数量新建临时表、拼接字符串或调用 `string.format`。
+- **热路径零新增临时分配的实现基线**：`Protocol.SnapshotEncoder` 与 `Snapshot.write_wire` 复用输出 token 缓冲、行记录与蛇身节数组，不再为每个实体创建整棵快照树；`server/core/spatial_grid.lua`（迁移目标 `server/arena/spatial_grid.lua`）以 10 m 均匀网格和预分配链表/候选缓冲承接碰撞、吸附、技能范围查询与 NPC 决策，所有 `step_*` 热路径不随实体数量新建临时表、拼接字符串或调用 `string.format`。
 
 ## 离线满员压测依据
 
@@ -42,7 +44,7 @@ status: accepted
 
 ## 后果
 
-- 调整 `Protocol.SNAPSHOT.BROADCAST_HZ` 时必须保证 `TICK_RATE / BROADCAST_HZ` 为整数，否则 `common/protocol/protocol.lua` 在加载期断言失败；`CLIP_RADIUS_M` 与 `POSITION_DECIMALS` 同样通过协议配置统一调整。
+- 调整 `Protocol.SNAPSHOT.BROADCAST_HZ` 时必须保证 `TICK_RATE / BROADCAST_HZ` 为整数，否则 `common/protocol/protocol.lua`（迁移目标 `common/arena_messages/protocol.lua`）在加载期断言失败；`CLIP_RADIUS_M` 与 `POSITION_DECIMALS` 同样通过协议配置统一调整。
 - 无本地蛇或房间无真人玩家时仍会生成全量快照，这是等待态/观战退化的已知上界；若未来出现大量无蛇观察者，需要另行增加裁剪中心或观察者策略。
 - 快照编码仍必须返回最终线格式字符串，因此不能宣称零分配；JUD-2 要求的是临时表/字符串不随实体数增长，最终字符串与有界临时缓冲记入性能测试预算。
 - 协议版本升级到 2 后，任何旧版客户端或测试夹具中的 `version = 1` 报文都必须被 `VERSION_MISMATCH` 拒绝。
