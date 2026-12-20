@@ -1,7 +1,9 @@
 -- 复活等待状态：阵亡后保留死亡坐标，并以整数 tick 计算免费复活倒计时。
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
+local Accounts = require("server.core.accounts")
 
+local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 
 local Revive = {}
@@ -22,7 +24,8 @@ function Revive.begin_waiting(state, snake)
   if session == nil then
     return false
   end
-  local permanent_levels = session.permanent_levels
+  local account = Accounts.ensure(state, snake.account_id)
+  local permanent_levels = account.permanent_levels
   local time_card_count = 0
   if permanent_levels ~= nil then
     time_card_count = permanent_levels.REVIVE_TIME_CARD or 0
@@ -39,8 +42,33 @@ function Revive.begin_waiting(state, snake)
     ready_tick = state.tick + total_ticks,
     death_x_m = snake.x_m,
     death_y_m = snake.y_m,
+    preserved = {
+      score = snake.score,
+      speed_pickup_count = snake.speed_pickup_count or 0,
+      size_pickup_count = snake.size_pickup_count or 0,
+      magnet_pickup_count = snake.magnet_pickup_count or 0,
+      held_skill = snake.held_skill,
+    },
   }
   return true
+end
+
+---@param state SimulationState
+---@param account_id string
+---@return string[]
+function Revive.available_modes(state, account_id)
+  local modes = { Protocol.REVIVE_MODES.FREE }
+  local account = state.account_contexts[account_id]
+  if account == nil then
+    return modes
+  end
+  if account.paradise_coins >= Config.REVIVE.PARADISE_COIN_REVIVE_PRICE then
+    modes[#modes + 1] = Protocol.REVIVE_MODES.PARADISE_COIN
+  end
+  if account.gold_beans >= Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS then
+    modes[#modes + 1] = Protocol.REVIVE_MODES.KEEP_REVIVE
+  end
+  return modes
 end
 
 ---@param state SimulationState
@@ -91,13 +119,14 @@ function Revive.build_local_player(state, account_id, session)
   if session == nil or session.entity_id == nil then
     return nil
   end
-  local permanent_levels = session.permanent_levels
+  local account = Accounts.ensure(state, account_id)
+  local permanent_levels = account.permanent_levels
   local player = {
     entity_id = session.entity_id,
     account_id = account_id,
-    gold_beans = session.gold_beans or 0,
-    paradise_coins = session.paradise_coins or 0,
-    lifetime_revive_count = session.lifetime_revive_count or 0,
+    gold_beans = account.gold_beans,
+    paradise_coins = account.paradise_coins,
+    lifetime_revive_count = account.lifetime_revive_count,
     session_revive_count = session.session_revive_count or 0,
     upgrades = {
       SNAKE_BODY = permanent_levels.SNAKE_BODY,
@@ -112,7 +141,7 @@ function Revive.build_local_player(state, account_id, session)
     player.revive = {
       remaining_ticks = Revive.remaining_ticks(state, session),
       total_ticks = waiting.total_ticks,
-      available_modes = { Protocol.REVIVE_MODES.FREE },
+      available_modes = Revive.available_modes(state, account_id),
     }
   end
   return player

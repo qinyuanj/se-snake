@@ -1,6 +1,7 @@
 -- 出生装配：在安全点创建或重置蛇体，并管理出生保护计时。
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
+local Accounts = require("server.core.accounts")
 local Movement = require("server.core.movement")
 local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
@@ -124,9 +125,13 @@ end
 ---@param snake table
 ---@param account_id string
 ---@param color_index integer
-function Spawn.place_player(state, snake, account_id, color_index)
-  local session = state.sessions[account_id]
-  local permanent_levels = session ~= nil and session.permanent_levels or nil
+---@param restore table?
+function Spawn.place_player(state, snake, account_id, color_index, restore)
+  local account = nil
+  if account_id ~= nil then
+    account = Accounts.ensure(state, account_id)
+  end
+  local permanent_levels = account ~= nil and account.permanent_levels or nil
   local body_levels = permanent_levels ~= nil and permanent_levels.SNAKE_BODY or 0
   if body_levels < 0 then
     body_levels = 0
@@ -140,17 +145,17 @@ function Spawn.place_player(state, snake, account_id, color_index)
   snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
   snake.permanent_size_levels = permanent_levels ~= nil and permanent_levels.SIZE or 0
   snake.permanent_magnet_levels = permanent_levels ~= nil and permanent_levels.MAGNET or 0
-  snake.speed_pickup_count = 0
-  snake.size_pickup_count = 0
-  snake.magnet_pickup_count = 0
-  snake.score = Formulas.initialScore(body_levels)
+  snake.speed_pickup_count = restore ~= nil and restore.speed_pickup_count or 0
+  snake.size_pickup_count = restore ~= nil and restore.size_pickup_count or 0
+  snake.magnet_pickup_count = restore ~= nil and restore.magnet_pickup_count or 0
+  snake.score = restore ~= nil and restore.score or Formulas.initialScore(body_levels)
   snake.speed_boots_ticks = 0
   snake.giantize_ticks = 0
   snake.vacuum_ticks = 0
   snake.golden_bell_ticks = 0
   snake.protection_ticks = SPAWN_PROTECTION_TICKS
   snake.mud_slowed = false
-  snake.held_skill = nil
+  snake.held_skill = restore ~= nil and restore.held_skill or nil
   snake.leaving = false
 
   local blockers = collect_blockers(state, snake)
@@ -193,13 +198,14 @@ end
 ---@param state SimulationState
 ---@param account_id string
 ---@param color_index integer
+---@param restore table?
 ---@return table?
-function Spawn.spawn_player(state, account_id, color_index)
+function Spawn.spawn_player(state, account_id, color_index, restore)
   local snake = state:allocate_snake()
   if not snake then
     return nil
   end
-  Spawn.place_player(state, snake, account_id, color_index)
+  Spawn.place_player(state, snake, account_id, color_index, restore)
   return snake
 end
 

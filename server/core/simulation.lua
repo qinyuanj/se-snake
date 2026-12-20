@@ -1,5 +1,6 @@
 -- 权威模拟编排：固定步长推进，每个 tick 严格按十阶段顺序执行。
 local State = require("server.core.state")
+local Accounts = require("server.core.accounts")
 local Commands = require("server.core.commands")
 local Events = require("server.core.events")
 local Snapshot = require("server.core.snapshot")
@@ -67,7 +68,7 @@ for i = 1, #Phases do
   end
 end
 
--- 账号级永久强化经 options.permanent_upgrades 注入，会话退出重进与免费复活均沿用该真源。
+-- 账号上下文（永久等级、余额、累计复活次数）跨退出重进保留；永久等级支持 options.permanent_upgrades 与 set_account_context 注入。
 ---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
@@ -141,7 +142,15 @@ end
 ---@param levels table
 ---@return boolean, string?
 function Simulation:set_permanent_levels(account_id, levels)
-  return Session.set_permanent_levels(self._state, account_id, levels)
+  return Accounts.set_permanent_levels(self._state, account_id, levels)
+end
+
+-- 注入账号级只读上下文：余额、累计复活次数与永久等级；已入房会话的快照立即反映注入值。
+---@param account_id string
+---@param context { gold_beans: integer?, paradise_coins: integer?, lifetime_revive_count: integer?, permanent_levels: table? }
+---@return boolean, string?
+function Simulation:set_account_context(account_id, context)
+  return Accounts.set_context(self._state, account_id, context)
 end
 
 -- 取走自上次调用以来的事件副本；宿主应每个 tick 调用一次，队列容量等于单条事件消息上限。

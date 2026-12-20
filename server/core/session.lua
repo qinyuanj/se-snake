@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Spawn = require("server.core.spawn")
 local Revive = require("server.core.revive")
 local Skills = require("server.core.skills")
+local Accounts = require("server.core.accounts")
 
 local Config = Kernel.Config
 local MIN_COLOR_INDEX = Protocol.LIMITS.MIN_COLOR_INDEX
@@ -13,45 +14,6 @@ local STATUS_WAITING = "waiting"
 local STATUS_ACTIVE = "active"
 
 local Session = {}
-
-local UPGRADE_LIMITS = {
-  { key = Protocol.UPGRADES.SNAKE_BODY, max = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS },
-  { key = Protocol.UPGRADES.SPEED, max = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS },
-  { key = Protocol.UPGRADES.SIZE, max = Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS },
-  { key = Protocol.UPGRADES.MAGNET, max = Config.PERMANENT_UPGRADES.MAGNET.MAX_LEVELS },
-  {
-    key = Protocol.UPGRADES.REVIVE_TIME_CARD,
-    max = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.MAX_LEVELS,
-  },
-}
-
-local UPGRADE_MAX_BY_KEY = {}
-for i = 1, #UPGRADE_LIMITS do
-  local item = UPGRADE_LIMITS[i]
-  UPGRADE_MAX_BY_KEY[item.key] = item.max
-end
-
-local function normalize_permanent_levels(source)
-  local levels = {}
-  for i = 1, #UPGRADE_LIMITS do
-    local item = UPGRADE_LIMITS[i]
-    local level = 0
-    local raw = source ~= nil and source[item.key] or nil
-    if type(raw) == "number" then
-      local integer = math.tointeger(raw)
-      if integer ~= nil then
-        if integer < 0 then
-          integer = 0
-        elseif integer > item.max then
-          integer = item.max
-        end
-        level = integer
-      end
-    end
-    levels[item.key] = level
-  end
-  return levels
-end
 
 local function valid_account_id(account_id)
   return type(account_id) == "string"
@@ -81,67 +43,17 @@ function Session.enter(state, account_id)
   if existing ~= nil then
     return existing
   end
+  Accounts.ensure(state, account_id)
   local session = {
     status = STATUS_WAITING,
     color_index = nil,
-    permanent_levels = normalize_permanent_levels(state.permanent_upgrades_by_account[account_id]),
     entity_id = nil,
-    gold_beans = 0,
-    paradise_coins = 0,
-    lifetime_revive_count = 0,
     session_revive_count = 0,
     revive_waiting = nil,
   }
   state.sessions[account_id] = session
   state.session_order[#state.session_order + 1] = account_id
   return session
-end
-
--- 永久等级写入账号会话；蛇体在出生与复活时读取，不直接改写当前存活蛇体。
----@param state SimulationState
----@param account_id string
----@param levels table
----@return boolean, string?
-function Session.set_permanent_levels(state, account_id, levels)
-  if not valid_account_id(account_id) then
-    return false, "账号标识非法"
-  end
-  if type(levels) ~= "table" then
-    return false, "永久等级必须是表"
-  end
-  local accepted = {}
-  for key, value in pairs(levels) do
-    local max_levels = UPGRADE_MAX_BY_KEY[key]
-    if max_levels == nil then
-      return false, "未知永久等级字段: " .. tostring(key)
-    end
-    if type(value) ~= "number"
-      or math.tointeger(value) == nil
-      or value < 0
-      or value > max_levels
-    then
-      return false, "永久等级非法: " .. tostring(key)
-    end
-    accepted[key] = math.tointeger(value)
-  end
-  local existing = state.sessions[account_id]
-  local base = existing ~= nil and existing.permanent_levels
-    or state.permanent_upgrades_by_account[account_id]
-  local merged = normalize_permanent_levels(base)
-  for key, value in pairs(accepted) do
-    merged[key] = value
-  end
-  ---@type table?
-  local session = existing
-  if session == nil then
-    session = Session.enter(state, account_id)
-  end
-  if session == nil then
-    return false, "账号标识非法"
-  end
-  session.permanent_levels = merged
-  state.permanent_upgrades_by_account[account_id] = normalize_permanent_levels(merged)
-  return true
 end
 
 ---@param state SimulationState
@@ -178,8 +90,11 @@ function Session.choose_revive(state, account_id, mode)
   if not valid_account_id(account_id) then
     return nil, nil, "账号标识非法"
   end
-  if mode ~= Protocol.REVIVE_MODES.FREE then
-    return nil, nil, "当前仅支持免费复活"
+  if mode ~= Protocol.REVIVE_MODES.FREE
+    and mode ~= Protocol.REVIVE_MODES.PARADISE_COIN
+    and mode ~= Protocol.REVIVE_MODES.KEEP_REVIVE
+  then
+    return nil, nil, "不支持的复活方式"
   end
   local session = state.sessions[account_id]
   if session == nil then
@@ -191,14 +106,44 @@ function Session.choose_revive(state, account_id, mode)
   if session.color_index == nil then
     return nil, nil, "尚未选择配色"
   end
-  if Revive.remaining_ticks(state, session) > 0 then
-    return nil, nil, "复活倒计时尚未归零"
+  local waiting = session.revive_waiting
+  if waiting == nil then
+    return nil, nil, "当前不在复活等待态"
   end
-  local snake = Spawn.spawn_player(state, account_id, session.color_index)
+  if state:find_snake_by_account(account_id) ~= nil then
+    return nil, nil, "玩家仍存活"
+  end
+  local account = Accounts.ensure(state, account_id)
+  if mode == Protocol.REVIVE_MODES.FREE then
+    if Revive.remaining_ticks(state, session) > 0 then
+      return nil, nil, "复活倒计时尚未归零"
+    end
+  elseif mode == Protocol.REVIVE_MODES.PARADISE_COIN then
+    if account.paradise_coins < Config.REVIVE.PARADISE_COIN_REVIVE_PRICE then
+      return nil, nil, "乐园币不足"
+    end
+  elseif account.gold_beans < Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS then
+    return nil, nil, "金豆不足"
+  end
+  local restore = nil
+  if mode == Protocol.REVIVE_MODES.KEEP_REVIVE then
+    restore = waiting.preserved
+  end
+  local snake = Spawn.spawn_player(state, account_id, session.color_index, restore)
   if snake == nil then
     return nil, nil, "出生点分配失败"
   end
+  if mode == Protocol.REVIVE_MODES.PARADISE_COIN then
+    account.paradise_coins = assert(math.tointeger(
+      account.paradise_coins - Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
+    ))
+  elseif mode == Protocol.REVIVE_MODES.KEEP_REVIVE then
+    account.gold_beans = assert(math.tointeger(
+      account.gold_beans - Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
+    ))
+  end
   session.session_revive_count = session.session_revive_count + 1
+  account.lifetime_revive_count = account.lifetime_revive_count + 1
   session.status = STATUS_ACTIVE
   session.entity_id = snake.entity_id
   session.revive_waiting = nil

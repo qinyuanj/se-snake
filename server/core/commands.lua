@@ -1,6 +1,7 @@
 -- 带 tick 的指令队列：按绝对 tick 与提交顺序确定性结算，并复用协议指令网关。
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
+local Accounts = require("server.core.accounts")
 local Session = require("server.core.session")
 local Movement = require("server.core.movement")
 local Skills = require("server.core.skills")
@@ -105,24 +106,36 @@ local function cast_skill(state, events, entry)
 end
 
 ---@param events SnakeEventQueue
+---@param state SimulationState
 ---@param snake table
 ---@param session table
+---@param mode string
 ---@param tick integer
-local function push_revive_event(events, snake, session, tick)
+local function push_revive_event(events, state, snake, session, mode, tick)
   local event = Events.push(events, Protocol.EVENT_TYPES.REVIVE, tick)
   if not event then
     return
   end
+  local account = Accounts.ensure(state, snake.account_id)
   event.entity_id = snake.entity_id
   event.account_id = snake.account_id
-  event.mode = Protocol.REVIVE_MODES.FREE
+  event.mode = mode
   event.x_m = snake.x_m
   event.y_m = snake.y_m
   event.heading_rad = snake.heading_rad
   event.protection_ticks = snake.protection_ticks
   event.score = snake.score
   event.session_revive_count = session.session_revive_count
-  event.lifetime_revive_count = session.lifetime_revive_count or 0
+  event.lifetime_revive_count = account.lifetime_revive_count
+  if snake.kind ~= Protocol.ENTITY_KINDS.PLAYER then
+    return
+  end
+  local delta = Events.push(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA, tick)
+  if delta ~= nil then
+    delta.board = Protocol.LEADERBOARD_BOARDS.REVIVES
+    delta.account_id = snake.account_id
+    delta.delta = 1
+  end
 end
 
 ---@param events SnakeEventQueue
@@ -157,13 +170,14 @@ function Commands:_apply(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.SELECT_COLOR then
     select_color(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE then
+    local mode = entry.message.mode
     local snake, session = Session.choose_revive(
       state,
       entry.account_id,
-      entry.message.mode
+      mode
     )
     if snake ~= nil and session ~= nil then
-      push_revive_event(events, snake, session, tick)
+      push_revive_event(events, state, snake, session, mode, tick)
     end
   elseif message_type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
     local snake = state:find_snake_by_account(entry.account_id)
