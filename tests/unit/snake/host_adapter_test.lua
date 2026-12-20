@@ -6,6 +6,16 @@ local ClientApp = require("client.app.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
 
+local function player_count(snapshot)
+  local count = 0
+  for i = 1, #snapshot.snakes do
+    if snapshot.snakes[i].kind == Protocol.ENTITY_KINDS.PLAYER then
+      count = count + 1
+    end
+  end
+  return count
+end
+
 local function select_color_message(seq, request_id, color_index)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
     request_id = request_id,
@@ -144,7 +154,7 @@ describe("server.app Host 宿主适配", function()
     assert.are.equal(2, #snapshots)
     assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, snapshots[2].type)
     assert.are.equal(2, snapshots[2].tick)
-    assert.are.equal(1, #snapshots[2].snakes)
+    assert.are.equal(1, player_count(snapshots[2]))
     assert.are.equal("acc-1", snapshots[2].snakes[1].account_id)
     assert.are.equal(7, snapshots[2].snakes[1].color_index)
     assert.is_true(snapshots[2].seq > events[1].seq)
@@ -203,7 +213,7 @@ describe("server.app Host 宿主适配", function()
     local color_wire = assert(Protocol.encode(select_color_message(2, "color-version", 5)))
     command_remote:FireServer(color_wire)
     fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(1, #snapshots[3].snakes)
+    assert.are.equal(1, player_count(snapshots[3]))
     assert.are.equal("acc-1", snapshots[3].snakes[1].account_id)
     assert.are.equal(5, snapshots[3].snakes[1].color_index)
     assert.are.equal(1, #events)

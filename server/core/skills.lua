@@ -4,8 +4,10 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Placed = require("server.core.placed")
 local AutoTurret = require("server.core.auto_turret")
 local Scalpel = require("server.core.scalpel")
+local DisguiseMine = require("server.core.disguise_mine")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -76,6 +78,7 @@ function Skills.can_cast(snake, skill)
     or skill == Protocol.SKILLS.MUD_SWAMP
     or skill == Protocol.SKILLS.AUTO_TURRET
     or skill == Protocol.SKILLS.SCALPEL
+    or skill == Protocol.SKILLS.DISGUISE_MINE
     or AREA_SKILLS[skill] == true
 end
 
@@ -102,6 +105,9 @@ function Skills.cast(state, snake, skill, events)
   end
   if skill == Protocol.SKILLS.SCALPEL then
     return Scalpel.cast(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.DISGUISE_MINE then
+    return DisguiseMine.cast(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
@@ -150,31 +156,7 @@ end
 ---@param owner_account_id string?
 ---@return integer
 function Skills.clear_placed_on_leave(state, owner_id, owner_account_id)
-  local placed = state ~= nil and state.placed or nil
-  if placed == nil then
-    return 0
-  end
-  local removed = 0
-  local write_index = 0
-  local count = #placed
-  for read_index = 1, count do
-    local entity = placed[read_index]
-    if entity ~= nil then
-      local matches_owner = entity.owner_id == owner_id
-        or (owner_account_id ~= nil
-          and entity.owner_account_id == owner_account_id)
-      if matches_owner then
-        removed = removed + 1
-      else
-        write_index = write_index + 1
-        placed[write_index] = entity
-      end
-    end
-  end
-  for i = write_index + 1, count do
-    placed[i] = nil
-  end
-  return removed
+  return Placed.clear_by_owner(state, owner_id, owner_account_id)
 end
 
 return Skills

@@ -10,6 +10,7 @@ local MAX_SNAKES = Protocol.LIMITS.MAX_SNAKES
 local MAX_ENTITY_ID = Protocol.LIMITS.MAX_ENTITY_ID
 local MIN_ENTITY_ID = Protocol.LIMITS.MIN_ENTITY_ID
 local DEFAULT_SEED = 1
+local NPC_RNG_SEED_SALT = 0x9e3779b9
 
 ---@class SimulationState
 ---@field tick integer
@@ -17,9 +18,9 @@ local DEFAULT_SEED = 1
 ---@field next_entity_id integer
 ---@field snakes table[]
 ---@field snake_capacity integer
----@field snake_free_top integer
----@field snake_free_slots integer[]
 ---@field rng SnakeRng
+---@field npc_rng SnakeRng
+---@field npc_enabled boolean
 ---@field sessions table<string, table>
 ---@field session_order string[]
 ---@field account_contexts table<string, SnakeAccountContext>
@@ -113,7 +114,7 @@ local function reset_snake_runtime(snake)
   snake.pending_killer_account_id = nil
 end
 
----@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>? }
+---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }
 ---@return SimulationState
 function State.new(options)
   local seed = options.seed
@@ -124,11 +125,11 @@ function State.new(options)
   if rng == nil then
     rng = Rng.new(seed)
   end
+  -- NPC 使用独立派生随机流，保证玩家与自然刷新序列不被 NPC 调度扰动。
+  local npc_rng = Rng.new((seed + NPC_RNG_SEED_SALT) & 0xffffffff)
   local snakes = {}
-  local free_slots = {}
   for i = 1, MAX_SNAKES do
     snakes[i] = new_snake_slot()
-    free_slots[i] = MAX_SNAKES - i + 1
   end
   local pickups = Pickups.new()
   return setmetatable({
@@ -137,9 +138,9 @@ function State.new(options)
     next_entity_id = MIN_ENTITY_ID,
     snakes = snakes,
     snake_capacity = MAX_SNAKES,
-    snake_free_top = MAX_SNAKES,
-    snake_free_slots = free_slots,
     rng = rng,
+    npc_rng = npc_rng,
+    npc_enabled = options.npc_enabled ~= false,
     sessions = {},
     session_order = {},
     account_contexts = Accounts.from_permanent_upgrades(options.permanent_upgrades),
@@ -163,18 +164,11 @@ function State:find_snake_by_account(account_id)
   return nil
 end
 
+---@param slot_index integer
 ---@return table?
-function State:allocate_snake()
-  if self.snake_free_top < 1 or self.next_entity_id > MAX_ENTITY_ID then
-    return nil
-  end
-  local slot_index = self.snake_free_slots[self.snake_free_top]
-  if slot_index == nil then
-    return nil
-  end
-  self.snake_free_top = self.snake_free_top - 1
+local function allocate_at(self, slot_index)
   local snake = self.snakes[slot_index]
-  if snake == nil then
+  if snake == nil or snake.in_use then
     return nil
   end
   snake.in_use = true
@@ -182,6 +176,35 @@ function State:allocate_snake()
   reset_snake_runtime(snake)
   self.next_entity_id = self.next_entity_id + 1
   return snake
+end
+
+-- 玩家优先占用低槽位、NPC 优先占用高槽位，保证快照中真人实体顺序稳定。
+---@return table?
+function State:allocate_snake()
+  if self.next_entity_id > MAX_ENTITY_ID then
+    return nil
+  end
+  for slot_index = 1, self.snake_capacity do
+    local snake = self.snakes[slot_index]
+    if snake ~= nil and not snake.in_use then
+      return allocate_at(self, slot_index)
+    end
+  end
+  return nil
+end
+
+---@return table?
+function State:allocate_npc_snake()
+  if self.next_entity_id > MAX_ENTITY_ID then
+    return nil
+  end
+  for slot_index = self.snake_capacity, 1, -1 do
+    local snake = self.snakes[slot_index]
+    if snake ~= nil and not snake.in_use then
+      return allocate_at(self, slot_index)
+    end
+  end
+  return nil
 end
 
 ---@param slot_index integer
@@ -194,8 +217,6 @@ function State:release_snake_at(slot_index)
   snake.in_use = false
   snake.entity_id = 0
   reset_snake_runtime(snake)
-  self.snake_free_top = self.snake_free_top + 1
-  self.snake_free_slots[self.snake_free_top] = slot_index
   return true
 end
 

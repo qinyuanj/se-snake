@@ -1,4 +1,4 @@
-local Core = require("server.core.api")
+local Core = require("tests.support.player_core")
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local FakeHost = require("tests.support.fake_host")

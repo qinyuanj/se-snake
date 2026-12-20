@@ -128,7 +128,6 @@ function Scalpel.cast(state, snake, events)
     local victim = state.snakes[i]
     if victim ~= nil
       and victim.in_use
-      and not victim.leaving
       and victim.entity_id ~= snake.entity_id
       and victim.pending_death_cause == nil
       and not Collision.is_invulnerable(victim)

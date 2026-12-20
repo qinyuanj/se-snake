@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
+local Placed = require("server.core.placed")
 local DropPool = require("server.core.drop_pool")
 
 local Config = Kernel.Config
@@ -27,7 +28,7 @@ local function buffs_of(snake)
 end
 
 local function is_active_snake(snake)
-  return snake ~= nil and snake.in_use and not snake.leaving
+  return snake ~= nil and snake.in_use
 end
 
 ---@param snake table?
@@ -338,6 +339,9 @@ function Collision.settle_deaths(state, events)
           victim_id,
           cause
         )
+      end
+      if snake.kind == Protocol.ENTITY_KINDS.NPC and snake.leaving then
+        Placed.clear_by_owner(state, snake.entity_id)
       end
       DropPool.settle_death(state, events, snake)
       Revive.begin_waiting(state, snake)
