@@ -1,5 +1,5 @@
 -- 权威模拟状态：实体结构在初始化期预分配，释放槽位后循环复用。
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 local Rng = require("server.core.rng")
 local Pickups = require("server.core.pickups")
 local NaturalSpawn = require("server.core.natural_spawn")

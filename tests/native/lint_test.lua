@@ -215,7 +215,7 @@ describe("repo Lua syntax & Luacheck static lint", function()
       "end",
       "return M",
     }, "\n")
-    local pureIssues = check_source_with_stack(stack, "common/kernel/probe.lua", badPureSample)
+    local pureIssues = check_source_with_stack(stack, "common/arena_rules/probe.lua", badPureSample)
     local codes = {}
     for _, issue in ipairs(pureIssues) do
       codes[issue.code] = true

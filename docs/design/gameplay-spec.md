@@ -1,6 +1,6 @@
 # 百人贪吃蛇大战 — 玩法策划规格书（v1.00）
 
-> 本文档由策划草案整理定稿，作为 `common/kernel/`、`server/core/` 与 `client/` 研发的唯一玩法规格真源。领域术语与 [GLOSSARY.md](../../GLOSSARY.md) 保持一致。
+> 本文档由策划草案整理定稿，作为 `common/arena_rules/`、`server/core/` 与 `client/` 研发的唯一玩法规格真源。领域术语与 [GLOSSARY.md](../../GLOSSARY.md) 保持一致。
 
 ## 0. 定稿修订摘要
 

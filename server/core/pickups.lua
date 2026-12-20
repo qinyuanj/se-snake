@@ -1,5 +1,5 @@
 -- 拾取物槽位状态：初始化期预分配，按池容量回收复用，不泄露内部可变表。
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 
 local MAX_PICKUPS = Protocol.LIMITS.MAX_PICKUPS
 local MAX_ENTITY_ID = Protocol.LIMITS.MAX_ENTITY_ID

@@ -1,6 +1,6 @@
 -- NPC AI 决策规则：整数 tick 节拍、合法目标筛选与技能检测几何。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Skills = require("server.core.skills")
 local DropPool = require("server.core.drop_pool")
 local Movement = require("server.core.movement")

@@ -1,6 +1,6 @@
 -- 技能持有与释放规则：技能标识、时长与数值统一来自 Config/Protocol。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")

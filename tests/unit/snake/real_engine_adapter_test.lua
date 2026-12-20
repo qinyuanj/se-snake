@@ -1,8 +1,8 @@
 -- 真实引擎宿主适配测试：入口启动、Players 生命周期、GM 自定义事件、Task 异步与 UI/摇杆挂载。
 local FakeHost = require("tests.support.fake_host")
 local FakeServices = require("tests.support.fake_services")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.app.api")
 local ClientApp = require("client.app.api")
 

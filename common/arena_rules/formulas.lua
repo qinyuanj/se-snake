@@ -1,6 +1,6 @@
 -- 双端共享的纯规则公式；所有参数从 Config 唯一真源读取，不依赖任何引擎全局。
 
-local Config = require("common.kernel.config")
+local Config = require("common.arena_rules.config")
 
 local Formulas = {}
 

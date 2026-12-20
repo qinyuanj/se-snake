@@ -1,6 +1,6 @@
 -- 账号上下文：账号级余额、累计复活次数与永久强化的唯一真源，供核心注入与快照回传。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local MAX_SCORE = Protocol.LIMITS.MAX_SCORE

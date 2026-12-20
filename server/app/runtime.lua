@@ -1,6 +1,6 @@
 -- 服务端运行编排：固定步长累加驱动权威模拟并产出协议消息，不访问引擎全局。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Core = require("server.core.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE

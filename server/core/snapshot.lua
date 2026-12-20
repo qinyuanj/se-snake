@@ -1,6 +1,6 @@
 -- 只读快照与热路径流式快照：公开快照返回递归冻结副本；广播路径逐行流式序列化并复用缓冲。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
 

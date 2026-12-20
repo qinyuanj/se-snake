@@ -1,6 +1,6 @@
 -- NPC 数量档位维持与退场生命周期：目标人数只从 Config.NPC.TIERS 推导。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Spawn = require("server.core.spawn")
 local NpcAi = require("server.core.npc_ai")
 

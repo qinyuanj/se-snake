@@ -1,10 +1,10 @@
 -- 双端共享协议门面的实现拥有者：汇总常量、消息定义与编解码。
-local codec = require("common.protocol.codec")
-local constants = require("common.protocol.constants")
-local gate = require("common.protocol.gate")
-local messages = require("common.protocol.messages")
-local snapshot_encoder = require("common.protocol.snapshot_encoder")
-local Kernel = require("common.kernel.api")
+local codec = require("common.arena_messages.codec")
+local constants = require("common.arena_messages.constants")
+local gate = require("common.arena_messages.gate")
+local messages = require("common.arena_messages.messages")
+local snapshot_encoder = require("common.arena_messages.snapshot_encoder")
+local Kernel = require("common.arena_rules.api")
 
 local RESERVED_KEYS = { version = true, channel = true, type = true, seq = true }
 

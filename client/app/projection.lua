@@ -1,6 +1,6 @@
 -- 客户端只读投影门面：校验并消费权威快照，安全忽略非法与过期消息，不修改权威状态。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Camera = require("client.app.camera")
 local Interpolation = require("client.app.interpolation")
 local ReadOnly = require("client.app.read_only")

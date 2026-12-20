@@ -1,13 +1,13 @@
 -- 骨架烟雾：七个公开 api.lua 门面、两端入口与 Spoke 基本响应式原语可用。
 local spoke = require("common.packages.spoke.api")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api")
 local ServerApp = require("server.app.api")
 local ClientApp = require("client.app.api")
 
 local FACADE_MODULES = {
-  "common.kernel.api",
-  "common.protocol.api",
+  "common.arena_rules.api",
+  "common.arena_messages.api",
   "server.app.api",
   "server.core.api",
   "client.app.api",

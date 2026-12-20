@@ -10,7 +10,7 @@ se-snake 是蛋仔派对世界版百人贪吃蛇大战的地图 Lua 源码。仓
 
 ## 三端分层与 `*/api.lua` 深模块边界
 
-- `common/` 是零引擎依赖的纯内核与协议，只放双端共享的纯 Lua 代码：`common/kernel/api.lua`（迁移目标 `common/arena_rules/api.lua`）导出 `Config`（`TICK_RATE = 30`），`common/protocol/api.lua`（迁移目标 `common/arena_messages/api.lua`）导出 `Protocol`（协议版本 `VERSION = 2`，由 [ADR-0002](0002-snapshot-cadence-and-clipping.md) 从 1 升级）。
+- `common/` 是零引擎依赖的纯内核与协议，只放双端共享的纯 Lua 代码：`common/arena_rules/api.lua` 导出 `Config`（`TICK_RATE = 30`），`common/arena_messages/api.lua` 导出 `Protocol`（协议版本 `VERSION = 2`，由 [ADR-0002](0002-snapshot-cadence-and-clipping.md) 从 1 升级）。
 - `server/` 承载权威逻辑与宿主适配，`client/` 承载视图与宿主适配；任何一端不得 require 另一端的模块，三端业务源码不得出现 require 环。
 - 目录即深模块：每个目录只有一个对外门面 `api.lua`（纯转发，不承载实现）；禁止 `init.lua`；跨目录的 `require` 必须经过 `*/api.lua`，不得深层引用目录内部模块。
 - 只有宿主适配入口（`server/app/host.lua` → `server/gate/host.lua`、`client/app/bootstrap.lua` → `client/gate/bootstrap.lua`；对应文件迁移前旧路径继续有效）可以接触 SE 引擎全局与 `common.packages.spoke.api`；`common/` 与其余三端源文件零引擎依赖，且该授权不扩大到整个接入目录。

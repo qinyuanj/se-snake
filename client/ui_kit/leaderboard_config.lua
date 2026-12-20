@@ -1,5 +1,5 @@
 -- 榜单面板配置：文案与平台能力展示均从 Protocol 元数据派生，不自建平台榜单后端。
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 
 local PLATFORM_BOARDS = Protocol.PLATFORM_LEADERBOARD_BOARDS
 ---@type string

@@ -1,6 +1,6 @@
 -- 预分配均匀空间网格：每拍按位置重建链表索引，范围查询复用固定单元格头与候选缓冲。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local WIDTH_M = Config.ARENA.WIDTH_M

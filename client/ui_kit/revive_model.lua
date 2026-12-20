@@ -1,6 +1,6 @@
 -- 复活等待与 ReviveShop 视图模型：仅消费服务端快照与匹配 request_id 的回执，不本地裁决购买或复活。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.ui_kit.read_only")
 local ReviveConfig = require("client.ui_kit.revive_config")
 

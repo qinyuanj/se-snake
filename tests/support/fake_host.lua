@@ -1,6 +1,6 @@
 -- 离线宿主替身：模拟 SE 的 RunService、RemoteEvent、DataStoreService、CommodityService 与全局注入。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeServices = require("tests.support.fake_services")
 
 local Config = Kernel.Config

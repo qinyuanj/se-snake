@@ -1,6 +1,6 @@
 -- 复活等待与 ReviveShop 展示文案与目录定义；文案与数值分别来自 gameplay-spec.md 与 Config。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local REVIVE = Config.REVIVE

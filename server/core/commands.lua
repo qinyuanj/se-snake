@@ -1,5 +1,5 @@
 -- 带 tick 的指令队列：按绝对 tick 与提交顺序确定性结算，并复用协议指令网关。
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.core.events")
 local Accounts = require("server.core.accounts")
 local Session = require("server.core.session")

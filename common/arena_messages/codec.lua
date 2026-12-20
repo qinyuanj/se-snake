@@ -1,8 +1,8 @@
 -- 消息编解码入口：严格信封校验、模式归一化与确定性线格式。
-local constants = require("common.protocol.constants")
-local messages = require("common.protocol.messages")
-local schema = require("common.protocol.schema")
-local wire = require("common.protocol.wire")
+local constants = require("common.arena_messages.constants")
+local messages = require("common.arena_messages.messages")
+local schema = require("common.arena_messages.schema")
+local wire = require("common.arena_messages.wire")
 
 local M = {}
 

@@ -1,6 +1,6 @@
 -- 消息类型、取值枚举与字段模式定义。
-local constants = require("common.protocol.constants")
-local schema = require("common.protocol.schema")
+local constants = require("common.arena_messages.constants")
+local schema = require("common.arena_messages.schema")
 
 local LIMITS = constants.LIMITS
 
