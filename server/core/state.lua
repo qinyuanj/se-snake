@@ -156,6 +156,7 @@ function State.new(options)
     permanent_upgrades_by_account = copy_permanent_upgrades(options.permanent_upgrades),
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
+    placed = {},
   }, State)
 end
 

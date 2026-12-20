@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
+local MudSwamp = require("server.core.mud_swamp")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -64,7 +65,7 @@ function Skills.can_cast(snake, skill)
   if snake.held_skill == nil or snake.held_skill ~= skill then
     return false
   end
-  return BUFF_FIELDS[skill] ~= nil
+  return BUFF_FIELDS[skill] ~= nil or skill == Protocol.SKILLS.MUD_SWAMP
 end
 
 ---@param state SimulationState
@@ -75,6 +76,9 @@ end
 function Skills.cast(state, snake, skill, events)
   if not Skills.can_cast(snake, skill) then
     return false
+  end
+  if skill == Protocol.SKILLS.MUD_SWAMP then
+    return MudSwamp.cast(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
