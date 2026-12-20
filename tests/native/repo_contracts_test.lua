@@ -317,7 +317,9 @@ end
 
 -- JUD-10 UI 原地重排扫描列表：新增动态 UI 面板须登记在此，由下方机械契约验证。
 local UI_INPLACE_REFLOW_FILES = {
+  "client/ui_kit/color_panel.lua",
   "client/ui_kit/hud_panel.lua",
+  "client/ui_kit/leaderboard_panel.lua",
   "client/ui_kit/revive_panel.lua",
 }
 
