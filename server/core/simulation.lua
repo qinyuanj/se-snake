@@ -50,7 +50,7 @@ local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
 end
 local function step_npc(sim, _tick)
-  Npc.step(sim._state)
+  Npc.step(sim._state, sim._events)
 end
 local function step_timers(_sim, _tick) end
 

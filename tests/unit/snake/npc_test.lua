@@ -328,15 +328,29 @@ describe("server.core 公开门面：NPC 数量档位与生命周期", function(
     end
     assert.is_true(found_drop)
 
-    -- 真人全部离开后目标归 0，现存 NPC 全部标记为待退场，自然阵亡后不再补位。
+    -- 真人全部离开后目标归 0；离场同 tick 仍可能发生自然碰撞死亡，幸存 NPC 全部标记为待退场。
+    local pre_leave_npc_ids = {}
+    local pre_leave_npcs = snakes_of_kind(snap, Protocol.ENTITY_KINDS.NPC)
+    for _, npc in ipairs(pre_leave_npcs) do
+      pre_leave_npc_ids[npc.entity_id] = true
+    end
     local leave_tick = snap.tick + 1
     remove_players(sim, { "drop-1" })
     assert.are.equal(leave_tick, sim:step())
+    local leave_npc_deaths = 0
+    for _, event in ipairs(sim:drain_events()) do
+      if event.event_type == Protocol.EVENT_TYPES.DEATH
+        and pre_leave_npc_ids[event.entity_id]
+      then
+        leave_npc_deaths = leave_npc_deaths + 1
+      end
+    end
     local after_leave = sim:snapshot()
     local alive_after_leave, active_after_leave, leaving_after_leave = npc_partition(after_leave)
-    assert.are.equal(50, alive_after_leave)
+    assert.are.equal(#pre_leave_npcs, alive_after_leave + leave_npc_deaths)
+    assert.is_true(alive_after_leave > 0)
     assert.are.equal(0, active_after_leave)
-    assert.are.equal(50, leaving_after_leave)
+    assert.are.equal(alive_after_leave, leaving_after_leave)
     local leaving_ids = {}
     for _, npc in ipairs(snakes_of_kind(after_leave, Protocol.ENTITY_KINDS.NPC)) do
       leaving_ids[npc.entity_id] = true
@@ -357,7 +371,10 @@ describe("server.core 公开门面：NPC 数量档位与生命周期", function(
     end
     assert.is_true(leaving_died > 0)
     local after_leaving_death = sim:snapshot()
-    assert.are.equal(50 - leaving_died, #snakes_of_kind(after_leaving_death, Protocol.ENTITY_KINDS.NPC))
+    assert.are.equal(
+      alive_after_leave - leaving_died,
+      #snakes_of_kind(after_leaving_death, Protocol.ENTITY_KINDS.NPC)
+    )
   end)
 
   it("真人离开跌档且当前 NPC 低于目标时按安全出生逻辑补足", function()
