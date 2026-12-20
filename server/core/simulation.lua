@@ -107,6 +107,24 @@ function Simulation:submit(account_id, message, target_tick)
   return self._commands:submit(account_id, message, target_tick, next_tick)
 end
 
+-- 仅宿主 GM 自定义事件入口可调用：走特权闸门提交调试指令，不影响普通玩家序列。
+---@param account_id string
+---@param message table
+---@param target_tick integer?
+---@return boolean, string?
+function Simulation:submit_gm(account_id, message, target_tick)
+  local next_tick = self._state.tick + 1
+  if target_tick == nil then
+    target_tick = next_tick
+  end
+  return self._commands:submit_gm(account_id, message, target_tick, next_tick)
+end
+
+---@return table[]
+function Simulation:drain_command_results()
+  return self._commands:drain_results()
+end
+
 -- 固定步长推进一拍，宿主按 Config.TICK_RATE 驱动调用。
 ---@return integer
 function Simulation:step()
@@ -143,11 +161,9 @@ end
 ---@param account_id string
 ---@return boolean
 function Simulation:leave(account_id)
-  if not Session.leave(self._state, account_id) then
-    return false
-  end
+  local removed = Session.leave(self._state, account_id)
   self._commands:forget(account_id)
-  return true
+  return removed
 end
 
 ---@param account_id string

@@ -61,6 +61,7 @@ local MIN_FONT_SIZE = 10
 ---@class ClientReviveUiFactory
 ---@field create_label fun(self: ClientReviveUiFactory, name: string): ClientReviveNodeAdapter?
 ---@field create_button fun(self: ClientReviveUiFactory, name: string): ClientReviveNodeAdapter?
+---@field set_layout_size (fun(self: ClientReviveUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientReviveModeRow
 ---@field id string
@@ -434,6 +435,9 @@ function RevivePanel:Relayout(sw, sh)
   end
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
+  end
+  if self._factory.set_layout_size ~= nil then
+    self._factory:set_layout_size(sw, sh)
   end
   local scale = math.min(sw / REFERENCE_WIDTH, sh / REFERENCE_HEIGHT)
   local left = round(PANEL_LEFT * scale)

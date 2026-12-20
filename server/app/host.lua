@@ -1,4 +1,5 @@
 local spoke = require("common.packages.spoke.api")
+local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Runtime = require("server.app.runtime")
 local Persistence = require("server.app.persistence")
@@ -10,6 +11,8 @@ local KILLS_BOARD_STORE_NAME = "snake_kills"
 local REVIVES_BOARD_STORE_NAME = "snake_revives"
 local DEFAULT_STORE_SCOPE = "global"
 local PURCHASE_PANEL_SHOW_TIME_S = 10
+local GM_EVENT_NAME = Kernel.Config.EVENTS.GM
+local GM_ACTION_PATTERN = "^[A-Za-z0-9_%.-]+$"
 
 -- 待实机编辑器商品 RawId 配置确认后替换；此处仅作为宿主映射占位键。
 local GOODS_ID_BY_PRODUCT = {
@@ -19,6 +22,27 @@ local GOODS_ID_BY_PRODUCT = {
   [Protocol.UPGRADES.MAGNET] = "magnet",
   [Protocol.UPGRADES.REVIVE_TIME_CARD] = "revive_time_card",
 }
+
+local GM_ALLOWED_FIELDS = {
+  action = true,
+  target_id = true,
+  x_m = true,
+  y_m = true,
+  pickup_kind = true,
+  skill = true,
+  value = true,
+  text = true,
+}
+
+local GM_SKILL_SET = {}
+for _, skill in pairs(Protocol.SKILLS) do
+  GM_SKILL_SET[skill] = true
+end
+
+local GM_PICKUP_SET = {}
+for _, pickup_kind in pairs(Protocol.PICKUP_KINDS) do
+  GM_PICKUP_SET[pickup_kind] = true
+end
 
 -- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
 local StaticScope = spoke.Epoch.extend("StaticScope", {
@@ -58,9 +82,15 @@ local Host = {
 ---@field runtime SnakeRuntime
 ---@field persistence SnakePersistence
 ---@field purchase SnakePurchaseOrchestrator?
+---@field task_service table?
+---@field players_service table?
 ---@field players table<string, any>
+---@field player_order string[]
+---@field player_connections table<string, ServerHostConnection[]>
+---@field command_remote ServerHostRemoteEvent?
 ---@field outbound table<string, ServerHostRemoteEvent>
 ---@field connections ServerHostConnection[]
+---@field gm_seq integer
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -74,21 +104,43 @@ table.sort(SERVER_TO_CLIENT_CHANNELS)
 ---@type ServerHostSession?
 local active_session = nil
 
+local function is_finite_number(value)
+  return type(value) == "number"
+    and value == value
+    and value ~= math.huge
+    and value ~= -math.huge
+end
+
+---@param service_name string
+---@return any?
+local function get_game_service(service_name)
+  if game == nil or type(game.GetService) ~= "function" then
+    return nil
+  end
+  local ok, service = pcall(game.GetService, game, service_name)
+  if not ok then
+    return nil
+  end
+  return service
+end
+
 ---@param player any
 ---@return string?
 local function resolve_account_id(player)
   if player == nil then
     return nil
   end
-  local player_type = type(player)
-  if player_type ~= "table" and player_type ~= "userdata" then
+  local ok, user_id = pcall(function()
+    return player.UserId
+  end)
+  if not ok or user_id == nil then
     return nil
   end
-  local user_id = player.UserId
-  if type(user_id) == "string" and #user_id > 0 then
-    return user_id
+  local text = tostring(user_id)
+  if #text == 0 then
+    return nil
   end
-  return nil
+  return Kernel.AccountToken.encode(text)
 end
 
 ---@param session ServerHostSession
@@ -103,19 +155,84 @@ local function disconnect_all(session)
   session.connections = {}
 end
 
+---@param task_service table?
+---@param fn fun(): any, any
+---@return any, any
+local function run_spawned(task_service, fn)
+  local completed = false
+  local first, second = nil, nil
+  local spawn = task_service ~= nil and task_service.Spawn or nil
+  if spawn ~= nil then
+    spawn(task_service, function()
+      first, second = fn()
+      completed = true
+    end)
+  else
+    first, second = fn()
+    completed = true
+  end
+  if completed then
+    return first, second
+  end
+  return true, nil
+end
+
+---@param message table
+---@return table?, string?
+local function encode_message_envelope(message)
+  local wire, encode_err = Protocol.encode(message)
+  if wire == nil then
+    return nil, encode_err
+  end
+  return Protocol.wrap_wire(wire)
+end
+
 ---@param session ServerHostSession
 ---@param message table
----@return ServerHostRemoteEvent?, string?, string?
+---@return ServerHostRemoteEvent?, table?, string?
 local function encode_and_resolve(session, message)
-  local wire, encode_err = session.runtime:encode_message(message)
-  if wire == nil then
+  local envelope, encode_err = encode_message_envelope(message)
+  if envelope == nil then
     return nil, nil, encode_err
   end
   local remote = session.outbound[message.channel]
   if remote == nil then
     return nil, nil, Protocol.ERRORS.CHANNEL_MISMATCH
   end
-  return remote, wire, nil
+  return remote, envelope, nil
+end
+
+---@param session ServerHostSession
+---@param channel_name string
+---@param wire string
+---@return boolean, string?
+local function broadcast_wire_envelope(session, channel_name, wire)
+  local remote = session.outbound[channel_name]
+  if remote == nil then
+    return false, Protocol.ERRORS.CHANNEL_MISMATCH
+  end
+  local envelope, wrap_err = Protocol.wrap_wire(wire)
+  if envelope == nil then
+    return false, wrap_err
+  end
+  remote:FireAllClients(envelope)
+  return true, nil
+end
+
+---@param session ServerHostSession
+---@param player any
+---@param message table
+---@return boolean, string?
+local function send_to_session_player(session, player, message)
+  if player == nil then
+    return false, "invalid_player"
+  end
+  local remote, envelope, err = encode_and_resolve(session, message)
+  if remote == nil then
+    return false, err
+  end
+  remote:FireClient(player, envelope)
+  return true, nil
 end
 
 local function build_account_port(account_store)
@@ -241,18 +358,9 @@ local function build_commerce_port(commodity_service)
   }
 end
 
-local function send_to_session_player(session, player, message)
-  if player == nil then
-    return false, "invalid_player"
-  end
-  local remote, wire, err = encode_and_resolve(session, message)
-  if remote == nil then
-    return false, err
-  end
-  remote:FireClient(player, wire)
-  return true, nil
-end
-
+---@param session ServerHostSession
+---@param account_id string
+---@return boolean, string?
 local function load_session_account(session, account_id)
   local ok, _, err = session.persistence:load_account(account_id)
   if not ok then
@@ -265,30 +373,253 @@ local function load_session_account(session, account_id)
   return true, nil
 end
 
+---@param session ServerHostSession
+---@param account_id string
+local function detach_player_connections(session, account_id)
+  local connections = session.player_connections[account_id]
+  session.player_connections[account_id] = nil
+  if connections ~= nil then
+    for i = #connections, 1, -1 do
+      local connection = connections[i]
+      if connection ~= nil then
+        connection:Disconnect()
+      end
+    end
+  end
+end
+
+---@param session ServerHostSession
+---@param account_id string
+local function remove_player_order(session, account_id)
+  local order = session.player_order
+  for i = #order, 1, -1 do
+    if order[i] == account_id then
+      table.remove(order, i)
+      return
+    end
+  end
+end
+
+---@param session ServerHostSession
+---@param account_id string
+local function cleanup_session_player(session, account_id)
+  detach_player_connections(session, account_id)
+  session.players[account_id] = nil
+  remove_player_order(session, account_id)
+  if session.runtime ~= nil then
+    session.runtime:leave(account_id)
+  end
+  if session.purchase ~= nil then
+    session.purchase:cancel_pending(account_id)
+  end
+end
+
+---@param payload any
+---@return table?
+local function validate_gm_payload(payload)
+  if type(payload) ~= "table" then
+    return nil
+  end
+  for key in pairs(payload) do
+    if not GM_ALLOWED_FIELDS[key] then
+      return nil
+    end
+  end
+
+  local action = payload.action
+  if type(action) ~= "string"
+    or #action < 1
+    or #action > Protocol.LIMITS.MAX_GM_ACTION_BYTES
+    or action:match(GM_ACTION_PATTERN) == nil
+  then
+    return nil
+  end
+
+  local fields = { action = action }
+  if payload.target_id ~= nil then
+    if type(payload.target_id) ~= "number" then
+      return nil
+    end
+    local target_id = math.tointeger(payload.target_id)
+    if target_id == nil
+      or target_id < Protocol.LIMITS.MIN_ENTITY_ID
+      or target_id > Protocol.LIMITS.MAX_ENTITY_ID
+    then
+      return nil
+    end
+    fields.target_id = target_id
+  end
+  if payload.x_m ~= nil then
+    local x_m = payload.x_m
+    if not is_finite_number(x_m)
+      or x_m < Protocol.LIMITS.ARENA_MIN_M
+      or x_m > Protocol.LIMITS.ARENA_MAX_M
+    then
+      return nil
+    end
+    fields.x_m = x_m
+  end
+  if payload.y_m ~= nil then
+    local y_m = payload.y_m
+    if not is_finite_number(y_m)
+      or y_m < Protocol.LIMITS.ARENA_MIN_M
+      or y_m > Protocol.LIMITS.ARENA_MAX_M
+    then
+      return nil
+    end
+    fields.y_m = y_m
+  end
+  if payload.pickup_kind ~= nil then
+    if type(payload.pickup_kind) ~= "string" or not GM_PICKUP_SET[payload.pickup_kind] then
+      return nil
+    end
+    fields.pickup_kind = payload.pickup_kind
+  end
+  if payload.skill ~= nil then
+    if type(payload.skill) ~= "string" or not GM_SKILL_SET[payload.skill] then
+      return nil
+    end
+    fields.skill = payload.skill
+  end
+  if payload.value ~= nil then
+    local value = payload.value
+    if not is_finite_number(value) or math.abs(value) > Protocol.LIMITS.MAX_GM_VALUE_ABS then
+      return nil
+    end
+    fields.value = value
+  end
+  if payload.text ~= nil then
+    local text = payload.text
+    if type(text) ~= "string" or #text < 1 or #text > Protocol.LIMITS.MAX_STRING_BYTES then
+      return nil
+    end
+    fields.text = text
+  end
+  return fields
+end
+
+---@param session ServerHostSession
+---@param account_id string
+---@param payload any
+---@return boolean, string?
+local function submit_gm_payload(session, account_id, payload)
+  local fields = validate_gm_payload(payload)
+  if fields == nil then
+    return false, Protocol.ERRORS.INVALID_PAYLOAD
+  end
+  session.gm_seq = session.gm_seq + 1
+  fields.request_id = "gm-" .. tostring(session.gm_seq)
+  local message, message_err = Protocol.new_message(
+    Protocol.MESSAGE_TYPES.GM_COMMAND,
+    session.gm_seq,
+    fields
+  )
+  if message == nil then
+    return false, message_err
+  end
+  return session.runtime:submit_gm(account_id, message)
+end
+
+---@param session ServerHostSession
+---@param player any
+---@param account_id string
+---@return boolean
+local function attach_player_connections(session, player, account_id)
+  if session.players[account_id] == player and session.player_connections[account_id] ~= nil then
+    return true
+  end
+  if session.players[account_id] ~= nil and session.players[account_id] ~= player then
+    cleanup_session_player(session, account_id)
+  else
+    detach_player_connections(session, account_id)
+  end
+
+  if session.players[account_id] == nil then
+    session.players[account_id] = player
+    session.player_order[#session.player_order + 1] = account_id
+  else
+    session.players[account_id] = player
+  end
+
+  local player_connections = {}
+  local lose_client = player.LoseClient
+  if lose_client ~= nil and lose_client.Connect ~= nil then
+    local connection = lose_client:Connect(function()
+      if active_session ~= session then
+        return
+      end
+      if session.players[account_id] == player then
+        cleanup_session_player(session, account_id)
+      end
+    end)
+    if connection ~= nil then
+      player_connections[#player_connections + 1] = connection
+    end
+  end
+
+  ---@type any
+  local gm_signal = nil
+  if type(player.GetCustomEventSignal) == "function" then
+    local ok, signal = pcall(player.GetCustomEventSignal, player, GM_EVENT_NAME)
+    if ok then
+      gm_signal = signal
+    end
+  end
+  if gm_signal ~= nil and gm_signal.Connect ~= nil then
+    local connection = gm_signal:Connect(function(payload)
+      if active_session ~= session then
+        return
+      end
+      if session.players[account_id] ~= player then
+        return
+      end
+      submit_gm_payload(session, account_id, payload)
+    end)
+    if connection ~= nil then
+      player_connections[#player_connections + 1] = connection
+    end
+  end
+
+  session.player_connections[account_id] = player_connections
+  return true
+end
+
 -- 宿主编排挂载入口：幂等创建模拟、定时驱动与网络通道，重复调用不重复订阅。
 ---@return boolean, string?
 function Host.mount()
   if active_session ~= nil then
     return true
   end
-  if game == nil or RemoteEvent == nil then
+  if game == nil or type(game.GetService) ~= "function" then
     return false, "host_unavailable"
   end
-  ---@type any
-  local run_service = game:GetService("RunService")
+  if RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
+    return false, "host_unavailable"
+  end
+  local run_service = get_game_service("RunService")
   if run_service == nil or run_service.Heartbeat == nil then
     return false, "run_service_unavailable"
   end
-  ---@type any
-  local data_store_service = game:GetService("DataStoreService")
+  local players_service = get_game_service("Players")
+  if players_service == nil
+    or players_service.PlayerAdded == nil
+    or players_service.PlayerRemoving == nil
+    or type(players_service.GetPlayers) ~= "function"
+  then
+    return false, "players_unavailable"
+  end
+  local task_service = get_game_service("Task")
+  if task_service == nil or type(task_service.Spawn) ~= "function" then
+    return false, "task_service_unavailable"
+  end
+  local data_store_service = get_game_service("DataStoreService")
   if data_store_service == nil
     or data_store_service.GetDataStore == nil
     or data_store_service.GetOrderedDataStore == nil
   then
     return false, "data_store_unavailable"
   end
-  ---@type any
-  local commodity_service = game:GetService("CommodityService")
+  local commodity_service = get_game_service("CommodityService")
   if commodity_service == nil
     or commodity_service.GetGoodsInfo == nil
     or commodity_service.ShowGoodsPurchasePanel == nil
@@ -329,9 +660,15 @@ function Host.mount()
     runtime = runtime,
     persistence = persistence,
     purchase = nil,
+    task_service = task_service,
+    players_service = players_service,
     players = {},
+    player_order = {},
+    player_connections = {},
+    command_remote = command_remote,
     outbound = {},
     connections = {},
+    gm_seq = 0,
   }
   local purchase = Purchase.new({
     persistence = persistence,
@@ -360,15 +697,52 @@ function Host.mount()
   })
   session.purchase = purchase
 
-  local function broadcast(channel_name, wire)
-    local remote = session.outbound[channel_name]
-    if remote == nil then
-      return false, "unknown_channel"
+  local function snapshot_and_broadcast()
+    local order = session.player_order
+    if #order == 0 then
+      local wire, wire_err = runtime:snapshot_wire(nil)
+      if wire == nil then
+        return false, wire_err
+      end
+      return broadcast_wire_envelope(session, Protocol.CHANNELS.SNAPSHOT, wire)
     end
-    remote:FireAllClients(wire)
-    return true
+    ---@type string
+    local snapshot_channel = Protocol.CHANNELS.SNAPSHOT
+    local snapshot_remote = session.outbound[snapshot_channel]
+    if snapshot_remote == nil then
+      return false, Protocol.ERRORS.CHANNEL_MISMATCH
+    end
+    for i = 1, #order do
+      local account_id = order[i]
+      local player = session.players[account_id]
+      if player ~= nil then
+        local wire, wire_err = runtime:snapshot_wire(account_id)
+        if wire == nil then
+          return false, wire_err
+        end
+        local envelope, wrap_err = Protocol.wrap_wire(wire)
+        if envelope == nil then
+          return false, wrap_err
+        end
+        snapshot_remote:FireClient(player, envelope)
+      end
+    end
+    return true, nil
   end
-  runtime:bind_transport({ broadcast = broadcast })
+
+  runtime:bind_transport({
+    broadcast = function(channel_name, wire)
+      return broadcast_wire_envelope(session, channel_name, wire)
+    end,
+    send_snapshot = snapshot_and_broadcast,
+    deliver = function(account_id, message)
+      local player = session.players[account_id]
+      if player == nil then
+        return false, "invalid_player"
+      end
+      return send_to_session_player(session, player, message)
+    end,
+  })
   runtime:bind_purchase_handler(function(account_id, message)
     local player = session.players[account_id]
     if player == nil then
@@ -377,38 +751,53 @@ function Host.mount()
     return purchase:request_purchase(player, account_id, message)
   end)
   runtime:bind_event_observer(function(events)
-    local delta_ordinals = {}
+    local has_leaderboard_delta = false
     for i = 1, #events do
-      local event = events[i]
-      if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
-        local account_id = event.account_id
-        local board = event.board
-        local delta = event.delta
-        if type(account_id) == "string"
-          and session.players[account_id] ~= nil
-          and persistence:get_status(account_id) == Persistence.STATUS.LOADED
-          and (board == Protocol.LEADERBOARD_BOARDS.KILLS
-            or board == Protocol.LEADERBOARD_BOARDS.REVIVES)
-          and math.type(delta) == "integer"
-          and delta >= 1
-        then
-          local ordinal_key = board .. "\0" .. tostring(event.tick) .. "\0" .. account_id
-          local ordinal = (delta_ordinals[ordinal_key] or 0) + 1
-          delta_ordinals[ordinal_key] = ordinal
-          local delta_id = "ld:"
-            .. run_nonce
-            .. ":"
-            .. board
-            .. ":"
-            .. tostring(event.tick)
-            .. ":"
-            .. account_id
-            .. ":"
-            .. tostring(ordinal)
-          persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
-        end
+      if events[i].event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
+        has_leaderboard_delta = true
+        break
       end
     end
+    if not has_leaderboard_delta then
+      return
+    end
+    run_spawned(task_service, function()
+      if active_session ~= session then
+        return
+      end
+      local delta_ordinals = {}
+      for i = 1, #events do
+        local event = events[i]
+        if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
+          local account_id = event.account_id
+          local board = event.board
+          local delta = event.delta
+          if type(account_id) == "string"
+            and session.players[account_id] ~= nil
+            and persistence:get_status(account_id) == Persistence.STATUS.LOADED
+            and (board == Protocol.LEADERBOARD_BOARDS.KILLS
+              or board == Protocol.LEADERBOARD_BOARDS.REVIVES)
+            and math.type(delta) == "integer"
+            and delta >= 1
+          then
+            local ordinal_key = board .. "\0" .. tostring(event.tick) .. "\0" .. account_id
+            local ordinal = (delta_ordinals[ordinal_key] or 0) + 1
+            delta_ordinals[ordinal_key] = ordinal
+            local delta_id = "ld:"
+              .. run_nonce
+              .. ":"
+              .. board
+              .. ":"
+              .. tostring(event.tick)
+              .. ":"
+              .. account_id
+              .. ":"
+              .. tostring(ordinal)
+            persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
+          end
+        end
+      end
+    end)
   end)
 
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
@@ -424,6 +813,45 @@ function Host.mount()
     session.outbound[channel_name] = remote
   end
 
+  active_session = session
+
+  local function on_player_joined(player)
+    if active_session ~= session then
+      return
+    end
+    local account_id = resolve_account_id(player)
+    if account_id == nil then
+      return
+    end
+    attach_player_connections(session, player, account_id)
+    local status = persistence:get_status(account_id)
+    if status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED then
+      run_spawned(task_service, function()
+        return load_session_account(session, account_id)
+      end)
+    end
+  end
+
+  local player_added_connection = players_service.PlayerAdded:Connect(on_player_joined)
+  session.connections[#session.connections + 1] = player_added_connection
+  local player_removing_connection = players_service.PlayerRemoving:Connect(function(player)
+    if active_session ~= session then
+      return
+    end
+    local account_id = resolve_account_id(player)
+    if account_id ~= nil and session.players[account_id] == player then
+      cleanup_session_player(session, account_id)
+    end
+  end)
+  session.connections[#session.connections + 1] = player_removing_connection
+
+  local online_players = players_service:GetPlayers()
+  if type(online_players) == "table" then
+    for i = 1, #online_players do
+      on_player_joined(online_players[i])
+    end
+  end
+
   local command_connection = command_remote.OnServerEvent:Connect(function(player, payload)
     if active_session ~= session then
       return
@@ -432,11 +860,19 @@ function Host.mount()
     if account_id == nil then
       return
     end
-    session.players[account_id] = player
-    if persistence:get_status(account_id) == Persistence.STATUS.UNLOADED then
-      load_session_account(session, account_id)
-    end
-    runtime:receive_wire(account_id, payload)
+    run_spawned(task_service, function()
+      if active_session ~= session then
+        return
+      end
+      attach_player_connections(session, player, account_id)
+      if persistence:get_status(account_id) == Persistence.STATUS.UNLOADED then
+        local load_ok, load_err = load_session_account(session, account_id)
+        if not load_ok then
+          return false, load_err
+        end
+      end
+      return runtime:receive_wire(account_id, payload)
+    end)
   end)
   session.connections[#session.connections + 1] = command_connection
 
@@ -449,7 +885,12 @@ function Host.mount()
       if account_id == nil then
         return
       end
-      purchase:on_purchase_completed(account_id, goods_id, goods_num)
+      run_spawned(task_service, function()
+        if active_session ~= session then
+          return
+        end
+        return purchase:on_purchase_completed(account_id, goods_id, goods_num)
+      end)
     end
   )
   session.connections[#session.connections + 1] = purchase_connection
@@ -462,7 +903,6 @@ function Host.mount()
   end)
   session.connections[#session.connections + 1] = heartbeat_connection
 
-  active_session = session
   return true
 end
 
@@ -474,9 +914,21 @@ function Host.dispose()
     return true
   end
   active_session = nil
+  local order = session.player_order
+  while order ~= nil and #order > 0 do
+    cleanup_session_player(session, order[#order])
+  end
+  for account_id in pairs(session.player_connections) do
+    detach_player_connections(session, account_id)
+  end
   disconnect_all(session)
   session.players = {}
+  session.player_order = {}
+  session.player_connections = {}
   session.outbound = {}
+  session.command_remote = nil
+  session.task_service = nil
+  session.players_service = nil
   if session.purchase ~= nil then
     session.purchase:dispose()
   end
@@ -496,8 +948,10 @@ function Host.load_account(player)
   if account_id == nil then
     return false, "invalid_player"
   end
-  session.players[account_id] = player
-  return load_session_account(session, account_id)
+  attach_player_connections(session, player, account_id)
+  return run_spawned(session.task_service, function()
+    return load_session_account(session, account_id)
+  end)
 end
 
 ---@param account_id string
@@ -507,7 +961,9 @@ function Host.retry_pending_purchase(account_id)
   if session == nil or session.purchase == nil then
     return false, "not_mounted"
   end
-  return session.purchase:retry_pending(account_id)
+  return run_spawned(session.task_service, function()
+    return session.purchase:retry_pending(account_id)
+  end)
 end
 
 ---@return boolean, string?
@@ -516,7 +972,9 @@ function Host.retry_pending_leaderboards()
   if session == nil then
     return false, "not_mounted"
   end
-  return session.persistence:retry_pending_leaderboards()
+  return run_spawned(session.task_service, function()
+    return session.persistence:retry_pending_leaderboards()
+  end)
 end
 
 ---@param board string
@@ -527,24 +985,44 @@ function Host.refresh_leaderboard(board, limit)
   if session == nil then
     return false, nil, "not_mounted"
   end
-  local snapshot_ok, snapshot, snapshot_err = session.persistence:read_leaderboard(board, limit)
-  if not snapshot_ok then
-    return false, nil, snapshot_err
+  local completed = false
+  local result_ok, result_message, result_err = false, nil, nil
+  local function task_fn()
+    local snap_ok, snapshot, snap_err = session.persistence:read_leaderboard(board, limit)
+    if not snap_ok then
+      result_ok, result_message, result_err = false, nil, snap_err
+      completed = true
+      return
+    end
+    local message, message_err = Protocol.new_message(
+      Protocol.MESSAGE_TYPES.LEADERBOARD,
+      session.runtime:next_outbound_seq(),
+      snapshot
+    )
+    if message == nil then
+      result_ok, result_message, result_err = false, nil, message_err
+      completed = true
+      return
+    end
+    local remote, envelope, encode_err = encode_and_resolve(session, message)
+    if remote == nil then
+      result_ok, result_message, result_err = false, nil, encode_err
+      completed = true
+      return
+    end
+    remote:FireAllClients(envelope)
+    result_ok, result_message, result_err = true, message, nil
+    completed = true
   end
-  local message, message_err = Protocol.new_message(
-    Protocol.MESSAGE_TYPES.LEADERBOARD,
-    session.runtime:next_outbound_seq(),
-    snapshot
-  )
-  if message == nil then
-    return false, nil, message_err
+  if session.task_service ~= nil and session.task_service.Spawn ~= nil then
+    session.task_service:Spawn(task_fn)
+  else
+    task_fn()
   end
-  local remote, wire, encode_err = encode_and_resolve(session, message)
-  if remote == nil then
-    return false, nil, encode_err
+  if completed then
+    return result_ok, result_message, result_err
   end
-  remote:FireAllClients(wire)
-  return true, message, nil
+  return true, nil, nil
 end
 
 ---@param account_id string
@@ -576,11 +1054,11 @@ function Host.broadcast(message)
   if session == nil then
     return false, "not_mounted"
   end
-  local remote, wire, err = encode_and_resolve(session, message)
+  local remote, envelope, err = encode_and_resolve(session, message)
   if remote == nil then
     return false, err
   end
-  remote:FireAllClients(wire)
+  remote:FireAllClients(envelope)
   return true
 end
 

@@ -5,6 +5,7 @@ local HudModel = require("client.ui_kit.hud_model")
 local REFERENCE_WIDTH = 1920
 local REFERENCE_HEIGHT = 1080
 local MARGIN = 24
+local TOP_SAFE_INSET = 160
 local LINE_HEIGHT = 32
 local CAPTION_WIDTH = 96
 local VALUE_WIDTH = 128
@@ -49,6 +50,7 @@ local EMPTY_TEXT = ""
 ---@class ClientHudUiFactory
 ---@field create_label fun(self: ClientHudUiFactory, name: string): ClientHudNodeAdapter?
 ---@field create_image fun(self: ClientHudUiFactory, name: string): ClientHudNodeAdapter?
+---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientHudStatRow
 ---@field caption ClientHudNodeAdapter
@@ -293,8 +295,12 @@ function HudPanel:Relayout(sw, sh)
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
+  if self._factory.set_layout_size ~= nil then
+    self._factory:set_layout_size(sw, sh)
+  end
   local scale = math.min(sw / REFERENCE_WIDTH, sh / REFERENCE_HEIGHT)
   local margin = round(MARGIN * scale)
+  local top = margin + round(TOP_SAFE_INSET * scale)
   local line_height = round(LINE_HEIGHT * scale)
   local caption_width = round(CAPTION_WIDTH * scale)
   local value_width = round(VALUE_WIDTH * scale)
@@ -316,7 +322,7 @@ function HudPanel:Relayout(sw, sh)
   local status_font = scaled_font(STATUS_FONT_SIZE, scale)
 
   local stat_rows = self._stat_rows
-  local y = margin
+  local y = top
   for i = 1, #stat_rows do
     local row = stat_rows[i]
     local caption = row.caption
@@ -331,19 +337,19 @@ function HudPanel:Relayout(sw, sh)
   end
 
   local skill_caption = self._skill_caption
-  skill_caption:set_position(sw - margin - skill_caption_width, margin)
+  skill_caption:set_position(sw - margin - skill_caption_width, top)
   skill_caption:set_size(skill_caption_width, skill_caption_height)
   skill_caption:set_font_size(skill_font)
   local skill_icon = self._skill_icon
-  skill_icon:set_position(sw - margin - skill_icon_size, margin + skill_caption_height + skill_icon_gap)
+  skill_icon:set_position(sw - margin - skill_icon_size, top + skill_caption_height + skill_icon_gap)
   skill_icon:set_size(skill_icon_size, skill_icon_size)
   local skill_name = self._skill_name
-  skill_name:set_position(sw - margin - skill_name_width, margin + skill_caption_height + skill_icon_gap + skill_icon_size + skill_icon_gap)
+  skill_name:set_position(sw - margin - skill_name_width, top + skill_caption_height + skill_icon_gap + skill_icon_size + skill_icon_gap)
   skill_name:set_size(skill_name_width, skill_name_height)
   skill_name:set_font_size(skill_font)
 
   local status_rows = self._status_rows
-  local status_y = margin + #stat_rows * line_height + section_gap
+  local status_y = top + #stat_rows * line_height + section_gap
   local status_name_x = margin + status_icon_size + gap
   local status_time_x = status_name_x + status_name_width + gap
   for i = 1, #status_rows do

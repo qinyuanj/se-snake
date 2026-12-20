@@ -8,6 +8,8 @@ local ACCUMULATOR_EPSILON_S = 1e-9
 
 ---@class SnakeRuntimeTransport
 ---@field broadcast fun(channel_name: string, wire: string): boolean, string?
+---@field send_snapshot (fun(): boolean, string?)?
+---@field deliver (fun(account_id: string, message: table): boolean, string?)?
 
 ---@class SnakeRuntime
 ---@field _simulation SnakeSimulation?
@@ -129,14 +131,67 @@ function Runtime:_send_snapshot()
   if transport == nil then
     return true
   end
-  local wire, encode_err = self:_encode_outbound(
-    Protocol.MESSAGE_TYPES.SNAPSHOT,
-    simulation:snapshot()
-  )
+  if transport.send_snapshot ~= nil then
+    return transport.send_snapshot()
+  end
+  local wire, encode_err = self:snapshot_wire(nil)
   if wire == nil then
     return false, encode_err
   end
   return transport.broadcast(Protocol.CHANNELS.SNAPSHOT, wire)
+end
+
+---@param local_account_id string?
+---@return string?, string?
+function Runtime:snapshot_wire(local_account_id)
+  local simulation = self._simulation
+  if simulation == nil then
+    return nil, "not_mounted"
+  end
+  local wire, encode_err = self:_encode_outbound(
+    Protocol.MESSAGE_TYPES.SNAPSHOT,
+    simulation:snapshot(local_account_id)
+  )
+  if wire == nil then
+    return nil, encode_err
+  end
+  return wire, nil
+end
+
+---@return boolean, string?, string?
+function Runtime:_deliver_command_results()
+  local simulation = self._simulation
+  local transport = self._transport
+  if simulation == nil or transport == nil or transport.deliver == nil then
+    return true
+  end
+  local results = simulation:drain_command_results()
+  for i = 1, #results do
+    local result = results[i]
+    local fields = {
+      request_id = result.request_id,
+      entity_id = result.entity_id,
+      account_id = result.account_id,
+      mode = result.mode,
+      ok = result.ok,
+    }
+    if result.reason ~= nil then
+      fields.reason = result.reason
+    end
+    local message, message_err = Protocol.new_message(
+      Protocol.MESSAGE_TYPES.REVIVE_RESULT,
+      self:_next_seq(),
+      fields
+    )
+    if message == nil then
+      return false, message_err
+    end
+    local ok, deliver_err = transport.deliver(result.account_id, message)
+    if not ok then
+      return false, deliver_err
+    end
+  end
+  return true
 end
 
 ---@return boolean, string?
@@ -155,6 +210,10 @@ function Runtime:_step_once()
   if not events_ok then
     return false, events_err
   end
+  local results_ok, results_err = self:_deliver_command_results()
+  if not results_ok then
+    return false, results_err
+  end
   return self:_send_snapshot()
 end
 
@@ -166,17 +225,45 @@ function Runtime:receive_wire(account_id, wire)
   if simulation == nil then
     return false, "not_mounted"
   end
-  local message, decode_err = Protocol.decode(wire)
+  local message, decode_err = Protocol.decode_payload(wire)
   if message == nil then
     return false, decode_err
   end
   if message.channel ~= Protocol.CHANNELS.COMMAND then
     return false, Protocol.ERRORS.CHANNEL_MISMATCH
   end
+  if message.type == Protocol.MESSAGE_TYPES.GM_COMMAND then
+    return false, Protocol.ERRORS.INVALID_PAYLOAD
+  end
   if message.type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST and self._purchase_handler ~= nil then
     return self._purchase_handler(account_id, message)
   end
   return simulation:submit(account_id, message)
+end
+
+-- 仅宿主 GM 自定义事件经严格校验后调用，不走 RemoteEvent 指令通道。
+---@param account_id string
+---@param message table
+---@return boolean, string?
+function Runtime:submit_gm(account_id, message)
+  local simulation = self._simulation
+  if simulation == nil then
+    return false, "not_mounted"
+  end
+  if type(message) ~= "table" or message.type ~= Protocol.MESSAGE_TYPES.GM_COMMAND then
+    return false, Protocol.ERRORS.INVALID_PAYLOAD
+  end
+  return simulation:submit_gm(account_id, message)
+end
+
+---@param account_id string
+---@return boolean
+function Runtime:leave(account_id)
+  local simulation = self._simulation
+  if simulation == nil then
+    return false
+  end
+  return simulation:leave(account_id)
 end
 
 ---@param message table

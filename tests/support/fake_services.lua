@@ -312,9 +312,86 @@ function FakeCommodityService:complete_purchase(raw_goods_id, goods_num, player)
   self.GoodsPurchaseCompleted:Fire(raw_goods_id, goods_num or 1, player)
 end
 
+local FakeTaskService = {}
+FakeTaskService.__index = FakeTaskService
+
+function FakeTaskService.new()
+  return setmetatable({
+    depth = 0,
+    spawn_calls = 0,
+  }, FakeTaskService)
+end
+
+-- 离线 Task 替身同步立即执行，并记录当前调用是否处于 Task:Spawn 协程上下文内。
+function FakeTaskService:Spawn(fn)
+  assert(type(fn) == "function", "Task:Spawn 需要函数")
+  self.spawn_calls = self.spawn_calls + 1
+  self.depth = self.depth + 1
+  local ok, err = pcall(fn)
+  self.depth = self.depth - 1
+  if not ok then
+    error(err, 2)
+  end
+  return true
+end
+
+local FakePlayersService = {}
+FakePlayersService.__index = FakePlayersService
+
+function FakePlayersService.new()
+  local service = setmetatable({
+    PlayerAdded = Signal.new(),
+    PlayerRemoving = Signal.new(),
+    LocalPlayer = nil,
+    _players = {},
+  }, FakePlayersService)
+  return service
+end
+
+function FakePlayersService:GetPlayers()
+  local list = {}
+  for i = 1, #self._players do
+    list[i] = self._players[i]
+  end
+  return list
+end
+
+function FakePlayersService:GetPlayerByUserId(user_id)
+  for i = 1, #self._players do
+    local player = self._players[i]
+    if tostring(player.UserId) == tostring(user_id) then
+      return player
+    end
+  end
+  return nil
+end
+
+function FakePlayersService:add_online(player)
+  self._players[#self._players + 1] = player
+  return player
+end
+
+function FakePlayersService:add_player(player)
+  self:add_online(player)
+  self.PlayerAdded:Fire(player)
+  return player
+end
+
+function FakePlayersService:remove_player(player)
+  for i = 1, #self._players do
+    if self._players[i] == player then
+      table.remove(self._players, i)
+      break
+    end
+  end
+  self.PlayerRemoving:Fire(player)
+end
+
 FakeServices.Signal = Signal
 FakeServices.DataStore = FakeDataStore
 FakeServices.DataStoreService = FakeDataStoreService
 FakeServices.CommodityService = FakeCommodityService
+FakeServices.TaskService = FakeTaskService
+FakeServices.PlayersService = FakePlayersService
 
 return FakeServices

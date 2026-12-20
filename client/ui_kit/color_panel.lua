@@ -42,6 +42,7 @@ local PORTRAIT_COLUMNS = 3
 ---@field create_label fun(self: ClientColorUiFactory, name: string): ClientColorNodeAdapter?
 ---@field create_image fun(self: ClientColorUiFactory, name: string): ClientColorNodeAdapter?
 ---@field create_button fun(self: ClientColorUiFactory, name: string): ClientColorNodeAdapter?
+---@field set_layout_size (fun(self: ClientColorUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientColorOptionNodes
 ---@field swatch ClientColorNodeAdapter
@@ -230,6 +231,9 @@ function ColorPanel:Relayout(sw, sh)
   end
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
+  end
+  if self._factory.set_layout_size ~= nil then
+    self._factory:set_layout_size(sw, sh)
   end
   local portrait = sw < sh
   local scale

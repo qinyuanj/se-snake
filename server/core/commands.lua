@@ -12,6 +12,8 @@ local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 ---@field _pending table[]
 ---@field _count integer
 ---@field _gate table
+---@field _gm_gate table
+---@field _results table[]
 local Commands = {}
 Commands.__index = Commands
 
@@ -35,7 +37,19 @@ function Commands.new()
     _pending = {},
     _count = 0,
     _gate = Protocol.CommandGate.new(),
+    _gm_gate = Protocol.CommandGate.new(),
+    _results = {},
   }, Commands)
+end
+
+local REVIVE_REASON_BY_ERROR = {
+  ["不支持的复活方式"] = Protocol.REJECTION_REASONS.INVALID_PAYLOAD,
+  ["乐园币不足"] = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
+  ["金豆不足"] = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
+}
+
+local function revive_reason(err)
+  return REVIVE_REASON_BY_ERROR[err] or Protocol.REJECTION_REASONS.INVALID_STATE
 end
 
 ---@param account_id string
@@ -61,6 +75,35 @@ function Commands:submit(account_id, message, target_tick, next_tick)
     account_id = account_id,
     message = copy_message(message),
     tick = target_tick,
+  }
+  return true
+end
+
+-- GM 调试指令使用独立闸门与特权提交入口，不占用普通玩家指令序号与限频额度。
+---@param account_id string
+---@param message table
+---@param target_tick integer
+---@param next_tick integer
+---@return boolean, string?
+function Commands:submit_gm(account_id, message, target_tick, next_tick)
+  if not valid_account_id(account_id) then
+    return false, "account_id 必须是非空字符串"
+  end
+  if type(message) ~= "table" then
+    return false, "指令必须是协议消息表"
+  end
+  if math.type(target_tick) ~= "integer"
+    or target_tick < next_tick
+    or target_tick > Protocol.LIMITS.MAX_TICK
+  then
+    return false, "指令 tick 超出可排队范围"
+  end
+  self._count = self._count + 1
+  self._pending[self._count] = {
+    account_id = account_id,
+    message = copy_message(message),
+    tick = target_tick,
+    privileged_gm = true,
   }
   return true
 end
@@ -161,7 +204,12 @@ end
 ---@param entry table
 ---@param tick integer
 function Commands:_apply(state, events, entry, tick)
-  local verdict = self._gate:check(entry.account_id, entry.message, tick)
+  local verdict
+  if entry.privileged_gm == true then
+    verdict = self._gm_gate:check(entry.account_id, entry.message, tick)
+  else
+    verdict = self._gate:check(entry.account_id, entry.message, tick)
+  end
   if verdict ~= Protocol.VERDICTS.ACCEPT then
     return
   end
@@ -172,13 +220,35 @@ function Commands:_apply(state, events, entry, tick)
     select_color(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE then
     local mode = entry.message.mode
-    local snake, session = Session.choose_revive(
+    local snake, session, choose_err = Session.choose_revive(
       state,
       entry.account_id,
       mode
     )
     if snake ~= nil and session ~= nil then
       push_revive_event(events, state, snake, session, mode, tick)
+      self._results[#self._results + 1] = {
+        account_id = entry.account_id,
+        request_id = entry.message.request_id,
+        entity_id = snake.entity_id,
+        mode = mode,
+        ok = true,
+        reason = nil,
+      }
+    else
+      local current_session = state.sessions[entry.account_id]
+      local entity_id = 1
+      if current_session ~= nil and current_session.entity_id ~= nil then
+        entity_id = current_session.entity_id
+      end
+      self._results[#self._results + 1] = {
+        account_id = entry.account_id,
+        request_id = entry.message.request_id,
+        entity_id = entity_id,
+        mode = mode,
+        ok = false,
+        reason = revive_reason(choose_err),
+      }
     end
   elseif message_type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST then
     local result = Shop.purchase(state, entry.account_id, entry.message.product)
@@ -197,6 +267,13 @@ function Commands:_apply(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.GM_COMMAND then
     gm_inject(events, entry, tick)
   end
+end
+
+---@return table[]
+function Commands:drain_results()
+  local results = self._results
+  self._results = {}
+  return results
 end
 
 ---@param state SimulationState
@@ -229,6 +306,7 @@ end
 ---@param account_id string
 function Commands:forget(account_id)
   self._gate:forget(account_id)
+  self._gm_gate:forget(account_id)
   local pending = self._pending
   local write_index = 0
   local count = self._count

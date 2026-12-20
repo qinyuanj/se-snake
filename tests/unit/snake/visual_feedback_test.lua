@@ -79,6 +79,66 @@ describe("client 视觉反馈配置与外观映射", function()
   end)
 end)
 
+describe("client 基础世界实体占位模型", function()
+  it("蛇头、蛇节、拾取物与头顶技能输出稳定描述并在消失时销毁", function()
+    local model = VisualFeedback.EntityModel.new()
+    local factory = FakeVisualFactory.new()
+    local renderer = VisualFeedback.Renderer.new(factory)
+
+    local descriptors = model:sync({
+      snakes = {
+        {
+          entity_id = 7,
+          color_index = 8,
+          x_m = 4,
+          y_m = 5,
+          heading_rad = 0,
+          held_skill = Protocol.SKILLS.INK_BOMB,
+          segments = { { x_m = 3, y_m = 5 } },
+          attributes = { size_tier = 0 },
+          buffs = { giantize_ticks = 0 },
+        },
+      },
+      pickups = {
+        {
+          entity_id = 9,
+          pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
+          x_m = 1,
+          y_m = 2,
+          pool = Protocol.PICKUP_POOLS.NATURAL,
+        },
+      },
+    })
+    renderer:sync(descriptors)
+    assert.are.equal(4, factory.active_count)
+
+    local head = factory:find_active("SnakeHead")
+    assert.are.equal(7, head.descriptor.entity_id)
+    assert.are.equal(4, head.descriptor.x_m)
+    assert.are.equal(5, head.descriptor.y_m)
+    assert.are.same({ r = 67, g = 97, b = 238 }, copy_table(head.descriptor.color))
+
+    local segment = factory:find_active("SnakeSegment")
+    assert.are.equal(1, segment.descriptor.segment_index)
+    assert.are.equal(3, segment.descriptor.x_m)
+    assert.are.equal(0.42, segment.descriptor.alpha)
+
+    local held = factory:find_active("HeldSkill")
+    assert.are.equal(Protocol.SKILLS.INK_BOMB, held.descriptor.appearance_key)
+    assert.are.equal(2.0, held.descriptor.height_m)
+
+    local pickup = factory:find_active("Pickup")
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickup.descriptor.appearance_key)
+    assert.are.equal(0.7, pickup.descriptor.diameter_m)
+    assert.are.equal(0.35, pickup.descriptor.height_m)
+
+    model:sync({ snakes = {}, pickups = {} })
+    renderer:sync(model:descriptors())
+    assert.are.equal(0, factory.active_count)
+    assert.are.equal(4, factory.destroy_count)
+  end)
+end)
+
 local function snapshot_message(seq, tick, fields)
   local payload = {
     tick = tick,
