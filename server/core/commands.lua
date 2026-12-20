@@ -5,6 +5,7 @@ local Accounts = require("server.core.accounts")
 local Session = require("server.core.session")
 local Movement = require("server.core.movement")
 local Skills = require("server.core.skills")
+local Shop = require("server.core.shop")
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 
 ---@class SnakeCommands
@@ -179,6 +180,9 @@ function Commands:_apply(state, events, entry, tick)
     if snake ~= nil and session ~= nil then
       push_revive_event(events, state, snake, session, mode, tick)
     end
+  elseif message_type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST then
+    local result = Shop.purchase(state, entry.account_id, entry.message.product)
+    Shop.push_result(events, tick, entry.account_id, entry.message.request_id, result)
   elseif message_type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
     local snake = state:find_snake_by_account(entry.account_id)
     if snake ~= nil then

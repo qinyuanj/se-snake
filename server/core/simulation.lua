@@ -14,6 +14,7 @@ local Skills = require("server.core.skills")
 local DropPool = require("server.core.drop_pool")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Shop = require("server.core.shop")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -151,6 +152,28 @@ end
 ---@return boolean, string?
 function Simulation:set_account_context(account_id, context)
   return Accounts.set_context(self._state, account_id, context)
+end
+
+-- 只读预检：供宿主层在平台支付与持久化前确认可购买性，不产生任何状态变化。
+---@param account_id string
+---@param product string
+---@return table
+function Simulation:validate_purchase(account_id, product)
+  return Shop.quote(self._state, account_id, product)
+end
+
+-- 服务端确认后应用：在核心内存完成扣费与发货；平台支付与持久化顺序由宿主层（#24）编排。
+---@param account_id string
+---@param product string
+---@param request_id string?
+---@return table
+function Simulation:apply_purchase(account_id, product, request_id)
+  local result = Shop.purchase(self._state, account_id, product)
+  if request_id ~= nil then
+    result.request_id = request_id
+    Shop.push_result(self._events, self._state.tick, account_id, request_id, result)
+  end
+  return result
 end
 
 -- 取走自上次调用以来的事件副本；宿主应每个 tick 调用一次，队列容量等于单条事件消息上限。
