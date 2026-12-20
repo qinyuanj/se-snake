@@ -4,6 +4,8 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Placed = require("server.core.placed")
+local AutoTurret = require("server.core.auto_turret")
 local Scalpel = require("server.core.scalpel")
 local DisguiseMine = require("server.core.disguise_mine")
 
@@ -74,6 +76,7 @@ function Skills.can_cast(snake, skill)
   end
   return BUFF_FIELDS[skill] ~= nil
     or skill == Protocol.SKILLS.MUD_SWAMP
+    or skill == Protocol.SKILLS.AUTO_TURRET
     or skill == Protocol.SKILLS.SCALPEL
     or skill == Protocol.SKILLS.DISGUISE_MINE
     or AREA_SKILLS[skill] == true
@@ -90,6 +93,9 @@ function Skills.cast(state, snake, skill, events)
   end
   if skill == Protocol.SKILLS.MUD_SWAMP then
     return MudSwamp.cast(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.AUTO_TURRET then
+    return AutoTurret.cast(state, snake, events)
   end
   if skill == Protocol.SKILLS.INK_BOMB then
     return AreaSkills.cast_ink_bomb(state, snake, events)
@@ -144,33 +150,13 @@ function Skills.advance_buffs(state)
   end
 end
 
--- 放置类技能实体统一存于 state.placed，离房清理走此入口。
+-- 离房清理：按所有者实体与账号匹配移除放置物，保留其他实体。
 ---@param state SimulationState
----@param owner_id integer
+---@param owner_id integer?
+---@param owner_account_id string?
 ---@return integer
-function Skills.clear_placed_on_leave(state, owner_id)
-  local placed = state ~= nil and state.placed or nil
-  if placed == nil then
-    return 0
-  end
-  local removed = 0
-  local write_index = 0
-  local count = #placed
-  for read_index = 1, count do
-    local entity = placed[read_index]
-    if entity ~= nil then
-      if entity.owner_id == owner_id then
-        removed = removed + 1
-      else
-        write_index = write_index + 1
-        placed[write_index] = entity
-      end
-    end
-  end
-  for i = write_index + 1, count do
-    placed[i] = nil
-  end
-  return removed
+function Skills.clear_placed_on_leave(state, owner_id, owner_account_id)
+  return Placed.clear_by_owner(state, owner_id, owner_account_id)
 end
 
 return Skills

@@ -228,7 +228,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
     local rng = build_rng({ caster_spawn }, {
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-caster" })
 
     step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
@@ -318,7 +318,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
       local rng = build_rng({ heading_spawn }, {
         { roll = DISGUISE_MINE_ROLL, at_spawn = heading_spawn },
       })
-      local sim = Core.Simulation.new({ rng = rng })
+      local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
       submit_spawns(sim, { "acc-caster" })
       step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
       local caster_before = find_snake(sim:snapshot(), "acc-caster")
@@ -337,7 +337,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
       local rng = build_rng({ edge_spawn }, {
         { roll = DISGUISE_MINE_ROLL, at_spawn = edge_spawn },
       })
-      local sim = Core.Simulation.new({ rng = rng })
+      local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
       submit_spawns(sim, { "acc-caster" })
       step_to(sim, 35)
       local at_wall = find_snake(sim:snapshot(), "acc-caster")
@@ -375,7 +375,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
     local rng = build_rng({ caster_spawn, enemy_spawn }, {
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-caster", "acc-enemy" })
 
     step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
@@ -456,7 +456,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
     local rng = build_rng({ caster_spawn }, {
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-caster" })
     step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
     sim:drain_events()
@@ -485,7 +485,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
     local rng = build_rng({ caster_spawn, enemy_spawn }, {
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-caster", "acc-enemy" }, {
       ["acc-enemy"] = { SNAKE_BODY = 5 },
     })
@@ -535,7 +535,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
       { roll = GOLDEN_BELL_ROLL, at_spawn = enemy_spawn },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-caster", "acc-enemy" })
 
     step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
@@ -575,7 +575,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
       { roll = FOOD1_ROLL, x_m = -80, y_m = 80 },
       { roll = FOOD5_ROLL, x_m = 0, y_m = 0 },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-caster", "acc-enemy" }, {
       ["acc-enemy"] = { MAGNET = Config.ATTRIBUTES.MAGNET.MAX_BASE_TIERS },
     })
@@ -625,7 +625,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
       { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
     })
-    local sim = Core.Simulation.new({ rng = rng })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
     submit_spawns(sim, { "acc-other", "acc-caster" })
 
     step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
@@ -690,7 +690,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
       local rng = build_rng({ caster_spawn, killer_spawn, enemy_spawn }, {
         { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
       })
-      local sim = Core.Simulation.new({ rng = rng })
+      local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
       submit_spawns(sim, { "acc-caster", "acc-killer", "acc-enemy" })
       step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
       local caster_id = find_snake(sim:snapshot(), "acc-caster").entity_id
@@ -733,7 +733,7 @@ describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
         { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
         { roll = DISGUISE_MINE_ROLL, at_spawn = caster_spawn },
       })
-      local sim = Core.Simulation.new({ rng = rng })
+      local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
       submit_spawns(sim, { "acc-other", "acc-caster" })
       step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
       submit_cast(sim, "acc-other", 3, Protocol.SKILLS.DISGUISE_MINE, NATURAL_SPAWN_INTERVAL_TICKS + 2)

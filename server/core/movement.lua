@@ -266,7 +266,7 @@ function Movement.step(state)
   local tick = state.tick
   for i = 1, state.snake_capacity do
     local snake = state.snakes[i]
-    if snake ~= nil and snake.in_use and not snake.leaving and tick > snake.spawn_tick then
+    if snake ~= nil and snake.in_use and tick > snake.spawn_tick then
       step_snake(snake)
     end
   end

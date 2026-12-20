@@ -169,9 +169,7 @@ function Session.leave(state, account_id)
       state:release_snake_at(i)
     end
   end
-  if entity_id ~= nil then
-    Skills.clear_placed_on_leave(state, entity_id)
-  end
+  Skills.clear_placed_on_leave(state, entity_id, account_id)
   state.sessions[account_id] = nil
   local order = state.session_order
   for i = 1, #order do

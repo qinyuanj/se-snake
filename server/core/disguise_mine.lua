@@ -42,15 +42,22 @@ local function push_expire_event(events, tick, entity)
   end
 end
 
-local function find_oldest_owner_mine(placed, owner_id)
+local function belongs_to_owner(entity, owner_id, owner_account_id)
+  if entity == nil or entity.kind ~= DISGUISE_MINE_KIND then
+    return false
+  end
+  if entity.owner_id == owner_id then
+    return true
+  end
+  return owner_account_id ~= nil and entity.owner_account_id == owner_account_id
+end
+
+local function find_oldest_owner_mine(placed, owner_id, owner_account_id)
   local active_count = 0
   local oldest_index = nil
   for i = 1, #placed do
     local entity = placed[i]
-    if entity ~= nil
-      and entity.kind == DISGUISE_MINE_KIND
-      and entity.owner_id == owner_id
-    then
+    if belongs_to_owner(entity, owner_id, owner_account_id) then
       active_count = active_count + 1
       if oldest_index == nil then
         oldest_index = i
@@ -88,7 +95,11 @@ function DisguiseMine.cast(state, snake, events)
   then
     return false
   end
-  local active_count, oldest_index = find_oldest_owner_mine(placed, snake.entity_id)
+  local active_count, oldest_index = find_oldest_owner_mine(
+    placed,
+    snake.entity_id,
+    snake.account_id
+  )
   local should_evict = active_count >= MAX_ACTIVE_COUNT and oldest_index ~= nil
   if not should_evict and #placed >= Protocol.LIMITS.MAX_PLACED then
     return false
@@ -207,7 +218,7 @@ function DisguiseMine.resolve_triggers(state, events)
             and snake.in_use
             and not snake.leaving
             and snake.pending_death_cause == nil
-            and snake.entity_id ~= owner_id
+            and not belongs_to_owner(entity, snake.entity_id, snake.account_id)
             and not Collision.is_invulnerable(snake)
             and is_head_touching_mine(snake, entity)
           then
