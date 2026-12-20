@@ -85,11 +85,34 @@ function Snapshot.create(state)
     end
   end
 
+  local placed = {}
+  local placed_count = 0
+  local source_placed = state.placed
+  if source_placed ~= nil then
+    for i = 1, #source_placed do
+      local entity = source_placed[i]
+      if entity ~= nil then
+        placed_count = placed_count + 1
+        placed[placed_count] = {
+          entity_id = entity.entity_id,
+          kind = entity.kind,
+          owner_id = entity.owner_id,
+          color_index = entity.color_index,
+          x_m = entity.x_m,
+          y_m = entity.y_m,
+          radius_m = entity.radius_m,
+          remaining_ticks = entity.remaining_ticks,
+          activation_ticks = entity.activation_ticks,
+        }
+      end
+    end
+  end
+
   return freeze_copy({
     tick = state.snapshot_tick,
     snakes = snakes,
     pickups = state.pickups:snapshot(),
-    placed = {},
+    placed = placed,
     projectiles = {},
     effects = {},
     revive_waiting = {},

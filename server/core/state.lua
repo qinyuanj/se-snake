@@ -135,6 +135,7 @@ function State.new(options)
     sessions = {},
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
+    placed = {},
   }, State)
 end
 

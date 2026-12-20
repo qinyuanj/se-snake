@@ -10,6 +10,7 @@ local Movement = require("server.core.movement")
 local Absorption = require("server.core.absorption")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
+local MudSwamp = require("server.core.mud_swamp")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -92,9 +93,10 @@ function Simulation:step()
   local state = self._state
   state.tick = state.tick + 1
   local tick = state.tick
-  -- 在 tick 边界先推进既有保护与 Buff 计时，保证本 tick 新获得的状态拥有完整时长。
+  -- 在 tick 边界先推进既有保护、Buff 与放置物计时，保证本 tick 新获得的状态拥有完整时长。
   Skills.advance_buffs(state)
   Spawn.advance_protection(state)
+  MudSwamp.advance(state, self._events)
   for i = 1, #Phases do
     local phase_name = Phases[i]
     local handler = PHASE_HANDLERS[phase_name]
