@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
+local DropPool = require("server.core.drop_pool")
 
 local Config = Kernel.Config
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
@@ -223,9 +224,7 @@ local function mark_death(snake, cause, killer)
 end
 
 ---@param state SimulationState
----@param events SnakeEventQueue?
-function Collision.step(state, events)
-  local tick = state.tick
+function Collision.step(state)
   local snakes = state.snakes
   local capacity = state.snake_capacity
   for i = 1, capacity do
@@ -286,6 +285,14 @@ function Collision.step(state, events)
       end
     end
   end
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue?
+function Collision.settle_deaths(state, events)
+  local tick = state.tick
+  local snakes = state.snakes
+  local capacity = state.snake_capacity
   for i = 1, capacity do
     local snake = snakes[i]
     if snake ~= nil
@@ -311,6 +318,7 @@ function Collision.step(state, events)
           cause
         )
       end
+      DropPool.settle_death(state, events, snake)
       Revive.begin_waiting(state, snake)
       state:release_snake_at(i)
     end

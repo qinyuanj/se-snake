@@ -136,6 +136,7 @@ function Spawn.place_player(state, snake, account_id, color_index)
   snake.kind = Protocol.ENTITY_KINDS.PLAYER
   snake.account_id = account_id
   snake.color_index = color_index
+  snake.permanent_body_levels = body_levels
   snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
   snake.permanent_size_levels = permanent_levels ~= nil and permanent_levels.SIZE or 0
   snake.permanent_magnet_levels = permanent_levels ~= nil and permanent_levels.MAGNET or 0

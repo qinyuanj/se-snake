@@ -10,6 +10,7 @@ local Movement = require("server.core.movement")
 local Absorption = require("server.core.absorption")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
+local DropPool = require("server.core.drop_pool")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -30,9 +31,11 @@ local function step_absorption_pickup_growth(sim, _tick)
 end
 local function step_entity_settlement(_sim, _tick) end
 local function step_collision_kill(sim, _tick)
-  Collision.step(sim._state, sim._events)
+  Collision.step(sim._state)
 end
-local function step_death_drop(_sim, _tick) end
+local function step_death_drop(sim, _tick)
+  Collision.settle_deaths(sim._state, sim._events)
+end
 local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
 end
@@ -97,9 +100,10 @@ function Simulation:step()
   local state = self._state
   state.tick = state.tick + 1
   local tick = state.tick
-  -- 在 tick 边界先推进既有保护与 Buff 计时，保证本 tick 新获得的状态拥有完整时长。
+  -- 在 tick 边界先推进既有保护、Buff 与掉落计时，保证本 tick 新获得的状态拥有完整时长。
   Skills.advance_buffs(state)
   Spawn.advance_protection(state)
+  DropPool.advance_timers(state)
   for i = 1, #Phases do
     local phase_name = Phases[i]
     local handler = PHASE_HANDLERS[phase_name]
