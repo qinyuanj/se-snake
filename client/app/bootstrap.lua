@@ -1,5 +1,6 @@
 local spoke = require("common.packages.spoke.api")
 local Protocol = require("common.protocol.api").Protocol
+local UiKit = require("client.ui_kit.api")
 local Channel = require("client.app.channel")
 local Input = require("client.app.input")
 local Projection = require("client.app.projection")
@@ -26,6 +27,93 @@ local StaticScope = spoke.Epoch.extend("StaticScope", {
 local Bootstrap = {
   StaticScope = StaticScope,
 }
+
+---@class ClientEuiNodeAdapter
+---@field _node any
+local EuiNodeAdapter = {}
+EuiNodeAdapter.__index = EuiNodeAdapter
+
+function EuiNodeAdapter:set_text(text)
+  self._node.Text = text
+end
+
+function EuiNodeAdapter:set_image(image)
+  self._node.Image = image
+end
+
+function EuiNodeAdapter:set_visible(visible)
+  self._node.Visible = visible
+end
+
+function EuiNodeAdapter:set_position(x, y)
+  self._node.Position = Vector2.New(x, y)
+end
+
+function EuiNodeAdapter:set_size(width, height)
+  self._node.Size = Vector2.New(width, height)
+end
+
+function EuiNodeAdapter:set_font_size(size)
+  self._node.FontSize = size
+end
+
+---@class ClientEuiUiFactory
+---@field _parent any
+local EuiUiFactory = {}
+EuiUiFactory.__index = EuiUiFactory
+
+local function wrap_eui_node(node)
+  if node == nil then
+    return nil
+  end
+  return setmetatable({ _node = node }, EuiNodeAdapter)
+end
+
+function EuiUiFactory:create_label(_name)
+  local node = World:CreateUnit("EUITextLabel", {
+    Parent = self._parent,
+    Text = "",
+    FontSize = 16,
+    Visible = false,
+    Position = Vector2.New(0, 0),
+    Size = Vector2.New(0, 0),
+  })
+  return wrap_eui_node(node)
+end
+
+function EuiUiFactory:create_image(_name)
+  local node = World:CreateUnit("EUIImage", {
+    Parent = self._parent,
+    Image = "",
+    Visible = false,
+    Position = Vector2.New(0, 0),
+    Size = Vector2.New(0, 0),
+  })
+  return wrap_eui_node(node)
+end
+
+---@return any?
+local function resolve_eui_manager()
+  if game == nil then
+    return nil
+  end
+  ---@type any
+  local players = game:GetService("Players")
+  if players == nil then
+    return nil
+  end
+  ---@type any
+  local local_player = players.LocalPlayer
+  if local_player == nil then
+    return nil
+  end
+  ---@type any
+  local player_gui = local_player.PlayerGui
+  if player_gui == nil then
+    return nil
+  end
+  return player_gui.EuiManager
+end
 
 ---@class ClientBootstrapConnection
 ---@field Disconnect fun(self: ClientBootstrapConnection)
@@ -200,6 +288,50 @@ function Bootstrap.send(message)
     return false, "not_initialized"
   end
   return channel:send(session.command_remote, message)
+end
+
+-- 生产 EggyUI 普通控件创建入口只留在宿主适配层；面板只接收节点适配器。
+---@param parent any?
+---@return table?, string?
+function Bootstrap.create_ui_factory(parent)
+  if game == nil or World == nil or Vector2 == nil then
+    return nil, "ui_unavailable"
+  end
+  local root = parent
+  if root == nil then
+    local eui_manager = resolve_eui_manager()
+    if eui_manager == nil then
+      return nil, "eui_manager_unavailable"
+    end
+    root = eui_manager:GetRootNode()
+    if root == nil then
+      return nil, "ui_root_unavailable"
+    end
+  end
+  return setmetatable({ _parent = root }, EuiUiFactory)
+end
+
+---@param parent any?
+---@return table?, string?
+function Bootstrap.create_hud(parent)
+  local factory, err = Bootstrap.create_ui_factory(parent)
+  if factory == nil then
+    return nil, err
+  end
+  local panel = UiKit.HudPanel.new(factory)
+  panel:Init()
+  local eui_manager = resolve_eui_manager()
+  if eui_manager ~= nil and eui_manager.GetDeviceResolution ~= nil then
+    local resolution = eui_manager:GetDeviceResolution()
+    if resolution ~= nil then
+      panel:Relayout(resolution.x, resolution.y)
+    end
+  end
+  local session = active_session
+  if session ~= nil and session.projection ~= nil then
+    panel:Update(session.projection:view())
+  end
+  return panel
 end
 
 return Bootstrap

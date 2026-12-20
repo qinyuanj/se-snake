@@ -69,6 +69,7 @@ files["client/app/bootstrap.lua"] = {
     "RemoteEvent",
     "Vector2",
     "Vector3",
+    "World",
     "game",
   },
 }
