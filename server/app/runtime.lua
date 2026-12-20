@@ -1,0 +1,163 @@
+-- 服务端运行编排：固定步长累加驱动权威模拟并产出协议消息，不访问引擎全局。
+local Kernel = require("common.kernel.api")
+local Protocol = require("common.protocol.api").Protocol
+local Core = require("server.core.api")
+
+local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
+local ACCUMULATOR_EPSILON_S = 1e-9
+
+---@class SnakeRuntimeTransport
+---@field broadcast fun(channel_name: string, wire: string): boolean, string?
+
+---@class SnakeRuntime
+---@field _simulation SnakeSimulation?
+---@field _accumulator_s number
+---@field _outbound_seq integer
+---@field _transport SnakeRuntimeTransport?
+local Runtime = {}
+Runtime.__index = Runtime
+
+---@return SnakeRuntime
+function Runtime.new()
+  local simulation = Core.Simulation.new()
+  ---@cast simulation SnakeSimulation
+  return setmetatable({
+    _simulation = simulation,
+    _accumulator_s = 0,
+    _outbound_seq = 0,
+    _transport = nil,
+  }, Runtime)
+end
+
+---@param transport SnakeRuntimeTransport
+function Runtime:bind_transport(transport)
+  self._transport = transport
+end
+
+---@return integer
+function Runtime:_next_seq()
+  self._outbound_seq = self._outbound_seq + 1
+  return self._outbound_seq
+end
+
+---@param message_type string
+---@param fields table
+---@return string?, string?
+function Runtime:_encode_outbound(message_type, fields)
+  local message, message_err = Protocol.new_message(message_type, self:_next_seq(), fields)
+  if message == nil then
+    return nil, message_err
+  end
+  return Protocol.encode(message)
+end
+
+---@param events table[]
+---@return boolean, string?
+function Runtime:_send_events(events)
+  local transport = self._transport
+  if #events == 0 or transport == nil then
+    return true
+  end
+  local wire, encode_err = self:_encode_outbound(Protocol.MESSAGE_TYPES.EVENT, { events = events })
+  if wire == nil then
+    return false, encode_err
+  end
+  return transport.broadcast(Protocol.CHANNELS.EVENT, wire)
+end
+
+---@return boolean, string?
+function Runtime:_send_snapshot()
+  local simulation = self._simulation
+  if simulation == nil then
+    return false, "not_mounted"
+  end
+  local transport = self._transport
+  if transport == nil then
+    return true
+  end
+  local wire, encode_err = self:_encode_outbound(
+    Protocol.MESSAGE_TYPES.SNAPSHOT,
+    simulation:snapshot()
+  )
+  if wire == nil then
+    return false, encode_err
+  end
+  return transport.broadcast(Protocol.CHANNELS.SNAPSHOT, wire)
+end
+
+---@return boolean, string?
+function Runtime:_step_once()
+  local simulation = self._simulation
+  if simulation == nil then
+    return false, "not_mounted"
+  end
+  simulation:step()
+  local events = simulation:drain_events()
+  local events_ok, events_err = self:_send_events(events)
+  if not events_ok then
+    return false, events_err
+  end
+  return self:_send_snapshot()
+end
+
+---@param account_id string
+---@param wire any
+---@return boolean, string?
+function Runtime:receive_wire(account_id, wire)
+  local simulation = self._simulation
+  if simulation == nil then
+    return false, "not_mounted"
+  end
+  local message, decode_err = Protocol.decode(wire)
+  if message == nil then
+    return false, decode_err
+  end
+  if message.channel ~= Protocol.CHANNELS.COMMAND then
+    return false, Protocol.ERRORS.CHANNEL_MISMATCH
+  end
+  return simulation:submit(account_id, message)
+end
+
+---@param message table
+---@return string?, string?
+function Runtime:encode_message(message)
+  if self._simulation == nil then
+    return nil, "not_mounted"
+  end
+  return Protocol.encode(message)
+end
+
+---@param delta_seconds number
+---@return integer 本次累加推进的 tick 数
+function Runtime:advance(delta_seconds)
+  if self._simulation == nil then
+    return 0
+  end
+  if type(delta_seconds) ~= "number"
+    or delta_seconds ~= delta_seconds
+    or delta_seconds <= 0
+    or delta_seconds == math.huge
+  then
+    return 0
+  end
+
+  self._accumulator_s = self._accumulator_s + delta_seconds
+  local steps = 0
+  while self._accumulator_s + ACCUMULATOR_EPSILON_S >= FIXED_STEP_S do
+    self._accumulator_s = self._accumulator_s - FIXED_STEP_S
+    if self._accumulator_s < 0 then
+      self._accumulator_s = 0
+    end
+    self:_step_once()
+    steps = steps + 1
+  end
+  return steps
+end
+
+function Runtime:dispose()
+  self._transport = nil
+  self._simulation = nil
+  self._accumulator_s = 0
+end
+
+return Runtime
