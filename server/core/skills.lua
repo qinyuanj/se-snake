@@ -5,6 +5,8 @@ local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
 local Placed = require("server.core.placed")
+local AutoTurret = require("server.core.auto_turret")
+local Scalpel = require("server.core.scalpel")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -73,6 +75,8 @@ function Skills.can_cast(snake, skill)
   end
   return BUFF_FIELDS[skill] ~= nil
     or skill == Protocol.SKILLS.MUD_SWAMP
+    or skill == Protocol.SKILLS.AUTO_TURRET
+    or skill == Protocol.SKILLS.SCALPEL
     or AREA_SKILLS[skill] == true
 end
 
@@ -88,11 +92,17 @@ function Skills.cast(state, snake, skill, events)
   if skill == Protocol.SKILLS.MUD_SWAMP then
     return MudSwamp.cast(state, snake, events)
   end
+  if skill == Protocol.SKILLS.AUTO_TURRET then
+    return AutoTurret.cast(state, snake, events)
+  end
   if skill == Protocol.SKILLS.INK_BOMB then
     return AreaSkills.cast_ink_bomb(state, snake, events)
   end
   if skill == Protocol.SKILLS.FIRE_RING then
     return AreaSkills.cast_fire_ring(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.SCALPEL then
+    return Scalpel.cast(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
@@ -135,12 +145,13 @@ function Skills.advance_buffs(state)
   end
 end
 
--- 放置类技能尚未接入；后续票把实体放入 state.placed 后，离房清理统一走此入口。
+-- 离房清理：按所有者实体与账号匹配移除放置物，保留其他实体。
 ---@param state SimulationState
----@param owner_id integer
+---@param owner_id integer?
+---@param owner_account_id string?
 ---@return integer
-function Skills.clear_placed_on_leave(state, owner_id)
-  return Placed.clear_by_owner(state, owner_id)
+function Skills.clear_placed_on_leave(state, owner_id, owner_account_id)
+  return Placed.clear_by_owner(state, owner_id, owner_account_id)
 end
 
 return Skills

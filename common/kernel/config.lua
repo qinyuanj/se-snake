@@ -34,6 +34,7 @@ local MUD_SWAMP_CAST_DISTANCE_M = 10
 local MUD_SWAMP_RADIUS_M = 10
 local SCALPEL_LENGTH_M = 10
 local SCALPEL_WIDTH_M = 2.0
+local SCALPEL_SLASH_EFFECT_S = 0.3
 
 local function protectReadOnly(backing)
   local proxy = {}
@@ -257,6 +258,7 @@ local Config = buildReadOnly({
       LENGTH_M = SCALPEL_LENGTH_M,
       WIDTH_M = SCALPEL_WIDTH_M,
       HALF_WIDTH_M = SCALPEL_WIDTH_M / 2,
+      SLASH_EFFECT_DURATION_S = SCALPEL_SLASH_EFFECT_S,
     },
     DisguiseMine = {
       PLACE_BEHIND_M = 2,

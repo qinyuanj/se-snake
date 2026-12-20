@@ -2,9 +2,10 @@
 local Placed = {}
 
 ---@param state SimulationState
----@param owner_id integer
+---@param owner_id integer?
+---@param owner_account_id string?
 ---@return integer
-function Placed.clear_by_owner(state, owner_id)
+function Placed.clear_by_owner(state, owner_id, owner_account_id)
   local placed = state ~= nil and state.placed or nil
   if placed == nil then
     return 0
@@ -15,7 +16,10 @@ function Placed.clear_by_owner(state, owner_id)
   for read_index = 1, count do
     local entity = placed[read_index]
     if entity ~= nil then
-      if entity.owner_id == owner_id then
+      local matches_owner = entity.owner_id == owner_id
+        or (owner_account_id ~= nil
+          and entity.owner_account_id == owner_account_id)
+      if matches_owner then
         removed = removed + 1
       else
         write_index = write_index + 1

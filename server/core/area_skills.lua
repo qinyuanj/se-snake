@@ -168,6 +168,9 @@ end
 ---@field x_m number
 ---@field y_m number
 ---@field radius_m number
+---@field heading_rad number
+---@field length_m number
+---@field width_m number
 ---@field remaining_ticks integer
 
 ---@class EffectPool
@@ -188,6 +191,9 @@ local function new_effect_slot()
     x_m = 0,
     y_m = 0,
     radius_m = 0,
+    heading_rad = 0,
+    length_m = 0,
+    width_m = 0,
     remaining_ticks = 0,
   }
 end
@@ -242,6 +248,9 @@ function EffectPool:release_at(slot_index)
   slot.x_m = 0
   slot.y_m = 0
   slot.radius_m = 0
+  slot.heading_rad = 0
+  slot.length_m = 0
+  slot.width_m = 0
   slot.remaining_ticks = 0
   self.free_top = self.free_top + 1
   self.free_slots[self.free_top] = slot_index
@@ -255,15 +264,29 @@ function EffectPool:snapshot()
     local slot = self.slots[i]
     if slot ~= nil and slot.in_use then
       result_count = result_count + 1
-      result[result_count] = {
-        entity_id = slot.entity_id,
-        kind = slot.kind,
-        owner_id = slot.owner_id,
-        x_m = slot.x_m,
-        y_m = slot.y_m,
-        radius_m = slot.radius_m,
-        remaining_ticks = slot.remaining_ticks,
-      }
+      if slot.kind == Protocol.EFFECT_KINDS.SCALPEL_SLASH then
+        result[result_count] = {
+          entity_id = slot.entity_id,
+          kind = slot.kind,
+          owner_id = slot.owner_id,
+          x_m = slot.x_m,
+          y_m = slot.y_m,
+          heading_rad = slot.heading_rad,
+          length_m = slot.length_m,
+          width_m = slot.width_m,
+          remaining_ticks = slot.remaining_ticks,
+        }
+      else
+        result[result_count] = {
+          entity_id = slot.entity_id,
+          kind = slot.kind,
+          owner_id = slot.owner_id,
+          x_m = slot.x_m,
+          y_m = slot.y_m,
+          radius_m = slot.radius_m,
+          remaining_ticks = slot.remaining_ticks,
+        }
+      end
     end
   end
   return result
