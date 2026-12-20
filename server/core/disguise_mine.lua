@@ -1,0 +1,248 @@
+-- 伪装地雷：部署于蛇头身后并伪装为 Food5，计时、替换与敌方蛇头触发均由 Config 推导。
+local Kernel = require("common.kernel.api")
+local Protocol = require("common.protocol.api").Protocol
+local Events = require("server.core.events")
+local Collision = require("server.core.collision")
+
+local Config = Kernel.Config
+local SKILL_CONFIG = Config.SKILLS.DisguiseMine
+local DISGUISE_MINE_KIND = Protocol.PLACED_KINDS.DISGUISE_MINE
+local DISGUISE_MINE_SKILL = Protocol.SKILLS.DISGUISE_MINE
+---@type string
+local DISGUISE_MINE_DEATH_CAUSE = Protocol.DEATH_CAUSES.DISGUISE_MINE
+local PLACE_BEHIND_M = SKILL_CONFIG.PLACE_BEHIND_M
+local DURATION_TICKS = assert(math.tointeger(SKILL_CONFIG.DURATION_S * Config.TICK_RATE))
+local MAX_ACTIVE_COUNT = assert(math.tointeger(SKILL_CONFIG.MAX_ACTIVE_COUNT))
+local DISGUISE_AS = SKILL_CONFIG.DISGUISE_AS
+local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
+local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
+
+local DisguiseMine = {}
+
+local function clamp(value, lower, upper)
+  if value < lower then
+    return lower
+  end
+  if value > upper then
+    return upper
+  end
+  return value
+end
+
+local function push_expire_event(events, tick, entity)
+  if events == nil then
+    return
+  end
+  local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_EXPIRE, tick)
+  if event ~= nil then
+    event.entity_id = entity.entity_id
+    event.skill = DISGUISE_MINE_SKILL
+    event.x_m = entity.x_m
+    event.y_m = entity.y_m
+  end
+end
+
+local function find_oldest_owner_mine(placed, owner_id)
+  local active_count = 0
+  local oldest_index = nil
+  for i = 1, #placed do
+    local entity = placed[i]
+    if entity ~= nil
+      and entity.kind == DISGUISE_MINE_KIND
+      and entity.owner_id == owner_id
+    then
+      active_count = active_count + 1
+      if oldest_index == nil then
+        oldest_index = i
+      end
+    end
+  end
+  return active_count, oldest_index
+end
+
+local function remove_placed_at(placed, index)
+  local count = #placed
+  local removed = placed[index]
+  for i = index, count - 1 do
+    placed[i] = placed[i + 1]
+  end
+  placed[count] = nil
+  return removed
+end
+
+---@param state SimulationState
+---@param snake table
+---@param events SnakeEventQueue?
+---@return boolean
+function DisguiseMine.cast(state, snake, events)
+  if state == nil or snake == nil then
+    return false
+  end
+  local placed = state.placed
+  if placed == nil then
+    placed = {}
+    state.placed = placed
+  end
+  if state.next_entity_id == nil
+    or state.next_entity_id > Protocol.LIMITS.MAX_ENTITY_ID
+  then
+    return false
+  end
+  local active_count, oldest_index = find_oldest_owner_mine(placed, snake.entity_id)
+  local should_evict = active_count >= MAX_ACTIVE_COUNT and oldest_index ~= nil
+  if not should_evict and #placed >= Protocol.LIMITS.MAX_PLACED then
+    return false
+  end
+  if should_evict then
+    local evicted = remove_placed_at(placed, oldest_index)
+    if evicted ~= nil then
+      push_expire_event(events, state.tick, evicted)
+    end
+  end
+
+  local target_x_m = clamp(
+    snake.x_m - math.cos(snake.heading_rad) * PLACE_BEHIND_M,
+    -HALF_WIDTH_M,
+    HALF_WIDTH_M
+  )
+  local target_y_m = clamp(
+    snake.y_m - math.sin(snake.heading_rad) * PLACE_BEHIND_M,
+    -HALF_HEIGHT_M,
+    HALF_HEIGHT_M
+  )
+  local entity_id = state.next_entity_id
+  state.next_entity_id = entity_id + 1
+  snake.held_skill = nil
+
+  placed[#placed + 1] = {
+    entity_id = entity_id,
+    kind = DISGUISE_MINE_KIND,
+    owner_id = snake.entity_id,
+    owner_kind = snake.kind,
+    owner_account_id = snake.account_id,
+    color_index = snake.color_index,
+    x_m = target_x_m,
+    y_m = target_y_m,
+    radius_m = 0,
+    remaining_ticks = DURATION_TICKS,
+    activation_ticks = 0,
+    disguise_as = DISGUISE_AS,
+  }
+
+  if events ~= nil then
+    local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
+    if event ~= nil then
+      event.entity_id = snake.entity_id
+      event.skill = DISGUISE_MINE_SKILL
+      event.x_m = snake.x_m
+      event.y_m = snake.y_m
+      event.heading_rad = snake.heading_rad
+      event.target_x_m = target_x_m
+      event.target_y_m = target_y_m
+      event.radius_m = 0
+      event.duration_ticks = DURATION_TICKS
+    end
+  end
+  return true
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue?
+function DisguiseMine.advance(state, events)
+  local placed = state.placed
+  if placed == nil then
+    return
+  end
+  local write_index = 0
+  local count = #placed
+  for read_index = 1, count do
+    local entity = placed[read_index]
+    if entity ~= nil then
+      local expired = false
+      if entity.kind == DISGUISE_MINE_KIND then
+        entity.remaining_ticks = entity.remaining_ticks - 1
+        if entity.remaining_ticks <= 0 then
+          expired = true
+          push_expire_event(events, state.tick, entity)
+        end
+      end
+      if not expired then
+        write_index = write_index + 1
+        placed[write_index] = entity
+      end
+    end
+  end
+  for i = write_index + 1, count do
+    placed[i] = nil
+  end
+end
+
+local function is_head_touching_mine(snake, mine)
+  local dx_m = mine.x_m - snake.x_m
+  local dy_m = mine.y_m - snake.y_m
+  local radius_m = Collision.effective_radius_m(snake)
+  return dx_m * dx_m + dy_m * dy_m <= radius_m * radius_m
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue?
+function DisguiseMine.resolve_triggers(state, events)
+  local placed = state.placed
+  if placed == nil or #placed == 0 then
+    return
+  end
+  local snakes = state.snakes
+  local capacity = state.snake_capacity
+  local write_index = 0
+  local count = #placed
+  for read_index = 1, count do
+    local entity = placed[read_index]
+    if entity ~= nil then
+      local detonated = false
+      if entity.kind == DISGUISE_MINE_KIND and entity.remaining_ticks > 0 then
+        local owner_id = entity.owner_id
+        for snake_index = 1, capacity do
+          local snake = snakes[snake_index]
+          if snake ~= nil
+            and snake.in_use
+            and not snake.leaving
+            and snake.pending_death_cause == nil
+            and snake.entity_id ~= owner_id
+            and not Collision.is_invulnerable(snake)
+            and is_head_touching_mine(snake, entity)
+          then
+            if events ~= nil then
+              local hit = Events.push(events, Protocol.EVENT_TYPES.SKILL_HIT, state.tick)
+              if hit ~= nil then
+                hit.entity_id = owner_id
+                hit.victim_id = snake.entity_id
+                hit.skill = DISGUISE_MINE_SKILL
+                hit.x_m = entity.x_m
+                hit.y_m = entity.y_m
+                hit.score_delta = -(math.tointeger(snake.score) or 0)
+              end
+            end
+            Collision.mark_death_by(
+              snake,
+              DISGUISE_MINE_DEATH_CAUSE,
+              owner_id,
+              entity.owner_kind,
+              entity.owner_account_id
+            )
+            detonated = true
+            break
+          end
+        end
+      end
+      if not detonated then
+        write_index = write_index + 1
+        placed[write_index] = entity
+      end
+    end
+  end
+  for i = write_index + 1, count do
+    placed[i] = nil
+  end
+end
+
+return DisguiseMine

@@ -5,6 +5,7 @@ local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
 local Scalpel = require("server.core.scalpel")
+local DisguiseMine = require("server.core.disguise_mine")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -74,6 +75,7 @@ function Skills.can_cast(snake, skill)
   return BUFF_FIELDS[skill] ~= nil
     or skill == Protocol.SKILLS.MUD_SWAMP
     or skill == Protocol.SKILLS.SCALPEL
+    or skill == Protocol.SKILLS.DISGUISE_MINE
     or AREA_SKILLS[skill] == true
 end
 
@@ -97,6 +99,9 @@ function Skills.cast(state, snake, skill, events)
   end
   if skill == Protocol.SKILLS.SCALPEL then
     return Scalpel.cast(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.DISGUISE_MINE then
+    return DisguiseMine.cast(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
@@ -139,7 +144,7 @@ function Skills.advance_buffs(state)
   end
 end
 
--- 放置类技能尚未接入；后续票把实体放入 state.placed 后，离房清理统一走此入口。
+-- 放置类技能实体统一存于 state.placed，离房清理走此入口。
 ---@param state SimulationState
 ---@param owner_id integer
 ---@return integer
