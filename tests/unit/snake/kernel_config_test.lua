@@ -230,6 +230,7 @@ describe("common.kernel 公开门面：Config 只读与基础战场配置", func
     assert.are.equal(10, skills.Scalpel.LENGTH_M)
     assert.are.equal(2.0, skills.Scalpel.WIDTH_M)
     assert.are.equal(1.0, skills.Scalpel.HALF_WIDTH_M)
+    assert.are.equal(0.3, skills.Scalpel.SLASH_EFFECT_DURATION_S)
 
     assert.are.equal(2, skills.DisguiseMine.PLACE_BEHIND_M)
     assert.are.equal(60, skills.DisguiseMine.DURATION_S)
