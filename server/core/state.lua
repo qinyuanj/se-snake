@@ -50,6 +50,15 @@ local function new_snake_slot()
     mud_slowed = false,
     held_skill = nil,
     leaving = false,
+    spawn_tick = 0,
+    has_direction_input = false,
+    target_heading_rad = 0,
+    path_x_m = nil,
+    path_y_m = nil,
+    path_capacity = 0,
+    path_start = 0,
+    path_count = 0,
+    path_total_length_m = 0,
   }
 end
 
@@ -133,6 +142,12 @@ function State:allocate_snake()
   snake.mud_slowed = false
   snake.held_skill = nil
   snake.leaving = false
+  snake.spawn_tick = 0
+  snake.has_direction_input = false
+  snake.target_heading_rad = 0
+  snake.path_start = 0
+  snake.path_count = 0
+  snake.path_total_length_m = 0
   self.next_entity_id = self.next_entity_id + 1
   return snake
 end

@@ -2,6 +2,7 @@
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Session = require("server.core.session")
+local Movement = require("server.core.movement")
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 
 ---@class SnakeCommands
@@ -122,6 +123,15 @@ function Commands:_apply(state, events, entry, tick)
     Session.enter(state, entry.account_id)
   elseif message_type == Protocol.MESSAGE_TYPES.SELECT_COLOR then
     select_color(state, events, entry, tick)
+  elseif message_type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
+    local snake = state:find_snake_by_account(entry.account_id)
+    if snake ~= nil then
+      Movement.set_direction_input(
+        snake,
+        entry.message.direction_x,
+        entry.message.direction_y
+      )
+    end
   elseif message_type == Protocol.MESSAGE_TYPES.GM_COMMAND then
     gm_inject(events, entry, tick)
   end

@@ -1,6 +1,7 @@
 -- 出生装配：在安全点创建或重置蛇体，并管理出生保护计时。
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
+local Movement = require("server.core.movement")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -170,6 +171,7 @@ function Spawn.place_player(state, snake, account_id, color_index)
     segment_x_m[i] = snake.x_m - dir_x * spacing_m * i
     segment_y_m[i] = snake.y_m - dir_y * spacing_m * i
   end
+  Movement.reset(state, snake)
 end
 
 ---@param state SimulationState
