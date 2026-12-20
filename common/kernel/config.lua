@@ -1,0 +1,323 @@
+-- 百人贪吃蛇大战 v1.00 玩法配置的唯一真源。
+-- 单位语义写入字段名（_M、_MPS、_S、_DEG、_COUNT 等）；任意层级写入均报错，读取始终返回只读代理。
+
+local READ_ONLY_ERROR_PREFIX = "Config 为只读配置，禁止修改字段: "
+
+local BASE_DIAMETER_M = 1.0
+local BASE_FOLLOW_SPACING_M = 1.0
+local BASE_SPEED_MPS = 10
+local SCORE_INITIAL = 10
+local SCORE_PER_SEGMENT = 10
+local SNAKE_BODY_MAX_LEVELS = 20
+local REVIVE_TIME_CARD_MAX_LEVELS = 12
+local REVIVE_TIME_CARD_REDUCTION_S = 5
+local MAX_BASE_TIERS = 30
+local BASE_ATTRIBUTE_PERCENT = 100
+local SPEED_PERCENT_PER_TIER = 10
+local SIZE_PERCENT_PER_TIER = 10
+local SPEED_BASE_CAP_PERCENT = BASE_ATTRIBUTE_PERCENT + MAX_BASE_TIERS * SPEED_PERCENT_PER_TIER
+local SIZE_BASE_CAP_PERCENT = BASE_ATTRIBUTE_PERCENT + MAX_BASE_TIERS * SIZE_PERCENT_PER_TIER
+local SPEED_BOOTS_BONUS_PERCENT = 100
+local GIANTIZE_BONUS_PERCENT = 100
+local SPEED_TEMP_MAX_PERCENT = SPEED_BASE_CAP_PERCENT + SPEED_BOOTS_BONUS_PERCENT
+local SIZE_TEMP_MAX_PERCENT = SIZE_BASE_CAP_PERCENT + GIANTIZE_BONUS_PERCENT
+local MAGNET_RADIUS_PER_TIER_M = 0.5
+local VACUUM_BONUS_M = 10.0
+local MAGNET_BASE_CAP_RADIUS_M = MAX_BASE_TIERS * MAGNET_RADIUS_PER_TIER_M
+local MAGNET_TEMP_MAX_RADIUS_M = MAGNET_BASE_CAP_RADIUS_M + VACUUM_BONUS_M
+local ENEMY_MUD_SWAMP_SPEED_MPS = 5
+local INK_BOMB_CAST_DISTANCE_M = 20
+local INK_BOMB_FLIGHT_S = 0.6
+local INK_BOMB_RADIUS_M = 5
+local FIRE_RING_RADIUS_M = 5
+local MUD_SWAMP_CAST_DISTANCE_M = 10
+local MUD_SWAMP_RADIUS_M = 10
+local SCALPEL_LENGTH_M = 10
+local SCALPEL_WIDTH_M = 2.0
+
+local function protectReadOnly(backing)
+  local proxy = {}
+  return setmetatable(proxy, {
+    __index = backing,
+    __newindex = function(_, key)
+      error(READ_ONLY_ERROR_PREFIX .. tostring(key), 2)
+    end,
+    __len = function()
+      return #backing
+    end,
+    __pairs = function()
+      return next, backing, nil
+    end,
+    __metatable = false,
+  })
+end
+
+local function buildReadOnly(value)
+  if type(value) ~= "table" then
+    return value
+  end
+  local backing = {}
+  for key, item in pairs(value) do
+    backing[key] = buildReadOnly(item)
+  end
+  return protectReadOnly(backing)
+end
+
+local Config = buildReadOnly({
+  TICK_RATE = 30, -- 权威模拟拍频，单位 tick/s。
+  EVENTS = {
+    GM = "Snake_GM",
+  },
+  ARENA = {
+    WIDTH_M = 200,
+    HEIGHT_M = 200,
+  },
+  PALETTE = {
+    COLOR_COUNT = 12,
+  },
+  SPAWN = {
+    BOUNDARY_MARGIN_M = 10,
+    SNAKE_CLEARANCE_M = 5,
+    PROTECTION_S = 3,
+  },
+  SNAKE = {
+    BASE_DIAMETER_M = BASE_DIAMETER_M,
+    BASE_COLLISION_RADIUS_M = BASE_DIAMETER_M / 2,
+    BASE_FOLLOW_SPACING_M = BASE_FOLLOW_SPACING_M,
+  },
+  MOVEMENT = {
+    BASE_SPEED_MPS = BASE_SPEED_MPS,
+    TURN_RATE_DEG_PER_S = 360,
+  },
+  CAMERA = {
+    PITCH_DEG = 55,
+  },
+  SCORE = {
+    INITIAL = SCORE_INITIAL,
+    PER_SEGMENT = SCORE_PER_SEGMENT,
+    MIN_ALIVE = 10,
+  },
+  FOOD = {
+    Food1 = { SCORE = 1 },
+    Food3 = { SCORE = 3 },
+    Food5 = { SCORE = 5 },
+    Food10 = { SCORE = 10 },
+  },
+  PERMANENT_UPGRADES = {
+    SNAKE_BODY = {
+      PRICE_GOLD_BEANS = 5,
+      MAX_LEVELS = SNAKE_BODY_MAX_LEVELS,
+      SEGMENTS_PER_LEVEL = 1,
+      SCORE_PER_LEVEL = SCORE_PER_SEGMENT,
+      MAX_INITIAL_SEGMENTS = SCORE_INITIAL / SCORE_PER_SEGMENT + SNAKE_BODY_MAX_LEVELS,
+      MAX_INITIAL_SCORE = SCORE_INITIAL + SNAKE_BODY_MAX_LEVELS * SCORE_PER_SEGMENT,
+    },
+    SPEED = {
+      PRICE_GOLD_BEANS = 15,
+      MAX_LEVELS = 30,
+      ATTRIBUTE = "SPEED",
+      TIERS_PER_LEVEL = 1,
+    },
+    SIZE = {
+      PRICE_GOLD_BEANS = 10,
+      MAX_LEVELS = 30,
+      ATTRIBUTE = "SIZE",
+      TIERS_PER_LEVEL = 1,
+    },
+    MAGNET = {
+      PRICE_GOLD_BEANS = 20,
+      MAX_LEVELS = 30,
+      ATTRIBUTE = "MAGNET",
+      TIERS_PER_LEVEL = 1,
+    },
+    REVIVE_TIME_CARD = {
+      PRICE_GOLD_BEANS = 5,
+      MAX_LEVELS = REVIVE_TIME_CARD_MAX_LEVELS,
+      WAIT_REDUCTION_S_PER_LEVEL = REVIVE_TIME_CARD_REDUCTION_S,
+      MAX_WAIT_REDUCTION_S = REVIVE_TIME_CARD_MAX_LEVELS * REVIVE_TIME_CARD_REDUCTION_S,
+    },
+  },
+  ATTRIBUTES = {
+    SPEED = {
+      BASE_PERCENT = BASE_ATTRIBUTE_PERCENT,
+      BASE_MPS = BASE_SPEED_MPS,
+      PERCENT_PER_TIER = SPEED_PERCENT_PER_TIER,
+      MPS_PER_TIER = BASE_SPEED_MPS * SPEED_PERCENT_PER_TIER / 100,
+      MAX_BASE_TIERS = MAX_BASE_TIERS,
+      BASE_CAP_PERCENT = SPEED_BASE_CAP_PERCENT,
+      BASE_CAP_MPS = BASE_SPEED_MPS * SPEED_BASE_CAP_PERCENT / 100,
+      TEMP_MAX_PERCENT = SPEED_TEMP_MAX_PERCENT,
+      TEMP_MAX_MPS = BASE_SPEED_MPS * SPEED_TEMP_MAX_PERCENT / 100,
+    },
+    SIZE = {
+      BASE_PERCENT = BASE_ATTRIBUTE_PERCENT,
+      PERCENT_PER_TIER = SIZE_PERCENT_PER_TIER,
+      MAX_BASE_TIERS = MAX_BASE_TIERS,
+      BASE_CAP_PERCENT = SIZE_BASE_CAP_PERCENT,
+      BASE_CAP_DIAMETER_M = BASE_DIAMETER_M * SIZE_BASE_CAP_PERCENT / 100,
+      BASE_CAP_FOLLOW_SPACING_M = BASE_FOLLOW_SPACING_M * SIZE_BASE_CAP_PERCENT / 100,
+      TEMP_MAX_PERCENT = SIZE_TEMP_MAX_PERCENT,
+      TEMP_MAX_DIAMETER_M = BASE_DIAMETER_M * SIZE_TEMP_MAX_PERCENT / 100,
+      TEMP_MAX_FOLLOW_SPACING_M = BASE_FOLLOW_SPACING_M * SIZE_TEMP_MAX_PERCENT / 100,
+    },
+    MAGNET = {
+      BASE_RADIUS_M = 0,
+      RADIUS_PER_TIER_M = MAGNET_RADIUS_PER_TIER_M,
+      MAX_BASE_TIERS = MAX_BASE_TIERS,
+      BASE_CAP_RADIUS_M = MAGNET_BASE_CAP_RADIUS_M,
+      TEMP_MAX_RADIUS_M = MAGNET_TEMP_MAX_RADIUS_M,
+    },
+  },
+  STAT_PICKUPS = {
+    SpeedPickup = { ATTRIBUTE = "SPEED", TIER_GAIN = 1 },
+    SizePickup = { ATTRIBUTE = "SIZE", TIER_GAIN = 1 },
+    MagnetPickup = { ATTRIBUTE = "MAGNET", TIER_GAIN = 1 },
+  },
+  ATTRIBUTE_PRIORITY = {
+    -- 各属性修正按数组顺序从高到低结算。
+    SPEED = { "ENEMY_MUD_SWAMP", "SPEED_BOOTS", "BASE" },
+    SIZE = { "GIANTIZE", "BASE" },
+    MAGNET = { "VACUUM", "BASE" },
+  },
+  SPECIAL_OVERRIDES = {
+    ENEMY_MUD_SWAMP = {
+      SPEED_MPS = ENEMY_MUD_SWAMP_SPEED_MPS,
+      AFFECTS_OWNER = false,
+      IMMUNE_DURING_GOLDEN_BELL = true,
+    },
+  },
+  NATURAL_SPAWN_POOL = {
+    RATE_PER_S = 5,
+    MAX_COUNT = 100,
+    BOUNDARY_MARGIN_M = 3,
+    TOTAL_WEIGHT = 1000,
+    ITEM_EXPIRES = false,
+    WEIGHTS = {
+      Food1 = 350,
+      Food3 = 200,
+      Food5 = 100,
+      SpeedPickup = 50,
+      SizePickup = 50,
+      MagnetPickup = 50,
+      InkBomb = 20,
+      FireRing = 20,
+      MudSwamp = 20,
+      AutoTurret = 20,
+      Scalpel = 20,
+      GoldenBell = 20,
+      Vacuum = 20,
+      SpeedBoots = 20,
+      Giantize = 20,
+      DisguiseMine = 20,
+      Food10 = 0,
+    },
+  },
+  DROP_POOL = {
+    SOFT_CAP = 300,
+    ITEM_LIFETIME_S = 60,
+    EVICT_OLDEST = true,
+    SEGMENT_FOOD10_COUNT_PER_SEGMENT = 1,
+    MIN_SEGMENT_FOOD10_DROPS = 1,
+    STAT_PICKUP_DROP_RATIO = 0.5,
+    STAT_PICKUP_DROP_CAP_PER_TYPE = 5,
+    HELD_SKILL_DROP_COUNT = 1,
+  },
+  ABSORPTION = {
+    FORWARD_ARC_DEG = 180,
+    MIN_SPEED_MPS = 30,
+    SPEED_BONUS_MPS = 20,
+  },
+  SKILLS = {
+    InkBomb = {
+      CAST_DISTANCE_M = INK_BOMB_CAST_DISTANCE_M,
+      FLIGHT_S = INK_BOMB_FLIGHT_S,
+      RADIUS_M = INK_BOMB_RADIUS_M,
+    },
+    FireRing = {
+      RADIUS_M = FIRE_RING_RADIUS_M,
+      EXPAND_EFFECT_DURATION_S = 0.3,
+    },
+    MudSwamp = {
+      CAST_DISTANCE_M = MUD_SWAMP_CAST_DISTANCE_M,
+      LANDING_S = 0.4,
+      RADIUS_M = MUD_SWAMP_RADIUS_M,
+      DURATION_S = 30,
+    },
+    AutoTurret = {
+      DURATION_S = 30,
+      ATTACK_RADIUS_M = 10,
+      ATTACK_INTERVAL_S = 0.25,
+      MAX_ACTIVE_COUNT = 3,
+      SCORE_DAMAGE = SCORE_PER_SEGMENT,
+      DROP_FOOD10_COUNT = 1,
+      VICTIM_PICKUP_COOLDOWN_S = 1.0,
+    },
+    Scalpel = {
+      LENGTH_M = SCALPEL_LENGTH_M,
+      WIDTH_M = SCALPEL_WIDTH_M,
+      HALF_WIDTH_M = SCALPEL_WIDTH_M / 2,
+    },
+    DisguiseMine = {
+      PLACE_BEHIND_M = 2,
+      DURATION_S = 60,
+      MAX_ACTIVE_COUNT = 5,
+      DISGUISE_AS = "Food5",
+    },
+    GoldenBell = {
+      DURATION_S = 10,
+    },
+    Vacuum = {
+      DURATION_S = 30,
+      MAGNET_RADIUS_BONUS_M = VACUUM_BONUS_M,
+      ATTRIBUTE = "MAGNET",
+    },
+    SpeedBoots = {
+      DURATION_S = 30,
+      SPEED_PERCENT_BONUS = SPEED_BOOTS_BONUS_PERCENT,
+      SPEED_MPS_BONUS = BASE_SPEED_MPS * SPEED_BOOTS_BONUS_PERCENT / 100,
+      ATTRIBUTE = "SPEED",
+    },
+    Giantize = {
+      DURATION_S = 30,
+      SIZE_PERCENT_BONUS = GIANTIZE_BONUS_PERCENT,
+      DIAMETER_BONUS_M = BASE_DIAMETER_M * GIANTIZE_BONUS_PERCENT / 100,
+      FOLLOW_SPACING_BONUS_M = BASE_FOLLOW_SPACING_M * GIANTIZE_BONUS_PERCENT / 100,
+      ATTRIBUTE = "SIZE",
+    },
+  },
+  REVIVE = {
+    -- 出生与复活的无敌保护共用 SPAWN.PROTECTION_S。
+    WAIT_BASE_S = 8,
+    WAIT_PER_SESSION_REVIVE_S = 2,
+    WAIT_REDUCTION_PER_CARD_S = REVIVE_TIME_CARD_REDUCTION_S,
+    WAIT_MIN_S = 1,
+    WAIT_MAX_S = 60,
+    PARADISE_COIN_REVIVE_PRICE = 100,
+    KEEP_REVIVE_PRICE_GOLD_BEANS = 5,
+  },
+  NPC = {
+    TIERS = {
+      { MIN_REAL_PLAYERS = 1, MAX_REAL_PLAYERS = 49, TARGET_COUNT = 50 },
+      { MIN_REAL_PLAYERS = 50, MAX_REAL_PLAYERS = 59, TARGET_COUNT = 40 },
+      { MIN_REAL_PLAYERS = 60, MAX_REAL_PLAYERS = 69, TARGET_COUNT = 30 },
+      { MIN_REAL_PLAYERS = 70, MAX_REAL_PLAYERS = 79, TARGET_COUNT = 20 },
+      { MIN_REAL_PLAYERS = 80, MAX_REAL_PLAYERS = 89, TARGET_COUNT = 10 },
+      { MIN_REAL_PLAYERS = 90, MAX_REAL_PLAYERS = math.huge, TARGET_COUNT = 0 },
+    },
+    AI = {
+      DECISION_INTERVAL_S = 0.25,
+      BOUNDARY_AVOID_DISTANCE_M = 5,
+      INK_BOMB_MIN_RANGE_M = INK_BOMB_CAST_DISTANCE_M - INK_BOMB_RADIUS_M,
+      INK_BOMB_MAX_RANGE_M = INK_BOMB_CAST_DISTANCE_M + INK_BOMB_RADIUS_M,
+      INK_BOMB_HALF_ANGLE_DEG = 30,
+      MUD_SWAMP_MIN_RANGE_M = 5,
+      MUD_SWAMP_MAX_RANGE_M = 15,
+      MUD_SWAMP_HALF_ANGLE_DEG = 45,
+      FIRE_RING_DETECT_RADIUS_M = FIRE_RING_RADIUS_M,
+      SCALPEL_DETECT_LENGTH_M = SCALPEL_LENGTH_M,
+      SCALPEL_DETECT_WIDTH_M = SCALPEL_WIDTH_M,
+    },
+  },
+})
+
+return Config
