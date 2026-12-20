@@ -1,6 +1,8 @@
 local spoke = require("common.packages.spoke.api")
 local Protocol = require("common.protocol.api").Protocol
 local Channel = require("client.app.channel")
+local Input = require("client.app.input")
+local Projection = require("client.app.projection")
 
 -- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
 local StaticScope = spoke.Epoch.extend("StaticScope", {
@@ -38,6 +40,9 @@ local Bootstrap = {
 ---@class ClientBootstrapSession
 ---@field command_remote ClientBootstrapRemoteEvent?
 ---@field connections ClientBootstrapConnection[]
+---@field projection ClientProjection?
+---@field input ClientInput?
+---@field projection_listener ClientMessageListener?
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -65,8 +70,9 @@ local function disconnect_all(session)
 end
 
 -- 客户端编排初始化入口：幂等建立全部服务端下行通道订阅。
+---@param options table?
 ---@return boolean, string?
-function Bootstrap.init()
+function Bootstrap.init(options)
   if active_session ~= nil then
     return true
   end
@@ -79,10 +85,23 @@ function Bootstrap.init()
     return false, "remote_event_unavailable"
   end
 
+  local local_account_id = nil
+  if type(options) == "table" then
+    local_account_id = options.local_account_id
+  end
+  local projection = Projection.new({ local_account_id = local_account_id })
+  local input = Input.new({
+    send = function(message)
+      return Bootstrap.send(message)
+    end,
+  })
+
   ---@type ClientBootstrapSession
   local session = {
     command_remote = command_remote,
     connections = {},
+    projection = projection,
+    input = input,
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
@@ -101,6 +120,18 @@ function Bootstrap.init()
     session.connections[#session.connections + 1] = connection
   end
 
+  local projection_listener, listener_error = channel:on_message(function(message)
+    if active_session ~= session then
+      return
+    end
+    projection:receive_message(message)
+  end)
+  if projection_listener == nil then
+    disconnect_all(session)
+    return false, listener_error
+  end
+  session.projection_listener = projection_listener
+
   active_session = session
   return true
 end
@@ -111,11 +142,47 @@ function Bootstrap.dispose()
   local session = active_session
   active_session = nil
   if session ~= nil then
+    if session.projection_listener ~= nil then
+      session.projection_listener:dispose()
+    end
     disconnect_all(session)
     session.command_remote = nil
+    session.projection = nil
+    session.input = nil
+    session.projection_listener = nil
   end
   channel:dispose()
   channel = Channel.new()
+  return true
+end
+
+---@return ClientProjection?
+function Bootstrap.projection()
+  local session = active_session
+  if session == nil then
+    return nil
+  end
+  return session.projection
+end
+
+---@return ClientInput?
+function Bootstrap.input()
+  local session = active_session
+  if session == nil then
+    return nil
+  end
+  return session.input
+end
+
+---@param delta_seconds number
+---@return boolean
+function Bootstrap.advance(delta_seconds)
+  local session = active_session
+  if session == nil or session.projection == nil or session.input == nil then
+    return false
+  end
+  session.projection:advance(delta_seconds)
+  session.input:advance(delta_seconds)
   return true
 end
 
