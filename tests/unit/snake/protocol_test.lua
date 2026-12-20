@@ -377,6 +377,68 @@ describe("双端协议与安全编解码", function()
     assert.are.same(message, round_trip(message))
   end)
 
+  it("属性拾取计数快照与拾取事件字段严格编解码往返并拒绝越界计数", function()
+    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 12, {
+      tick = 120,
+      snakes = {
+        {
+          entity_id = 1,
+          kind = "player",
+          color_index = 3,
+          x_m = 0,
+          y_m = 0,
+          heading_rad = 0,
+          score = 10,
+          segments = {},
+          attributes = { speed_tier = 3, size_tier = 2, magnet_tier = 1 },
+          stat_pickup_counts = { speed = 3, size = 2, magnet = 1 },
+          buffs = {
+            speed_boots_ticks = 0,
+            giantize_ticks = 0,
+            vacuum_ticks = 0,
+            golden_bell_ticks = 0,
+            protection_ticks = 0,
+            mud_slowed = false,
+          },
+          leaving = false,
+        },
+      },
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      revive_waiting = {},
+    })
+    assert.are.same(snapshot, round_trip(snapshot))
+
+    local event_message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 13, {
+      events = {
+        {
+          event_type = "pickup",
+          tick = 121,
+          entity_id = 1,
+          pickup_id = 10,
+          pickup_kind = "SpeedPickup",
+          x_m = 0,
+          y_m = 0,
+          score_delta = 0,
+          stat_pickup_count = 7,
+        },
+      },
+    })
+    assert.are.same(event_message, round_trip(event_message))
+
+    snapshot.snakes[1].stat_pickup_counts = { speed = -1, size = 0, magnet = 0 }
+    local encoded, err = Protocol.encode(snapshot)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    event_message.events[1].stat_pickup_count = -1
+    encoded, err = Protocol.encode(event_message)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
   it("领域事件消息覆盖出生、拾取、技能、阵亡、击杀、掉落、复活、购买、榜单增量与 GM 注入", function()
     local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 11, {
       events = {

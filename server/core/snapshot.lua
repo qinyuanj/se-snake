@@ -1,4 +1,6 @@
 -- 只读快照：从内部预分配实体复制独立表，再递归冻结，避免泄露可变引用。
+local Attributes = require("server.core.attributes")
+
 local READ_ONLY_ERROR_PREFIX = "快照为只读副本，禁止修改字段: "
 
 local Snapshot = {}
@@ -60,9 +62,14 @@ function Snapshot.create(state)
         score = snake.score,
         segments = segments,
         attributes = {
-          speed_tier = snake.speed_tier,
-          size_tier = snake.size_tier,
-          magnet_tier = snake.magnet_tier,
+          speed_tier = Attributes.speed_tier(snake),
+          size_tier = Attributes.size_tier(snake),
+          magnet_tier = Attributes.magnet_tier(snake),
+        },
+        stat_pickup_counts = {
+          speed = snake.speed_pickup_count,
+          size = snake.size_pickup_count,
+          magnet = snake.magnet_pickup_count,
         },
         buffs = {
           speed_boots_ticks = snake.speed_boots_ticks,

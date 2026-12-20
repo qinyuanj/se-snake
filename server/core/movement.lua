@@ -1,22 +1,14 @@
 -- 蛇头按固定步长持续推进，蛇身节按当前间距跟随。
 local Kernel = require("common.kernel.api")
+local Attributes = require("server.core.attributes")
 
 local Config = Kernel.Config
-local Formulas = Kernel.Formulas
 local TICK_RATE = Config.TICK_RATE
 local TWO_PI = math.pi * 2
 local MAX_TURN_RAD_PER_TICK = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / TICK_RATE
 local PATH_INITIAL_CAPACITY = 16
 
 local Movement = {}
-
-local function attributes_of(snake)
-  return snake.attributes or snake
-end
-
-local function buffs_of(snake)
-  return snake.buffs or snake
-end
 
 local function is_finite_number(value)
   return type(value) == "number"
@@ -36,23 +28,11 @@ end
 ---@param snake table
 ---@return number
 function Movement.effective_speed_mps(snake)
-  local attributes = attributes_of(snake)
-  local buffs = buffs_of(snake)
-  return Formulas.effectiveSpeedMps(
-    0,
-    attributes.speed_tier or 0,
-    (buffs.speed_boots_ticks or 0) > 0,
-    buffs.mud_slowed == true,
-    (buffs.golden_bell_ticks or 0) > 0
-  )
+  return Attributes.speed_mps(snake)
 end
 
 local function effective_spacing_m(snake)
-  return Formulas.effectiveFollowSpacingM(
-    0,
-    snake.size_tier or 0,
-    (snake.giantize_ticks or 0) > 0
-  )
+  return Attributes.follow_spacing_m(snake)
 end
 
 local function ring_index(start, capacity, offset)

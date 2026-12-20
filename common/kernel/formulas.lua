@@ -15,13 +15,17 @@ local function clamp(value, lower, upper)
 end
 
 -- 永久等级与局内拾取档位共用基础上限；负输入按 0 档处理。
-local function baseTier(permanentLevels, pickupCount, maxBaseTiers)
+function Formulas.effectiveBaseTier(permanentLevels, pickupCount, maxBaseTiers)
   return clamp((permanentLevels or 0) + (pickupCount or 0), 0, maxBaseTiers)
 end
 
 local function speedPercentFor(permanentSpeedLevels, speedPickupCount, hasSpeedBoots)
   local speed = Config.ATTRIBUTES.SPEED
-  local tier = baseTier(permanentSpeedLevels, speedPickupCount, speed.MAX_BASE_TIERS)
+  local tier = Formulas.effectiveBaseTier(
+    permanentSpeedLevels,
+    speedPickupCount,
+    speed.MAX_BASE_TIERS
+  )
   local percent = speed.BASE_PERCENT + tier * speed.PERCENT_PER_TIER
   if hasSpeedBoots then
     percent = percent + Config.SKILLS.SpeedBoots.SPEED_PERCENT_BONUS
@@ -31,7 +35,11 @@ end
 
 local function sizePercentFor(permanentSizeLevels, sizePickupCount, hasGiantize)
   local size = Config.ATTRIBUTES.SIZE
-  local tier = baseTier(permanentSizeLevels, sizePickupCount, size.MAX_BASE_TIERS)
+  local tier = Formulas.effectiveBaseTier(
+    permanentSizeLevels,
+    sizePickupCount,
+    size.MAX_BASE_TIERS
+  )
   local percent = size.BASE_PERCENT + tier * size.PERCENT_PER_TIER
   if hasGiantize then
     percent = percent + Config.SKILLS.Giantize.SIZE_PERCENT_BONUS
@@ -94,7 +102,11 @@ end
 
 function Formulas.effectiveMagnetRadiusM(permanentMagnetLevels, magnetPickupCount, hasVacuum)
   local magnet = Config.ATTRIBUTES.MAGNET
-  local tier = baseTier(permanentMagnetLevels, magnetPickupCount, magnet.MAX_BASE_TIERS)
+  local tier = Formulas.effectiveBaseTier(
+    permanentMagnetLevels,
+    magnetPickupCount,
+    magnet.MAX_BASE_TIERS
+  )
   local radius = magnet.BASE_RADIUS_M + tier * magnet.RADIUS_PER_TIER_M
   if hasVacuum then
     radius = radius + Config.SKILLS.Vacuum.MAGNET_RADIUS_BONUS_M

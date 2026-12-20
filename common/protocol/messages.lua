@@ -258,6 +258,12 @@ local SNAKE_ATTRIBUTES_SCHEMA = schema.object({
   field("magnet_tier", schema.int(0, LIMITS.MAX_TIER)),
 })
 
+local STAT_PICKUP_COUNTS_SCHEMA = schema.object({
+  field("speed", count_spec()),
+  field("size", count_spec()),
+  field("magnet", count_spec()),
+})
+
 local SNAKE_BUFFS_SCHEMA = schema.object({
   field("speed_boots_ticks", ticks_spec()),
   field("giantize_ticks", ticks_spec()),
@@ -279,6 +285,7 @@ local SNAKE_SCHEMA = schema.object({
   field("score", count_spec()),
   field("segments", schema.array(POINT_SCHEMA, { max_items = LIMITS.MAX_SEGMENTS })),
   field("attributes", SNAKE_ATTRIBUTES_SCHEMA),
+  field("stat_pickup_counts", STAT_PICKUP_COUNTS_SCHEMA, true),
   field("buffs", SNAKE_BUFFS_SCHEMA),
   field("held_skill", SKILL_ENUM, true),
   field("leaving", schema.bool()),
@@ -433,6 +440,7 @@ local EVENT_SCHEMA = schema.variant("event_type", {
     field("x_m", coordinate_spec()),
     field("y_m", coordinate_spec()),
     field("score_delta", count_spec()),
+    field("stat_pickup_count", count_spec(), true),
   })),
   skill_cast = schema.object(event_fields({
     field("entity_id", entity_id_spec()),

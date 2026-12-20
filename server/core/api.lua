@@ -4,6 +4,7 @@ local Events = require("server.core.events")
 local Phases = require("server.core.phases")
 local Spawn = require("server.core.spawn")
 local Absorption = require("server.core.absorption")
+local Attributes = require("server.core.attributes")
 
 return {
   Simulation = Simulation,
@@ -21,5 +22,16 @@ return {
     can_absorb = Absorption.can_absorb,
     effective_radius_m = Absorption.effective_radius_m,
     is_in_forward_semicircle = Absorption.is_in_forward_semicircle,
+  },
+  Attributes = {
+    speed_tier = Attributes.speed_tier,
+    size_tier = Attributes.size_tier,
+    magnet_tier = Attributes.magnet_tier,
+    speed_mps = Attributes.speed_mps,
+    diameter_m = Attributes.diameter_m,
+    head_collision_radius_m = Attributes.head_collision_radius_m,
+    segment_collision_radius_m = Attributes.segment_collision_radius_m,
+    follow_spacing_m = Attributes.follow_spacing_m,
+    magnet_radius_m = Attributes.magnet_radius_m,
   },
 }

@@ -118,6 +118,13 @@ function Simulation:revive(account_id)
   return true
 end
 
+---@param account_id string
+---@param levels table
+---@return boolean, string?
+function Simulation:set_permanent_levels(account_id, levels)
+  return Session.set_permanent_levels(self._state, account_id, levels)
+end
+
 -- 取走自上次调用以来的事件副本；宿主应每个 tick 调用一次，队列容量等于单条事件消息上限。
 ---@return table[]
 function Simulation:drain_events()

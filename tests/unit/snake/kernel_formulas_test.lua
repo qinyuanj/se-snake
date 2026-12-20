@@ -1,5 +1,6 @@
 local Kernel = require("common.kernel.api")
 local Formulas = Kernel.Formulas
+local Config = Kernel.Config
 
 describe("common.kernel 公开门面：Formulas 共享纯公式", function()
   it("蛇身节数按 floor(Score / 10) 换算并覆盖进位边界", function()
@@ -23,6 +24,16 @@ describe("common.kernel 公开门面：Formulas 共享纯公式", function()
     assert.is_false(Formulas.isAliveAtScore(9))
     assert.is_true(Formulas.isAliveAtScore(10))
     assert.is_true(Formulas.isAliveAtScore(210))
+  end)
+
+  it("基础档位按永久等级与局内拾取相加并按基础上限夹取", function()
+    local speed_max_tiers = Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
+    assert.are.equal(0, Formulas.effectiveBaseTier(0, 0, speed_max_tiers))
+    assert.are.equal(7, Formulas.effectiveBaseTier(3, 4, speed_max_tiers))
+    assert.are.equal(30, Formulas.effectiveBaseTier(15, 25, speed_max_tiers))
+    assert.are.equal(30, Formulas.effectiveBaseTier(30, 5, speed_max_tiers))
+    assert.are.equal(0, Formulas.effectiveBaseTier(-3, 0, speed_max_tiers))
+    assert.are.equal(0, Formulas.effectiveBaseTier(0, -2, speed_max_tiers))
   end)
 
   it("复活等待按 clamp(8 + 会话复活次数 * 2 - 减时卡 * 5, 1, 60) 计算", function()
