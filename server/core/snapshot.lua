@@ -115,8 +115,8 @@ function Snapshot.create(state, local_account_id)
     snakes = snakes,
     pickups = state.pickups:snapshot(),
     placed = placed,
-    projectiles = {},
-    effects = {},
+    projectiles = state.projectiles:snapshot(),
+    effects = state.effects:snapshot(),
     revive_waiting = Revive.collect_waiting(state),
   }
   if local_account_id ~= nil then

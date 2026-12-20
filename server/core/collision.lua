@@ -206,26 +206,37 @@ local function push_kill_events(
   delta.delta = 1
 end
 
-local function mark_death(snake, cause, killer)
+local function mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id)
   if snake.pending_death_cause ~= nil then
     return
   end
   snake.pending_death_cause = cause
-  if killer == nil then
+  if killer_id == nil or killer_id <= 0 then
     snake.pending_killer_id = 0
     snake.pending_killer_kind = nil
     snake.pending_killer_account_id = nil
     return
   end
-  snake.pending_killer_id = killer.entity_id
-  snake.pending_killer_kind = killer.kind
-  snake.pending_killer_account_id = killer.account_id
+  snake.pending_killer_id = killer_id
+  snake.pending_killer_kind = killer_kind
+  snake.pending_killer_account_id = killer_account_id
+end
+
+---@param snake table
+---@param cause string
+---@param killer_id integer
+---@param killer_kind string?
+---@param killer_account_id string?
+function Collision.mark_death_by(snake, cause, killer_id, killer_kind, killer_account_id)
+  if snake == nil then
+    return
+  end
+  mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id)
 end
 
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
 function Collision.step(state, events)
-  local tick = state.tick
   local snakes = state.snakes
   local capacity = state.snake_capacity
   for i = 1, capacity do
@@ -234,7 +245,7 @@ function Collision.step(state, events)
       and is_active_snake(snake)
       and Collision.is_wall_lethal(snake)
     then
-      mark_death(snake, Protocol.DEATH_CAUSES.WALL, nil)
+      mark_death_fields(snake, Protocol.DEATH_CAUSES.WALL, 0, nil, nil)
     end
   end
   for i = 1, capacity do
@@ -254,13 +265,13 @@ function Collision.step(state, events)
           local first_invulnerable = Collision.is_invulnerable(first)
           local second_invulnerable = Collision.is_invulnerable(second)
           if not first_invulnerable and not second_invulnerable then
-            mark_death(first, cause, second)
-            mark_death(second, cause, first)
+            mark_death_fields(first, cause, second.entity_id, second.kind, second.account_id)
+            mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
             break
           elseif first_invulnerable and not second_invulnerable then
-            mark_death(second, cause, first)
+            mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
           elseif not first_invulnerable and second_invulnerable then
-            mark_death(first, cause, second)
+            mark_death_fields(first, cause, second.entity_id, second.kind, second.account_id)
             break
           end
         end
@@ -277,15 +288,31 @@ function Collision.step(state, events)
       for j = 1, capacity do
         local owner = snakes[j]
         if j ~= i
+          and owner ~= nil
           and is_active_snake(owner)
           and Collision.head_on_body_contact(head, owner)
         then
-          mark_death(head, Protocol.DEATH_CAUSES.SNAKE_BODY, owner)
+          mark_death_fields(
+            head,
+            Protocol.DEATH_CAUSES.SNAKE_BODY,
+            owner.entity_id,
+            owner.kind,
+            owner.account_id
+          )
           break
         end
       end
     end
   end
+  Collision.settle_deaths(state, events)
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue?
+function Collision.settle_deaths(state, events)
+  local tick = state.tick
+  local snakes = state.snakes
+  local capacity = state.snake_capacity
   for i = 1, capacity do
     local snake = snakes[i]
     if snake ~= nil
