@@ -90,6 +90,19 @@ local LEADERBOARD_BOARDS = {
   REVIVES = "revives",
 }
 
+local PLATFORM_LEADERBOARD_BOARDS = {
+  CONTRIBUTION = {
+    id = "contribution",
+    source = "platform_default",
+    self_hosted = false,
+  },
+  COINS = {
+    id = "coins",
+    source = "platform_default",
+    self_hosted = false,
+  },
+}
+
 local ENTITY_KINDS = {
   PLAYER = "player",
   NPC = "npc",
@@ -686,6 +699,7 @@ return {
   UPGRADES = UPGRADES,
   CURRENCIES = CURRENCIES,
   LEADERBOARD_BOARDS = LEADERBOARD_BOARDS,
+  PLATFORM_LEADERBOARD_BOARDS = PLATFORM_LEADERBOARD_BOARDS,
   ENTITY_KINDS = ENTITY_KINDS,
   DEATH_CAUSES = DEATH_CAUSES,
   REJECTION_REASONS = REJECTION_REASONS,

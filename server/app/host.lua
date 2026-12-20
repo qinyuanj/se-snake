@@ -137,6 +137,37 @@ local function build_account_port(account_store)
   }
 end
 
+local function read_ordered_entries(ordered_store, ascending, page_size)
+  local pages = ordered_store:GetSortedAsync(ascending, page_size)
+  if pages == nil then
+    error("ordered_pages_unavailable")
+  end
+  local entries = {}
+  while true do
+    local page = pages:GetCurrentPage()
+    if type(page) ~= "table" then
+      error("ordered_page_invalid")
+    end
+    for i = 1, #page do
+      local item = page[i]
+      if type(item) == "table" then
+        entries[#entries + 1] = {
+          account_id = item.Key,
+          value = item.Value,
+        }
+      end
+    end
+    if pages.IsFinished then
+      break
+    end
+    local advanced = pages:AdvanceToNextPageAsync()
+    if not advanced then
+      break
+    end
+  end
+  return entries
+end
+
 local function build_ordered_port(ordered_store)
   return {
     set_async = function(key, value)
@@ -145,6 +176,18 @@ local function build_ordered_port(ordered_store)
         return false, nil, tostring(version_or_err)
       end
       return true, version_or_err, nil
+    end,
+    list_async = function(ascending, page_size)
+      local ok, entries_or_err = pcall(
+        read_ordered_entries,
+        ordered_store,
+        ascending,
+        page_size
+      )
+      if not ok then
+        return false, nil, tostring(entries_or_err)
+      end
+      return true, entries_or_err, nil
     end,
   }
 end
@@ -274,6 +317,7 @@ function Host.mount()
   end
 
   local runtime = Runtime.new()
+  local run_nonce = tostring(math.random(1, 2147483647))
   local persistence = Persistence.new({
     account_store = build_account_port(account_store),
     kills_store = build_ordered_port(kills_store),
@@ -333,14 +377,35 @@ function Host.mount()
     return purchase:request_purchase(player, account_id, message)
   end)
   runtime:bind_event_observer(function(events)
+    local delta_ordinals = {}
     for i = 1, #events do
       local event = events[i]
       if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
         local account_id = event.account_id
+        local board = event.board
+        local delta = event.delta
         if type(account_id) == "string"
+          and session.players[account_id] ~= nil
           and persistence:get_status(account_id) == Persistence.STATUS.LOADED
+          and (board == Protocol.LEADERBOARD_BOARDS.KILLS
+            or board == Protocol.LEADERBOARD_BOARDS.REVIVES)
+          and math.type(delta) == "integer"
+          and delta >= 1
         then
-          persistence:record_leaderboard_delta(event.board, account_id, event.delta)
+          local ordinal_key = board .. "\0" .. tostring(event.tick) .. "\0" .. account_id
+          local ordinal = (delta_ordinals[ordinal_key] or 0) + 1
+          delta_ordinals[ordinal_key] = ordinal
+          local delta_id = "ld:"
+            .. run_nonce
+            .. ":"
+            .. board
+            .. ":"
+            .. tostring(event.tick)
+            .. ":"
+            .. account_id
+            .. ":"
+            .. tostring(ordinal)
+          persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
         end
       end
     end
@@ -443,6 +508,43 @@ function Host.retry_pending_purchase(account_id)
     return false, "not_mounted"
   end
   return session.purchase:retry_pending(account_id)
+end
+
+---@return boolean, string?
+function Host.retry_pending_leaderboards()
+  local session = active_session
+  if session == nil then
+    return false, "not_mounted"
+  end
+  return session.persistence:retry_pending_leaderboards()
+end
+
+---@param board string
+---@param limit integer?
+---@return boolean, table?, string?
+function Host.refresh_leaderboard(board, limit)
+  local session = active_session
+  if session == nil then
+    return false, nil, "not_mounted"
+  end
+  local snapshot_ok, snapshot, snapshot_err = session.persistence:read_leaderboard(board, limit)
+  if not snapshot_ok then
+    return false, nil, snapshot_err
+  end
+  local message, message_err = Protocol.new_message(
+    Protocol.MESSAGE_TYPES.LEADERBOARD,
+    session.runtime:next_outbound_seq(),
+    snapshot
+  )
+  if message == nil then
+    return false, nil, message_err
+  end
+  local remote, wire, encode_err = encode_and_resolve(session, message)
+  if remote == nil then
+    return false, nil, encode_err
+  end
+  remote:FireAllClients(wire)
+  return true, message, nil
 end
 
 ---@param account_id string

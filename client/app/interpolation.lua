@@ -82,16 +82,33 @@ local function new_pickup_record()
   return { backing = backing, view = ReadOnly.wrap(backing) }
 end
 
+local UPGRADE_KEYS = {}
+for _, key in pairs(Protocol.UPGRADES) do
+  UPGRADE_KEYS[#UPGRADE_KEYS + 1] = key
+end
+table.sort(UPGRADE_KEYS)
+
 local function new_local_player_record()
+  local shop_backing = {}
+  local shop_item_backings = {}
+  for i = 1, #UPGRADE_KEYS do
+    local key = UPGRADE_KEYS[i]
+    local item_backing = {}
+    shop_item_backings[key] = item_backing
+    shop_backing[key] = ReadOnly.wrap(item_backing)
+  end
   local record = {
     backing = {},
     upgrades_backing = {},
+    shop_backing = shop_backing,
+    shop_item_backings = shop_item_backings,
     revive_backing = {},
     modes_backing = {},
     mode_count = 0,
   }
   record.view = ReadOnly.wrap(record.backing)
   record.upgrades = ReadOnly.wrap(record.upgrades_backing)
+  record.shop = ReadOnly.wrap(shop_backing)
   record.revive = ReadOnly.wrap(record.revive_backing)
   record.modes = ReadOnly.wrap(record.modes_backing)
   record.backing.upgrades = record.upgrades
@@ -102,12 +119,6 @@ local function new_revive_waiting_record()
   local backing = {}
   return { backing = backing, view = ReadOnly.wrap(backing) }
 end
-
-local UPGRADE_KEYS = {}
-for _, key in pairs(Protocol.UPGRADES) do
-  UPGRADE_KEYS[#UPGRADE_KEYS + 1] = key
-end
-table.sort(UPGRADE_KEYS)
 
 local function write_snake_record(record, source)
   local backing = record.backing
@@ -176,6 +187,22 @@ local function write_local_player(record, source)
     record.upgrades_backing[key] = upgrades[key]
   end
 
+  local shop = source.shop
+  if shop ~= nil then
+    for i = 1, #UPGRADE_KEYS do
+      local key = UPGRADE_KEYS[i]
+      local src_item = shop[key]
+      local dst_item = record.shop_item_backings[key]
+      dst_item.level = src_item.level
+      dst_item.max_level = src_item.max_level
+      dst_item.price_gold_beans = src_item.price_gold_beans
+      dst_item.at_max_level = src_item.at_max_level
+    end
+    backing.shop = record.shop
+  else
+    backing.shop = nil
+  end
+
   local revive = source.revive
   if revive ~= nil then
     local revive_backing = record.revive_backing
@@ -217,6 +244,21 @@ local function copy_local_player_record(destination, source)
   for i = 1, #UPGRADE_KEYS do
     local key = UPGRADE_KEYS[i]
     destination.upgrades_backing[key] = source.upgrades_backing[key]
+  end
+
+  if origin.shop ~= nil then
+    for i = 1, #UPGRADE_KEYS do
+      local key = UPGRADE_KEYS[i]
+      local src_item = source.shop_item_backings[key]
+      local dst_item = destination.shop_item_backings[key]
+      dst_item.level = src_item.level
+      dst_item.max_level = src_item.max_level
+      dst_item.price_gold_beans = src_item.price_gold_beans
+      dst_item.at_max_level = src_item.at_max_level
+    end
+    target.shop = destination.shop
+  else
+    target.shop = nil
   end
 
   local source_revive = origin.revive
