@@ -3,7 +3,7 @@ local FakeHost = require("tests.support.fake_host")
 local FakeServices = require("tests.support.fake_services")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ServerApp = require("server.app.api")
+local ServerApp = require("server.gate.api")
 local ClientApp = require("client.app.api")
 
 local Config = Kernel.Config

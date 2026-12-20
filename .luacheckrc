@@ -45,7 +45,7 @@ files["tests"] = {
   std = "+busted",
 }
 
-files["server/app/host.lua"] = {
+files["server/gate/host.lua"] = {
   read_globals = {
     "CFrame",
     "Color",

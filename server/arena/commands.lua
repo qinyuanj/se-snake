@@ -1,11 +1,11 @@
 -- 带 tick 的指令队列：按绝对 tick 与提交顺序确定性结算，并复用协议指令网关。
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
-local Accounts = require("server.core.accounts")
-local Session = require("server.core.session")
-local Movement = require("server.core.movement")
-local Skills = require("server.core.skills")
-local Shop = require("server.core.shop")
+local Events = require("server.arena.events")
+local Accounts = require("server.arena.accounts")
+local Session = require("server.arena.session")
+local Movement = require("server.arena.movement")
+local Skills = require("server.arena.skills")
+local Shop = require("server.arena.shop")
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 
 ---@class SnakeCommands

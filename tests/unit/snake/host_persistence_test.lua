@@ -1,7 +1,7 @@
 local FakeHost = require("tests.support.fake_host")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ServerApp = require("server.app.api")
+local ServerApp = require("server.gate.api")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -108,7 +108,7 @@ local function make_account_record(gold_beans, paradise_coins, levels, revives, 
   }
 end
 
-describe("server.app Host 持久化与商业化集成", function()
+describe("server.gate Host 持久化与商业化集成", function()
   local fake
 
   before_each(function()

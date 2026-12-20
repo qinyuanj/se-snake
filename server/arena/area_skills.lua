@@ -1,9 +1,9 @@
 -- 范围杀伤技能：InkBomb 抛投与 FireRing 扩散的实体槽位、推进与快照投影。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
-local Collision = require("server.core.collision")
-local SpatialGrid = require("server.core.spatial_grid")
+local Events = require("server.arena.events")
+local Collision = require("server.arena.collision")
+local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
 local MAX_PROJECTILES = Protocol.LIMITS.MAX_PROJECTILES

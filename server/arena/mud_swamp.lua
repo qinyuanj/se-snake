@@ -1,9 +1,9 @@
 -- 泥巴沼泽放置与计时：落点、落地延迟、持续时长与到期事件统一由 Config 推导。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
-local SpatialGrid = require("server.core.spatial_grid")
-local Collision = require("server.core.collision")
+local Events = require("server.arena.events")
+local SpatialGrid = require("server.arena.spatial_grid")
+local Collision = require("server.arena.collision")
 
 local Config = Kernel.Config
 local SKILL_CONFIG = Config.SKILLS.MudSwamp

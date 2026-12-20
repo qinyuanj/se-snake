@@ -1,6 +1,6 @@
-local Core = require("server.core.api")
-local State = require("server.core.state")
-local Collision = require("server.core.collision")
+local Core = require("server.arena.api")
+local State = require("server.arena.state")
+local Collision = require("server.arena.collision")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 
@@ -126,7 +126,7 @@ local function distance_sq(ax, ay, bx, by)
   return dx * dx + dy * dy
 end
 
-describe("server.core 公开门面：NPC 数量档位与生命周期", function()
+describe("server.arena 公开门面：NPC 数量档位与生命周期", function()
   it("NPC 目标数量六档对照表覆盖全部人数边界", function()
     local cases = {
       { 0, 0 },
@@ -471,7 +471,7 @@ describe("server.core 公开门面：NPC 数量档位与生命周期", function(
 end)
 
 -- #21 尚未实现 NPC AI 主动施放技能，这里直接验证待退场 NPC 阵亡结算时的放置物清理契约。
-describe("server.core.collision：待退场 NPC 阵亡清理放置物", function()
+describe("server.arena.collision：待退场 NPC 阵亡清理放置物", function()
   it("待退场 NPC 阵亡时清理其放置物，非待退场 NPC 阵亡不影响放置物", function()
     local state = State.new({ seed = FIXED_SEED })
     local leaving_npc = state:allocate_npc_snake()

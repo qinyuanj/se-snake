@@ -1,7 +1,7 @@
 local FakeHost = require("tests.support.fake_host")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ServerApp = require("server.app.api")
+local ServerApp = require("server.gate.api")
 local ClientApp = require("client.app.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
@@ -100,7 +100,7 @@ local function select_color_message(seq, request_id, color_index)
   })
 end
 
-describe("server.app Host 宿主适配", function()
+describe("server.gate Host 宿主适配", function()
   local fake
 
   before_each(function()

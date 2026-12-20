@@ -2,8 +2,8 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
-local State = require("server.core.state")
-local MudSwamp = require("server.core.mud_swamp")
+local State = require("server.arena.state")
+local MudSwamp = require("server.arena.mud_swamp")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -142,7 +142,7 @@ local function orbit_b_to(sim, target_tick, center_x_m, center_y_m, on_before_st
   assert.are.equal(target_tick, tick)
 end
 
-describe("server.core 公开门面：MudSwamp 控场与减速优先级", function()
+describe("server.arena 公开门面：MudSwamp 控场与减速优先级", function()
   it("释放泥巴沼泽在前进方向 10 m 生成落点，12 tick 落地、900 tick 后消失并产出领域事件", function()
     local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
     local rng = FakeRng.new({

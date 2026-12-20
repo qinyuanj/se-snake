@@ -245,7 +245,7 @@ local function steer_to(sim, account_id, target_x_m, target_y_m, tick)
   ))
 end
 
-describe("server.core 公开门面：AutoTurret 自动炮台", function()
+describe("server.arena 公开门面：AutoTurret 自动炮台", function()
   it("AutoTurret 释放在施放者脚下并同色，快照与协议可观察整数冷却", function()
     local cast_tick = 104
     local natural_spawn_tick = cast_tick - 2

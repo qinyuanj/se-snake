@@ -16,7 +16,7 @@
 ### JUD-1 单一真源与端归属
 
 将跨文件或跨端重复的业务公式、状态谓词、枚举映射与视图投影收敛到唯一归属模块：双端共享的协议与内核规则归 `common/arena_rules` 或 `common/arena_messages`；单端专属关注点（如客户端视图投影、服务端权威判定）留在 `client/` 或 `server/` 对应模块，不上移 `common/`。
-- **气味压制**：① 30Hz/每帧热路径为复用预分配缓冲而保留的局部内联实现不报 `Duplicated Code`；② `spoke` 受契约限制仅允许 `server/app/host.lua` 与 `client/app/bootstrap.lua` 两个编排入口导入，二者各自持有的 `StaticScope` 属契约隔离，不报重复；③ `*/api.lua` 纯转发门面属模块边界契约，不报 `Middle Man`。
+- **气味压制**：① 30Hz/每帧热路径为复用预分配缓冲而保留的局部内联实现不报 `Duplicated Code`；② `spoke` 受契约限制仅允许 `server/gate/host.lua` 与 `client/app/bootstrap.lua` 两个编排入口导入，二者各自持有的 `StaticScope` 属契约隔离，不报重复；③ `*/api.lua` 纯转发门面属模块边界契约，不报 `Middle Man`。
 
 ### JUD-2 热路径零新增分配
 
@@ -41,7 +41,7 @@
 ### JUD-6 公开 Seam、只读边界与零测试后门
 
 模块公开门面（`*/api.lua`）向调用方返回只读快照、副本或只读信号包装，不直接交出内部可变实体表引用。生产代码只保留生产路径消费的参数、分支、钩子与导出，将测试夹具与替身统一收口至 `tests/support/`。测试优先经公开 `api.lua`、只读快照或 `FakeHost` 端口观察外部行为，不穿透编排层私有字段读写内部状态或 monkey-patch 内部协作者（同文件私有纯函数的补充白盒测试须伴有公开行为测试）。
-- **只读上游边界**：`common/packages/spoke/` 是只读镜像，不得修改；仅 `server/app/host.lua`、`client/app/bootstrap.lua` 与 `tests/` 可 `require("common.packages.spoke.api")`，不得深层引用其内部模块。
+- **只读上游边界**：`common/packages/spoke/` 是只读镜像，不得修改；仅 `server/gate/host.lua`、`client/app/bootstrap.lua` 与 `tests/` 可 `require("common.packages.spoke.api")`，不得深层引用其内部模块。
 
 ### JUD-7 领域概念建模与语义化命名
 

@@ -1,9 +1,9 @@
 local spoke = require("common.packages.spoke.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Runtime = require("server.app.runtime")
-local Persistence = require("server.app.persistence")
-local Purchase = require("server.app.purchase")
+local Runtime = require("server.gate.runtime")
+local Persistence = require("server.gate.persistence")
+local Purchase = require("server.gate.purchase")
 
 -- 数据存储集合名须满足 SE DataStoreErrorCode：<= 50 字符，仅字母/数字/下划线。
 local ACCOUNT_STORE_NAME = "snake_accounts"

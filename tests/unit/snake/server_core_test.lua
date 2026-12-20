@@ -52,7 +52,7 @@ local function distance_between(ax, ay, bx, by)
   return math.sqrt(dx * dx + dy * dy)
 end
 
-describe("server.core 公开门面：权威模拟骨架", function()
+describe("server.arena 公开门面：权威模拟骨架", function()
   it("进入房间先安全等待，合法选色后才出生并产出出生事件", function()
     local sim = Core.Simulation.new({ seed = FIXED_SEED })
     assert.are.equal(0, sim:snapshot().tick)

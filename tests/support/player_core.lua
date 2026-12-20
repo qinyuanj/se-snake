@@ -1,5 +1,5 @@
--- 玩家机制单测门面：仅覆盖 Simulation.new 以关闭 NPC 补位，其余字段原样转发 server.core。
-local Core = require("server.core.api")
+-- 玩家机制单测门面：仅覆盖 Simulation.new 以关闭 NPC 补位，其余字段原样转发 server.arena。
+local Core = require("server.arena.api")
 
 local PlayerCore = {}
 for key, value in pairs(Core) do

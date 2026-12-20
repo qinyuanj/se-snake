@@ -1,8 +1,8 @@
 -- 蛇头按固定步长持续推进，蛇身节按当前间距跟随。
 local Kernel = require("common.arena_rules.api")
-local Attributes = require("server.core.attributes")
-local Collision = require("server.core.collision")
-local MudSwamp = require("server.core.mud_swamp")
+local Attributes = require("server.arena.attributes")
+local Collision = require("server.arena.collision")
+local MudSwamp = require("server.arena.mud_swamp")
 
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE

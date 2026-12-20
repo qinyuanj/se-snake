@@ -1,13 +1,13 @@
 -- 技能持有与释放规则：技能标识、时长与数值统一来自 Config/Protocol。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
-local MudSwamp = require("server.core.mud_swamp")
-local AreaSkills = require("server.core.area_skills")
-local Placed = require("server.core.placed")
-local AutoTurret = require("server.core.auto_turret")
-local Scalpel = require("server.core.scalpel")
-local DisguiseMine = require("server.core.disguise_mine")
+local Events = require("server.arena.events")
+local MudSwamp = require("server.arena.mud_swamp")
+local AreaSkills = require("server.arena.area_skills")
+local Placed = require("server.arena.placed")
+local AutoTurret = require("server.arena.auto_turret")
+local Scalpel = require("server.arena.scalpel")
+local DisguiseMine = require("server.arena.disguise_mine")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {

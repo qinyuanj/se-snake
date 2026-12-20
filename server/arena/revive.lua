@@ -1,7 +1,7 @@
 -- 复活等待状态：阵亡后保留死亡坐标，并以整数 tick 计算免费复活倒计时。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Accounts = require("server.core.accounts")
+local Accounts = require("server.arena.accounts")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas

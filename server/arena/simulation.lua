@@ -1,12 +1,12 @@
 -- 权威模拟编排：固定步长推进，每个 tick 严格按十阶段顺序执行。
-local State = require("server.core.state")
-local Accounts = require("server.core.accounts")
-local Commands = require("server.core.commands")
-local Events = require("server.core.events")
-local Snapshot = require("server.core.snapshot")
-local Session = require("server.core.session")
-local Shop = require("server.core.shop")
-local Tick = require("server.core.tick")
+local State = require("server.arena.state")
+local Accounts = require("server.arena.accounts")
+local Commands = require("server.arena.commands")
+local Events = require("server.arena.events")
+local Snapshot = require("server.arena.snapshot")
+local Session = require("server.arena.session")
+local Shop = require("server.arena.shop")
+local Tick = require("server.arena.tick")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState

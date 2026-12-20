@@ -1,7 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ServerApp = require("server.app.api")
-local Core = require("server.core.api")
+local ServerApp = require("server.gate.api")
+local Core = require("server.arena.api")
 local FakeServices = require("tests.support.fake_services")
 
 local Config = Kernel.Config
@@ -67,7 +67,7 @@ local function make_ordered_port(store)
   }
 end
 
-describe("server.app Persistence 持久化端口与重试", function()
+describe("server.gate Persistence 持久化端口与重试", function()
   it("缺失账号返回带 schema 版本号的默认记录且不空写回，读取失败重试后阻断写回", function()
     local ds = FakeServices.DataStoreService.new()
     local account_store = ds:GetDataStore("snake_accounts", "global")
