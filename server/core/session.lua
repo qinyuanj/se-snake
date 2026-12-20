@@ -9,6 +9,7 @@ local MAX_COLOR_INDEX = Config.PALETTE.COLOR_COUNT
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 local STATUS_WAITING = "waiting"
 local STATUS_ACTIVE = "active"
+local PERMANENT_ATTRIBUTE_KEYS = { "SPEED", "SIZE", "MAGNET" }
 
 local Session = {}
 
@@ -29,6 +30,14 @@ local function normalize_color_index(color_index)
   return normalized
 end
 
+local function new_permanent_levels()
+  return {
+    SPEED = 0,
+    SIZE = 0,
+    MAGNET = 0,
+  }
+end
+
 ---@param state SimulationState
 ---@param account_id string
 ---@return table?
@@ -43,9 +52,48 @@ function Session.enter(state, account_id)
   local session = {
     status = STATUS_WAITING,
     color_index = nil,
+    permanent_levels = new_permanent_levels(),
   }
   state.sessions[account_id] = session
   return session
+end
+
+-- 永久等级写入账号会话；蛇体在出生与复活时读取，不直接改写当前存活蛇体。
+---@param state SimulationState
+---@param account_id string
+---@param levels table
+---@return boolean, string?
+function Session.set_permanent_levels(state, account_id, levels)
+  if not valid_account_id(account_id) then
+    return false, "账号标识非法"
+  end
+  if type(levels) ~= "table" then
+    return false, "永久等级必须是表"
+  end
+  local existing = state.sessions[account_id]
+  local normalized = new_permanent_levels()
+  if existing ~= nil then
+    for i = 1, #PERMANENT_ATTRIBUTE_KEYS do
+      local key = PERMANENT_ATTRIBUTE_KEYS[i]
+      normalized[key] = existing.permanent_levels[key]
+    end
+  end
+  for key, value in pairs(levels) do
+    if key ~= "SPEED" and key ~= "SIZE" and key ~= "MAGNET" then
+      return false, "未知永久等级字段: " .. tostring(key)
+    end
+    local max_levels = Config.PERMANENT_UPGRADES[key].MAX_LEVELS
+    if type(value) ~= "number" or math.tointeger(value) == nil or value < 0 or value > max_levels then
+      return false, "永久等级非法: " .. tostring(key)
+    end
+    normalized[key] = math.tointeger(value)
+  end
+  local session = Session.enter(state, account_id)
+  if session == nil then
+    return false, "账号标识非法"
+  end
+  session.permanent_levels = normalized
+  return true
 end
 
 ---@param state SimulationState

@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Movement = require("server.core.movement")
+local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
 
 local Config = Kernel.Config
@@ -123,9 +124,30 @@ end
 ---@param account_id string
 ---@param color_index integer
 function Spawn.place_player(state, snake, account_id, color_index)
+  local session = state.sessions[account_id]
+  local permanent_levels = session ~= nil and session.permanent_levels or nil
+  snake.kind = Protocol.ENTITY_KINDS.PLAYER
+  snake.account_id = account_id
+  snake.color_index = color_index
+  snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
+  snake.permanent_size_levels = permanent_levels ~= nil and permanent_levels.SIZE or 0
+  snake.permanent_magnet_levels = permanent_levels ~= nil and permanent_levels.MAGNET or 0
+  snake.speed_pickup_count = 0
+  snake.size_pickup_count = 0
+  snake.magnet_pickup_count = 0
+  snake.score = Formulas.initialScore(0)
+  snake.speed_boots_ticks = 0
+  snake.giantize_ticks = 0
+  snake.vacuum_ticks = 0
+  snake.golden_bell_ticks = 0
+  snake.protection_ticks = SPAWN_PROTECTION_TICKS
+  snake.mud_slowed = false
+  snake.held_skill = nil
+  snake.leaving = false
+
   local blockers = collect_blockers(state, snake)
   local heading_rad = state.rng:range_float(-math.pi, math.pi)
-  local spacing_m = Formulas.effectiveFollowSpacingM(0, 0, false)
+  local spacing_m = Attributes.follow_spacing_m(snake)
   local dir_x = math.cos(heading_rad)
   local dir_y = math.sin(heading_rad)
   local segment_offset_x_m = -dir_x * spacing_m
@@ -136,24 +158,9 @@ function Spawn.place_player(state, snake, account_id, color_index)
     segment_offset_x_m,
     segment_offset_y_m
   )
-  snake.kind = Protocol.ENTITY_KINDS.PLAYER
-  snake.account_id = account_id
-  snake.color_index = color_index
   snake.x_m = x_m
   snake.y_m = y_m
   snake.heading_rad = heading_rad
-  snake.score = Formulas.initialScore(0)
-  snake.speed_tier = 0
-  snake.size_tier = 0
-  snake.magnet_tier = 0
-  snake.speed_boots_ticks = 0
-  snake.giantize_ticks = 0
-  snake.vacuum_ticks = 0
-  snake.golden_bell_ticks = 0
-  snake.protection_ticks = SPAWN_PROTECTION_TICKS
-  snake.mud_slowed = false
-  snake.held_skill = nil
-  snake.leaving = false
 
   local segment_count = Formulas.segmentsFromScore(snake.score)
   if segment_count > MAX_SEGMENTS then
