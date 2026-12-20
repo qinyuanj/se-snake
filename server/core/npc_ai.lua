@@ -228,6 +228,36 @@ function NpcAi.is_in_scalpel_slash(
   return math.abs(lateral_m) <= SCALPEL_HALF_WIDTH_M + GEOMETRY_EPSILON_M
 end
 
+-- 攻击类技能检测元数据唯一映射：纯规则判定与空间网格判定共用同一解析结果。
+local SKILL_DETECTORS = {
+  [Protocol.SKILLS.INK_BOMB] = {
+    detect = NpcAi.is_in_ink_bomb_range,
+    query_radius_m = INK_BOMB_MAX_RANGE_M,
+    checks_segments = false,
+  },
+  [Protocol.SKILLS.MUD_SWAMP] = {
+    detect = NpcAi.is_in_mud_swamp_range,
+    query_radius_m = MUD_SWAMP_MAX_RANGE_M,
+    checks_segments = false,
+  },
+  [Protocol.SKILLS.FIRE_RING] = {
+    detect = NpcAi.is_in_fire_ring_range,
+    query_radius_m = FIRE_RING_RADIUS_M,
+    checks_segments = false,
+  },
+  [Protocol.SKILLS.SCALPEL] = {
+    detect = NpcAi.is_in_scalpel_slash,
+    query_radius_m = SCALPEL_QUERY_RADIUS_M,
+    checks_segments = true,
+  },
+}
+
+---@param skill any
+---@return table?
+function NpcAi.resolve_skill_detector(skill)
+  return SKILL_DETECTORS[skill]
+end
+
 local function has_enemy_segment_in_slash(enemy, origin_x_m, origin_y_m, heading_rad)
   local segments = enemy.segments
   if segments ~= nil then
@@ -279,18 +309,11 @@ function NpcAi.should_cast(snake, skill, enemies, enemy_capacity)
   if IMMEDIATE_SKILLS[skill] then
     return true
   end
-  local detect
-  if skill == Protocol.SKILLS.INK_BOMB then
-    detect = NpcAi.is_in_ink_bomb_range
-  elseif skill == Protocol.SKILLS.MUD_SWAMP then
-    detect = NpcAi.is_in_mud_swamp_range
-  elseif skill == Protocol.SKILLS.FIRE_RING then
-    detect = NpcAi.is_in_fire_ring_range
-  elseif skill == Protocol.SKILLS.SCALPEL then
-    detect = NpcAi.is_in_scalpel_slash
-  else
+  local detector = SKILL_DETECTORS[skill]
+  if detector == nil then
     return false
   end
+  local detect = detector.detect
   if enemies == nil then
     return false
   end
@@ -298,7 +321,7 @@ function NpcAi.should_cast(snake, skill, enemies, enemy_capacity)
   local origin_y_m = snake.y_m
   local heading_rad = snake.heading_rad
   local self_id = snake.entity_id
-  local checks_segments = skill == Protocol.SKILLS.SCALPEL
+  local checks_segments = detector.checks_segments
   local count = math.tointeger(enemy_capacity) or #enemies
   for i = 1, count do
     local enemy = enemies[i]
@@ -329,25 +352,13 @@ local function grid_should_cast(state, snake, skill, grid)
   if IMMEDIATE_SKILLS[skill] then
     return true
   end
-  local detect
-  local query_radius_m
-  local checks_segments = false
-  if skill == Protocol.SKILLS.INK_BOMB then
-    detect = NpcAi.is_in_ink_bomb_range
-    query_radius_m = INK_BOMB_MAX_RANGE_M
-  elseif skill == Protocol.SKILLS.MUD_SWAMP then
-    detect = NpcAi.is_in_mud_swamp_range
-    query_radius_m = MUD_SWAMP_MAX_RANGE_M
-  elseif skill == Protocol.SKILLS.FIRE_RING then
-    detect = NpcAi.is_in_fire_ring_range
-    query_radius_m = FIRE_RING_RADIUS_M
-  elseif skill == Protocol.SKILLS.SCALPEL then
-    detect = NpcAi.is_in_scalpel_slash
-    query_radius_m = SCALPEL_QUERY_RADIUS_M
-    checks_segments = true
-  else
+  local detector = SKILL_DETECTORS[skill]
+  if detector == nil then
     return false
   end
+  local detect = detector.detect
+  local query_radius_m = detector.query_radius_m
+  local checks_segments = detector.checks_segments
   local origin_x_m = snake.x_m
   local origin_y_m = snake.y_m
   local heading_rad = snake.heading_rad

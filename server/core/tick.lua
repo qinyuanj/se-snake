@@ -1,4 +1,4 @@
--- 固定 30 Hz 权威模拟的单一 tick 调度：先推进边界计时，再按固定十阶段顺序结算。
+-- 固定 30 Hz 权威模拟的单一 tick 调度：按固定十阶段顺序结算，计时集中在第⑨阶段。
 local Phases = require("server.core.phases")
 local Snapshot = require("server.core.snapshot")
 local Spawn = require("server.core.spawn")
@@ -48,7 +48,16 @@ local function step_npc(state, _commands, events, _tick)
   Npc.step(state, events)
 end
 
-local function step_timers(_state, _commands, _events, _tick) end
+-- 复活等待直接由 state.tick 与 ready_tick 派生；其余可变计时在此阶段统一推进。
+local function step_timers(state, _commands, events, tick)
+  Skills.advance_buffs(state, tick)
+  Spawn.advance_protection(state, tick)
+  DropPool.advance_timers(state, tick)
+  MudSwamp.advance(state, events, tick)
+  AutoTurret.advance(state, events, tick)
+  DisguiseMine.advance(state, events, tick)
+  AreaSkills.advance(state, events, tick)
+end
 
 local function step_snapshot_events(state, _commands, _events, _tick)
   Snapshot.finalize(state)
@@ -81,14 +90,6 @@ end
 function Tick.step(state, commands, events)
   state.tick = state.tick + 1
   local tick = state.tick
-  -- 在 tick 边界先推进保护、Buff、掉落、放置物、飞行物与特效计时，保证本 tick 新获得的状态拥有完整时长。
-  Skills.advance_buffs(state)
-  Spawn.advance_protection(state)
-  DropPool.advance_timers(state)
-  MudSwamp.advance(state, events)
-  AutoTurret.advance(state, events)
-  DisguiseMine.advance(state, events)
-  AreaSkills.advance(state, events)
   for i = 1, #Phases do
     local phase_name = Phases[i]
     local handler = PHASE_HANDLERS[phase_name]

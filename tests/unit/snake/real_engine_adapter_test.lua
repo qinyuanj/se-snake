@@ -307,33 +307,25 @@ describe("真实引擎宿主接入与入口启动", function()
 
     local first = enter_and_select(fake, 2)
     assert.are.equal(1, #first.revive_waiting + 1)
-    local function drop_pickup_count(snapshot)
-      local count = 0
-      for i = 1, #snapshot.pickups do
-        if snapshot.pickups[i].pool == Protocol.PICKUP_POOLS.DROP then
-          count = count + 1
-        end
-      end
-      return count
-    end
-    local drop_before = drop_pickup_count(first)
 
     fake.local_player.LoseClient:Fire()
+    local snapshot_count_before_remove = #fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     fake:remove_player(fake.local_player)
 
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    local snap = assert(Protocol.decode(out[#out].payload))
-    local player_snakes = 0
-    for i = 1, #snap.snakes do
-      if snap.snakes[i].kind == Protocol.ENTITY_KINDS.PLAYER then
-        player_snakes = player_snakes + 1
-      end
-    end
-    assert.are.equal(0, player_snakes)
-    assert.are.equal(drop_before, drop_pickup_count(snap))
+    assert.are.equal(snapshot_count_before_remove, #out)
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(
+      ServerApp.Persistence.STATUS.UNLOADED,
+      ServerApp.Host.get_account_status("acc-1")
+    )
     assert.are.equal(0, fake.local_player.LoseClient:listener_count())
     assert.are.equal(0, fake.local_player:GetCustomEventSignal(Config.EVENTS.GM):listener_count())
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal(1, fake.heartbeat:listener_count())
+    ServerApp.Host.dispose()
+    assert.are.equal(0, fake.heartbeat:listener_count())
   end)
 
   it("Host 接受引擎特有 Player 类型对象并把真实 UserId 规范为协议安全 token", function()
@@ -370,6 +362,43 @@ describe("真实引擎宿主接入与入口启动", function()
     local view = assert(ClientApp.Bootstrap.projection()):view()
     assert.is_true(#view.snakes >= 1)
     assert.is_not_nil(view.local_player)
+  end)
+
+  it("账号 LOADING 期间重入的玩家指令不进入权威模拟，加载完成后正常接收", function()
+    local account_store = fake:account_store()
+    local reentrant_sent = false
+    account_store.on_call = function(op)
+      if op ~= "GetAsync" or reentrant_sent then
+        return
+      end
+      reentrant_sent = true
+      send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+        request_id = "enter-during-loading",
+      }))
+      send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+        request_id = "color-during-loading",
+        color_index = 3,
+      }))
+    end
+
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(fake.local_player)
+    assert.is_true(reentrant_sent, "账号加载 GetAsync 期间应已触发重入指令")
+    assert.are.equal(
+      ServerApp.Persistence.STATUS.LOADED,
+      ServerApp.Host.get_account_status("acc-1")
+    )
+    account_store.on_call = nil
+
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
+    local during_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+    local during_snapshot = assert(Protocol.decode(during_out[#during_out].payload))
+    assert.is_nil(during_snapshot.local_player)
+    assert.are.equal(0, #during_snapshot.snakes)
+
+    local loaded_snapshot = enter_and_select(fake, 3)
+    assert.is_not_nil(loaded_snapshot.local_player)
+    assert.is_true(#loaded_snapshot.snakes >= 1)
   end)
 
   it("DataStore 与 OrderedDataStore 的真实调用全部发生在 Task:Spawn 协程内", function()

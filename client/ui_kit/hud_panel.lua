@@ -1,6 +1,7 @@
 -- EggyUI HUD 面板：Init 经注入工厂创建并缓存节点句柄，运行期只原地更新文本与布局字段。
 local HudConfig = require("client.ui_kit.hud_config")
 local HudModel = require("client.ui_kit.hud_model")
+local LayoutUtil = require("client.ui_kit.layout_util")
 
 local REFERENCE_WIDTH = 1920
 local REFERENCE_HEIGHT = 1080
@@ -91,17 +92,8 @@ local EMPTY_TEXT = ""
 local HudPanel = {}
 HudPanel.__index = HudPanel
 
-local function round(value)
-  return math.floor(value + 0.5)
-end
-
-local function scaled_font(base_size, scale)
-  local size = round(base_size * scale)
-  if size < MIN_FONT_SIZE then
-    return MIN_FONT_SIZE
-  end
-  return size
-end
+local round = LayoutUtil.round
+local valid_resolution = LayoutUtil.valid_resolution
 
 ---@param node ClientHudNodeAdapter?
 ---@param name string
@@ -111,13 +103,6 @@ local function require_node(node, name)
     error("UI 工厂创建节点失败: " .. name, 3)
   end
   return node
-end
-
-local function valid_resolution(value)
-  return type(value) == "number"
-    and value == value
-    and value > 0
-    and value ~= math.huge
 end
 
 ---@param view ClientHudView
@@ -305,7 +290,7 @@ function HudPanel:Relayout(sw, sh)
   local caption_width = round(CAPTION_WIDTH * scale)
   local value_width = round(VALUE_WIDTH * scale)
   local gap = round(GAP * scale)
-  local stat_font = scaled_font(STAT_FONT_SIZE, scale)
+  local stat_font = LayoutUtil.scaled_font(STAT_FONT_SIZE, scale, MIN_FONT_SIZE)
   local section_gap = round(SECTION_GAP * scale)
   local skill_caption_width = round(SKILL_CAPTION_WIDTH * scale)
   local skill_caption_height = round(SKILL_CAPTION_HEIGHT * scale)
@@ -313,13 +298,13 @@ function HudPanel:Relayout(sw, sh)
   local skill_icon_gap = round(SKILL_ICON_GAP * scale)
   local skill_name_width = round(SKILL_NAME_WIDTH * scale)
   local skill_name_height = round(SKILL_NAME_HEIGHT * scale)
-  local skill_font = scaled_font(SKILL_FONT_SIZE, scale)
+  local skill_font = LayoutUtil.scaled_font(SKILL_FONT_SIZE, scale, MIN_FONT_SIZE)
   local status_icon_size = round(STATUS_ICON_SIZE * scale)
   local status_name_width = round(STATUS_NAME_WIDTH * scale)
   local status_time_width = round(STATUS_TIME_WIDTH * scale)
   local status_height = round(STATUS_HEIGHT * scale)
   local status_gap = round(STATUS_GAP * scale)
-  local status_font = scaled_font(STATUS_FONT_SIZE, scale)
+  local status_font = LayoutUtil.scaled_font(STATUS_FONT_SIZE, scale, MIN_FONT_SIZE)
 
   local stat_rows = self._stat_rows
   local y = top

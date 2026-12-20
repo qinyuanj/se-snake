@@ -3,6 +3,7 @@ local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local SpatialGrid = require("server.core.spatial_grid")
+local Collision = require("server.core.collision")
 
 local Config = Kernel.Config
 local SKILL_CONFIG = Config.SKILLS.MudSwamp
@@ -65,12 +66,16 @@ function MudSwamp.cast(state, snake, events)
     entity_id = entity_id,
     kind = MUD_SWAMP_KIND,
     owner_id = snake.entity_id,
+    owner_account_id = snake.account_id,
+    created_tick = state.tick,
     color_index = snake.color_index,
     x_m = target_x_m,
     y_m = target_y_m,
     radius_m = SKILL_CONFIG.RADIUS_M,
     remaining_ticks = DURATION_TICKS,
     activation_ticks = LANDING_TICKS,
+    activation_tick = state.tick + LANDING_TICKS,
+    expires_tick = state.tick + LANDING_TICKS + DURATION_TICKS,
   }
 
   if events ~= nil then
@@ -92,7 +97,8 @@ end
 
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
-function MudSwamp.advance(state, events)
+---@param tick integer?
+function MudSwamp.advance(state, events, tick)
   local placed = state.placed
   if placed == nil then
     return
@@ -104,19 +110,21 @@ function MudSwamp.advance(state, events)
     if entity ~= nil then
       local expired = false
       if entity.kind == MUD_SWAMP_KIND then
-        if entity.activation_ticks > 0 then
-          entity.activation_ticks = entity.activation_ticks - 1
-        else
-          entity.remaining_ticks = entity.remaining_ticks - 1
-          if entity.remaining_ticks <= 0 then
-            expired = true
-            if events ~= nil then
-              local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_EXPIRE, state.tick)
-              if event ~= nil then
-                event.entity_id = entity.entity_id
-                event.skill = MUD_SWAMP_SKILL
-                event.x_m = entity.x_m
-                event.y_m = entity.y_m
+        if tick == nil or entity.created_tick ~= tick then
+          if entity.activation_ticks > 0 then
+            entity.activation_ticks = entity.activation_ticks - 1
+          else
+            entity.remaining_ticks = entity.remaining_ticks - 1
+            if entity.remaining_ticks <= 0 then
+              expired = true
+              if events ~= nil then
+                local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_EXPIRE, state.tick)
+                if event ~= nil then
+                  event.entity_id = entity.entity_id
+                  event.skill = MUD_SWAMP_SKILL
+                  event.x_m = entity.x_m
+                  event.y_m = entity.y_m
+                end
               end
             end
           end
@@ -155,12 +163,12 @@ function MudSwamp.update_slowed(state)
         and placed_head ~= nil
         and placed_next ~= nil
         and snake.in_use
-        and (snake.protection_ticks or 0) <= 0
-        and (snake.golden_bell_ticks or 0) <= 0
+        and not Collision.is_invulnerable(snake, state.tick)
       then
         local x_m = snake.x_m
         local y_m = snake.y_m
         local entity_id = snake.entity_id
+        local owner_account_id = snake.account_id
         local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
           x_m,
           y_m,
@@ -172,11 +180,19 @@ function MudSwamp.update_slowed(state)
             local entity_index = placed_head[row_offset + column] or 0
             while entity_index ~= 0 and not slowed do
               local entity = placed[entity_index]
+              local landed = entity ~= nil
+                and (entity.activation_tick ~= nil
+                  and state.tick >= entity.activation_tick
+                  or entity.activation_tick == nil and entity.activation_ticks == 0)
+              local unexpired = entity ~= nil
+                and (entity.expires_tick == nil or state.tick < entity.expires_tick)
               if entity ~= nil
                 and entity.kind == MUD_SWAMP_KIND
-                and entity.activation_ticks == 0
+                and landed
+                and unexpired
                 and entity.remaining_ticks > 0
                 and entity.owner_id ~= entity_id
+                and (owner_account_id == nil or entity.owner_account_id ~= owner_account_id)
               then
                 local dx_m = x_m - entity.x_m
                 local dy_m = y_m - entity.y_m

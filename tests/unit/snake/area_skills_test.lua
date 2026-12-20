@@ -304,13 +304,14 @@ describe("server.core 公开门面：InkBomb 与 FireRing", function()
 
     local events = sim:drain_events()
     assert.are.equal(4, #events)
+    local death_x_m = inside_before.x_m + BASE_STEP_M
     assert.are.same({
       event_type = Protocol.EVENT_TYPES.DEATH,
       tick = explosion_tick,
       entity_id = inside_before.entity_id,
       cause = Protocol.DEATH_CAUSES.INK_BOMB,
       killer_id = caster_before.entity_id,
-      x_m = inside_before.x_m,
+      x_m = death_x_m,
       y_m = inside_before.y_m,
     }, events[1])
     assert.are.same({

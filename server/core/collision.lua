@@ -36,8 +36,9 @@ local function is_active_snake(snake)
 end
 
 ---@param snake table?
+---@param tick integer?
 ---@return boolean
-function Collision.is_invulnerable(snake)
+function Collision.is_invulnerable(snake, tick)
   if snake == nil or snake.in_use == false then
     return false
   end
@@ -50,7 +51,27 @@ function Collision.is_invulnerable(snake)
   if golden_bell_ticks == nil and buffs ~= nil then
     golden_bell_ticks = buffs.golden_bell_ticks
   end
-  return (protection_ticks or 0) > 0 or (golden_bell_ticks or 0) > 0
+  local protection_active = (protection_ticks or 0) > 0
+  local protection_expires_tick = snake.protection_expires_tick
+  if protection_active
+    and tick ~= nil
+    and protection_expires_tick ~= nil
+    and protection_expires_tick > 0
+    and tick >= protection_expires_tick
+  then
+    protection_active = false
+  end
+  local golden_bell_active = (golden_bell_ticks or 0) > 0
+  local golden_bell_expires_tick = snake.golden_bell_expires_tick
+  if golden_bell_active
+    and tick ~= nil
+    and golden_bell_expires_tick ~= nil
+    and golden_bell_expires_tick > 0
+    and tick >= golden_bell_expires_tick
+  then
+    golden_bell_active = false
+  end
+  return protection_active or golden_bell_active
 end
 
 ---@param snake table?
@@ -76,22 +97,24 @@ function Collision.is_wall_contact(snake)
 end
 
 ---@param snake table?
+---@param tick integer?
 ---@return boolean
-function Collision.is_wall_lethal(snake)
+function Collision.is_wall_lethal(snake, tick)
   if snake == nil or snake.in_use == false then
     return false
   end
-  return not Collision.is_invulnerable(snake) and Collision.is_wall_contact(snake)
+  return not Collision.is_invulnerable(snake, tick) and Collision.is_wall_contact(snake)
 end
 
 -- 无敌蛇贴墙滑行时钳制到接触内缘；非无敌蛇仅维持协议坐标范围，交由碰撞阶段判死。
 ---@param snake table?
-function Collision.clamp_to_arena(snake)
+---@param tick integer?
+function Collision.clamp_to_arena(snake, tick)
   if snake == nil then
     return
   end
   local inset_m = 0.0
-  if Collision.is_invulnerable(snake) then
+  if Collision.is_invulnerable(snake, tick) then
     inset_m = Collision.effective_radius_m(snake)
   end
   local max_x_m = HALF_WIDTH_M - inset_m
@@ -243,13 +266,14 @@ end
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
 function Collision.step(state, events)
+  local tick = state.tick
   local snakes = state.snakes
   local capacity = state.snake_capacity
   for i = 1, capacity do
     local snake = snakes[i]
     if snake ~= nil
       and is_active_snake(snake)
-      and Collision.is_wall_lethal(snake)
+      and Collision.is_wall_lethal(snake, tick)
     then
       mark_death_fields(snake, Protocol.DEATH_CAUSES.WALL, 0, nil, nil)
     end
@@ -294,16 +318,14 @@ function Collision.step(state, events)
           and Collision.head_on_head_contact(first, second)
         then
           local cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD
-          local first_invulnerable = Collision.is_invulnerable(first)
-          local second_invulnerable = Collision.is_invulnerable(second)
-          if not first_invulnerable and not second_invulnerable then
-            mark_death_fields(first, cause, second.entity_id, second.kind, second.account_id)
-            mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
+          local first_invulnerable = Collision.is_invulnerable(first, tick)
+          local second_invulnerable = Collision.is_invulnerable(second, tick)
+          -- 金钟罩与出生保护均适用统一无敌矩阵：双头对撞只要有任一方无敌即按穿过处理。
+          if first_invulnerable or second_invulnerable then
             break
-          elseif first_invulnerable and not second_invulnerable then
-            mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
-          elseif not first_invulnerable and second_invulnerable then
+          else
             mark_death_fields(first, cause, second.entity_id, second.kind, second.account_id)
+            mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
             break
           end
         end
@@ -315,7 +337,7 @@ function Collision.step(state, events)
     if head ~= nil
       and is_active_snake(head)
       and head.pending_death_cause == nil
-      and not Collision.is_invulnerable(head)
+      and not Collision.is_invulnerable(head, tick)
     then
       local head_radius_m = Collision.effective_radius_m(head)
       local query_radius_m = head_radius_m + MAX_HEAD_RADIUS_M

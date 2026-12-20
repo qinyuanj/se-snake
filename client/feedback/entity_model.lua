@@ -2,6 +2,7 @@
 -- 本模块保持零引擎全局；实际 RenderUnit 创建与销毁只发生在 Bootstrap 宿主适配层。
 local Kernel = require("common.kernel.api")
 local Appearance = require("client.feedback.appearance")
+local ReadOnly = require("client.feedback.read_only")
 
 local Formulas = Kernel.Formulas
 
@@ -13,6 +14,7 @@ local HELD_SKILL_CLEARANCE_M = 0.6
 ---@field _next_id integer
 ---@field _entries table[]
 ---@field _descriptors table[]
+---@field _descriptor_view table
 ---@field _heads table<integer, table>
 ---@field _segments table<integer, table[]>
 ---@field _held_skills table<integer, table>
@@ -56,12 +58,14 @@ function EntityModel.new(options)
   if type(options) ~= "table" then
     options = {}
   end
+  local descriptors = {}
   return setmetatable({
     _appearance = Appearance.new(options.config),
     _generation = 0,
     _next_id = 0,
     _entries = {},
-    _descriptors = {},
+    _descriptors = descriptors,
+    _descriptor_view = ReadOnly.wrap(descriptors),
     _heads = {},
     _segments = {},
     _held_skills = {},
@@ -82,6 +86,7 @@ function EntityModel:_new_entry(kind, appearance_key)
   copy_appearance(backing, self._appearance:resolve(appearance_key))
   local entry = {
     backing = backing,
+    view = ReadOnly.wrap(backing),
     kind = kind,
     seen_generation = 0,
   }
@@ -263,7 +268,7 @@ function EntityModel:sync(view)
     if entry.backing.active then
       write = write + 1
       entries[write] = entry
-      descriptors[write] = entry.backing
+      descriptors[write] = entry.view
     end
   end
   for i = write + 1, #entries do
@@ -272,12 +277,12 @@ function EntityModel:sync(view)
   for i = write + 1, #descriptors do
     descriptors[i] = nil
   end
-  return descriptors
+  return self._descriptor_view
 end
 
 ---@return table
 function EntityModel:descriptors()
-  return self._descriptors
+  return self._descriptor_view
 end
 
 return EntityModel

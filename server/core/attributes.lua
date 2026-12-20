@@ -20,6 +20,21 @@ local function buffs_of(snake)
   return snake.buffs or snake
 end
 
+local function buff_active(buffs, ticks_field, expires_field, tick)
+  if (buffs[ticks_field] or 0) <= 0 then
+    return false
+  end
+  local expires_tick = buffs[expires_field]
+  if tick ~= nil
+    and expires_tick ~= nil
+    and expires_tick > 0
+    and tick >= expires_tick
+  then
+    return false
+  end
+  return true
+end
+
 local function speed_inputs(snake)
   if snake.speed_pickup_count ~= nil or snake.permanent_speed_levels ~= nil then
     return snake.permanent_speed_levels or 0, snake.speed_pickup_count or 0
@@ -78,16 +93,17 @@ function Attributes.magnet_tier(snake)
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Attributes.speed_mps(snake)
+function Attributes.speed_mps(snake, tick)
   local permanent_levels, pickup_count = speed_inputs(snake)
   local buffs = buffs_of(snake)
   return Formulas.effectiveSpeedMps(
     permanent_levels,
     pickup_count,
-    (buffs.speed_boots_ticks or 0) > 0,
+    buff_active(buffs, "speed_boots_ticks", "speed_boots_expires_tick", tick),
     buffs.mud_slowed == true,
-    (buffs.golden_bell_ticks or 0) > 0
+    buff_active(buffs, "golden_bell_ticks", "golden_bell_expires_tick", tick)
   )
 end
 

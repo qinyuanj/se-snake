@@ -28,9 +28,10 @@ local function normalize_angle(rad)
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Movement.effective_speed_mps(snake)
-  return Attributes.speed_mps(snake)
+function Movement.effective_speed_mps(snake, tick)
+  return Attributes.speed_mps(snake, tick)
 end
 
 local function effective_spacing_m(snake)
@@ -238,7 +239,7 @@ function Movement.set_direction_input(snake, direction_x, direction_y)
   snake.target_heading_rad = math.atan(direction_y, direction_x)
 end
 
-local function step_snake(snake)
+local function step_snake(snake, tick)
   local heading_rad = snake.heading_rad
   if snake.has_direction_input then
     local delta = normalize_angle(snake.target_heading_rad - heading_rad)
@@ -253,10 +254,10 @@ local function step_snake(snake)
     snake.heading_rad = heading_rad
   end
 
-  local step_m = Movement.effective_speed_mps(snake) / TICK_RATE
+  local step_m = Movement.effective_speed_mps(snake, tick) / TICK_RATE
   snake.x_m = snake.x_m + math.cos(heading_rad) * step_m
   snake.y_m = snake.y_m + math.sin(heading_rad) * step_m
-  Collision.clamp_to_arena(snake)
+  Collision.clamp_to_arena(snake, tick)
 
   local spacing_m = effective_spacing_m(snake)
   append_path_point(snake, snake.x_m, snake.y_m)
@@ -271,7 +272,7 @@ function Movement.step(state)
   for i = 1, state.snake_capacity do
     local snake = state.snakes[i]
     if snake ~= nil and snake.in_use and tick > snake.spawn_tick then
-      step_snake(snake)
+      step_snake(snake, tick)
     end
   end
 end

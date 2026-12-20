@@ -63,6 +63,7 @@ return {
       is_in_mud_swamp_range = NpcAi.is_in_mud_swamp_range,
       is_in_fire_ring_range = NpcAi.is_in_fire_ring_range,
       is_in_scalpel_slash = NpcAi.is_in_scalpel_slash,
+      resolve_skill_detector = NpcAi.resolve_skill_detector,
       should_cast = NpcAi.should_cast,
     },
   },

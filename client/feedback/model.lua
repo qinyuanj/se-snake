@@ -17,9 +17,11 @@ local SCALPEL_EFFECT_TICKS = assert(math.tointeger(
   Config.SKILLS.Scalpel.SLASH_EFFECT_DURATION_S * TICK_RATE
 ))
 local TURRET_DURATION_TICKS = assert(math.tointeger(Config.SKILLS.AutoTurret.DURATION_S * TICK_RATE))
+-- 仅视觉脉冲回退值，不参与权威攻击间隔或命中判定；权威时长优先读取事件 duration_ticks。
 local TURRET_ATTACK_TICKS = VisualConfig.TIMING.AutoTurretAttackTicks
 local GOLDEN_BELL_TICKS = assert(math.tointeger(Config.SKILLS.GoldenBell.DURATION_S * TICK_RATE))
 local SPAWN_PROTECTION_TICKS = assert(math.tointeger(Config.SPAWN.PROTECTION_S * TICK_RATE))
+-- 墨汁炸弹爆炸为服务端瞬发判定，该时长仅控制客户端爆炸视觉淡出。
 local EXPLOSION_TICKS = VisualConfig.TIMING.InkBombExplosionTicks
 
 local function clamp(value, lower, upper)

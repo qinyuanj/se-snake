@@ -1,4 +1,7 @@
 -- 客户端视觉反馈资产映射入口：资源 ID 只允许出现在此配置层，内核与协议保持零资源依赖。
+local Kernel = require("common.kernel.api")
+
+local TICK_RATE = Kernel.Config.TICK_RATE
 local VisualConfig = {}
 
 VisualConfig.PALETTE = {
@@ -275,9 +278,14 @@ VisualConfig.APPEARANCE = {
   },
 }
 
+-- 仅表现层瞬态脉冲时长；权威飞行、持续、冷却与攻击间隔必须来自 Kernel.Config 或服务端事件。
+local VISUAL_PULSE_S = 0.2
 VisualConfig.TIMING = {
-  InkBombExplosionTicks = 6,
-  AutoTurretAttackTicks = 6,
+  -- 墨汁炸弹的爆炸判定由服务端权威推进，0.2 s 只控制爆炸视觉淡出，不参与命中时序。
+  InkBombExplosionTicks = assert(math.tointeger(VISUAL_PULSE_S * TICK_RATE)),
+  -- 自动炮台权威间隔为 Config.SKILLS.AutoTurret.ATTACK_INTERVAL_S；30 Hz 以 7/8 tick 交替，
+  -- 此处 0.2 s 仅控制命中连线的表现留存，不形成独立权威时序。
+  AutoTurretAttackTicks = assert(math.tointeger(VISUAL_PULSE_S * TICK_RATE)),
 }
 
 return VisualConfig

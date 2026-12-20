@@ -1,6 +1,7 @@
 -- 进房选色面板：Init 经注入工厂创建并缓存 12 色节点，Update/Relayout 仅原地更新。
 local ColorConfig = require("client.ui_kit.color_config")
 local ColorModel = require("client.ui_kit.color_model")
+local LayoutUtil = require("client.ui_kit.layout_util")
 
 local COLOR_COUNT = ColorConfig.COLOR_COUNT
 local COLORS = ColorConfig.COLORS
@@ -60,22 +61,8 @@ local PORTRAIT_COLUMNS = 3
 local ColorPanel = {}
 ColorPanel.__index = ColorPanel
 
----@param value number
----@return number
-local function round(value)
-  return math.floor(value + 0.5)
-end
-
----@param base_size number
----@param scale number
----@return integer
-local function scaled_font(base_size, scale)
-  local size = math.floor(base_size * scale + 0.5)
-  if size < MIN_FONT_SIZE then
-    return MIN_FONT_SIZE
-  end
-  return size
-end
+local round = LayoutUtil.round
+local valid_resolution = LayoutUtil.valid_resolution
 
 ---@param node ClientColorNodeAdapter?
 ---@param name string
@@ -85,13 +72,6 @@ local function require_node(node, name)
     error("UI 工厂创建节点失败: " .. name, 3)
   end
   return node
-end
-
-local function valid_resolution(value)
-  return type(value) == "number"
-    and value == value
-    and value > 0
-    and value ~= math.huge
 end
 
 ---@param panel ClientColorPanel
@@ -274,10 +254,10 @@ function ColorPanel:Relayout(sw, sh)
   local panel_x = round((sw - panel_width) / 2)
   local panel_y = round((sh - panel_height) / 2)
   local inner_width = panel_width - padding * 2
-  local title_font = scaled_font(TITLE_FONT_SIZE, scale)
-  local hint_font = scaled_font(HINT_FONT_SIZE, scale)
-  local status_font = scaled_font(STATUS_FONT_SIZE, scale)
-  local button_font = scaled_font(BUTTON_FONT_SIZE, scale)
+  local title_font = LayoutUtil.scaled_font(TITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local hint_font = LayoutUtil.scaled_font(HINT_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local status_font = LayoutUtil.scaled_font(STATUS_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local button_font = LayoutUtil.scaled_font(BUTTON_FONT_SIZE, scale, MIN_FONT_SIZE)
 
   local content_x = panel_x + padding
   local title_y = panel_y + padding

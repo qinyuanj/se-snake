@@ -1601,4 +1601,51 @@ describe("server.core 公开门面：NPC AI 技能释放判定", function()
   end)
 end)
 
+describe("server.core 公开门面：NPC AI 技能检测元数据", function()
+  it("攻击类技能经共享映射解析检测器、查询半径与蛇身节策略，未知技能返回 nil", function()
+    local ai = Core.NPC.AI
+    assert.is_function(ai.resolve_skill_detector)
+    local scalpel_query_radius_m = math.sqrt(
+      AI.SCALPEL_DETECT_LENGTH_M * AI.SCALPEL_DETECT_LENGTH_M
+        + (AI.SCALPEL_DETECT_WIDTH_M / 2) * (AI.SCALPEL_DETECT_WIDTH_M / 2)
+    )
+    local cases = {
+      {
+        skill = Protocol.SKILLS.INK_BOMB,
+        detect = ai.is_in_ink_bomb_range,
+        query_radius_m = AI.INK_BOMB_MAX_RANGE_M,
+        checks_segments = false,
+      },
+      {
+        skill = Protocol.SKILLS.MUD_SWAMP,
+        detect = ai.is_in_mud_swamp_range,
+        query_radius_m = AI.MUD_SWAMP_MAX_RANGE_M,
+        checks_segments = false,
+      },
+      {
+        skill = Protocol.SKILLS.FIRE_RING,
+        detect = ai.is_in_fire_ring_range,
+        query_radius_m = AI.FIRE_RING_DETECT_RADIUS_M,
+        checks_segments = false,
+      },
+      {
+        skill = Protocol.SKILLS.SCALPEL,
+        detect = ai.is_in_scalpel_slash,
+        query_radius_m = scalpel_query_radius_m,
+        checks_segments = true,
+      },
+    }
+    for _, case in ipairs(cases) do
+      local detector = ai.resolve_skill_detector(case.skill)
+      assert.is_table(detector, case.skill)
+      assert.are.equal(case.detect, detector.detect, case.skill)
+      assert.are.equal(case.query_radius_m, detector.query_radius_m, case.skill)
+      assert.are.equal(case.checks_segments, detector.checks_segments, case.skill)
+    end
+    assert.is_nil(ai.resolve_skill_detector(Protocol.SKILLS.GOLDEN_BELL))
+    assert.is_nil(ai.resolve_skill_detector("UnknownSkill"))
+    assert.is_nil(ai.resolve_skill_detector(nil))
+  end)
+end)
+
 

@@ -82,16 +82,18 @@ function Absorption.is_in_forward_semicircle(snake, target_x_m, target_y_m)
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Absorption.attraction_speed_mps(snake)
-  return Formulas.absorptionSpeedMps(Attributes.speed_mps(snake))
+function Absorption.attraction_speed_mps(snake, tick)
+  return Formulas.absorptionSpeedMps(Attributes.speed_mps(snake, tick))
 end
 
 ---@param snake table
 ---@param pickup_x_m number
 ---@param pickup_y_m number
+---@param tick integer?
 ---@return number, number, boolean
-function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m)
+function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m, tick)
   if snake == nil then
     return pickup_x_m, pickup_y_m, false
   end
@@ -99,7 +101,7 @@ function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m)
   local dy_m = snake.y_m - pickup_y_m
   local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
   local contact_radius_m = Collision.effective_radius_m(snake)
-  local step_m = Absorption.attraction_speed_mps(snake) / Config.TICK_RATE
+  local step_m = Absorption.attraction_speed_mps(snake, tick) / Config.TICK_RATE
   if distance_m <= step_m + contact_radius_m then
     return snake.x_m, snake.y_m, true
   end
@@ -271,7 +273,8 @@ local function step_absorption(state, events, grid)
         local x_m, y_m, picked = Absorption.advance_absorbed_pickup(
           snake,
           pickup.x_m,
-          pickup.y_m
+          pickup.y_m,
+          state.tick
         )
         pickup.x_m = x_m
         pickup.y_m = y_m

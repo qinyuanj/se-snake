@@ -22,6 +22,16 @@ local BUFF_TICK_FIELDS = {
   "giantize_ticks",
   "vacuum_ticks",
 }
+local BUFF_START_FIELDS = {
+  [BUFF_FIELDS[Protocol.SKILLS.GOLDEN_BELL]] = "golden_bell_start_tick",
+  [BUFF_FIELDS[Protocol.SKILLS.SPEED_BOOTS]] = "speed_boots_start_tick",
+  [BUFF_FIELDS[Protocol.SKILLS.GIANTIZE]] = "giantize_start_tick",
+  [BUFF_FIELDS[Protocol.SKILLS.VACUUM]] = "vacuum_start_tick",
+}
+local BUFF_EXPIRES_FIELDS = {
+  [BUFF_FIELDS[Protocol.SKILLS.GOLDEN_BELL]] = "golden_bell_expires_tick",
+  [BUFF_FIELDS[Protocol.SKILLS.SPEED_BOOTS]] = "speed_boots_expires_tick",
+}
 local AREA_SKILLS = {
   [Protocol.SKILLS.INK_BOMB] = true,
   [Protocol.SKILLS.FIRE_RING] = true,
@@ -115,6 +125,11 @@ function Skills.cast(state, snake, skill, events)
   end
   snake.held_skill = nil
   snake[BUFF_FIELDS[skill]] = ticks
+  snake[BUFF_START_FIELDS[BUFF_FIELDS[skill]]] = state.tick
+  local expires_field = BUFF_EXPIRES_FIELDS[BUFF_FIELDS[skill]]
+  if expires_field ~= nil then
+    snake[expires_field] = state.tick + ticks
+  end
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
     if event ~= nil then
@@ -130,7 +145,8 @@ function Skills.cast(state, snake, skill, events)
 end
 
 ---@param state SimulationState
-function Skills.advance_buffs(state)
+---@param tick integer?
+function Skills.advance_buffs(state, tick)
   local snakes = state.snakes
   for i = 1, state.snake_capacity do
     local snake = snakes[i]
@@ -138,11 +154,20 @@ function Skills.advance_buffs(state)
       for field_index = 1, #BUFF_TICK_FIELDS do
         local field = BUFF_TICK_FIELDS[field_index]
         local ticks = snake[field]
-        if ticks ~= nil and ticks > 0 then
+        local start_field = BUFF_START_FIELDS[field]
+        if ticks ~= nil
+          and ticks > 0
+          and (tick == nil or snake[start_field] ~= tick)
+        then
           if ticks > 1 then
             snake[field] = ticks - 1
           else
             snake[field] = 0
+            snake[start_field] = 0
+            local expires_field = BUFF_EXPIRES_FIELDS[field]
+            if expires_field ~= nil then
+              snake[expires_field] = 0
+            end
           end
         end
       end

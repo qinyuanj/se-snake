@@ -134,6 +134,7 @@ function DisguiseMine.cast(state, snake, events)
     owner_id = snake.entity_id,
     owner_kind = snake.kind,
     owner_account_id = snake.account_id,
+    created_tick = state.tick,
     color_index = snake.color_index,
     x_m = target_x_m,
     y_m = target_y_m,
@@ -162,7 +163,8 @@ end
 
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
-function DisguiseMine.advance(state, events)
+---@param tick integer?
+function DisguiseMine.advance(state, events, tick)
   local placed = state.placed
   if placed == nil then
     return
@@ -174,10 +176,12 @@ function DisguiseMine.advance(state, events)
     if entity ~= nil then
       local expired = false
       if entity.kind == DISGUISE_MINE_KIND then
-        entity.remaining_ticks = entity.remaining_ticks - 1
-        if entity.remaining_ticks <= 0 then
-          expired = true
-          push_expire_event(events, state.tick, entity)
+        if tick == nil or entity.created_tick ~= tick then
+          entity.remaining_ticks = entity.remaining_ticks - 1
+          if entity.remaining_ticks <= 0 then
+            expired = true
+            push_expire_event(events, state.tick, entity)
+          end
         end
       end
       if not expired then
@@ -238,7 +242,7 @@ function DisguiseMine.resolve_triggers(state, events)
                   and not snake.leaving
                   and snake.pending_death_cause == nil
                   and not belongs_to_owner(entity, snake.entity_id, snake.account_id)
-                  and not Collision.is_invulnerable(snake)
+                  and not Collision.is_invulnerable(snake, state.tick)
                   and is_head_touching_mine(snake, entity)
                 then
                   best_slot = snake_slot

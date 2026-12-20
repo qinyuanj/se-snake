@@ -46,6 +46,7 @@ end
 ---@field radius_m number
 ---@field remaining_ticks integer
 ---@field total_ticks integer
+---@field created_tick integer
 
 ---@class ProjectilePool
 ---@field slots ProjectileSlot[]
@@ -73,6 +74,7 @@ local function new_projectile_slot()
     radius_m = 0,
     remaining_ticks = 0,
     total_ticks = 0,
+    created_tick = 0,
   }
 end
 
@@ -134,6 +136,7 @@ function ProjectilePool:release_at(slot_index)
   slot.radius_m = 0
   slot.remaining_ticks = 0
   slot.total_ticks = 0
+  slot.created_tick = 0
   self.free_top = self.free_top + 1
   self.free_slots[self.free_top] = slot_index
 end
@@ -174,6 +177,7 @@ end
 ---@field length_m number
 ---@field width_m number
 ---@field remaining_ticks integer
+---@field created_tick integer
 
 ---@class EffectPool
 ---@field slots EffectSlot[]
@@ -197,6 +201,7 @@ local function new_effect_slot()
     length_m = 0,
     width_m = 0,
     remaining_ticks = 0,
+    created_tick = 0,
   }
 end
 
@@ -254,6 +259,7 @@ function EffectPool:release_at(slot_index)
   slot.length_m = 0
   slot.width_m = 0
   slot.remaining_ticks = 0
+  slot.created_tick = 0
   self.free_top = self.free_top + 1
   self.free_slots[self.free_top] = slot_index
 end
@@ -329,6 +335,7 @@ function AreaSkills.cast_ink_bomb(state, snake, events)
   slot.radius_m = skill_config.RADIUS_M
   slot.remaining_ticks = INK_BOMB_FLIGHT_TICKS
   slot.total_ticks = INK_BOMB_FLIGHT_TICKS
+  slot.created_tick = state.tick
   snake.held_skill = nil
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
@@ -380,7 +387,7 @@ local function kill_snakes_in_radius(
           and victim.in_use
           and victim.entity_id ~= owner_id
           and victim.pending_death_cause == nil
-          and not Collision.is_invulnerable(victim)
+          and not Collision.is_invulnerable(victim, state.tick)
         then
           local dx_m = victim.x_m - center_x_m
           local dy_m = victim.y_m - center_y_m
@@ -422,6 +429,7 @@ function AreaSkills.cast_fire_ring(state, snake, events)
   slot.y_m = center_y_m
   slot.radius_m = skill_config.RADIUS_M
   slot.remaining_ticks = FIRE_RING_EFFECT_TICKS
+  slot.created_tick = state.tick
   snake.held_skill = nil
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
@@ -451,7 +459,8 @@ end
 
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
-function AreaSkills.advance(state, events)
+---@param tick integer?
+function AreaSkills.advance(state, events, tick)
   local pool = state.projectiles
   if pool == nil then
     return
@@ -459,31 +468,33 @@ function AreaSkills.advance(state, events)
   for i = 1, pool.capacity do
     local slot = pool.slots[i]
     if slot ~= nil and slot.in_use then
-      local remaining = slot.remaining_ticks - 1
-      if remaining > 0 then
-        slot.remaining_ticks = remaining
-        local ratio = (slot.total_ticks - remaining) / slot.total_ticks
-        slot.x_m = slot.start_x_m + (slot.target_x_m - slot.start_x_m) * ratio
-        slot.y_m = slot.start_y_m + (slot.target_y_m - slot.start_y_m) * ratio
-      else
-        local owner_id = slot.owner_id
-        local owner_kind = slot.owner_kind
-        local owner_account_id = slot.owner_account_id
-        local target_x_m = slot.target_x_m
-        local target_y_m = slot.target_y_m
-        local radius_m = slot.radius_m
-        pool:release_at(i)
-        kill_snakes_in_radius(
-          state,
-          events,
-          owner_id,
-          owner_kind,
-          owner_account_id,
-          target_x_m,
-          target_y_m,
-          radius_m,
-          Protocol.DEATH_CAUSES.INK_BOMB
-        )
+      if tick == nil or slot.created_tick ~= tick then
+        local remaining = slot.remaining_ticks - 1
+        if remaining > 0 then
+          slot.remaining_ticks = remaining
+          local ratio = (slot.total_ticks - remaining) / slot.total_ticks
+          slot.x_m = slot.start_x_m + (slot.target_x_m - slot.start_x_m) * ratio
+          slot.y_m = slot.start_y_m + (slot.target_y_m - slot.start_y_m) * ratio
+        else
+          local owner_id = slot.owner_id
+          local owner_kind = slot.owner_kind
+          local owner_account_id = slot.owner_account_id
+          local target_x_m = slot.target_x_m
+          local target_y_m = slot.target_y_m
+          local radius_m = slot.radius_m
+          pool:release_at(i)
+          kill_snakes_in_radius(
+            state,
+            events,
+            owner_id,
+            owner_kind,
+            owner_account_id,
+            target_x_m,
+            target_y_m,
+            radius_m,
+            Protocol.DEATH_CAUSES.INK_BOMB
+          )
+        end
       end
     end
   end
@@ -494,11 +505,13 @@ function AreaSkills.advance(state, events)
   for i = 1, effects.capacity do
     local slot = effects.slots[i]
     if slot ~= nil and slot.in_use then
-      local remaining = slot.remaining_ticks - 1
-      if remaining > 0 then
-        slot.remaining_ticks = remaining
-      else
-        effects:release_at(i)
+      if tick == nil or slot.created_tick ~= tick then
+        local remaining = slot.remaining_ticks - 1
+        if remaining > 0 then
+          slot.remaining_ticks = remaining
+        else
+          effects:release_at(i)
+        end
       end
     end
   end

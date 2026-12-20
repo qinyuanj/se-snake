@@ -1,5 +1,6 @@
 local VisualFeedback = require("client.feedback.api")
 local ClientApp = require("client.app.api")
+local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local FakeHost = require("tests.support.fake_host")
 local FakeVisualFactory = require("tests.support.fake_visual_factory")
@@ -185,6 +186,63 @@ local function snapshot_snake(entity_id, x_m, y_m, color_index, golden_bell_tick
   }
 end
 
+describe("client 反馈描述只读契约", function()
+  it("EntityModel 与 Model 的 descriptors 返回只读视图，禁止外部写入内部数组或描述字段", function()
+    local entity_model = VisualFeedback.EntityModel.new()
+    local entity_descriptors = entity_model:sync({
+      snakes = { snapshot_snake(7, 4, 5, 8, 0, 0) },
+      pickups = {},
+    })
+    local head_index = nil
+    for i = 1, #entity_descriptors do
+      if entity_descriptors[i].kind == "SnakeHead" then
+        head_index = i
+        break
+      end
+    end
+    assert.is_not_nil(head_index)
+    local head = entity_descriptors[head_index]
+    assert.are.equal(4, head.x_m)
+    assert.has_error(function()
+      entity_descriptors[head_index] = {}
+    end)
+    assert.has_error(function()
+      entity_descriptors[#entity_descriptors + 1] = {}
+    end)
+    assert.has_error(function()
+      head.x_m = 99
+    end)
+    assert.has_error(function()
+      table.insert(entity_descriptors, {})
+    end)
+    assert.are.equal(4, head.x_m)
+    local entity_same = entity_model:descriptors()
+    assert.are.equal(entity_descriptors, entity_same)
+    assert.has_error(function()
+      entity_same[head_index] = nil
+    end)
+    local cleared = entity_model:sync({ snakes = {}, pickups = {} })
+    assert.are.equal(0, #cleared)
+
+    local visual_model = VisualFeedback.Model.new()
+    assert.is_true(visual_model:receive_message(snapshot_message(1, 10, {
+      snakes = { snapshot_snake(7, 4, 5, 8, 300, 90) },
+    })))
+    local model_descriptors = visual_model:descriptors()
+    assert.is_true(#model_descriptors >= 1)
+    assert.has_error(function()
+      model_descriptors[1] = {}
+    end)
+    assert.has_error(function()
+      model_descriptors[1].x_m = 99
+    end)
+    assert.has_error(function()
+      table.insert(model_descriptors, {})
+    end)
+    assert.are.equal(model_descriptors, visual_model:descriptors())
+  end)
+end)
+
 describe("client 视觉反馈生命周期", function()
   it("InkBomb 从飞行预警、落点爆炸到结束销毁", function()
     local model = VisualFeedback.Model.new()
@@ -246,7 +304,10 @@ describe("client 视觉反馈生命周期", function()
     assert.are.equal("explosion", explosion.descriptor.phase)
     assert.are.equal(20, explosion.descriptor.x_m)
     assert.are.equal(5, explosion.descriptor.radius_m)
-    assert.are.equal(6, explosion.descriptor.remaining_ticks)
+    assert.are.equal(
+      VisualFeedback.Config.TIMING.InkBombExplosionTicks,
+      explosion.descriptor.remaining_ticks
+    )
 
     assert.is_true(model:receive_message(snapshot_message(4, 17)))
     renderer:sync(model:descriptors())
@@ -689,11 +750,21 @@ local function install_fake_world(fake)
     destroy_count = 0,
     vector3_calls = 0,
     color3_calls = 0,
+    cframe_lookalong_calls = 0,
     fail_meshes = {},
+    camera = {
+      Mode = nil,
+      Pitch = 0,
+      Distance = 0,
+      Focus = nil,
+      Position = nil,
+      CFrame = nil,
+    },
   }
   local previous_world = _G.World
   local previous_vector3 = _G.Vector3
   local previous_color3 = _G.Color3
+  local previous_cframe = _G.CFrame
   _G.Vector3 = {
     New = function(x, y, z)
       world.vector3_calls = world.vector3_calls + 1
@@ -706,7 +777,14 @@ local function install_fake_world(fake)
       return { r = r, g = g, b = b }
     end,
   }
+  _G.CFrame = {
+    LookAlong = function(position, direction, up)
+      world.cframe_lookalong_calls = world.cframe_lookalong_calls + 1
+      return { position = position, direction = direction, up = up }
+    end,
+  }
   _G.World = {
+    CurrentCamera = world.camera,
     CreateUnit = function(_, unit_type, values)
       local unit = {
         unit_type = unit_type,
@@ -748,6 +826,7 @@ local function install_fake_world(fake)
     _G.World = previous_world
     _G.Vector3 = previous_vector3
     _G.Color3 = previous_color3
+    _G.CFrame = previous_cframe
   end
   return world, restore
 end
@@ -894,5 +973,74 @@ describe("client.app Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(2, world.destroy_count)
     assert.is_true(world.created[1].destroyed)
     assert.is_true(world.created[2].destroyed)
+  end)
+
+  it("稳态帧复用预分配 Vector3，仅按 SE API 限制保留 CFrame.LookAlong 构造", function()
+    local world
+    world, restore_world = install_fake_world(fake)
+    local account_token = Kernel.AccountToken.encode("acc-7")
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7" }))
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
+    assert.is_not_nil(ClientApp.Bootstrap.create_visual_renderer(factory))
+
+    local snake = snapshot_snake(7, 4, 5, 8, 300, 90)
+    snake.account_id = account_token
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(1, 60, {
+        snakes = { snake },
+        projectiles = {
+          {
+            entity_id = 99,
+            kind = Protocol.PROJECTILE_KINDS.INK_BOMB,
+            owner_id = 7,
+            x_m = 4,
+            y_m = 5,
+            target_x_m = 20,
+            target_y_m = 5,
+            radius_m = 5,
+            remaining_ticks = 9,
+          },
+        },
+      })
+    )))
+    assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    assert.is_not_nil(world.camera.CFrame)
+    local vector_calls_before = world.vector3_calls
+    local cframe_calls_before = world.cframe_lookalong_calls
+    assert.is_true(vector_calls_before > 0)
+    assert.are.equal(1, cframe_calls_before)
+
+    snake.x_m = 6
+    snake.y_m = 5
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(2, 63, {
+        snakes = { snake },
+        projectiles = {
+          {
+            entity_id = 99,
+            kind = Protocol.PROJECTILE_KINDS.INK_BOMB,
+            owner_id = 7,
+            x_m = 6,
+            y_m = 5,
+            target_x_m = 20,
+            target_y_m = 5,
+            radius_m = 5,
+            remaining_ticks = 6,
+          },
+        },
+      })
+    )))
+    assert.are.equal(vector_calls_before, world.vector3_calls)
+    for _ = 1, 10 do
+      assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    end
+    assert.are.equal(vector_calls_before, world.vector3_calls)
+    assert.are.equal(cframe_calls_before + 10, world.cframe_lookalong_calls)
+
+    local file = assert(io.open("docs/evidence/final-review/README.md", "rb"))
+    local evidence = file:read("*a")
+    file:close()
+    assert.is_truthy(evidence:find("CFrame.LookAlong", 1, true))
+    assert.is_truthy(evidence:find("阻塞", 1, true))
   end)
 end)

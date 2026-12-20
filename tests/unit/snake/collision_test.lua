@@ -11,7 +11,6 @@ local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 local TWO_PI = math.pi * 2
-local NATURAL_SPAWN_INTERVAL_TICKS = Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
 
 local function normalize_angle(rad)
   local normalized = rad % TWO_PI
@@ -378,97 +377,38 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     assert.are.equal(2, #sim:snapshot().snakes)
   end)
 
-  it("单方无敌的双蛇头对撞仅无无敌方死亡并归属存活方", function()
-    local vulnerable_spawn = { x_m = -31, y_m = 0, heading_rad = 0 }
-    local protector_spawn = { x_m = 32, y_m = 0, heading_rad = math.pi }
-    local units = {}
-    append_spawn_units(units, vulnerable_spawn)
-    local protector_spawn_tick = 60
-    local natural_spawns_before_protector = math.floor(
-      (protector_spawn_tick - 1) / NATURAL_SPAWN_INTERVAL_TICKS
-    )
-    for _ = 1, natural_spawns_before_protector do
-      units[#units + 1] = 0.0
-      units[#units + 1] = 0.0
-    end
-    append_spawn_units(units, protector_spawn)
-    local rng = FakeRng.new({
-      unit_values = units,
-      unit_default = 0.0,
-      int_default = 1,
-    })
-    local sim = Core.Simulation.new({ rng = rng })
-    spawn_snake(sim, "acc-vulnerable", 4)
-    assert.are.equal(SPAWN_TICK, sim:step())
-    local vulnerable_id = sim:snapshot().snakes[1].entity_id
-    sim:drain_events()
-
-    for tick = SPAWN_TICK + 1, protector_spawn_tick - 1 do
-      assert.are.equal(tick, sim:step())
-    end
-    spawn_snake(sim, "acc-protector", 8, protector_spawn_tick)
-    assert.are.equal(protector_spawn_tick, sim:step())
-    local protector_id = sim:snapshot().snakes[2].entity_id
-    sim:drain_events()
-
-    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-    local collision_radius_sum_m = Config.SNAKE.BASE_COLLISION_RADIUS_M * 2
-    local vulnerable_x_at_protector_spawn_m = vulnerable_spawn.x_m
-      + (protector_spawn_tick - SPAWN_TICK) * step_m
-    local head_gap_at_protector_spawn_m = protector_spawn.x_m
-      - vulnerable_x_at_protector_spawn_m
-    local moves_after_protector_spawn = math.ceil(
-      (head_gap_at_protector_spawn_m - collision_radius_sum_m) / (step_m * 2)
-    )
-    local expected_collision_tick = protector_spawn_tick + moves_after_protector_spawn
-    local expected_death_x_m = vulnerable_spawn.x_m
-      + (expected_collision_tick - SPAWN_TICK) * step_m
-    local collision_tick = nil
-    local events = nil
-    for tick = protector_spawn_tick + 1, expected_collision_tick do
-      assert.are.equal(tick, sim:step())
-      local tick_events = sim:drain_events()
-      if #tick_events > 0 then
-        collision_tick = tick
-        events = tick_events
-        break
-      end
-    end
-    assert.are.equal(expected_collision_tick, collision_tick)
-    local snap = sim:snapshot()
-    assert.are.equal(1, #snap.snakes)
-    assert.are.equal(protector_id, snap.snakes[1].entity_id)
-    assert.are.equal("acc-protector", snap.snakes[1].account_id)
-    assert.is_true(snap.snakes[1].buffs.protection_ticks > 0)
-
-    assert.are.equal(4, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[1].event_type)
-    assert.are.equal(collision_tick, events[1].tick)
-    assert.are.equal(vulnerable_id, events[1].entity_id)
-    assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, events[1].cause)
-    assert.are.equal(protector_id, events[1].killer_id)
-    assert.is_near(expected_death_x_m, events[1].x_m, EPSILON)
-    assert.is_near(0, events[1].y_m, EPSILON)
-    assert.are.same({
-      event_type = Protocol.EVENT_TYPES.KILL,
-      tick = collision_tick,
-      killer_id = protector_id,
-      victim_id = vulnerable_id,
-      cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD,
-    }, events[2])
-    assert.are.same({
-      event_type = Protocol.EVENT_TYPES.LEADERBOARD_DELTA,
-      tick = collision_tick,
-      board = Protocol.LEADERBOARD_BOARDS.KILLS,
-      account_id = "acc-protector",
-      delta = 1,
-    }, events[3])
-    assert.are.equal(Protocol.EVENT_TYPES.DROP, events[4].event_type)
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, events[4].pickup_kind)
-    assert.are.equal(vulnerable_id, events[4].source_entity_id)
-
-    free_revive(sim, "acc-vulnerable", "free-vulnerable")
-    assert.are.equal(2, #sim:snapshot().snakes)
+  it("单方出生保护的双蛇头对撞按穿过处理，双方存活且无击杀事件", function()
+    local State = require("server.core.state")
+    local Spawn = require("server.core.spawn")
+    local Collision = require("server.core.collision")
+    local Events = require("server.core.events")
+    local state = State.new({ seed = 7 })
+    local vulnerable = assert(state:allocate_snake())
+    Spawn.place_player(state, vulnerable, "acc-vulnerable", 1)
+    local protector = assert(state:allocate_snake())
+    Spawn.place_player(state, protector, "acc-protector", 2)
+    vulnerable.segment_count = 0
+    protector.segment_count = 0
+    vulnerable.x_m = -0.25
+    vulnerable.y_m = 0
+    vulnerable.heading_rad = 0
+    vulnerable.protection_ticks = 0
+    vulnerable.protection_start_tick = 0
+    vulnerable.protection_expires_tick = 0
+    protector.x_m = 0.25
+    protector.y_m = 0
+    protector.heading_rad = math.pi
+    state.tick = 120
+    protector.protection_ticks = SPAWN_PROTECTION_TICKS
+    protector.protection_start_tick = state.tick
+    protector.protection_expires_tick = state.tick + SPAWN_PROTECTION_TICKS
+    local queue = Events.new_queue()
+    Collision.step(state, queue)
+    assert.are.same({}, Events.drain(queue))
+    assert.is_true(vulnerable.in_use)
+    assert.is_true(protector.in_use)
+    assert.is_nil(vulnerable.pending_death_cause)
+    assert.is_nil(protector.pending_death_cause)
   end)
 
   it("公开碰撞几何随体型与巨大化缩放，自身蛇身不参与判定", function()

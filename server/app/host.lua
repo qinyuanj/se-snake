@@ -91,6 +91,7 @@ local Host = {
 ---@field outbound table<string, ServerHostRemoteEvent>
 ---@field connections ServerHostConnection[]
 ---@field gm_seq integer
+---@field had_player boolean
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -402,7 +403,8 @@ end
 
 ---@param session ServerHostSession
 ---@param account_id string
-local function cleanup_session_player(session, account_id)
+---@param recycle_if_empty boolean?
+local function cleanup_session_player(session, account_id, recycle_if_empty)
   detach_player_connections(session, account_id)
   session.players[account_id] = nil
   remove_player_order(session, account_id)
@@ -411,6 +413,13 @@ local function cleanup_session_player(session, account_id)
   end
   if session.purchase ~= nil then
     session.purchase:cancel_pending(account_id)
+  end
+  if recycle_if_empty == true
+    and active_session == session
+    and session.had_player
+    and #session.player_order == 0
+  then
+    Host.dispose()
   end
 end
 
@@ -537,6 +546,7 @@ local function attach_player_connections(session, player, account_id)
   if session.players[account_id] == nil then
     session.players[account_id] = player
     session.player_order[#session.player_order + 1] = account_id
+    session.had_player = true
   else
     session.players[account_id] = player
   end
@@ -549,7 +559,7 @@ local function attach_player_connections(session, player, account_id)
         return
       end
       if session.players[account_id] == player then
-        cleanup_session_player(session, account_id)
+        cleanup_session_player(session, account_id, true)
       end
     end)
     if connection ~= nil then
@@ -669,6 +679,7 @@ function Host.mount()
     outbound = {},
     connections = {},
     gm_seq = 0,
+    had_player = false,
   }
   local purchase = Purchase.new({
     persistence = persistence,
@@ -840,7 +851,7 @@ function Host.mount()
     end
     local account_id = resolve_account_id(player)
     if account_id ~= nil and session.players[account_id] == player then
-      cleanup_session_player(session, account_id)
+      cleanup_session_player(session, account_id, true)
     end
   end)
   session.connections[#session.connections + 1] = player_removing_connection
@@ -865,11 +876,16 @@ function Host.mount()
         return
       end
       attach_player_connections(session, player, account_id)
-      if persistence:get_status(account_id) == Persistence.STATUS.UNLOADED then
+      local status = persistence:get_status(account_id)
+      if status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED then
         local load_ok, load_err = load_session_account(session, account_id)
         if not load_ok then
           return false, load_err
         end
+        status = persistence:get_status(account_id)
+      end
+      if status ~= Persistence.STATUS.LOADED then
+        return false, "account_loading"
       end
       return runtime:receive_wire(account_id, payload)
     end)

@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local ClientApp = require("client.app.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
+local SpatialGrid = require("server.core.spatial_grid")
 local ServerApp = require("server.app.api")
 
 local Config = Kernel.Config
@@ -76,6 +77,33 @@ describe("满员性能与热路径契约", function()
       delta_kb <= 0.5,
       "NPC 决策稳态堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
     )
+  end)
+
+  it("初始化阶段预分配空间网格、候选缓冲与蛇节网格索引，首拍复用同一网格", function()
+    local room = FullRoom.new()
+    local state = room.state
+    local grid = assert(state.spatial_grid)
+    assert.are.equal(grid, SpatialGrid.ensure(state))
+    local cell_count = SpatialGrid.GRID_COLS * SpatialGrid.GRID_ROWS
+    assert.are.equal(cell_count, #grid.head_head)
+    assert.are.equal(cell_count, #grid.segment_head)
+    assert.are.equal(cell_count, #grid.pickup_head)
+    assert.are.equal(cell_count, #grid.placed_head)
+    assert.are.equal(cell_count, #grid.perimeter_cells)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.head_next)
+    assert.are.equal(Protocol.LIMITS.MAX_PICKUPS, #grid.pickup_next)
+    assert.are.equal(Protocol.LIMITS.MAX_PLACED, #grid.placed_next)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.candidate_stamp)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.candidate_slots)
+    for i = 1, state.snake_capacity do
+      local snake = state.snakes[i]
+      assert.is_not_nil(snake.segment_grid_next)
+      assert.are.equal(SpatialGrid.SEGMENT_STRIDE, #snake.segment_grid_next)
+    end
+
+    room:step()
+    assert.are.equal(grid, state.spatial_grid)
+    assert.are.equal(grid, SpatialGrid.ensure(state))
   end)
 
   it("流式快照编码复用缓冲，稳态堆分配不超过最终线格式字符串体积", function()
@@ -217,5 +245,64 @@ describe("宿主快照广播定标行为", function()
       local dy_m = pickup.y_m - local_snake.y_m
       assert.is_true(dx_m * dx_m + dy_m * dy_m <= radius_sq, "裁剪后的拾取物必须位于裁剪半径内")
     end
+  end)
+
+  it("确定性快照裁剪保留近处实体与拾取物，并剔除远处实体与拾取物", function()
+    local room = FullRoom.new()
+    local state = room.state
+    local local_account_id = room.account_ids[1]
+    local local_snake = assert(state:find_snake_by_account(local_account_id))
+    local near_snake = assert(state:find_snake_by_account(room.account_ids[2]))
+    local far_snake = assert(state:find_snake_by_account(room.account_ids[3]))
+    local radius_m = Protocol.SNAPSHOT.CLIP_RADIUS_M
+
+    local_snake.x_m = 0
+    local_snake.y_m = 0
+    local_snake.segment_count = 0
+    near_snake.x_m = radius_m - 5
+    near_snake.y_m = 0
+    near_snake.segment_count = 0
+    far_snake.x_m = radius_m + 15
+    far_snake.y_m = 0
+    far_snake.segment_count = 0
+
+    local near_pickup = nil
+    local far_pickup = nil
+    for i = 1, state.pickups.capacity do
+      local slot = state.pickups.slots[i]
+      if slot ~= nil and slot.in_use then
+        if near_pickup == nil then
+          slot.x_m = 4
+          slot.y_m = 0
+          near_pickup = slot
+        elseif far_pickup == nil then
+          slot.x_m = radius_m + 15
+          slot.y_m = 0
+          far_pickup = slot
+          break
+        end
+      end
+    end
+    assert.is_not_nil(near_pickup)
+    assert.is_not_nil(far_pickup)
+
+    local encoder = Protocol.SnapshotEncoder.new()
+    local wire = room:write_snapshot(1, local_account_id, encoder)
+    local snapshot = assert(Protocol.decode(wire))
+    local snake_ids = {}
+    for i = 1, #snapshot.snakes do
+      snake_ids[snapshot.snakes[i].entity_id] = true
+    end
+    assert.is_true(snake_ids[local_snake.entity_id], "本地蛇头必须保留")
+    assert.is_true(snake_ids[near_snake.entity_id], "确定性近处蛇头必须保留")
+    assert.is_nil(snake_ids[far_snake.entity_id], "确定性远处蛇头必须剔除")
+
+    local pickup_ids = {}
+    for i = 1, #snapshot.pickups do
+      pickup_ids[snapshot.pickups[i].entity_id] = true
+    end
+    assert.is_true(#snapshot.pickups > 0, "裁剪快照必须包含近处拾取物")
+    assert.is_true(pickup_ids[near_pickup.entity_id], "确定性近处拾取物必须保留")
+    assert.is_nil(pickup_ids[far_pickup.entity_id], "确定性远处拾取物必须剔除")
   end)
 end)

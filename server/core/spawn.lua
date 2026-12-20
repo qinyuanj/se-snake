@@ -154,7 +154,10 @@ local function place_at_safe_point(state, snake, rng)
   if segment_x_m == nil or segment_y_m == nil then
     segment_x_m = {}
     segment_y_m = {}
-    local segment_grid_next = {}
+    local segment_grid_next = snake.segment_grid_next
+    if segment_grid_next == nil then
+      segment_grid_next = {}
+    end
     -- 蛇身槽位按协议上限一次预分配，避免成长时在 tick 内逐节扩容。
     for i = 1, MAX_SEGMENTS do
       segment_x_m[i] = 0
@@ -191,10 +194,18 @@ local function place_snake(state, snake, color_index, score, body_levels, perman
   snake.magnet_pickup_count = restore ~= nil and restore.magnet_pickup_count or 0
   snake.score = restore ~= nil and restore.score or score
   snake.speed_boots_ticks = 0
+  snake.speed_boots_start_tick = 0
+  snake.speed_boots_expires_tick = 0
   snake.giantize_ticks = 0
+  snake.giantize_start_tick = 0
   snake.vacuum_ticks = 0
+  snake.vacuum_start_tick = 0
   snake.golden_bell_ticks = 0
+  snake.golden_bell_start_tick = 0
+  snake.golden_bell_expires_tick = 0
   snake.protection_ticks = SPAWN_PROTECTION_TICKS
+  snake.protection_start_tick = state.tick
+  snake.protection_expires_tick = state.tick + SPAWN_PROTECTION_TICKS
   snake.mud_slowed = false
   snake.held_skill = restore ~= nil and restore.held_skill or nil
   snake.leaving = false
@@ -276,10 +287,15 @@ function Spawn.spawn_npc(state)
 end
 
 ---@param state SimulationState
-function Spawn.advance_protection(state)
+---@param tick integer?
+function Spawn.advance_protection(state, tick)
   for i = 1, state.snake_capacity do
     local snake = state.snakes[i]
-    if snake ~= nil and snake.in_use and snake.protection_ticks > 0 then
+    if snake ~= nil
+      and snake.in_use
+      and snake.protection_ticks > 0
+      and (tick == nil or snake.protection_start_tick ~= tick)
+    then
       if snake.protection_ticks > 1 then
         snake.protection_ticks = snake.protection_ticks - 1
       else

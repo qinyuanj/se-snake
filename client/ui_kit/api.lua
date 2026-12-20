@@ -7,6 +7,7 @@ local LeaderboardModel = require("client.ui_kit.leaderboard_model")
 local LeaderboardPanel = require("client.ui_kit.leaderboard_panel")
 local ReviveModel = require("client.ui_kit.revive_model")
 local RevivePanel = require("client.ui_kit.revive_panel")
+local LayoutUtil = require("client.ui_kit.layout_util")
 
 return {
   HudModel = HudModel,
@@ -17,4 +18,5 @@ return {
   LeaderboardPanel = LeaderboardPanel,
   ReviveModel = ReviveModel,
   RevivePanel = RevivePanel,
+  LayoutUtil = LayoutUtil,
 }

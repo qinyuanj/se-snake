@@ -47,6 +47,9 @@ local LEADERBOARD_TOGGLE_WIDTH_BASE = 128
 local LEADERBOARD_TOGGLE_HEIGHT_BASE = 48
 local LEADERBOARD_TOGGLE_TOP_BASE = 160 + 144 + 12
 local LEADERBOARD_TOGGLE_MIN_HEIGHT = 36
+local LayoutUtil = UiKit.LayoutUtil
+local valid_resolution = LayoutUtil.valid_resolution
+local round_value = LayoutUtil.round
 
 ---@param service_name string
 ---@return any?
@@ -83,13 +86,6 @@ local function resolve_current_camera()
     return service.CurrentCamera
   end
   return nil
-end
-
-local function valid_resolution(value)
-  return type(value) == "number"
-    and value == value
-    and value > 0
-    and value ~= math.huge
 end
 
 local function apply_adapter_position(adapter)
@@ -345,6 +341,8 @@ end
 ---@field _color_g any
 ---@field _color_b any
 ---@field _alpha any
+---@field _positions any[]
+---@field _scales any[]
 local WorldRenderHandle = {}
 WorldRenderHandle.__index = WorldRenderHandle
 
@@ -375,13 +373,17 @@ function WorldRenderHandle.new(factory, descriptor)
     _color_g = nil,
     _color_b = nil,
     _alpha = nil,
+    _positions = {},
+    _scales = {},
     _last_transforms = {},
   }, WorldRenderHandle)
   local count = sub_unit_count(descriptor)
   for _ = 1, count do
+    local position = Vector3.New(0, 0, 0)
+    local scale = Vector3.New(1, 1, 1)
     local values = {
-      Position = Vector3.New(0, 0, 0),
-      Scale = Vector3.New(1, 1, 1),
+      Position = position,
+      Scale = scale,
       ModelVisible = true,
     }
     if factory._parent ~= nil then
@@ -392,8 +394,11 @@ function WorldRenderHandle.new(factory, descriptor)
       unit = nil
     end
     if unit ~= nil then
-      handle._units[#handle._units + 1] = unit
-      handle._last_transforms[#handle._units] = {}
+      local index = #handle._units + 1
+      handle._units[index] = unit
+      handle._positions[index] = position
+      handle._scales[index] = scale
+      handle._last_transforms[index] = {}
     end
   end
   if #handle._units == 0 then
@@ -452,8 +457,17 @@ function WorldRenderHandle:_set_transform(index, unit, x_m, y_m, height_m, scale
   cache.scale_y_m = scale_y_m
   cache.scale_z_m = scale_z_m
   local unit_scale = self._factory._meters_to_units
-  unit.Position = Vector3.New(x_m * unit_scale, height_m * unit_scale, y_m * unit_scale)
-  unit.Scale = Vector3.New(scale_x_m * unit_scale, scale_y_m * unit_scale, scale_z_m * unit_scale)
+  -- 复用单位初始化时预分配的向量对象，稳态更新只写分量，不再逐帧构造 Vector3。
+  local position_vector = self._positions[index]
+  position_vector.x = x_m * unit_scale
+  position_vector.y = height_m * unit_scale
+  position_vector.z = y_m * unit_scale
+  unit.Position = position_vector
+  local scale_vector = self._scales[index]
+  scale_vector.x = scale_x_m * unit_scale
+  scale_vector.y = scale_y_m * unit_scale
+  scale_vector.z = scale_z_m * unit_scale
+  unit.Scale = scale_vector
 end
 
 function WorldRenderHandle:update(descriptor)
@@ -494,6 +508,8 @@ function WorldRenderHandle:destroy()
     end
   end
   self._units = {}
+  self._positions = {}
+  self._scales = {}
   self._last_transforms = {}
 end
 
@@ -601,10 +617,6 @@ local function read_device_resolution()
   return width, height
 end
 
-local function round_value(value)
-  return math.floor(value + 0.5)
-end
-
 local function apply_camera_properties(camera_unit, mode, pitch, distance, focus, position, cframe)
   if mode ~= nil then
     camera_unit.Mode = mode
@@ -640,17 +652,36 @@ local function sync_camera(session)
   local pitch_rad = pitch_deg * math.pi / 180
   local horizontal = distance * math.cos(pitch_rad)
   local vertical = distance * math.sin(pitch_rad)
-  local focus = Vector3.New(focus_x, 0, focus_z)
+  local vectors = session.camera_vectors
+  if vectors == nil then
+    vectors = {
+      focus = Vector3.New(0, 0, 0),
+      position = Vector3.New(0, 0, 0),
+      direction = Vector3.New(0, 0, 0),
+      up = Vector3.New(0, 1, 0),
+    }
+    session.camera_vectors = vectors
+  end
+  local focus = vectors.focus
+  focus.x = focus_x
+  focus.y = 0
+  focus.z = focus_z
   local position_x = focus_x
   local position_y = vertical
   local position_z = focus_z + horizontal
-  local position = Vector3.New(position_x, position_y, position_z)
-  local direction = Vector3.New(focus_x - position_x, -position_y, focus_z - position_z)
+  local position = vectors.position
+  position.x = position_x
+  position.y = position_y
+  position.z = position_z
+  local direction = vectors.direction
+  direction.x = focus_x - position_x
+  direction.y = -position_y
+  direction.z = focus_z - position_z
   ---@type any
   local cframe = position
   if CFrame ~= nil and type(CFrame.LookAlong) == "function" then
-    local up = Vector3.New(0, 1, 0)
-    local ok, built = pcall(CFrame.LookAlong, position, direction, up)
+    -- CFrame.LookAlong 只返回新对象且 API 未提供就地覆写，构造结果无法复用。
+    local ok, built = pcall(CFrame.LookAlong, position, direction, vectors.up)
     if ok and built ~= nil then
       cframe = built
     end
@@ -1008,6 +1039,7 @@ end
 ---@field auto_enter_room boolean
 ---@field enter_room_elapsed_s number
 ---@field frame_counter integer
+---@field camera_vectors table?
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -1100,6 +1132,7 @@ function Bootstrap.init(options)
     auto_enter_room = auto_mount,
     enter_room_elapsed_s = 0,
     frame_counter = 0,
+    camera_vectors = nil,
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
@@ -1245,6 +1278,7 @@ function Bootstrap.dispose()
     session.leaderboard_visible = false
     session.auto_enter_room = false
     session.enter_room_elapsed_s = 0
+    session.camera_vectors = nil
   end
   channel:dispose()
   channel = Channel.new()

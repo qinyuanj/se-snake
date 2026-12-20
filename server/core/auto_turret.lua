@@ -196,7 +196,7 @@ end
 ---@param hit_y_m number
 ---@return boolean
 local function apply_hit(state, entity, events, victim, hit_x_m, hit_y_m)
-  if Collision.is_invulnerable(victim) then
+  if Collision.is_invulnerable(victim, state.tick) then
     return false
   end
   local score = victim.score - SCORE_DAMAGE
@@ -310,6 +310,8 @@ function AutoTurret.cast(state, snake, events)
     remaining_ticks = DURATION_TICKS,
     activation_ticks = 0,
     cooldown_ticks = 0,
+    cooldown_updated_tick = 0,
+    created_tick = state.tick,
     attack_phase = 0,
   }
 
@@ -332,7 +334,8 @@ end
 
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
-function AutoTurret.advance(state, events)
+---@param tick integer?
+function AutoTurret.advance(state, events, tick)
   local placed = state.placed
   if placed == nil then
     return
@@ -344,22 +347,26 @@ function AutoTurret.advance(state, events)
     if entity ~= nil then
       local expired = false
       if entity.kind == AUTO_TURRET_KIND then
-        local remaining = entity.remaining_ticks - 1
-        if remaining <= 0 then
-          expired = true
-          if events ~= nil then
-            local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_EXPIRE, state.tick)
-            if event ~= nil then
-              event.entity_id = entity.entity_id
-              event.skill = AUTO_TURRET_SKILL
-              event.x_m = entity.x_m
-              event.y_m = entity.y_m
+        if tick == nil or entity.created_tick ~= tick then
+          local remaining = entity.remaining_ticks - 1
+          if remaining <= 0 then
+            expired = true
+            if events ~= nil then
+              local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_EXPIRE, state.tick)
+              if event ~= nil then
+                event.entity_id = entity.entity_id
+                event.skill = AUTO_TURRET_SKILL
+                event.x_m = entity.x_m
+                event.y_m = entity.y_m
+              end
             end
-          end
-        else
-          entity.remaining_ticks = remaining
-          if entity.cooldown_ticks > 0 then
-            entity.cooldown_ticks = entity.cooldown_ticks - 1
+          else
+            entity.remaining_ticks = remaining
+            if entity.cooldown_ticks > 0
+              and entity.cooldown_updated_tick ~= tick
+            then
+              entity.cooldown_ticks = entity.cooldown_ticks - 1
+            end
           end
         end
       end
@@ -388,9 +395,10 @@ function AutoTurret.step(state, events)
     if entity ~= nil
       and entity.kind == AUTO_TURRET_KIND
       and entity.remaining_ticks > 0
-      and entity.cooldown_ticks <= 0
+      and entity.cooldown_ticks <= 1
     then
       entity.cooldown_ticks = next_interval_ticks(entity)
+      entity.cooldown_updated_tick = state.tick
       advance_attack_phase(entity)
       local victim, hit_x_m, hit_y_m = find_target(state, entity, grid)
       if victim ~= nil and hit_x_m ~= nil and hit_y_m ~= nil then

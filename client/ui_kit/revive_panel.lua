@@ -1,6 +1,7 @@
 -- 复活等待与 ReviveShop 面板：Init 经注入工厂建节点缓存句柄，Update/Relayout 仅原地更新。
 local ReviveConfig = require("client.ui_kit.revive_config")
 local ReviveModel = require("client.ui_kit.revive_model")
+local LayoutUtil = require("client.ui_kit.layout_util")
 
 local MODE_ROWS = ReviveConfig.MODE_ROWS
 local SHOP_ROWS = ReviveConfig.SHOP_ROWS
@@ -98,17 +99,8 @@ local MIN_FONT_SIZE = 10
 local RevivePanel = {}
 RevivePanel.__index = RevivePanel
 
-local function round(value)
-  return math.floor(value + 0.5)
-end
-
-local function scaled_font(base_size, scale)
-  local size = round(base_size * scale)
-  if size < MIN_FONT_SIZE then
-    return MIN_FONT_SIZE
-  end
-  return size
-end
+local round = LayoutUtil.round
+local valid_resolution = LayoutUtil.valid_resolution
 
 ---@param node ClientReviveNodeAdapter?
 ---@param name string
@@ -118,13 +110,6 @@ local function require_node(node, name)
     error("UI 工厂创建节点失败: " .. name, 3)
   end
   return node
-end
-
-local function valid_resolution(value)
-  return type(value) == "number"
-    and value == value
-    and value > 0
-    and value ~= math.huge
 end
 
 ---@param panel ClientRevivePanel
@@ -449,9 +434,9 @@ function RevivePanel:Relayout(sw, sh)
   local section_gap = round(SECTION_GAP * scale)
   local row_height = round(ROW_HEIGHT * scale)
   local row_gap = round(ROW_GAP * scale)
-  local title_font = scaled_font(TITLE_FONT_SIZE, scale)
-  local body_font = scaled_font(BODY_FONT_SIZE, scale)
-  local penalty_font = scaled_font(PENALTY_FONT_SIZE, scale)
+  local title_font = LayoutUtil.scaled_font(TITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local body_font = LayoutUtil.scaled_font(BODY_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local penalty_font = LayoutUtil.scaled_font(PENALTY_FONT_SIZE, scale, MIN_FONT_SIZE)
 
   local countdown_caption = self._countdown_caption
   countdown_caption:set_position(left, top)

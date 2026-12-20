@@ -5,12 +5,14 @@ local Pickups = require("server.core.pickups")
 local NaturalSpawn = require("server.core.natural_spawn")
 local AreaSkills = require("server.core.area_skills")
 local Accounts = require("server.core.accounts")
+local SpatialGrid = require("server.core.spatial_grid")
 
 local MAX_SNAKES = Protocol.LIMITS.MAX_SNAKES
 local MAX_ENTITY_ID = Protocol.LIMITS.MAX_ENTITY_ID
 local MIN_ENTITY_ID = Protocol.LIMITS.MIN_ENTITY_ID
 local DEFAULT_SEED = 1
 local NPC_RNG_SEED_SALT = 0x9e3779b9
+local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 
 ---@class SimulationState
 ---@field tick integer
@@ -35,6 +37,10 @@ State.__index = State
 
 ---@return table
 local function new_snake_slot()
+  local segment_grid_next = {}
+  for i = 1, SEGMENT_STRIDE do
+    segment_grid_next[i] = 0
+  end
   return {
     in_use = false,
     entity_id = 0,
@@ -48,7 +54,7 @@ local function new_snake_slot()
     segment_count = 0,
     segment_x_m = nil,
     segment_y_m = nil,
-    segment_grid_next = nil,
+    segment_grid_next = segment_grid_next,
     permanent_body_levels = 0,
     permanent_speed_levels = 0,
     permanent_size_levels = 0,
@@ -57,10 +63,18 @@ local function new_snake_slot()
     size_pickup_count = 0,
     magnet_pickup_count = 0,
     speed_boots_ticks = 0,
+    speed_boots_start_tick = 0,
+    speed_boots_expires_tick = 0,
     giantize_ticks = 0,
+    giantize_start_tick = 0,
     vacuum_ticks = 0,
+    vacuum_start_tick = 0,
     golden_bell_ticks = 0,
+    golden_bell_start_tick = 0,
+    golden_bell_expires_tick = 0,
     protection_ticks = 0,
+    protection_start_tick = 0,
+    protection_expires_tick = 0,
     mud_slowed = false,
     held_skill = nil,
     leaving = false,
@@ -101,10 +115,18 @@ local function reset_snake_runtime(snake)
   snake.size_pickup_count = 0
   snake.magnet_pickup_count = 0
   snake.speed_boots_ticks = 0
+  snake.speed_boots_start_tick = 0
+  snake.speed_boots_expires_tick = 0
   snake.giantize_ticks = 0
+  snake.giantize_start_tick = 0
   snake.vacuum_ticks = 0
+  snake.vacuum_start_tick = 0
   snake.golden_bell_ticks = 0
+  snake.golden_bell_start_tick = 0
+  snake.golden_bell_expires_tick = 0
   snake.protection_ticks = 0
+  snake.protection_start_tick = 0
+  snake.protection_expires_tick = 0
   snake.mud_slowed = false
   snake.held_skill = nil
   snake.leaving = false
@@ -159,7 +181,7 @@ function State.new(options)
     placed = {},
     projectiles = AreaSkills.new_projectile_pool(),
     effects = AreaSkills.new_effect_pool(),
-    spatial_grid = nil,
+    spatial_grid = SpatialGrid.new(),
   }, State)
 end
 

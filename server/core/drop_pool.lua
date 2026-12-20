@@ -90,7 +90,7 @@ function DropPool.set_pickup_cooldown(state, pickup_id, entity_id, cooldown_tick
   if state == nil or state.pickups == nil then
     return false
   end
-  return state.pickups:apply_cooldown(pickup_id, entity_id, cooldown_ticks)
+  return state.pickups:apply_cooldown(pickup_id, entity_id, cooldown_ticks, state.tick)
 end
 
 ---@param state SimulationState
@@ -178,28 +178,35 @@ function DropPool.spawn_food10(
   )
 end
 
--- 在 tick 边界推进过期与冷却；新生成项在下一 tick 才开始扣减，保证完整生命周期。
+-- 在第⑨阶段推进过期与冷却；同 tick 新建或刷新的计时跳过首拍，保证完整生命周期。
 ---@param state SimulationState
-function DropPool.advance_timers(state)
+---@param tick integer?
+function DropPool.advance_timers(state, tick)
   local pickups = state.pickups
   for i = 1, pickups.capacity do
     local slot = pickups.slots[i]
     if slot ~= nil and slot.in_use then
       local removed = false
       if slot.pool == DROP_POOL then
-        local remaining = slot.expires_in_ticks - 1
-        if remaining <= 0 then
-          pickups:remove_at(i)
-          removed = true
-        else
-          slot.expires_in_ticks = remaining
+        if tick == nil or slot.expires_start_tick ~= tick then
+          local remaining = slot.expires_in_ticks - 1
+          if remaining <= 0 then
+            pickups:remove_at(i)
+            removed = true
+          else
+            slot.expires_in_ticks = remaining
+          end
         end
       end
-      if not removed and slot.cooldown_ticks > 0 then
+      if not removed
+        and slot.cooldown_ticks > 0
+        and (tick == nil or slot.cooldown_start_tick ~= tick)
+      then
         local cooldown = slot.cooldown_ticks - 1
         slot.cooldown_ticks = cooldown
         if cooldown <= 0 then
           slot.cooldown_entity_id = 0
+          slot.cooldown_start_tick = 0
         end
       end
     end

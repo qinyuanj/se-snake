@@ -109,6 +109,7 @@ function Scalpel.cast(state, snake, events)
   slot.length_m = LENGTH_M
   slot.width_m = WIDTH_M
   slot.remaining_ticks = SLASH_EFFECT_TICKS
+  slot.created_tick = state.tick
   snake.held_skill = nil
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
@@ -174,7 +175,7 @@ function Scalpel.cast(state, snake, events)
       and victim.in_use
       and victim.entity_id ~= snake.entity_id
       and victim.pending_death_cause == nil
-      and not Collision.is_invulnerable(victim)
+      and not Collision.is_invulnerable(victim, state.tick)
     then
       if is_point_in_slash(origin_x_m, origin_y_m, dir_x_m, dir_y_m, victim.x_m, victim.y_m) then
         Collision.mark_death_by(

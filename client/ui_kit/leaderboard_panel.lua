@@ -1,6 +1,7 @@
 -- 榜单面板：Init 一次建齐榜单行与平台展示节点，Update/Relayout 仅原地更新。
 local LeaderboardConfig = require("client.ui_kit.leaderboard_config")
 local LeaderboardModel = require("client.ui_kit.leaderboard_model")
+local LayoutUtil = require("client.ui_kit.layout_util")
 
 local BOARDS = LeaderboardConfig.BOARDS
 local PLATFORM_BOARDS = LeaderboardConfig.PLATFORM_BOARDS
@@ -81,22 +82,8 @@ local MIN_FONT_SIZE = 12
 local LeaderboardPanel = {}
 LeaderboardPanel.__index = LeaderboardPanel
 
----@param value number
----@return number
-local function round(value)
-  return math.floor(value + 0.5)
-end
-
----@param base_size number
----@param scale number
----@return integer
-local function scaled_font(base_size, scale)
-  local size = math.floor(base_size * scale + 0.5)
-  if size < MIN_FONT_SIZE then
-    return MIN_FONT_SIZE
-  end
-  return size
-end
+local round = LayoutUtil.round
+local valid_resolution = LayoutUtil.valid_resolution
 
 ---@param node ClientLeaderboardNodeAdapter?
 ---@param name string
@@ -106,13 +93,6 @@ local function require_node(node, name)
     error("UI 工厂创建节点失败: " .. name, 3)
   end
   return node
-end
-
-local function valid_resolution(value)
-  return type(value) == "number"
-    and value == value
-    and value > 0
-    and value ~= math.huge
 end
 
 ---@param panel ClientLeaderboardPanel
@@ -355,14 +335,18 @@ function LeaderboardPanel:Relayout(sw, sh)
   if inner_width < 1 then
     inner_width = 1
   end
-  local title_font = scaled_font(TITLE_FONT_SIZE, scale)
-  local subtitle_font = scaled_font(SUBTITLE_FONT_SIZE, scale)
-  local board_title_font = scaled_font(BOARD_TITLE_FONT_SIZE, scale)
-  local header_font = scaled_font(HEADER_FONT_SIZE, scale)
-  local row_font = scaled_font(ROW_FONT_SIZE, scale)
-  local platform_title_font = scaled_font(PLATFORM_TITLE_FONT_SIZE, scale)
-  local platform_font = scaled_font(PLATFORM_FONT_SIZE, scale)
-  local platform_source_font = scaled_font(PLATFORM_SOURCE_FONT_SIZE, scale)
+  local title_font = LayoutUtil.scaled_font(TITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local subtitle_font = LayoutUtil.scaled_font(SUBTITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local board_title_font = LayoutUtil.scaled_font(BOARD_TITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local header_font = LayoutUtil.scaled_font(HEADER_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local row_font = LayoutUtil.scaled_font(ROW_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local platform_title_font = LayoutUtil.scaled_font(PLATFORM_TITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local platform_font = LayoutUtil.scaled_font(PLATFORM_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local platform_source_font = LayoutUtil.scaled_font(
+    PLATFORM_SOURCE_FONT_SIZE,
+    scale,
+    MIN_FONT_SIZE
+  )
   local title_height = math.max(round(TITLE_HEIGHT * scale), title_font + 4)
   local subtitle_height = math.max(round(SUBTITLE_HEIGHT * scale), subtitle_font + 4)
   local section_gap = round(SECTION_GAP * scale)

@@ -116,7 +116,7 @@ API 支持度：`EggyAPI.lua`与云端`game-api`文档确认`CustomAppearance`�
 - `official://effect/2422`毒圈触发全屏紫雾，禁止用于`MudSwamp`。
 - `official://effect/7188`默认半径过大；对齐`InkBomb R=5 m`需 XZ 缩放约`0.55`。
 - `official://effect/5219`在`Scale=3.0`时清爽对齐`AutoTurret R=10 m`。
-- `official://effect/3290`在`5.0 m`档过淡；BirthShield / GoldenBell 建议半透明球壳 + 轻粒子。
+- `official://effect/3290`在`5.0 m`档过淡；出生保护（SpawnProtection） / GoldenBell 建议半透明球壳 + 轻粒子。
 
 ## 6. 槽位—契约规划矩阵
 
@@ -143,7 +143,7 @@ API 支持度：`EggyAPI.lua`与云端`game-api`文档确认`CustomAppearance`�
 | SnakeSegment 12 色 | 12 份`runtime://appearance/*`，基底`official://mesh/59274` + `official://skin/59274_0` | 官方基底改地图皮肤或材质；运行时预注册 | 双层果冻：主层`Alpha=0.42`，子层`Scale=0.52`、`Alpha=0.92`；`Y=直径/2` | 官方目录直用；外观 ID 运行时生成，不上传 | 12 色必须预注册；颜色索引与玩家调色板一致；低端档单层 |
 | 出生保护 | `official://effect/3290`，`Effect`；`official://mesh/54076`，`Mesh` | 官方直用 | 球壳中心对齐蛇头；半径略大于当前直径；`5.0 m`档需轻粒子辅助 | 官方目录直用 | 持续`3 s`；免死、免技能、免减速、撞墙滑行 |
 | GoldenBell 护盾 | `official://effect/713`，`Effect`；`official://mesh/54077`，`Mesh`；`official://image/14095`，`Image` | 官方直用 | 球壳包住整条蛇视觉段；头顶图标`Y≥直径+0.6` | 官方目录直用 | 整条蛇无敌；与出生保护同优先级，不叠加时长 |
-| 护盾生成提示 | `official://effect/2126`，`Effect`；`official://audio/10741`，`Audio` | 官方直用 | 生成瞬间播放，不常驻 | 官方目录直用 | 与 GoldenBell/BirthShield 状态同步 |
+| 护盾生成提示 | `official://effect/2126`，`Effect`；`official://audio/10741`，`Audio` | 官方直用 | 生成瞬间播放，不常驻 | 官方目录直用 | 与 GoldenBell / SpawnProtection 状态同步 |
 
 ### 6.3 Food 与 StatPickup
 

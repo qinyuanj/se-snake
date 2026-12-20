@@ -219,6 +219,53 @@ function Purchase:_validate_goods(product, expected_price)
   return raw_id, nil
 end
 
+local function remove_ordered_id(order, target)
+  if type(order) ~= "table" then
+    return
+  end
+  for i = #order, 1, -1 do
+    if order[i] == target then
+      table.remove(order, i)
+      return
+    end
+  end
+end
+
+-- 核心应用失败时补偿已提交的本地扣费与等级写入；平台侧扣费仍需人工复核。
+function Purchase:_rollback_committed_purchase(pending)
+  local rolled_back = false
+  local ok, _, err = self._persistence:update_account(pending.account_id, function(record)
+    rolled_back = false
+    local stored = record.processed_requests[pending.request_id]
+    if stored == nil then
+      return nil
+    end
+    local cost = math.tointeger(stored.cost)
+    if cost ~= nil and cost > 0 then
+      record.gold_beans = record.gold_beans + cost
+    end
+    local stored_level = math.tointeger(stored.level)
+    local current_level = math.tointeger(record.permanent_levels[pending.product]) or 0
+    if stored_level ~= nil and current_level > 0 then
+      record.permanent_levels[pending.product] = current_level - 1
+    end
+    record.processed_requests[pending.request_id] = nil
+    remove_ordered_id(record.processed_request_order, pending.request_id)
+    rolled_back = true
+    return record
+  end)
+  if not ok then
+    return false, err or "rollback_failed"
+  end
+  if self._sync_account_context ~= nil then
+    local context = self._persistence:get_account_context(pending.account_id)
+    if context ~= nil then
+      self._sync_account_context(pending.account_id, context)
+    end
+  end
+  return true, rolled_back and nil or "rollback_not_applied"
+end
+
 ---@param account_id string
 ---@return table?
 function Purchase:get_pending(account_id)
@@ -418,7 +465,30 @@ function Purchase:_persist_and_commit(pending)
     return false, pending.last_error
   end
   local applied = self._apply_purchase(pending.account_id, pending.product, pending.request_id)
-  if applied ~= nil and applied.ok and applied.revive_remaining_ticks ~= nil then
+  if applied == nil or applied.ok ~= true then
+    local reason = applied ~= nil and applied.reason or "apply_failed"
+    pending.phase = PHASE.MANUAL_REVIEW
+    pending.last_error = reason
+    self:_record_error("apply_core", pending.account_id, pending.request_id, reason)
+    local rollback_ok, rollback_err = self:_rollback_committed_purchase(pending)
+    if not rollback_ok then
+      self:_record_error("apply_rollback", pending.account_id, pending.request_id, rollback_err)
+    else
+      self:_emit_receipt(
+        pending.player,
+        pending.account_id,
+        pending.request_id,
+        build_failure_receipt(
+          pending.account_id,
+          pending.request_id,
+          pending.quote,
+          reason
+        )
+      )
+    end
+    return false, reason
+  end
+  if applied.revive_remaining_ticks ~= nil then
     receipt.revive_remaining_ticks = applied.revive_remaining_ticks
   end
   if self._sync_account_context ~= nil then
