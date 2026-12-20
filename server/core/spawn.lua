@@ -9,6 +9,8 @@ local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+local MIN_COLOR_INDEX = assert(math.tointeger(Protocol.LIMITS.MIN_COLOR_INDEX))
+local MAX_COLOR_INDEX = assert(math.tointeger(Config.PALETTE.COLOR_COUNT))
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 local SPAWN_MARGIN_M = Config.SPAWN.BOUNDARY_MARGIN_M
@@ -103,7 +105,7 @@ local function collect_blockers(state, ignore_snake)
   local blockers = {}
   for i = 1, state.snake_capacity do
     local snake = state.snakes[i]
-    if snake ~= nil and snake.in_use and not snake.leaving and snake ~= ignore_snake then
+    if snake ~= nil and snake.in_use and snake ~= ignore_snake then
       blockers[#blockers + 1] = { x_m = snake.x_m, y_m = snake.y_m }
       local segment_x_m = snake.segment_x_m
       local segment_y_m = snake.segment_y_m
@@ -122,45 +124,17 @@ end
 
 ---@param state SimulationState
 ---@param snake table
----@param account_id string
----@param color_index integer
-function Spawn.place_player(state, snake, account_id, color_index)
-  local session = state.sessions[account_id]
-  local permanent_levels = session ~= nil and session.permanent_levels or nil
-  local body_levels = permanent_levels ~= nil and permanent_levels.SNAKE_BODY or 0
-  if body_levels < 0 then
-    body_levels = 0
-  elseif body_levels > MAX_BODY_LEVELS then
-    body_levels = MAX_BODY_LEVELS
-  end
-  snake.kind = Protocol.ENTITY_KINDS.PLAYER
-  snake.account_id = account_id
-  snake.color_index = color_index
-  snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
-  snake.permanent_size_levels = permanent_levels ~= nil and permanent_levels.SIZE or 0
-  snake.permanent_magnet_levels = permanent_levels ~= nil and permanent_levels.MAGNET or 0
-  snake.speed_pickup_count = 0
-  snake.size_pickup_count = 0
-  snake.magnet_pickup_count = 0
-  snake.score = Formulas.initialScore(body_levels)
-  snake.speed_boots_ticks = 0
-  snake.giantize_ticks = 0
-  snake.vacuum_ticks = 0
-  snake.golden_bell_ticks = 0
-  snake.protection_ticks = SPAWN_PROTECTION_TICKS
-  snake.mud_slowed = false
-  snake.held_skill = nil
-  snake.leaving = false
-
+---@param rng SnakeRng
+local function place_at_safe_point(state, snake, rng)
   local blockers = collect_blockers(state, snake)
-  local heading_rad = state.rng:range_float(-math.pi, math.pi)
+  local heading_rad = rng:range_float(-math.pi, math.pi)
   local spacing_m = Attributes.follow_spacing_m(snake)
   local dir_x = math.cos(heading_rad)
   local dir_y = math.sin(heading_rad)
   local segment_offset_x_m = -dir_x * spacing_m
   local segment_offset_y_m = -dir_y * spacing_m
   local x_m, y_m = Spawn.choose_safe_point(
-    state.rng,
+    rng,
     blockers,
     segment_offset_x_m,
     segment_offset_y_m
@@ -190,6 +164,57 @@ function Spawn.place_player(state, snake, account_id, color_index)
 end
 
 ---@param state SimulationState
+---@param snake table
+---@param color_index integer
+---@param score number
+---@param permanent_levels table?
+---@param rng SnakeRng
+local function place_snake(state, snake, color_index, score, permanent_levels, rng)
+  snake.color_index = color_index
+  snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
+  snake.permanent_size_levels = permanent_levels ~= nil and permanent_levels.SIZE or 0
+  snake.permanent_magnet_levels = permanent_levels ~= nil and permanent_levels.MAGNET or 0
+  snake.speed_pickup_count = 0
+  snake.size_pickup_count = 0
+  snake.magnet_pickup_count = 0
+  snake.score = score
+  snake.speed_boots_ticks = 0
+  snake.giantize_ticks = 0
+  snake.vacuum_ticks = 0
+  snake.golden_bell_ticks = 0
+  snake.protection_ticks = SPAWN_PROTECTION_TICKS
+  snake.mud_slowed = false
+  snake.held_skill = nil
+  snake.leaving = false
+  place_at_safe_point(state, snake, rng)
+end
+
+---@param state SimulationState
+---@param snake table
+---@param account_id string
+---@param color_index integer
+function Spawn.place_player(state, snake, account_id, color_index)
+  local session = state.sessions[account_id]
+  local permanent_levels = session ~= nil and session.permanent_levels or nil
+  local body_levels = permanent_levels ~= nil and permanent_levels.SNAKE_BODY or 0
+  if body_levels < 0 then
+    body_levels = 0
+  elseif body_levels > MAX_BODY_LEVELS then
+    body_levels = MAX_BODY_LEVELS
+  end
+  snake.kind = Protocol.ENTITY_KINDS.PLAYER
+  snake.account_id = account_id
+  place_snake(
+    state,
+    snake,
+    color_index,
+    Formulas.initialScore(body_levels),
+    permanent_levels,
+    state.rng
+  )
+end
+
+---@param state SimulationState
 ---@param account_id string
 ---@param color_index integer
 ---@return table?
@@ -199,6 +224,33 @@ function Spawn.spawn_player(state, account_id, color_index)
     return nil
   end
   Spawn.place_player(state, snake, account_id, color_index)
+  return snake
+end
+
+---@param state SimulationState
+---@param snake table
+function Spawn.place_npc(state, snake)
+  snake.kind = Protocol.ENTITY_KINDS.NPC
+  snake.account_id = nil
+  local color_index = state.npc_rng:range_int(MIN_COLOR_INDEX, MAX_COLOR_INDEX)
+  place_snake(
+    state,
+    snake,
+    color_index,
+    Formulas.initialScore(0),
+    nil,
+    state.npc_rng
+  )
+end
+
+---@param state SimulationState
+---@return table?
+function Spawn.spawn_npc(state)
+  local snake = state:allocate_npc_snake()
+  if not snake then
+    return nil
+  end
+  Spawn.place_npc(state, snake)
   return snake
 end
 

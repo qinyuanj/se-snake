@@ -18,7 +18,7 @@ local ARC_BOUNDARY_EPSILON_M = 1e-9
 local Absorption = {}
 
 local function is_active_snake(snake)
-  return snake ~= nil and snake.in_use and not snake.leaving
+  return snake ~= nil and snake.in_use
 end
 
 ---@param snake table?

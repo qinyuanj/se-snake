@@ -12,6 +12,7 @@ local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Npc = require("server.core.npc")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -38,7 +39,9 @@ local function step_death_drop(_sim, _tick) end
 local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
 end
-local function step_npc(_sim, _tick) end
+local function step_npc(sim, _tick)
+  Npc.step(sim._state)
+end
 local function step_timers(_sim, _tick) end
 
 local function step_snapshot_events(sim, _tick)
@@ -65,7 +68,7 @@ for i = 1, #Phases do
 end
 
 -- 账号级永久强化经 options.permanent_upgrades 注入，会话退出重进与免费复活均沿用该真源。
----@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>? }?
+---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
   options = options or {}
@@ -74,6 +77,7 @@ function Simulation.new(options)
       seed = options.seed,
       rng = options.rng,
       permanent_upgrades = options.permanent_upgrades,
+      npc_enabled = options.npc_enabled,
     }),
     _commands = Commands.new(),
     _events = Events.new_queue(),

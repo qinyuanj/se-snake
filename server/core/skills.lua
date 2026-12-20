@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Placed = require("server.core.placed")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -139,28 +140,7 @@ end
 ---@param owner_id integer
 ---@return integer
 function Skills.clear_placed_on_leave(state, owner_id)
-  local placed = state ~= nil and state.placed or nil
-  if placed == nil then
-    return 0
-  end
-  local removed = 0
-  local write_index = 0
-  local count = #placed
-  for read_index = 1, count do
-    local entity = placed[read_index]
-    if entity ~= nil then
-      if entity.owner_id == owner_id then
-        removed = removed + 1
-      else
-        write_index = write_index + 1
-        placed[write_index] = entity
-      end
-    end
-  end
-  for i = write_index + 1, count do
-    placed[i] = nil
-  end
-  return removed
+  return Placed.clear_by_owner(state, owner_id)
 end
 
 return Skills
