@@ -1,6 +1,7 @@
 -- 带 tick 的指令队列：按绝对 tick 与提交顺序确定性结算，并复用协议指令网关。
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
+local Session = require("server.core.session")
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 
 ---@class SnakeCommands
@@ -60,15 +61,10 @@ function Commands:submit(account_id, message, target_tick, next_tick)
   return true
 end
 
----@param state SimulationState
 ---@param events SnakeEventQueue
----@param entry table
+---@param snake table
 ---@param tick integer
-local function enter_room(state, events, entry, tick)
-  local snake, created = state:spawn_player(entry.account_id)
-  if not snake or not created then
-    return
-  end
+local function push_spawn_event(events, snake, tick)
   local event = Events.push(events, Protocol.EVENT_TYPES.SPAWN, tick)
   if not event then
     return
@@ -81,6 +77,18 @@ local function enter_room(state, events, entry, tick)
   event.y_m = snake.y_m
   event.heading_rad = snake.heading_rad
   event.protection_ticks = snake.protection_ticks
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue
+---@param entry table
+---@param tick integer
+local function select_color(state, events, entry, tick)
+  local snake = Session.select_color(state, entry.account_id, entry.message.color_index)
+  if not snake then
+    return
+  end
+  push_spawn_event(events, snake, tick)
 end
 
 ---@param events SnakeEventQueue
@@ -111,7 +119,9 @@ function Commands:_apply(state, events, entry, tick)
   end
   local message_type = entry.message.type
   if message_type == Protocol.MESSAGE_TYPES.ENTER_ROOM then
-    enter_room(state, events, entry, tick)
+    Session.enter(state, entry.account_id)
+  elseif message_type == Protocol.MESSAGE_TYPES.SELECT_COLOR then
+    select_color(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.GM_COMMAND then
     gm_inject(events, entry, tick)
   end

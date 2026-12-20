@@ -2,6 +2,7 @@
 local Simulation = require("server.core.simulation")
 local Events = require("server.core.events")
 local Phases = require("server.core.phases")
+local Spawn = require("server.core.spawn")
 
 return {
   Simulation = Simulation,
@@ -9,4 +10,8 @@ return {
     build = Events.build,
   },
   PHASES = Phases,
+  Spawn = {
+    choose_safe_point = Spawn.choose_safe_point,
+    is_invulnerable = Spawn.is_invulnerable,
+  },
 }
