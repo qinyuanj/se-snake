@@ -36,6 +36,19 @@ describe("双端协议与安全编解码", function()
     assert.are.equal("snake:leaderboard", Protocol.CHANNELS.LEADERBOARD)
   end)
 
+  it("贡献榜与投币榜仅暴露平台默认能力元数据", function()
+    assert.are.same({
+      id = "contribution",
+      source = "platform_default",
+      self_hosted = false,
+    }, Protocol.PLATFORM_LEADERBOARD_BOARDS.CONTRIBUTION)
+    assert.are.same({
+      id = "coins",
+      source = "platform_default",
+      self_hosted = false,
+    }, Protocol.PLATFORM_LEADERBOARD_BOARDS.COINS)
+  end)
+
   it("进房指令可编解码往返并保留版本、通道、序号与请求 ID", function()
     local message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 7, {
       request_id = "acc-1:req-7",

@@ -77,6 +77,8 @@ function FakeDataStore.new(name, scope, ordered)
     set_failures = 0,
     update_failures = 0,
     update_failures_after_write = 0,
+    reverse_ties = false,
+    max_page_size = nil,
     conflict_retries = 0,
     calls = {},
     on_call = nil,
@@ -177,25 +179,40 @@ function FakeDataStore:GetSortedAsync(ascending, page_size, min_value, max_value
       end
       return left.Value > right.Value
     end
+    if self.reverse_ties then
+      return left.Key > right.Key
+    end
     return left.Key < right.Key
   end)
   local limit = page_size
-  if limit ~= nil and limit > 0 and #entries > limit then
-    local trimmed = {}
-    for i = 1, limit do
-      trimmed[i] = entries[i]
-    end
-    entries = trimmed
+  if limit == nil or limit <= 0 then
+    limit = 100
   end
-  return {
-    IsFinished = true,
-    GetCurrentPage = function()
-      return deep_copy(entries)
-    end,
-    AdvanceToNextPageAsync = function()
+  if self.max_page_size ~= nil and limit > self.max_page_size then
+    limit = self.max_page_size
+  end
+  local total = #entries
+  local cursor = 1
+  local function current_page()
+    local slice = {}
+    local last_index = math.min(total, cursor + limit - 1)
+    for index = cursor, last_index do
+      slice[#slice + 1] = deep_copy(entries[index])
+    end
+    return slice
+  end
+  local pages = {}
+  pages.IsFinished = total <= limit
+  pages.GetCurrentPage = current_page
+  pages.AdvanceToNextPageAsync = function()
+    if pages.IsFinished then
       return false
-    end,
-  }
+    end
+    cursor = cursor + limit
+    pages.IsFinished = cursor + limit - 1 >= total
+    return true
+  end
+  return pages
 end
 
 function FakeServices.new_enums()
