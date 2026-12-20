@@ -621,6 +621,7 @@ describe("server.core 公开门面：权威模拟骨架", function()
 
     local snapshot = sim:snapshot()
     local original_x = snapshot.snakes[1].x_m
+    local original_heading = snapshot.snakes[1].heading_rad
     local mutations = {
       function() snapshot.tick = 99 end,
       function() snapshot.snakes[1].score = 0 end,
@@ -653,7 +654,9 @@ describe("server.core 公开门面：权威模拟骨架", function()
     assert.are.equal(Protocol.EVENT_TYPES.GM_INJECT, next_events[1].event_type)
     assert.are.equal("inspect", next_events[1].action)
     assert.are.equal(1, sim:snapshot().snakes[1].entity_id)
-    assert.are.equal(original_x, sim:snapshot().snakes[1].x_m)
+    local moved = sim:snapshot().snakes[1]
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    assert.is_near(original_x + math.cos(original_heading) * step_m, moved.x_m, 1e-9)
   end)
 
   it("指令入队拒绝非法账号、非法消息与越界 tick", function()

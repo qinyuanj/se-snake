@@ -6,6 +6,7 @@ local Snapshot = require("server.core.snapshot")
 local Phases = require("server.core.phases")
 local Spawn = require("server.core.spawn")
 local Session = require("server.core.session")
+local Movement = require("server.core.movement")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -18,7 +19,9 @@ local function step_commands(sim, tick)
   sim._commands:apply_due(sim._state, sim._events, tick)
 end
 
-local function step_movement(_sim, _tick) end
+local function step_movement(sim, _tick)
+  Movement.step(sim._state)
+end
 local function step_absorption_pickup_growth(_sim, _tick) end
 local function step_entity_settlement(_sim, _tick) end
 local function step_collision_kill(_sim, _tick) end
