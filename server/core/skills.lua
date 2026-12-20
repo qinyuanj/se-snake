@@ -1,0 +1,149 @@
+-- 技能持有与释放规则：技能标识、时长与数值统一来自 Config/Protocol。
+local Kernel = require("common.kernel.api")
+local Protocol = require("common.protocol.api").Protocol
+local Events = require("server.core.events")
+
+local Config = Kernel.Config
+local BUFF_FIELDS = {
+  [Protocol.SKILLS.GOLDEN_BELL] = "golden_bell_ticks",
+  [Protocol.SKILLS.SPEED_BOOTS] = "speed_boots_ticks",
+  [Protocol.SKILLS.GIANTIZE] = "giantize_ticks",
+  [Protocol.SKILLS.VACUUM] = "vacuum_ticks",
+}
+local BUFF_TICK_FIELDS = {
+  "golden_bell_ticks",
+  "speed_boots_ticks",
+  "giantize_ticks",
+  "vacuum_ticks",
+}
+
+local Skills = {}
+
+---@param skill any
+---@return boolean
+function Skills.is_skill(skill)
+  return type(skill) == "string" and Config.SKILLS[skill] ~= nil
+end
+
+---@param snake table
+---@param skill string
+---@return boolean
+function Skills.pickup(snake, skill)
+  if snake == nil or not Skills.is_skill(skill) then
+    return false
+  end
+  snake.held_skill = skill
+  return true
+end
+
+---@param skill string
+---@return integer?
+function Skills.duration_ticks(skill)
+  local skill_config = Config.SKILLS[skill]
+  if skill_config == nil or skill_config.DURATION_S == nil then
+    return nil
+  end
+  local ticks = math.tointeger(skill_config.DURATION_S * Config.TICK_RATE)
+  if ticks == nil or ticks < 1 then
+    return nil
+  end
+  return ticks
+end
+
+---@param snake table?
+---@param skill string
+---@return boolean
+function Skills.can_cast(snake, skill)
+  if snake == nil
+    or snake.in_use == false
+    or snake.leaving
+    or snake.pending_death_cause ~= nil
+  then
+    return false
+  end
+  if snake.held_skill == nil or snake.held_skill ~= skill then
+    return false
+  end
+  return BUFF_FIELDS[skill] ~= nil
+end
+
+---@param state SimulationState
+---@param snake table
+---@param skill string
+---@param events SnakeEventQueue?
+---@return boolean
+function Skills.cast(state, snake, skill, events)
+  if not Skills.can_cast(snake, skill) then
+    return false
+  end
+  local ticks = Skills.duration_ticks(skill)
+  if ticks == nil then
+    return false
+  end
+  snake.held_skill = nil
+  snake[BUFF_FIELDS[skill]] = ticks
+  if events ~= nil then
+    local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
+    if event ~= nil then
+      event.entity_id = snake.entity_id
+      event.skill = skill
+      event.x_m = snake.x_m
+      event.y_m = snake.y_m
+      event.heading_rad = snake.heading_rad
+      event.duration_ticks = ticks
+    end
+  end
+  return true
+end
+
+---@param state SimulationState
+function Skills.advance_buffs(state)
+  local snakes = state.snakes
+  for i = 1, state.snake_capacity do
+    local snake = snakes[i]
+    if snake ~= nil and snake.in_use then
+      for field_index = 1, #BUFF_TICK_FIELDS do
+        local field = BUFF_TICK_FIELDS[field_index]
+        local ticks = snake[field]
+        if ticks ~= nil and ticks > 0 then
+          if ticks > 1 then
+            snake[field] = ticks - 1
+          else
+            snake[field] = 0
+          end
+        end
+      end
+    end
+  end
+end
+
+-- 放置类技能尚未接入；后续票把实体放入 state.placed 后，离房清理统一走此入口。
+---@param state SimulationState
+---@param owner_id integer
+---@return integer
+function Skills.clear_placed_on_leave(state, owner_id)
+  local placed = state ~= nil and state.placed or nil
+  if placed == nil then
+    return 0
+  end
+  local removed = 0
+  local write_index = 0
+  local count = #placed
+  for read_index = 1, count do
+    local entity = placed[read_index]
+    if entity ~= nil then
+      if entity.owner_id == owner_id then
+        removed = removed + 1
+      else
+        write_index = write_index + 1
+        placed[write_index] = entity
+      end
+    end
+  end
+  for i = write_index + 1, count do
+    placed[i] = nil
+  end
+  return removed
+end
+
+return Skills
