@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
+local MudSwamp = require("server.core.mud_swamp")
 
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
@@ -261,6 +262,7 @@ end
 
 ---@param state SimulationState
 function Movement.step(state)
+  MudSwamp.update_slowed(state)
   local tick = state.tick
   for i = 1, state.snake_capacity do
     local snake = state.snakes[i]

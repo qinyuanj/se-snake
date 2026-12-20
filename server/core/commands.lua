@@ -105,6 +105,27 @@ local function cast_skill(state, events, entry)
 end
 
 ---@param events SnakeEventQueue
+---@param snake table
+---@param session table
+---@param tick integer
+local function push_revive_event(events, snake, session, tick)
+  local event = Events.push(events, Protocol.EVENT_TYPES.REVIVE, tick)
+  if not event then
+    return
+  end
+  event.entity_id = snake.entity_id
+  event.account_id = snake.account_id
+  event.mode = Protocol.REVIVE_MODES.FREE
+  event.x_m = snake.x_m
+  event.y_m = snake.y_m
+  event.heading_rad = snake.heading_rad
+  event.protection_ticks = snake.protection_ticks
+  event.score = snake.score
+  event.session_revive_count = session.session_revive_count
+  event.lifetime_revive_count = session.lifetime_revive_count or 0
+end
+
+---@param events SnakeEventQueue
 ---@param entry table
 ---@param tick integer
 local function gm_inject(events, entry, tick)
@@ -135,6 +156,15 @@ function Commands:_apply(state, events, entry, tick)
     Session.enter(state, entry.account_id)
   elseif message_type == Protocol.MESSAGE_TYPES.SELECT_COLOR then
     select_color(state, events, entry, tick)
+  elseif message_type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE then
+    local snake, session = Session.choose_revive(
+      state,
+      entry.account_id,
+      entry.message.mode
+    )
+    if snake ~= nil and session ~= nil then
+      push_revive_event(events, snake, session, tick)
+    end
   elseif message_type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
     local snake = state:find_snake_by_account(entry.account_id)
     if snake ~= nil then
@@ -172,6 +202,27 @@ function Commands:apply_due(state, events, tick)
         pending[read_index] = nil
       end
     else
+      pending[read_index] = nil
+    end
+  end
+  self._count = write_index
+end
+
+---@param account_id string
+function Commands:forget(account_id)
+  self._gate:forget(account_id)
+  local pending = self._pending
+  local write_index = 0
+  local count = self._count
+  for read_index = 1, count do
+    local entry = pending[read_index]
+    if entry ~= nil and entry.account_id ~= account_id then
+      write_index = write_index + 1
+      if write_index ~= read_index then
+        pending[write_index] = entry
+        pending[read_index] = nil
+      end
+    elseif entry ~= nil then
       pending[read_index] = nil
     end
   end

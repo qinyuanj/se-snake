@@ -1,4 +1,5 @@
 -- 只读快照：从内部预分配实体复制独立表，再递归冻结，避免泄露可变引用。
+local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
 
 local READ_ONLY_ERROR_PREFIX = "快照为只读副本，禁止修改字段: "
@@ -34,8 +35,9 @@ function Snapshot.finalize(state)
 end
 
 ---@param state SimulationState
+---@param local_account_id string?
 ---@return table
-function Snapshot.create(state)
+function Snapshot.create(state, local_account_id)
   local snakes = {}
   local snake_count = 0
   for i = 1, state.snake_capacity do
@@ -85,15 +87,46 @@ function Snapshot.create(state)
     end
   end
 
-  return freeze_copy({
+  local placed = {}
+  local placed_count = 0
+  local source_placed = state.placed
+  if source_placed ~= nil then
+    for i = 1, #source_placed do
+      local entity = source_placed[i]
+      if entity ~= nil then
+        placed_count = placed_count + 1
+        placed[placed_count] = {
+          entity_id = entity.entity_id,
+          kind = entity.kind,
+          owner_id = entity.owner_id,
+          color_index = entity.color_index,
+          x_m = entity.x_m,
+          y_m = entity.y_m,
+          radius_m = entity.radius_m,
+          remaining_ticks = entity.remaining_ticks,
+          activation_ticks = entity.activation_ticks,
+        }
+      end
+    end
+  end
+
+  local snapshot = {
     tick = state.snapshot_tick,
     snakes = snakes,
     pickups = state.pickups:snapshot(),
-    placed = {},
+    placed = placed,
     projectiles = {},
     effects = {},
-    revive_waiting = {},
-  })
+    revive_waiting = Revive.collect_waiting(state),
+  }
+  if local_account_id ~= nil then
+    local session = state.sessions[local_account_id]
+    local local_player = Revive.build_local_player(state, local_account_id, session)
+    if local_player ~= nil then
+      snapshot.local_player = local_player
+    end
+  end
+  return freeze_copy(snapshot)
 end
 
 return Snapshot
