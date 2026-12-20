@@ -59,6 +59,34 @@ local function direction_message(seq, direction_x, direction_y)
   })
 end
 
+local function choose_revive_message(seq, request_id)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, seq, {
+    request_id = request_id,
+    mode = Protocol.REVIVE_MODES.FREE,
+  })
+end
+
+local function free_revive(sim, account_id, request_id)
+  local waiting = nil
+  for _, entry in ipairs(sim:snapshot().revive_waiting) do
+    if entry.account_id == account_id then
+      waiting = entry
+      break
+    end
+  end
+  assert.is_not_nil(waiting)
+  for _ = 1, waiting.remaining_ticks do
+    sim:step()
+  end
+  local ready_tick = sim:snapshot().tick
+  assert.are.equal(true, sim:submit(
+    account_id,
+    choose_revive_message(3, request_id),
+    ready_tick + 1
+  ))
+  assert.are.equal(ready_tick + 1, sim:step())
+end
+
 local function spawn_snake(sim, account_id, color_index, tick)
   local target_tick = tick or SPAWN_TICK
   assert.are.equal(true, sim:submit(
@@ -155,7 +183,7 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     assert.are.same({}, events_of_type(events, Protocol.EVENT_TYPES.KILL))
     assert.are.same({}, events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA))
 
-    assert.is_true(sim:revive("acc-wall"))
+    free_revive(sim, "acc-wall", "free-wall")
     local revived = sim:snapshot().snakes[1]
     assert.is_not_nil(revived)
     assert.are.equal(5, revived.color_index)
@@ -211,7 +239,7 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
       delta = 1,
     }, events[3])
 
-    assert.is_true(sim:revive("acc-attacker"))
+    free_revive(sim, "acc-attacker", "free-attacker")
     assert.are.equal(2, #sim:snapshot().snakes)
   end)
 
@@ -328,8 +356,8 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     ))
     assert.is_string(wire, tostring(encode_err))
 
-    assert.is_true(sim:revive("acc-first"))
-    assert.is_true(sim:revive("acc-second"))
+    free_revive(sim, "acc-first", "free-first")
+    free_revive(sim, "acc-second", "free-second")
     assert.are.equal(2, #sim:snapshot().snakes)
   end)
 
@@ -419,7 +447,7 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
       delta = 1,
     }, events[3])
 
-    assert.is_true(sim:revive("acc-vulnerable"))
+    free_revive(sim, "acc-vulnerable", "free-vulnerable")
     assert.are.equal(2, #sim:snapshot().snakes)
   end)
 

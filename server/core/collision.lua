@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
+local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
 
 local Config = Kernel.Config
@@ -310,6 +311,7 @@ function Collision.step(state, events)
           cause
         )
       end
+      Revive.begin_waiting(state, snake)
       state:release_snake_at(i)
     end
   end

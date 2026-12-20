@@ -19,6 +19,8 @@ local DEFAULT_SEED = 1
 ---@field snake_free_slots integer[]
 ---@field rng SnakeRng
 ---@field sessions table<string, table>
+---@field session_order string[]
+---@field permanent_upgrades_by_account table<string, table>
 ---@field pickups PickupState
 ---@field natural_spawn NaturalSpawnState
 ---@field placed table?
@@ -105,7 +107,24 @@ local function reset_snake_runtime(snake)
   snake.pending_killer_account_id = nil
 end
 
----@param options { seed: integer?, rng: SnakeRng? }
+local function copy_permanent_upgrades(source)
+  local result = {}
+  if type(source) ~= "table" then
+    return result
+  end
+  for account_id, upgrades in pairs(source) do
+    if type(account_id) == "string" and type(upgrades) == "table" then
+      local copied = {}
+      for key, value in pairs(upgrades) do
+        copied[key] = value
+      end
+      result[account_id] = copied
+    end
+  end
+  return result
+end
+
+---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>? }
 ---@return SimulationState
 function State.new(options)
   local seed = options.seed
@@ -133,6 +152,8 @@ function State.new(options)
     snake_free_slots = free_slots,
     rng = rng,
     sessions = {},
+    session_order = {},
+    permanent_upgrades_by_account = copy_permanent_upgrades(options.permanent_upgrades),
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
   }, State)
