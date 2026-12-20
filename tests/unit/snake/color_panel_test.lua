@@ -1,5 +1,6 @@
 local Kernel = require("common.kernel.api")
 local UiKit = require("client.ui_kit.api")
+local VisualFeedback = require("client.feedback.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local COLOR_COUNT = Kernel.Config.PALETTE.COLOR_COUNT
@@ -59,11 +60,17 @@ describe("client.ui_kit ColorPanel 进房选色面板", function()
     panel:Update(nil)
     local view = panel:view()
     assert.are.equal(COLOR_COUNT, #view.colors)
+    local shared_palette = VisualFeedback.Config.PALETTE
+    assert.are.equal(COLOR_COUNT, #shared_palette)
     local seen_rgb = {}
     for i = 1, COLOR_COUNT do
       local color = view.colors[i]
       assert.are.equal(i, color.index)
       assert.is_true(#color.label > 0, "配色名称不能为空")
+      assert.are.equal(shared_palette[i].name, color.label)
+      assert.are.equal(shared_palette[i].rgb.r, color.r)
+      assert.are.equal(shared_palette[i].rgb.g, color.g)
+      assert.are.equal(shared_palette[i].rgb.b, color.b)
       local swatch = factory.nodes["color_" .. tostring(i) .. "_swatch"]
       local button = factory.nodes["color_" .. tostring(i) .. "_button"]
       assert.is_not_nil(swatch)

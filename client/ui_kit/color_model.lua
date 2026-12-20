@@ -108,7 +108,6 @@ function ColorModel.new(options)
     ---@cast def ClientColorPaletteDef
     local entry = {
       index = i,
-      id = def.id,
       label = def.label,
       r = def.r,
       g = def.g,
