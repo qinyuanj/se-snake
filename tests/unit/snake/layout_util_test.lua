@@ -1,6 +1,6 @@
 -- 客户端 UI 布局公共工具测试：分辨率校验、取整、缩放字号与跨面板复用契约。
-local UiKit = require("client.ui_kit.api")
-local LayoutUtil = require("client.ui_kit.layout_util")
+local UiKit = require("client.arena_panels.api")
+local LayoutUtil = require("client.arena_panels.layout_util")
 
 local function read_source(path)
   local file = assert(io.open(path, "rb"))
@@ -9,7 +9,7 @@ local function read_source(path)
   return content
 end
 
-describe("client.ui_kit 布局公共工具", function()
+describe("client.arena_panels 布局公共工具", function()
   it("通过 UiKit 门面导出并可正确执行分辨率校验、取整与缩放字号", function()
     assert.are.equal(LayoutUtil, UiKit.LayoutUtil)
 
@@ -33,11 +33,11 @@ describe("client.ui_kit 布局公共工具", function()
 
   it("四个面板与 bootstrap 均复用共享 LayoutUtil，不再复制本地 helper 定义", function()
     local consumers = {
-      "client/ui_kit/color_panel.lua",
-      "client/ui_kit/hud_panel.lua",
-      "client/ui_kit/leaderboard_panel.lua",
-      "client/ui_kit/revive_panel.lua",
-      "client/app/bootstrap.lua",
+      "client/arena_panels/color_panel.lua",
+      "client/arena_panels/hud_panel.lua",
+      "client/arena_panels/leaderboard_panel.lua",
+      "client/arena_panels/revive_panel.lua",
+      "client/gate/bootstrap.lua",
     }
     for _, path in ipairs(consumers) do
       local source = read_source(path)

@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local UiKit = require("client.ui_kit.api")
+local UiKit = require("client.arena_panels.api")
 
 local Config = Kernel.Config
 local EXPECTED_PENALTY_TEXT = "免费复活或乐园币复活将重置本局成长属性，仅保留商城永久强化；保级复活可保留阵亡前全部状态。"
@@ -51,9 +51,9 @@ local function make_snapshot(opts)
   }
 end
 
-describe("client.ui_kit ReviveModel 复活与商城视图模型", function()
+describe("client.arena_panels ReviveModel 复活与商城视图模型", function()
   it("阵亡等待时原样消费服务端倒计时、惩罚文案、余额与三种入口可用状态", function()
-    assert.is_not_nil(UiKit.ReviveModel, "client.ui_kit.api 应公开 ReviveModel")
+    assert.is_not_nil(UiKit.ReviveModel, "client.arena_panels.api 应公开 ReviveModel")
     local model = UiKit.ReviveModel.new()
 
     local view = model:update(make_snapshot({

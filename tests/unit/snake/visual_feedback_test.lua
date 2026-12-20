@@ -1,5 +1,5 @@
-local VisualFeedback = require("client.feedback.api")
-local ClientApp = require("client.app.api")
+local VisualFeedback = require("client.arena_view.api")
+local ClientApp = require("client.gate.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
@@ -982,7 +982,7 @@ local function install_fake_world(fake)
   return world, restore
 end
 
-describe("client.app Bootstrap 视觉反馈宿主适配", function()
+describe("client.gate Bootstrap 视觉反馈宿主适配", function()
   local fake
   local restore_world
 

@@ -2,7 +2,7 @@ local FakeHost = require("tests.support.fake_host")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
-local ClientApp = require("client.app.api")
+local ClientApp = require("client.gate.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
 local SNAPSHOT_INTERVAL_TICKS = Protocol.SNAPSHOT.INTERVAL_TICKS

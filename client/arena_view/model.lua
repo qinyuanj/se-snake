@@ -1,9 +1,9 @@
 -- 纯 Lua 视觉反馈模型：只消费客户端快照与领域事件，不自行判定命中、伤害或击杀结果。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Appearance = require("client.feedback.appearance")
-local ReadOnly = require("client.feedback.read_only")
-local VisualConfig = require("client.feedback.visual_config")
+local Appearance = require("client.arena_view.appearance")
+local ReadOnly = require("client.arena_view.read_only")
+local VisualConfig = require("client.arena_view.visual_config")
 
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
