@@ -1,7 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
-local ClientApp = require("client.app.api")
+local ClientApp = require("client.gate.api")
 
 local Config = Kernel.Config
 
@@ -232,7 +232,7 @@ local function make_waiting_snapshot(seq, tick, options)
   })
 end
 
-describe("client.app Bootstrap 复活与商城面板宿主适配", function()
+describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
   local fake
   local restore
 

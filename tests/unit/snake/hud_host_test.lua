@@ -1,5 +1,5 @@
 local FakeHost = require("tests.support.fake_host")
-local ClientApp = require("client.app.api")
+local ClientApp = require("client.gate.api")
 
 local function install_fake_ui(fake, resolution)
   local root = { kind = "EUIRootNode" }
@@ -55,7 +55,7 @@ local function install_fake_ui(fake, resolution)
   end
 end
 
-describe("client.app Bootstrap HUD 宿主适配入口", function()
+describe("client.gate Bootstrap HUD 宿主适配入口", function()
   local fake
   local restore
 

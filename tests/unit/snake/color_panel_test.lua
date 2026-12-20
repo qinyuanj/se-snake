@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
-local UiKit = require("client.ui_kit.api")
-local VisualFeedback = require("client.feedback.api")
+local UiKit = require("client.arena_panels.api")
+local VisualFeedback = require("client.arena_view.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local COLOR_COUNT = Kernel.Config.PALETTE.COLOR_COUNT
@@ -45,9 +45,9 @@ local function assert_node_inside_screen(node, sw, sh)
   assert.is_true(node.Size.height > 0, node.name .. " 高度应为正数")
 end
 
-describe("client.ui_kit ColorPanel 进房选色面板", function()
+describe("client.arena_panels ColorPanel 进房选色面板", function()
   it("Init 经注入工厂创建并缓存 12 色可区分选项，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.ColorPanel, "client.ui_kit.api 应公开 ColorPanel")
+    assert.is_not_nil(UiKit.ColorPanel, "client.arena_panels.api 应公开 ColorPanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.ColorPanel.new(factory)
     panel:Init()

@@ -240,5 +240,22 @@ describe("repo Lua syntax & Luacheck static lint", function()
     local hostWriteIssues = check_source_with_stack(stack, "server/gate/host.lua", mutateHostGlobalSample)
     assert.are.equal(1, #hostWriteIssues)
     assert.are.equal("121", hostWriteIssues[1].code)
+
+    local validClientHostSample = "return function() return game, Vector3, World end\n"
+    assert.are.same({}, check_source_with_stack(stack, "client/gate/bootstrap.lua", validClientHostSample))
+
+    for _, siblingPath in ipairs({ "client/gate/input.lua", "client/gate/projection.lua" }) do
+      local siblingIssues = check_source_with_stack(stack, siblingPath, validClientHostSample)
+      local siblingCodes = {}
+      for _, issue in ipairs(siblingIssues) do
+        siblingCodes[issue.code] = true
+      end
+      assert.is_true(siblingCodes["113"] == true, siblingPath .. " 应拦截引擎全局读取 (W113)")
+    end
+
+    local mutateClientGlobalSample = "World = nil\nreturn game\n"
+    local clientWriteIssues = check_source_with_stack(stack, "client/gate/bootstrap.lua", mutateClientGlobalSample)
+    assert.are.equal(1, #clientWriteIssues)
+    assert.are.equal("121", clientWriteIssues[1].code)
   end)
 end)

@@ -1,7 +1,7 @@
 -- EggyUI HUD 面板：Init 经注入工厂创建并缓存节点句柄，运行期只原地更新文本与布局字段。
-local HudConfig = require("client.ui_kit.hud_config")
-local HudModel = require("client.ui_kit.hud_model")
-local LayoutUtil = require("client.ui_kit.layout_util")
+local HudConfig = require("client.arena_panels.hud_config")
+local HudModel = require("client.arena_panels.hud_model")
+local LayoutUtil = require("client.arena_panels.layout_util")
 
 local REFERENCE_WIDTH = 1920
 local REFERENCE_HEIGHT = 1080

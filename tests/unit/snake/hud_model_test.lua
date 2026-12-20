@@ -1,7 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ClientApp = require("client.app.api")
-local UiKit = require("client.ui_kit.api")
+local ClientApp = require("client.gate.api")
+local UiKit = require("client.arena_panels.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
 
@@ -72,9 +72,9 @@ local function freeze_copy(value)
   })
 end
 
-describe("client.ui_kit HUD 视图模型", function()
+describe("client.arena_panels HUD 视图模型", function()
   it("从只读快照原样读取积分、蛇身节数、三项属性档位与头顶技能", function()
-    assert.is_not_nil(UiKit.HudModel, "client.ui_kit.api 应公开 HudModel")
+    assert.is_not_nil(UiKit.HudModel, "client.arena_panels.api 应公开 HudModel")
     local snapshot = freeze_copy({
       tick = 42,
       local_player = { entity_id = 7 },

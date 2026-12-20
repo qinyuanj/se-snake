@@ -1,6 +1,6 @@
 -- 进房选色面板配置：12 色主题映射与展示文案；数量真源复用 Kernel.Config.PALETTE.COLOR_COUNT。
 local Kernel = require("common.arena_rules.api")
-local VisualFeedback = require("client.feedback.api")
+local VisualFeedback = require("client.arena_view.api")
 
 local COLOR_COUNT = Kernel.Config.PALETTE.COLOR_COUNT
 local SHARED_PALETTE = VisualFeedback.Config.PALETTE

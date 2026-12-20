@@ -1,8 +1,8 @@
 -- HUD 视图模型：只读消费服务端快照或客户端投影，不本地推导得分、节数、属性或倒计时。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ReadOnly = require("client.ui_kit.read_only")
-local HudConfig = require("client.ui_kit.hud_config")
+local ReadOnly = require("client.arena_panels.read_only")
+local HudConfig = require("client.arena_panels.hud_config")
 
 local LIMITS = Protocol.LIMITS
 local MAX_TIER = LIMITS.MAX_TIER

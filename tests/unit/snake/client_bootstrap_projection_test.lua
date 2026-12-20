@@ -1,7 +1,7 @@
 local FakeHost = require("tests.support.fake_host")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ClientApp = require("client.app.api")
+local ClientApp = require("client.gate.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
 
@@ -48,7 +48,7 @@ local function make_snapshot(seq, tick, snakes, extra)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, fields)
 end
 
-describe("client.app Bootstrap 投影与输入集成", function()
+describe("client.gate Bootstrap 投影与输入集成", function()
   local fake
 
   before_each(function()

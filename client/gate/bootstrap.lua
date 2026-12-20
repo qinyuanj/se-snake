@@ -1,11 +1,11 @@
 local spoke = require("common.packages.spoke.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Kernel = require("common.arena_rules.api")
-local UiKit = require("client.ui_kit.api")
-local Channel = require("client.app.channel")
-local Input = require("client.app.input")
-local Projection = require("client.app.projection")
-local VisualFeedback = require("client.feedback.api")
+local UiKit = require("client.arena_panels.api")
+local Channel = require("client.gate.channel")
+local Input = require("client.gate.input")
+local Projection = require("client.gate.projection")
+local VisualFeedback = require("client.arena_view.api")
 
 -- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
 local StaticScope = spoke.Epoch.extend("StaticScope", {

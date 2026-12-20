@@ -1,7 +1,7 @@
 -- 复活等待与 ReviveShop 面板：Init 经注入工厂建节点缓存句柄，Update/Relayout 仅原地更新。
-local ReviveConfig = require("client.ui_kit.revive_config")
-local ReviveModel = require("client.ui_kit.revive_model")
-local LayoutUtil = require("client.ui_kit.layout_util")
+local ReviveConfig = require("client.arena_panels.revive_config")
+local ReviveModel = require("client.arena_panels.revive_model")
+local LayoutUtil = require("client.arena_panels.layout_util")
 
 local MODE_ROWS = ReviveConfig.MODE_ROWS
 local SHOP_ROWS = ReviveConfig.SHOP_ROWS

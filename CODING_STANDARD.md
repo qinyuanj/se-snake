@@ -16,11 +16,11 @@
 ### JUD-1 单一真源与端归属
 
 将跨文件或跨端重复的业务公式、状态谓词、枚举映射与视图投影收敛到唯一归属模块：双端共享的协议与内核规则归 `common/arena_rules` 或 `common/arena_messages`；单端专属关注点（如客户端视图投影、服务端权威判定）留在 `client/` 或 `server/` 对应模块，不上移 `common/`。
-- **气味压制**：① 30Hz/每帧热路径为复用预分配缓冲而保留的局部内联实现不报 `Duplicated Code`；② `spoke` 受契约限制仅允许 `server/gate/host.lua` 与 `client/app/bootstrap.lua` 两个编排入口导入，二者各自持有的 `StaticScope` 属契约隔离，不报重复；③ `*/api.lua` 纯转发门面属模块边界契约，不报 `Middle Man`。
+- **气味压制**：① 30Hz/每帧热路径为复用预分配缓冲而保留的局部内联实现不报 `Duplicated Code`；② `spoke` 受契约限制仅允许 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个编排入口导入，二者各自持有的 `StaticScope` 属契约隔离，不报重复；③ `*/api.lua` 纯转发门面属模块边界契约，不报 `Middle Man`。
 
 ### JUD-2 热路径零新增分配
 
-服务端 30Hz 主循环（`server/` 的 `step_tick`/`on_step` 与各系统 `step_*`）及客户端每帧/高频消息路径（`client/app/bootstrap.lua` 帧回调、逐实体循环等）通过复用模块级缓冲、标量字段、只读配置引用或批处理维持零新增临时分配，避免随实体或消息数增长新建表、`..` 拼接或 `string.format`。
+服务端 30Hz 主循环（`server/` 的 `step_tick`/`on_step` 与各系统 `step_*`）及客户端每帧/高频消息路径（`client/gate/bootstrap.lua` 帧回调、逐实体循环等）通过复用模块级缓冲、标量字段、只读配置引用或批处理维持零新增临时分配，避免随实体或消息数增长新建表、`..` 拼接或 `string.format`。
 - **气味压制与豁免**：热路径上保留位置标量传参或缓冲读写，压制为消除 `Data Clumps` 而打包临时表或提取闭包的建议；模块加载期预分配、`Init`/`Relayout`、低频状态消息、GM 面板与调试冷分支允许一次性分配。
 
 ### JUD-3 外部硬约束注释与唯一记录保护
@@ -41,7 +41,7 @@
 ### JUD-6 公开 Seam、只读边界与零测试后门
 
 模块公开门面（`*/api.lua`）向调用方返回只读快照、副本或只读信号包装，不直接交出内部可变实体表引用。生产代码只保留生产路径消费的参数、分支、钩子与导出，将测试夹具与替身统一收口至 `tests/support/`。测试优先经公开 `api.lua`、只读快照或 `FakeHost` 端口观察外部行为，不穿透编排层私有字段读写内部状态或 monkey-patch 内部协作者（同文件私有纯函数的补充白盒测试须伴有公开行为测试）。
-- **只读上游边界**：`common/packages/spoke/` 是只读镜像，不得修改；仅 `server/gate/host.lua`、`client/app/bootstrap.lua` 与 `tests/` 可 `require("common.packages.spoke.api")`，不得深层引用其内部模块。
+- **只读上游边界**：`common/packages/spoke/` 是只读镜像，不得修改；仅 `server/gate/host.lua`、`client/gate/bootstrap.lua` 与 `tests/` 可 `require("common.packages.spoke.api")`，不得深层引用其内部模块。
 
 ### JUD-7 领域概念建模与语义化命名
 
@@ -57,4 +57,4 @@
 
 ### JUD-10 UI 原地重排生命周期
 
-`client/ui_kit/` 与 `client/` 下的 UI 面板遵循原地重排生命周期：仅在 `Init` 阶段创建并缓存节点句柄，运行期按 `EuiManager:GetDeviceResolution()` 在 `Relayout(sw, sh)` 中原地更新 `Position`/`Size`/`FontSize`，重排路径保持零 `CreateUnit`、零 `FindFirstChild` 查找与零声明式适配。新增动态 UI 面板文件须同步纳入 `tests/native/repo_contracts_test.lua` 的 UI 原地重排扫描列表。
+`client/arena_panels/` 与 `client/` 下的 UI 面板遵循原地重排生命周期：仅在 `Init` 阶段创建并缓存节点句柄，运行期按 `EuiManager:GetDeviceResolution()` 在 `Relayout(sw, sh)` 中原地更新 `Position`/`Size`/`FontSize`，重排路径保持零 `CreateUnit`、零 `FindFirstChild` 查找与零声明式适配。新增动态 UI 面板文件须同步纳入 `tests/native/repo_contracts_test.lua` 的 UI 原地重排扫描列表。

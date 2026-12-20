@@ -1,7 +1,7 @@
 -- 榜单视图模型：只读投影服务端 leaderboard 消息的 entries/rank/value，不本地重排或计入 NPC。
 local Protocol = require("common.arena_messages.api").Protocol
-local ReadOnly = require("client.ui_kit.read_only")
-local LeaderboardConfig = require("client.ui_kit.leaderboard_config")
+local ReadOnly = require("client.arena_panels.read_only")
+local LeaderboardConfig = require("client.arena_panels.leaderboard_config")
 
 local LIMITS = Protocol.LIMITS
 local ERRORS = Protocol.ERRORS

@@ -1,7 +1,7 @@
 -- 榜单面板：Init 一次建齐榜单行与平台展示节点，Update/Relayout 仅原地更新。
-local LeaderboardConfig = require("client.ui_kit.leaderboard_config")
-local LeaderboardModel = require("client.ui_kit.leaderboard_model")
-local LayoutUtil = require("client.ui_kit.layout_util")
+local LeaderboardConfig = require("client.arena_panels.leaderboard_config")
+local LeaderboardModel = require("client.arena_panels.leaderboard_model")
+local LayoutUtil = require("client.arena_panels.layout_util")
 
 local BOARDS = LeaderboardConfig.BOARDS
 local PLATFORM_BOARDS = LeaderboardConfig.PLATFORM_BOARDS

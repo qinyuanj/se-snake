@@ -1,6 +1,6 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
-local ClientApp = require("client.app.api")
+local ClientApp = require("client.gate.api")
 
 local function install_fake_ui(fake, resolution)
   local root = { kind = "EUIRootNode" }
@@ -61,7 +61,7 @@ local function leaderboard_message(seq, board, data_version, entries)
   })
 end
 
-describe("client.app Bootstrap 榜单面板宿主适配", function()
+describe("client.gate Bootstrap 榜单面板宿主适配", function()
   local fake
   local restore
 

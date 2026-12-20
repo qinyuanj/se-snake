@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ClientApp = require("client.app.api")
+local ClientApp = require("client.gate.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
 
@@ -58,10 +58,10 @@ local function make_snapshot(seq, tick, snakes, pickups, extra)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, fields)
 end
 
-describe("client.app Projection 快照消费", function()
+describe("client.gate Projection 快照消费", function()
   it("接收权威快照后给出只读的蛇头、蛇身节与拾取物，且不回写权威消息", function()
-    assert.is_not_nil(ClientApp.Projection, "client.app.api 应公开 Projection 门面")
-    assert.is_not_nil(ClientApp.Interpolation, "client.app.api 应公开 Interpolation 模块")
+    assert.is_not_nil(ClientApp.Projection, "client.gate.api 应公开 Projection 门面")
+    assert.is_not_nil(ClientApp.Interpolation, "client.gate.api 应公开 Interpolation 模块")
     local projection = ClientApp.Projection.new({ local_account_id = "acc-1" })
     local message = make_snapshot(1, 10, {
       make_snake({
@@ -355,7 +355,7 @@ describe("client.app Projection 快照消费", function()
   end)
 
   it("相机以约 55° 俯视跟随本地蛇头的插值位置", function()
-    assert.is_not_nil(ClientApp.Camera, "client.app.api 应公开 Camera 模块")
+    assert.is_not_nil(ClientApp.Camera, "client.gate.api 应公开 Camera 模块")
     local projection = ClientApp.Projection.new({ local_account_id = "acc-1" })
     assert.is_true(projection:receive_message(make_snapshot(1, 10, {
       make_snake({ entity_id = 8, account_id = "acc-2", x_m = 50, y_m = 50 }),

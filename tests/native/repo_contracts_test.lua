@@ -317,10 +317,10 @@ end
 
 -- JUD-10 UI 原地重排扫描列表：新增动态 UI 面板须登记在此，由下方机械契约验证。
 local UI_INPLACE_REFLOW_FILES = {
-  "client/ui_kit/color_panel.lua",
-  "client/ui_kit/hud_panel.lua",
-  "client/ui_kit/leaderboard_panel.lua",
-  "client/ui_kit/revive_panel.lua",
+  "client/arena_panels/color_panel.lua",
+  "client/arena_panels/hud_panel.lua",
+  "client/arena_panels/leaderboard_panel.lua",
+  "client/arena_panels/revive_panel.lua",
 }
 
 local UI_REFLOW_CREATION_PATTERNS = {
@@ -468,7 +468,7 @@ local SPOKE_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
 
 local function is_spoke_importer(path)
   return path == "server/gate/host.lua"
-    or path == "client/app/bootstrap.lua"
+    or path == "client/gate/bootstrap.lua"
     or path:match("^tests/") ~= nil
 end
 
@@ -549,6 +549,9 @@ end
 local FORBIDDEN_MODULE_EDGES = {
   ["common.arena_rules->common.arena_messages"] = true,
   ["server.arena->server.gate"] = true,
+  ["client.arena_view->client.gate"] = true,
+  ["client.arena_panels->client.gate"] = true,
+  ["client.arena_view->client.arena_panels"] = true,
 }
 
 -- 深模块边界：跨目录只能经 api.lua 门面；禁止 server<->client 与 common 反向依赖；文件级与模块级零环。
@@ -725,7 +728,7 @@ describe("repo mechanical contracts", function()
   it("spoke 引用边界契约负例自测：拦截泄漏给非入口文件与绕过 api.lua 的深层引用", function()
     local allowed = 'local s = require("common.packages.spoke.api")\nreturn s\n'
     assert.are.same({}, find_spoke_reference_violations("server/gate/host.lua", allowed))
-    assert.are.same({}, find_spoke_reference_violations("client/app/bootstrap.lua", allowed))
+    assert.are.same({}, find_spoke_reference_violations("client/gate/bootstrap.lua", allowed))
     assert.are.same({}, find_spoke_reference_violations("tests/unit/snake/probe_test.lua", allowed))
 
     local leaked = find_spoke_reference_violations("common/arena_rules/api.lua", allowed)
@@ -736,10 +739,21 @@ describe("repo mechanical contracts", function()
     assert.are.equal(1, #leakedGateSibling)
     assert.is_truthy(leakedGateSibling[1]:find("spoke.api", 1, true))
 
+    for _, clientSibling in ipairs({ "client/gate/input.lua", "client/gate/projection.lua" }) do
+      local leakedClientSibling = find_spoke_reference_violations(clientSibling, allowed)
+      assert.are.equal(1, #leakedClientSibling)
+      assert.is_truthy(leakedClientSibling[1]:find("spoke.api", 1, true))
+    end
+
     local deep = find_spoke_reference_violations("server/gate/host.lua",
       'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
     assert.are.equal(1, #deep)
     assert.is_truthy(deep[1]:find("深层引用", 1, true))
+
+    local deepClient = find_spoke_reference_violations("client/gate/bootstrap.lua",
+      'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
+    assert.are.equal(1, #deepClient)
+    assert.is_truthy(deepClient[1]:find("深层引用", 1, true))
   end)
 
   it("目录即深模块边界契约：三端业务源码零环、无跨端 require、无 init.lua、跨目录必经 api.lua", function()
@@ -810,6 +824,12 @@ describe("repo mechanical contracts", function()
       ["server.gate.inner"] = "server.gate",
       ["client.gamma.api"] = "client.gamma",
       ["client.gamma.inner"] = "client.gamma",
+      ["client.gate.api"] = "client.gate",
+      ["client.gate.inner"] = "client.gate",
+      ["client.arena_view.api"] = "client.arena_view",
+      ["client.arena_view.inner"] = "client.arena_view",
+      ["client.arena_panels.api"] = "client.arena_panels",
+      ["client.arena_panels.inner"] = "client.arena_panels",
       ["common.arena_rules.api"] = "common.arena_rules",
       ["common.arena_rules.inner"] = "common.arena_rules",
       ["common.arena_messages.api"] = "common.arena_messages",
@@ -820,6 +840,15 @@ describe("repo mechanical contracts", function()
       { src = "server.alpha.inner", dst = "server.beta.inner" },
     }, fakeModOf)
     assert.is_true(#vBypass == 1 and vBypass[1]:find("facade_bypass:", 1, true) ~= nil)
+
+    local vClientBypass = check_module_boundaries({
+      { src = "client.gate.inner", dst = "client.arena_view.inner" },
+      { src = "client.arena_panels.inner", dst = "client.arena_view.inner" },
+    }, fakeModOf)
+    assert.are.equal(2, #vClientBypass)
+    for _, msg in ipairs(vClientBypass) do
+      assert.is_truthy(msg:find("facade_bypass:", 1, true), msg)
+    end
 
     local vRealm = check_module_boundaries({
       { src = "server.alpha.inner", dst = "client.gamma.api" },
@@ -852,6 +881,23 @@ describe("repo mechanical contracts", function()
     }, fakeModOf)
     assert.are.equal(1, #vForbiddenServer)
     assert.is_truthy(vForbiddenServer[1]:find("forbidden_direction:", 1, true), vForbiddenServer[1])
+
+    local vAllowedClient = check_module_boundaries({
+      { src = "client.gate.inner", dst = "client.arena_view.api" },
+      { src = "client.gate.inner", dst = "client.arena_panels.api" },
+      { src = "client.arena_panels.inner", dst = "client.arena_view.api" },
+    }, fakeModOf)
+    assert.are.same({}, vAllowedClient)
+
+    local vForbiddenClient = check_module_boundaries({
+      { src = "client.arena_view.inner", dst = "client.gate.api" },
+      { src = "client.arena_panels.inner", dst = "client.gate.api" },
+      { src = "client.arena_view.inner", dst = "client.arena_panels.api" },
+    }, fakeModOf)
+    assert.are.equal(3, #vForbiddenClient)
+    for _, msg in ipairs(vForbiddenClient) do
+      assert.is_truthy(msg:find("forbidden_direction:", 1, true), msg)
+    end
 
     local vCycle = check_module_boundaries({
       { src = "server.alpha.inner", dst = "server.beta.api" },

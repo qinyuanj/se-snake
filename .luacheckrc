@@ -59,7 +59,7 @@ files["server/gate/host.lua"] = {
   },
 }
 
-files["client/app/bootstrap.lua"] = {
+files["client/gate/bootstrap.lua"] = {
   read_globals = {
     "CFrame",
     "Color",

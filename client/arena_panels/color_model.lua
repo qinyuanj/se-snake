@@ -1,7 +1,7 @@
 -- 进房选色视图模型：只消费服务端快照确认已生效配色，不以本地点击判定出生或权威结果。
 local Protocol = require("common.arena_messages.api").Protocol
-local ReadOnly = require("client.ui_kit.read_only")
-local ColorConfig = require("client.ui_kit.color_config")
+local ReadOnly = require("client.arena_panels.read_only")
+local ColorConfig = require("client.arena_panels.color_config")
 
 local LIMITS = Protocol.LIMITS
 local PLAYER_KIND = Protocol.ENTITY_KINDS.PLAYER

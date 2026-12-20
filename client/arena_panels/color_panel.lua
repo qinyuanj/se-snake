@@ -1,7 +1,7 @@
 -- 进房选色面板：Init 经注入工厂创建并缓存 12 色节点，Update/Relayout 仅原地更新。
-local ColorConfig = require("client.ui_kit.color_config")
-local ColorModel = require("client.ui_kit.color_model")
-local LayoutUtil = require("client.ui_kit.layout_util")
+local ColorConfig = require("client.arena_panels.color_config")
+local ColorModel = require("client.arena_panels.color_model")
+local LayoutUtil = require("client.arena_panels.layout_util")
 
 local COLOR_COUNT = ColorConfig.COLOR_COUNT
 local COLORS = ColorConfig.COLORS
