@@ -12,6 +12,7 @@ local NATURAL_POOL = Protocol.PICKUP_POOLS.NATURAL
 ---@field x_m number
 ---@field y_m number
 ---@field pool string?
+---@field absorbed_by_entity_id integer
 
 ---@class PickupState
 ---@field slots PickupSlot[]
@@ -34,6 +35,7 @@ function Pickups.new()
       x_m = 0,
       y_m = 0,
       pool = nil,
+      absorbed_by_entity_id = 0,
     }
     free_slots[i] = MAX_PICKUPS - i + 1
   end
@@ -71,6 +73,7 @@ function Pickups:add(state, pickup_kind, x_m, y_m, pool)
   slot.x_m = x_m
   slot.y_m = y_m
   slot.pool = pool
+  slot.absorbed_by_entity_id = 0
   state.next_entity_id = state.next_entity_id + 1
   if pool == NATURAL_POOL then
     self.natural_count = self.natural_count + 1
@@ -93,6 +96,7 @@ function Pickups:remove(entity_id)
       slot.x_m = 0
       slot.y_m = 0
       slot.pool = nil
+      slot.absorbed_by_entity_id = 0
       self.free_top = self.free_top + 1
       self.free_slots[self.free_top] = i
       return true
