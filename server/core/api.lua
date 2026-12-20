@@ -4,6 +4,7 @@ local Events = require("server.core.events")
 local Phases = require("server.core.phases")
 local Spawn = require("server.core.spawn")
 local Absorption = require("server.core.absorption")
+local Collision = require("server.core.collision")
 
 return {
   Simulation = Simulation,
@@ -21,5 +22,13 @@ return {
     can_absorb = Absorption.can_absorb,
     effective_radius_m = Absorption.effective_radius_m,
     is_in_forward_semicircle = Absorption.is_in_forward_semicircle,
+  },
+  Collision = {
+    effective_radius_m = Collision.effective_radius_m,
+    head_on_body_contact = Collision.head_on_body_contact,
+    head_on_head_contact = Collision.head_on_head_contact,
+    is_invulnerable = Collision.is_invulnerable,
+    is_wall_contact = Collision.is_wall_contact,
+    is_wall_lethal = Collision.is_wall_lethal,
   },
 }
