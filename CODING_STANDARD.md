@@ -31,7 +31,7 @@
 ### JUD-4 ADR 一致性与否决方案压制
 
 改动 `docs/adr/` 所涉常量、状态矩阵、协议字段、UI 重排或引擎交互方式时，同步更新对应 ADR（或将其标为 `amended` 并补记新事实），或在 PR/审查报告中显式声明 `Contradicts ADR-XXXX (title), but ...`。
-- **否决方案压制**：审查建议不得重提 ADR 已明确否决的方案——包括 ADR-0001 否决的以 `init.lua` 目录入口替代 `*/api.lua` 单一门面、`server` 与 `client` 跨端直接 require、`deploy`/`sync` 缺省直接写宿主或删除文件、本地修改 `common/packages/spoke/` 镜像源码。新增 ADR 否决的方案在此同步补列。
+- **否决方案压制**：审查建议不得重提 ADR 已明确否决的方案——包括 ADR-0001 否决的以 `init.lua` 目录入口替代 `*/api.lua` 单一门面、`server` 与 `client` 跨端直接 require、`deploy`/`sync` 缺省直接写宿主或删除文件、本地修改 `common/packages/spoke/` 镜像源码；以及 ADR-0003 否决的保留旧路径兼容别名或双入口转发、将 SE 引擎全局与 Spoke 授权放宽至整个 `server/gate/` 与 `client/gate/` 目录、在目录迁移中顺带缩小接口或引入运行框架、将客户端配色/布局工具/只读代理上移至 `common/arena_rules`。新增 ADR 否决的方案在此同步补列。
 
 ### JUD-5 测试可证伪性、确定性与契约守卫演进
 

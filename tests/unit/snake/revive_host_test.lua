@@ -387,7 +387,6 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     leaderboard_toggle.fire_click()
     assert.is_true(leaderboard_title.Visible)
 
-    -- 乱序/过旧阵亡快照被投影拒绝，隐藏的复活面板不应被未接受快照唤醒。
     snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 99, {
       remaining_ticks = 180,
       gold_beans = 99,
@@ -396,7 +395,6 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     assert.is_false(revive_caption.Visible)
     assert.is_true(leaderboard_title.Visible)
 
-    -- 最新接受阵亡快照到达后，即使面板此前处于隐藏态也应直接消费并转为可见。
     snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 110, {
       remaining_ticks = 180,
       gold_beans = 25,

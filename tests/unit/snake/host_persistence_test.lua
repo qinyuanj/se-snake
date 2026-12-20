@@ -1,4 +1,5 @@
 local FakeHost = require("tests.support.fake_host")
+local HostTestHelpers = require("tests.support.host_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
@@ -6,6 +7,10 @@ local ServerApp = require("server.gate.api")
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
+local WALL_COLLISION_MARGIN_S = 10
+
+local make_account_record = HostTestHelpers.make_account_record
+local find_snake_by_account = HostTestHelpers.find_snake_by_account
 
 local function send_command(fake, message)
   local wire = assert(Protocol.encode(message))
@@ -13,32 +18,40 @@ local function send_command(fake, message)
 end
 
 local function send_command_as(fake, player, message)
-  local wire = assert(Protocol.encode(message))
-  fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Fire(player, wire)
+  HostTestHelpers.send_command_as(fake, player, message)
 end
 
 local function latest_snapshot_for(fake, player)
-  local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-  for i = #out, 1, -1 do
-    local entry = out[i]
-    if entry.player == player or entry.broadcast == true then
-      return assert(Protocol.decode(entry.payload))
-    end
-  end
-  return nil
+  return HostTestHelpers.latest_snapshot_for(fake, player, { include_broadcast = true })
 end
 
-local function find_snake_by_account(snapshot, account_id)
-  if snapshot == nil or type(snapshot.snakes) ~= "table" then
-    return nil
-  end
-  for i = 1, #snapshot.snakes do
-    local snake = snapshot.snakes[i]
-    if snake.account_id == account_id then
-      return snake
+local function wait_until_revive_waiting(fake, players)
+  local targets = type(players) == "table" and players[1] ~= nil and players or { players }
+  local max_wait_ticks = math.ceil(
+    (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + WALL_COLLISION_MARGIN_S) * Config.TICK_RATE
+  )
+  local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+  for _ = 1, max_wait_rounds do
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local all_waiting = true
+    for player_index = 1, #targets do
+      local snap = latest_snapshot_for(fake, targets[player_index])
+      if snap == nil or snap.local_player == nil or snap.local_player.revive == nil then
+        all_waiting = false
+        break
+      end
+    end
+    if all_waiting then
+      break
     end
   end
-  return nil
+  for player_index = 1, #targets do
+    local snap = latest_snapshot_for(fake, targets[player_index])
+    assert.is_not_nil(snap)
+    assert.is_not_nil(snap.local_player)
+    assert.is_not_nil(snap.local_player.revive)
+    assert.are.equal(#targets, #snap.revive_waiting)
+  end
 end
 
 local function steer_towards(fake, player, seq, from_x, from_y, target_x, target_y)
@@ -88,23 +101,6 @@ local function install_deferred_task_queue(fake)
       deferred = prev
       return executed
     end,
-  }
-end
-
-local function make_account_record(gold_beans, paradise_coins, levels, revives, kills)
-  return {
-    schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-    gold_beans = gold_beans or 0,
-    paradise_coins = paradise_coins or 0,
-    lifetime_kill_count = kills or 0,
-    lifetime_revive_count = revives or 0,
-    permanent_levels = levels or {
-      SNAKE_BODY = 0,
-      SPEED = 0,
-      SIZE = 0,
-      MAGNET = 0,
-      REVIVE_TIME_CARD = 0,
-    },
   }
 end
 
@@ -504,18 +500,7 @@ describe("server.gate Host 持久化与商业化集成", function()
       request_id = "host-to-color-1",
       color_index = 2,
     }))
-    local max_wait_ticks = math.ceil(
-      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
-    )
-    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
-    for _ = 1, max_wait_rounds do
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local snap = latest_snapshot_for(fake, player)
-      if snap ~= nil and #snap.revive_waiting == 1 then
-        break
-      end
-    end
-    assert.are.equal(1, #latest_snapshot_for(fake, player).revive_waiting)
+    wait_until_revive_waiting(fake, player)
 
     local request_id = "host-timeout-apply-fail-1"
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
@@ -760,17 +745,7 @@ describe("server.gate Host 持久化与商业化集成", function()
       request_id = "async-sess-color-1",
       color_index = 1,
     }))
-    local max_wait_ticks = math.ceil(
-      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
-    )
-    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
-    for _ = 1, max_wait_rounds do
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local snap = latest_snapshot_for(fake, player)
-      if snap ~= nil and #snap.revive_waiting == 1 then
-        break
-      end
-    end
+    wait_until_revive_waiting(fake, player)
 
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "async-sess-revive-1",
@@ -801,13 +776,7 @@ describe("server.gate Host 持久化与商业化集成", function()
       request_id = "async-retry-color-1",
       color_index = 2,
     }))
-    for _ = 1, max_wait_rounds do
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local snap = latest_snapshot_for(fake, player)
-      if snap ~= nil and #snap.revive_waiting == 1 then
-        break
-      end
-    end
+    wait_until_revive_waiting(fake, player)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "async-retry-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
@@ -867,22 +836,7 @@ describe("server.gate Host 持久化与商业化集成", function()
       color_index = 2,
     }))
 
-    local max_wait_ticks = math.ceil(
-      (Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE
-    )
-    local max_wait_rounds = math.ceil(max_wait_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
-    for _ = 1, max_wait_rounds do
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local snap_1 = latest_snapshot_for(fake, player_1)
-      local snap_2 = latest_snapshot_for(fake, player_2)
-      if snap_1 ~= nil and snap_1.local_player ~= nil and snap_1.local_player.revive ~= nil
-        and snap_2 ~= nil and snap_2.local_player ~= nil and snap_2.local_player.revive ~= nil
-      then
-        break
-      end
-    end
-    assert.is_not_nil(latest_snapshot_for(fake, player_1).local_player.revive)
-    assert.is_not_nil(latest_snapshot_for(fake, player_2).local_player.revive)
+    wait_until_revive_waiting(fake, { player_1, player_2 })
 
     send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "online-revive-1",

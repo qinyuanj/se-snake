@@ -771,7 +771,6 @@ describe("client 双渲染流描述符隔离与生命周期回收", function()
     assert.are_not.equal(head, shield)
     assert.are.equal(head.id, shield.id)
 
-    -- 仅回收技能表现流的同 ID 句柄，实体流同 ID 句柄保持显示并继续更新。
     local moved_snake = snapshot_snake(7, 6, 5, 8, 0, 0)
     moved_snake.segments = {}
     local snap2 = snapshot_message(2, 63, { snakes = { moved_snake } })
@@ -786,7 +785,6 @@ describe("client 双渲染流描述符隔离与生命周期回收", function()
     assert.is_true(head.active)
     assert.are.equal(6, head.descriptor.x_m)
 
-    -- 反向场景：实体流与技能表现流再次分配相同 ID=1，先回收实体流句柄，技能表现流保持活跃。
     local factory2 = FakeVisualFactory.new()
     local entity_model2 = VisualFeedback.EntityModel.new()
     local entity_renderer2 = VisualFeedback.Renderer.new(factory2)
@@ -1129,6 +1127,11 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
   it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
     local world
     world, restore_world = install_fake_world(fake)
+    local CLIENT_FRAME_HZ = 60
+    local CLIENT_FRAME_DT_S = 1 / CLIENT_FRAME_HZ
+    local INTERP_SETTLE_FRAMES = math.ceil(
+      Protocol.SNAPSHOT.INTERVAL_TICKS * 2 * (CLIENT_FRAME_HZ / Kernel.Config.TICK_RATE)
+    )
     local account_token = Kernel.AccountToken.encode("acc-7")
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7", auto_mount = true }))
 
@@ -1153,22 +1156,22 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
         placed = { mine_placed },
       })
     )))
-    assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    assert.is_true(ClientApp.Bootstrap.advance(CLIENT_FRAME_DT_S))
     assert.is_not_nil(world.camera.CFrame)
 
-    -- 技能表现流与实体流各自从 ID=1 起步，宿主 World 应同时持有两条流全部 RenderUnit。
     local visual_descriptors = ClientApp.Bootstrap.visual_model():descriptors()
     assert.are.equal(1, visual_descriptors[1].id)
     assert.are.equal(3, #world.created)
     assert.are.equal(0, world.destroy_count)
 
+    local shield_mesh_id = VisualFeedback.Config.MODELS.GoldenBellShield
     local head_unit = nil
     local shield_unit = nil
     local mine_unit = nil
     for i = 1, #world.created do
       local unit = world.created[i]
       assert.is_false(unit.destroyed)
-      if unit.mesh_id == "official://mesh/54077" then
+      if unit.mesh_id == shield_mesh_id then
         shield_unit = unit
       elseif unit.Position.x == 4 and unit.Position.z == 5 then
         head_unit = unit
@@ -1179,10 +1182,9 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_not_nil(head_unit)
     assert.is_not_nil(shield_unit)
     assert.is_not_nil(mine_unit)
-    assert.are.same({ r = 67, g = 97, b = 238 }, head_unit.color_calls[1].color)
-    assert.are.same({ r = 255, g = 205, b = 76 }, shield_unit.color_calls[1].color)
+    assert.are.same(VisualFeedback.Config.PALETTE[snake.color_index].rgb, head_unit.color_calls[1].color)
+    assert.are.same(VisualFeedback.Config.APPEARANCE.GoldenBellShield.color, shield_unit.color_calls[1].color)
 
-    -- 仅关闭金钟罩：技能表现流回收同 ID=1 护盾，实体流同 ID=1 蛇头继续显示并随新快照位移。
     snake.x_m = 6
     snake.y_m = 5
     snake.buffs.golden_bell_ticks = 0
@@ -1192,8 +1194,8 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
         placed = { mine_placed },
       })
     )))
-    for _ = 1, 12 do
-      assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    for _ = 1, INTERP_SETTLE_FRAMES do
+      assert.is_true(ClientApp.Bootstrap.advance(CLIENT_FRAME_DT_S))
     end
     assert.is_true(shield_unit.destroyed)
     assert.are.equal(1, shield_unit.destroy_calls)
@@ -1201,7 +1203,6 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_false(mine_unit.destroyed)
     assert.is_true(head_unit.Position.x > 4)
 
-    -- 移除蛇体、保留伪装地雷：实体流回收蛇头，技能表现流地雷句柄不受影响。
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
       snapshot_message(3, 66, {
         snakes = {},
@@ -1252,7 +1253,6 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     )))
     assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
     assert.is_not_nil(world.camera.CFrame)
-    -- 实体流 3 个句柄（蛇头、蛇身节、食物）+ 技能表现流 3 个句柄（金钟罩、出生保护、伪装地雷）。
     assert.are.equal(6, #world.created)
     assert.are.equal(0, world.destroy_count)
 
@@ -1263,7 +1263,6 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
       assert.are.equal(1, world.created[i].destroy_calls)
     end
 
-    -- 重复 dispose 保持幂等且不再响应后续快照或事件。
     assert.is_true(ClientApp.Bootstrap.dispose())
     assert.are.equal(6, world.destroy_count)
     for i = 1, #world.created do

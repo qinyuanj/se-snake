@@ -1,4 +1,5 @@
 local FakeHost = require("tests.support.fake_host")
+local HostTestHelpers = require("tests.support.host_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
@@ -12,39 +13,11 @@ local CLIP_TOLERANCE_M = 0.01
 local SEPARATION_TARGET_M = CLIP_RADIUS_M + 10
 local CORNER_TARGET_M = 80
 
+local make_account_record = HostTestHelpers.make_account_record
+local find_snake_by_account = HostTestHelpers.find_snake_by_account
+
 local function send_command_as(fake_host, player, message)
-  local previous_player = fake_host.local_player
-  fake_host:set_player(player)
-  local wire = assert(Protocol.encode(message))
-  fake_host:remote(Protocol.CHANNELS.COMMAND):FireServer(wire)
-  fake_host:set_player(previous_player)
-end
-
-local function make_account_record(gold_beans, paradise_coins, levels, revives, kills)
-  return {
-    schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-    gold_beans = gold_beans or 0,
-    paradise_coins = paradise_coins or 0,
-    lifetime_kill_count = kills or 0,
-    lifetime_revive_count = revives or 0,
-    permanent_levels = levels or {
-      SNAKE_BODY = 0,
-      SPEED = 0,
-      SIZE = 0,
-      MAGNET = 0,
-      REVIVE_TIME_CARD = 0,
-    },
-  }
-end
-
-local function find_snake_by_account(snapshot, account_id)
-  for i = 1, #snapshot.snakes do
-    local snake = snapshot.snakes[i]
-    if snake.account_id == account_id then
-      return snake
-    end
-  end
-  return nil
+  HostTestHelpers.send_command_as(fake_host, player, message, { via_fire_server = true })
 end
 
 local function unit_direction_to(from_x_m, from_y_m, to_x_m, to_y_m)
@@ -74,13 +47,30 @@ local function min_distance_to_snake_m(center_x_m, center_y_m, snake)
 end
 
 local function latest_snapshot_for(fake_host, player)
-  local outbound = fake_host:outbound(Protocol.CHANNELS.SNAPSHOT)
-  for i = #outbound, 1, -1 do
-    if outbound[i].player == player then
-      return assert(Protocol.decode(outbound[i].payload)), outbound[i]
-    end
+  return HostTestHelpers.latest_snapshot_for(fake_host, player)
+end
+
+local function assert_clipped_snapshot(snapshot, entry, expected)
+  assert.is_not_nil(snapshot.local_player)
+  assert.are.equal(expected.account_id, snapshot.local_player.account_id)
+  assert.are.equal(expected.gold_beans, snapshot.local_player.gold_beans)
+  assert.are.equal(expected.paradise_coins, snapshot.local_player.paradise_coins)
+  assert.are.equal(expected.lifetime_revive_count, snapshot.local_player.lifetime_revive_count)
+  assert.are.equal(expected.snake_body_level, snapshot.local_player.upgrades.SNAKE_BODY)
+  assert.are.equal(expected.speed_level, snapshot.local_player.upgrades.SPEED)
+  local self_snake = assert(find_snake_by_account(snapshot, expected.account_id))
+  assert.is_nil(find_snake_by_account(snapshot, expected.excluded_account_id))
+  assert.is_nil(entry.payload.wire:find('"' .. expected.excluded_account_id .. '"', 1, true))
+  for snake_index = 1, #snapshot.snakes do
+    local dist_m = min_distance_to_snake_m(self_snake.x_m, self_snake.y_m, snapshot.snakes[snake_index])
+    assert.is_true(dist_m <= CLIP_RADIUS_M + CLIP_TOLERANCE_M)
   end
-  return nil, nil
+  for pickup_index = 1, #snapshot.pickups do
+    local pickup = snapshot.pickups[pickup_index]
+    local dx_m = pickup.x_m - self_snake.x_m
+    local dy_m = pickup.y_m - self_snake.y_m
+    assert.is_true(math.sqrt(dx_m * dx_m + dy_m * dy_m) <= CLIP_RADIUS_M + CLIP_TOLERANCE_M)
+  end
 end
 
 local function player_count(snapshot)
@@ -587,47 +577,24 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(snap1.seq + 1, snap2.seq)
     assert.are.equal(snap2.seq + 1, snap3.seq)
 
-    assert.is_not_nil(snap1.local_player)
-    assert.are.equal("acc-1", snap1.local_player.account_id)
-    assert.are.equal(120, snap1.local_player.gold_beans)
-    assert.are.equal(310, snap1.local_player.paradise_coins)
-    assert.are.equal(4, snap1.local_player.lifetime_revive_count)
-    assert.are.equal(2, snap1.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(0, snap1.local_player.upgrades.SPEED)
-    local self1 = assert(find_snake_by_account(snap1, "acc-1"))
-    assert.is_nil(find_snake_by_account(snap1, "acc-2"))
-    assert.is_nil(last_batch[1].payload.wire:find('"acc-2"', 1, true))
-    for i = 1, #snap1.snakes do
-      local dist_m = min_distance_to_snake_m(self1.x_m, self1.y_m, snap1.snakes[i])
-      assert.is_true(dist_m <= CLIP_RADIUS_M + CLIP_TOLERANCE_M)
-    end
-    for i = 1, #snap1.pickups do
-      local pickup = snap1.pickups[i]
-      local dx_m = pickup.x_m - self1.x_m
-      local dy_m = pickup.y_m - self1.y_m
-      assert.is_true(math.sqrt(dx_m * dx_m + dy_m * dy_m) <= CLIP_RADIUS_M + CLIP_TOLERANCE_M)
-    end
-
-    assert.is_not_nil(snap2.local_player)
-    assert.are.equal("acc-2", snap2.local_player.account_id)
-    assert.are.equal(45, snap2.local_player.gold_beans)
-    assert.are.equal(680, snap2.local_player.paradise_coins)
-    assert.are.equal(9, snap2.local_player.lifetime_revive_count)
-    assert.are.equal(0, snap2.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(3, snap2.local_player.upgrades.SPEED)
-    local self2 = assert(find_snake_by_account(snap2, "acc-2"))
-    assert.is_nil(find_snake_by_account(snap2, "acc-1"))
-    assert.is_nil(last_batch[2].payload.wire:find('"acc-1"', 1, true))
-    for i = 1, #snap2.snakes do
-      local dist_m = min_distance_to_snake_m(self2.x_m, self2.y_m, snap2.snakes[i])
-      assert.is_true(dist_m <= CLIP_RADIUS_M + CLIP_TOLERANCE_M)
-    end
-    for i = 1, #snap2.pickups do
-      local pickup = snap2.pickups[i]
-      local dx_m = pickup.x_m - self2.x_m
-      local dy_m = pickup.y_m - self2.y_m
-      assert.is_true(math.sqrt(dx_m * dx_m + dy_m * dy_m) <= CLIP_RADIUS_M + CLIP_TOLERANCE_M)
-    end
+    assert_clipped_snapshot(snap1, last_batch[1], {
+      account_id = "acc-1",
+      excluded_account_id = "acc-2",
+      gold_beans = 120,
+      paradise_coins = 310,
+      lifetime_revive_count = 4,
+      snake_body_level = 2,
+      speed_level = 0,
+    })
+    assert_clipped_snapshot(snap2, last_batch[2], {
+      account_id = "acc-2",
+      excluded_account_id = "acc-1",
+      gold_beans = 45,
+      paradise_coins = 680,
+      lifetime_revive_count = 9,
+      snake_body_level = 0,
+      speed_level = 3,
+    })
 
     assert.is_nil(snap3.local_player)
     assert.is_not_nil(find_snake_by_account(snap3, "acc-1"))

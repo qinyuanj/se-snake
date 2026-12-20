@@ -6,7 +6,7 @@ status: accepted
 
 se-snake 是蛋仔派对世界版百人贪吃蛇大战的地图 Lua 源码。仓库从空目录起步，本 ADR 一次定下四项难以回退的基础决定：三端分层与 `*/api.lua` 深模块边界、上游 `spoke` 纯核心包 a665942 的只读镜像、`.eggy-workspace` 与 dry-run 优先的 deploy/sync 安全契约，以及 Luacheck + 机械契约 + Judge 规约的质量门禁分工。
 
-> 路径过渡说明：本 ADR 的四项基础决策全部保持有效。受 [ADR-0003](0003-module-directory-layout.md) 影响的实现路径按对应映射随文件迁移切换；在对应文件实际迁移前，文中列出的旧路径继续有效。
+> 路径迁移说明：三端模块目录已按 [ADR-0003](0003-module-directory-layout.md) 完成迁移，正文所列均为现行实现路径；本 ADR 的四项基础决策全部保持有效。
 
 ## 三端分层与 `*/api.lua` 深模块边界
 

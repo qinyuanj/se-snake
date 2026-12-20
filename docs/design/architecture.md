@@ -1,14 +1,14 @@
 # 百人贪吃蛇大战的模块架构
 
-状态：提案。基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`。本文不修改运行代码或生效中的 ADR。
+状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`）；后续缩小接口的独立重构尚未开始。
 
 目录先告诉读者去哪找战场判定、复活商城和榜单，再说明代码怎么运行。借鉴 Skynet 的[薄启动脚本](https://github.com/cloudwu/skynet/blob/master/examples/login/main.lua)和[按职责命名的接入模块](https://github.com/cloudwu/skynet/blob/master/service/gate.lua)。不引入 Actor、邮箱、消息总线或 Skynet 运行环境。`gate` 指本端的 SE 接入和接线，不代表战场规则或玩家数据归接入层所有。
 
 ## 首批目录
 
-保留 SE 的 `common/`、`server/`、`client/`。首批只迁路径，不拆接口或改标识符。下表是目标路径，不是当前源码树。
+保留 SE 的 `common/`、`server/`、`client/`。首批迁移只迁路径，不拆接口或改标识符；下表记录迁移前模块与现行模块的对应关系。
 
-| 当前模块 | 目标模块 | 读者在这里找什么 |
+| 迁移前模块 | 现行模块 | 读者在这里找什么 |
 | --- | --- | --- |
 | `common/kernel` | `common/arena_rules` | 双端规则、数值表和公式；`AccountToken` 随原模块迁移，不趁机重划归属 |
 | `common/protocol` | `common/arena_messages` | 指令、快照、事件、回执和榜单消息；编码与指令闸口是模块实现，不用 `netpack` 概括整个模块 |
