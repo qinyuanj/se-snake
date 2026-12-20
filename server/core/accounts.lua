@@ -216,4 +216,65 @@ function Accounts.set_context(state, account_id, context)
   return true
 end
 
+---@param product any
+---@return integer?, integer?
+function Accounts.product_spec(product)
+  local upgrades = Config.PERMANENT_UPGRADES
+  if product == Protocol.UPGRADES.SNAKE_BODY then
+    return upgrades.SNAKE_BODY.MAX_LEVELS, upgrades.SNAKE_BODY.PRICE_GOLD_BEANS
+  elseif product == Protocol.UPGRADES.SPEED then
+    return upgrades.SPEED.MAX_LEVELS, upgrades.SPEED.PRICE_GOLD_BEANS
+  elseif product == Protocol.UPGRADES.SIZE then
+    return upgrades.SIZE.MAX_LEVELS, upgrades.SIZE.PRICE_GOLD_BEANS
+  elseif product == Protocol.UPGRADES.MAGNET then
+    return upgrades.MAGNET.MAX_LEVELS, upgrades.MAGNET.PRICE_GOLD_BEANS
+  elseif product == Protocol.UPGRADES.REVIVE_TIME_CARD then
+    return upgrades.REVIVE_TIME_CARD.MAX_LEVELS, upgrades.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+  end
+  return nil, nil
+end
+
+-- 复活商城只读目录状态：从配置真源投影售价、当前等级、限购与已满级标记。
+---@param account SnakeAccountContext
+---@return table<string, table>
+function Accounts.shop_state(account)
+  local function item_state(level, max_level, price_gold_beans)
+    return {
+      level = level,
+      max_level = max_level,
+      price_gold_beans = price_gold_beans,
+      at_max_level = level >= max_level,
+    }
+  end
+  local levels = account.permanent_levels
+  local upgrades = Config.PERMANENT_UPGRADES
+  local states = {}
+  states.SNAKE_BODY = item_state(
+    levels.SNAKE_BODY or 0,
+    upgrades.SNAKE_BODY.MAX_LEVELS,
+    upgrades.SNAKE_BODY.PRICE_GOLD_BEANS
+  )
+  states.SPEED = item_state(
+    levels.SPEED or 0,
+    upgrades.SPEED.MAX_LEVELS,
+    upgrades.SPEED.PRICE_GOLD_BEANS
+  )
+  states.SIZE = item_state(
+    levels.SIZE or 0,
+    upgrades.SIZE.MAX_LEVELS,
+    upgrades.SIZE.PRICE_GOLD_BEANS
+  )
+  states.MAGNET = item_state(
+    levels.MAGNET or 0,
+    upgrades.MAGNET.MAX_LEVELS,
+    upgrades.MAGNET.PRICE_GOLD_BEANS
+  )
+  states.REVIVE_TIME_CARD = item_state(
+    levels.REVIVE_TIME_CARD or 0,
+    upgrades.REVIVE_TIME_CARD.MAX_LEVELS,
+    upgrades.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+  )
+  return states
+end
+
 return Accounts

@@ -135,6 +135,7 @@ function Revive.build_local_player(state, account_id, session)
       MAGNET = permanent_levels.MAGNET,
       REVIVE_TIME_CARD = permanent_levels.REVIVE_TIME_CARD,
     },
+    shop = Accounts.shop_state(account),
   }
   local waiting = session.revive_waiting
   if waiting ~= nil then

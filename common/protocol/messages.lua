@@ -383,6 +383,21 @@ local UPGRADES_STATE_SCHEMA = schema.object({
   field("REVIVE_TIME_CARD", level_spec()),
 })
 
+local UPGRADE_SHOP_ITEM_SCHEMA = schema.object({
+  field("level", level_spec()),
+  field("max_level", max_level_spec()),
+  field("price_gold_beans", count_spec()),
+  field("at_max_level", schema.bool()),
+})
+
+local UPGRADE_SHOP_SCHEMA = schema.object({
+  field("SNAKE_BODY", UPGRADE_SHOP_ITEM_SCHEMA),
+  field("SPEED", UPGRADE_SHOP_ITEM_SCHEMA),
+  field("SIZE", UPGRADE_SHOP_ITEM_SCHEMA),
+  field("MAGNET", UPGRADE_SHOP_ITEM_SCHEMA),
+  field("REVIVE_TIME_CARD", UPGRADE_SHOP_ITEM_SCHEMA),
+})
+
 local LOCAL_REVIVE_SCHEMA = schema.object({
   field("remaining_ticks", ticks_spec()),
   field("total_ticks", ticks_spec()),
@@ -397,6 +412,7 @@ local LOCAL_PLAYER_SCHEMA = schema.object({
   field("lifetime_revive_count", count_spec()),
   field("session_revive_count", count_spec()),
   field("upgrades", UPGRADES_STATE_SCHEMA),
+  field("shop", UPGRADE_SHOP_SCHEMA, true),
   field("revive", LOCAL_REVIVE_SCHEMA, true),
 })
 
