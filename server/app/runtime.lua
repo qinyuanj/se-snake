@@ -14,6 +14,8 @@ local ACCUMULATOR_EPSILON_S = 1e-9
 ---@field _accumulator_s number
 ---@field _outbound_seq integer
 ---@field _transport SnakeRuntimeTransport?
+---@field _purchase_handler (fun(account_id: string, message: table): boolean, string?)?
+---@field _event_observer (fun(events: table[]))?
 local Runtime = {}
 Runtime.__index = Runtime
 
@@ -27,6 +29,8 @@ function Runtime.new(options)
     _accumulator_s = 0,
     _outbound_seq = 0,
     _transport = nil,
+    _purchase_handler = nil,
+    _event_observer = nil,
   }, Runtime)
 end
 
@@ -35,10 +39,59 @@ function Runtime:bind_transport(transport)
   self._transport = transport
 end
 
+---@param handler (fun(account_id: string, message: table): boolean, string?)?
+function Runtime:bind_purchase_handler(handler)
+  self._purchase_handler = handler
+end
+
+---@param observer (fun(events: table[]))?
+function Runtime:bind_event_observer(observer)
+  self._event_observer = observer
+end
+
 ---@return integer
 function Runtime:_next_seq()
   self._outbound_seq = self._outbound_seq + 1
   return self._outbound_seq
+end
+
+---@return integer
+function Runtime:next_outbound_seq()
+  return self:_next_seq()
+end
+
+---@param account_id string
+---@param context table
+---@return boolean, string?
+function Runtime:set_account_context(account_id, context)
+  local simulation = self._simulation
+  if simulation == nil then
+    return false, "not_mounted"
+  end
+  return simulation:set_account_context(account_id, context)
+end
+
+---@param account_id string
+---@param product string
+---@return table?
+function Runtime:validate_purchase(account_id, product)
+  local simulation = self._simulation
+  if simulation == nil then
+    return nil
+  end
+  return simulation:validate_purchase(account_id, product)
+end
+
+---@param account_id string
+---@param product string
+---@param request_id string
+---@return table?
+function Runtime:apply_purchase(account_id, product, request_id)
+  local simulation = self._simulation
+  if simulation == nil then
+    return nil
+  end
+  return simulation:apply_purchase(account_id, product, request_id)
 end
 
 ---@param message_type string
@@ -94,6 +147,10 @@ function Runtime:_step_once()
   end
   simulation:step()
   local events = simulation:drain_events()
+  local observer = self._event_observer
+  if #events > 0 and observer ~= nil then
+    observer(events)
+  end
   local events_ok, events_err = self:_send_events(events)
   if not events_ok then
     return false, events_err
@@ -115,6 +172,9 @@ function Runtime:receive_wire(account_id, wire)
   end
   if message.channel ~= Protocol.CHANNELS.COMMAND then
     return false, Protocol.ERRORS.CHANNEL_MISMATCH
+  end
+  if message.type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST and self._purchase_handler ~= nil then
+    return self._purchase_handler(account_id, message)
   end
   return simulation:submit(account_id, message)
 end
@@ -157,6 +217,8 @@ end
 
 function Runtime:dispose()
   self._transport = nil
+  self._purchase_handler = nil
+  self._event_observer = nil
   self._simulation = nil
   self._accumulator_s = 0
 end
