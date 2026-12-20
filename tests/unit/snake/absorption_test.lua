@@ -306,6 +306,41 @@ describe("server.core 公开门面：吸附拾取与 Food 积分成长", functio
     assert.are.equal(70, Core.Absorption.attraction_speed_mps(internal_snake))
   end)
 
+  it("指定受害者处于拾取冷却时不可吸附或拾取，其他蛇与冷却归零后不受限制", function()
+    local victim = {
+      entity_id = 10,
+      held_skill = nil,
+      x_m = 0,
+      y_m = 0,
+      heading_rad = 0,
+      attributes = { magnet_tier = 1 },
+      buffs = { vacuum_ticks = 0 },
+    }
+    local bystander = {
+      entity_id = 11,
+      held_skill = nil,
+      x_m = 0,
+      y_m = 0,
+      heading_rad = 0,
+      attributes = { magnet_tier = 1 },
+      buffs = { vacuum_ticks = 0 },
+    }
+    local pickup = {
+      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
+      cooldown_entity_id = 10,
+      cooldown_ticks = 30,
+    }
+    assert.is_false(Core.Absorption.can_absorb(victim, pickup))
+    assert.is_true(Core.Absorption.can_absorb(bystander, pickup))
+
+    pickup.cooldown_ticks = 0
+    assert.is_true(Core.Absorption.can_absorb(victim, pickup))
+    pickup.cooldown_ticks = 30
+    pickup.cooldown_entity_id = 11
+    assert.is_true(Core.Absorption.can_absorb(victim, pickup))
+    assert.is_false(Core.Absorption.can_absorb(bystander, pickup))
+  end)
+
   it("吸附目标按当前速度逐 tick 飞向蛇头，进入蛇头碰撞半径即触达拾取", function()
     local function snapshot_snake(speed_tier, speed_boots_ticks, giantize_ticks)
       return {

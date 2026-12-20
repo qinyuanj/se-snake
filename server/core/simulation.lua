@@ -11,6 +11,7 @@ local Movement = require("server.core.movement")
 local Absorption = require("server.core.absorption")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
+local DropPool = require("server.core.drop_pool")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
 
@@ -35,7 +36,9 @@ local function step_entity_settlement(_sim, _tick) end
 local function step_collision_kill(sim, _tick)
   Collision.step(sim._state, sim._events)
 end
-local function step_death_drop(_sim, _tick) end
+local function step_death_drop(sim, _tick)
+  Collision.settle_deaths(sim._state, sim._events)
+end
 local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
 end
@@ -100,9 +103,10 @@ function Simulation:step()
   local state = self._state
   state.tick = state.tick + 1
   local tick = state.tick
-  -- 在 tick 边界先推进既有保护、Buff、放置物、飞行物与特效计时，保证本 tick 新获得的状态拥有完整时长。
+  -- 在 tick 边界先推进保护、Buff、掉落、放置物、飞行物与特效计时，保证本 tick 新获得的状态拥有完整时长。
   Skills.advance_buffs(state)
   Spawn.advance_protection(state)
+  DropPool.advance_timers(state)
   MudSwamp.advance(state, self._events)
   AreaSkills.advance(state, self._events)
   for i = 1, #Phases do

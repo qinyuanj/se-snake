@@ -303,7 +303,7 @@ describe("server.core 公开门面：InkBomb 与 FireRing", function()
     assert.is_not_nil(find_snake(snapshot_after, "acc-body-only"))
 
     local events = sim:drain_events()
-    assert.are.equal(3, #events)
+    assert.are.equal(4, #events)
     assert.are.same({
       event_type = Protocol.EVENT_TYPES.DEATH,
       tick = explosion_tick,
@@ -327,6 +327,15 @@ describe("server.core 公开门面：InkBomb 与 FireRing", function()
       account_id = "acc-caster",
       delta = 1,
     }, events[3])
+    assert.are.same({
+      event_type = Protocol.EVENT_TYPES.DROP,
+      tick = explosion_tick,
+      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
+      source_entity_id = inside_before.entity_id,
+      pickup_id = events[4].pickup_id,
+      x_m = events[4].x_m,
+      y_m = events[4].y_m,
+    }, events[4])
     assert.are.same(events, encode_events(events))
     assert.are.equal(target_y_m, inside_before.y_m)
   end)
@@ -410,7 +419,7 @@ describe("server.core 公开门面：InkBomb 与 FireRing", function()
     assert.are.equal("integer", math.type(effect.remaining_ticks))
 
     local events = sim:drain_events()
-    assert.are.equal(4, #events)
+    assert.are.equal(5, #events)
     assert.are.same({
       event_type = Protocol.EVENT_TYPES.SKILL_CAST,
       tick = cast_tick,
@@ -445,6 +454,15 @@ describe("server.core 公开门面：InkBomb 与 FireRing", function()
       account_id = "acc-caster",
       delta = 1,
     }, events[4])
+    assert.are.same({
+      event_type = Protocol.EVENT_TYPES.DROP,
+      tick = cast_tick,
+      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
+      source_entity_id = inside_before.entity_id,
+      pickup_id = events[5].pickup_id,
+      x_m = events[5].x_m,
+      y_m = events[5].y_m,
+    }, events[5])
     assert.are.same(events, encode_events(events))
 
     local encoded_snapshot = encode_snapshot(snapshot, 1)

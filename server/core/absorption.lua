@@ -6,6 +6,7 @@ local Events = require("server.core.events")
 local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
+local DropPool = require("server.core.drop_pool")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -26,6 +27,9 @@ end
 ---@return boolean
 function Absorption.can_absorb(snake, pickup)
   if snake == nil or pickup == nil then
+    return false
+  end
+  if DropPool.is_in_cooldown(pickup, snake.entity_id) then
     return false
   end
   local pickup_kind = pickup.pickup_kind
@@ -164,7 +168,9 @@ local function step_direct_collision(state, events)
           local dx_m = pickup.x_m - snake.x_m
           local dy_m = pickup.y_m - snake.y_m
           local contact_radius_m = Collision.effective_radius_m(snake)
-          if dx_m * dx_m + dy_m * dy_m <= contact_radius_m * contact_radius_m then
+          if dx_m * dx_m + dy_m * dy_m <= contact_radius_m * contact_radius_m
+            and not DropPool.is_in_cooldown(pickup, snake.entity_id)
+          then
             pick_pickup(state, events, snake, pickup)
             break
           end

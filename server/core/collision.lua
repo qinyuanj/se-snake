@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Revive = require("server.core.revive")
 local Attributes = require("server.core.attributes")
+local DropPool = require("server.core.drop_pool")
 
 local Config = Kernel.Config
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
@@ -338,6 +339,7 @@ function Collision.settle_deaths(state, events)
           cause
         )
       end
+      DropPool.settle_death(state, events, snake)
       Revive.begin_waiting(state, snake)
       state:release_snake_at(i)
     end

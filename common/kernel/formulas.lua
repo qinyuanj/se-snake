@@ -121,4 +121,46 @@ function Formulas.absorptionSpeedMps(currentSnakeSpeedMps)
   )
 end
 
+-- 蛇身掉落仅计本局成长节与 1 节基础蛇身，即从实际节数中扣除永久蛇身等级，保底 1 个。
+function Formulas.deathFood10DropCount(segmentCount, permanentBodyLevels)
+  local segments = math.floor(segmentCount or 0)
+  if segments < 0 then
+    segments = 0
+  end
+  local permanent = math.floor(permanentBodyLevels or 0)
+  if permanent < 0 then
+    permanent = 0
+  end
+  local effective_segments = segments - permanent
+  if effective_segments < 0 then
+    effective_segments = 0
+  elseif effective_segments > segments then
+    effective_segments = segments
+  end
+  local drop_config = Config.DROP_POOL
+  local count = math.floor(effective_segments * drop_config.SEGMENT_FOOD10_COUNT_PER_SEGMENT)
+  local minimum = drop_config.MIN_SEGMENT_FOOD10_DROPS
+  if count < minimum then
+    count = minimum
+  end
+  return math.floor(count)
+end
+
+-- 每种局内属性道具按 min(上限, floor(局内拾取数 * 折损比例)) 爆出同类道具。
+function Formulas.statPickupDropCount(pickupCount)
+  local count = math.floor(pickupCount or 0)
+  if count < 0 then
+    return 0
+  end
+  local drop_config = Config.DROP_POOL
+  local drops = math.floor(count * drop_config.STAT_PICKUP_DROP_RATIO)
+  if drops > drop_config.STAT_PICKUP_DROP_CAP_PER_TYPE then
+    drops = drop_config.STAT_PICKUP_DROP_CAP_PER_TYPE
+  end
+  if drops < 0 then
+    drops = 0
+  end
+  return math.floor(drops)
+end
+
 return Formulas
