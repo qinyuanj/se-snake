@@ -1,8 +1,9 @@
--- 会话选色与出生流程：进房先进入安全等待态，合法选色后才生成玩家蛇体。
+-- 会话选色、永久强化与出生流程：进房先进入安全等待态，合法选色后才生成玩家蛇体。
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Spawn = require("server.core.spawn")
 local Revive = require("server.core.revive")
+local Skills = require("server.core.skills")
 
 local Config = Kernel.Config
 local MIN_COLOR_INDEX = Protocol.LIMITS.MIN_COLOR_INDEX
@@ -24,8 +25,14 @@ local UPGRADE_LIMITS = {
   },
 }
 
-local function normalize_upgrades(source)
-  local upgrades = {}
+local UPGRADE_MAX_BY_KEY = {}
+for i = 1, #UPGRADE_LIMITS do
+  local item = UPGRADE_LIMITS[i]
+  UPGRADE_MAX_BY_KEY[item.key] = item.max
+end
+
+local function normalize_permanent_levels(source)
+  local levels = {}
   for i = 1, #UPGRADE_LIMITS do
     local item = UPGRADE_LIMITS[i]
     local level = 0
@@ -41,9 +48,9 @@ local function normalize_upgrades(source)
         level = integer
       end
     end
-    upgrades[item.key] = level
+    levels[item.key] = level
   end
-  return upgrades
+  return levels
 end
 
 local function valid_account_id(account_id)
@@ -77,17 +84,64 @@ function Session.enter(state, account_id)
   local session = {
     status = STATUS_WAITING,
     color_index = nil,
+    permanent_levels = normalize_permanent_levels(state.permanent_upgrades_by_account[account_id]),
     entity_id = nil,
     gold_beans = 0,
     paradise_coins = 0,
     lifetime_revive_count = 0,
     session_revive_count = 0,
-    upgrades = normalize_upgrades(state.permanent_upgrades_by_account[account_id]),
     revive_waiting = nil,
   }
   state.sessions[account_id] = session
   state.session_order[#state.session_order + 1] = account_id
   return session
+end
+
+-- 永久等级写入账号会话；蛇体在出生与复活时读取，不直接改写当前存活蛇体。
+---@param state SimulationState
+---@param account_id string
+---@param levels table
+---@return boolean, string?
+function Session.set_permanent_levels(state, account_id, levels)
+  if not valid_account_id(account_id) then
+    return false, "账号标识非法"
+  end
+  if type(levels) ~= "table" then
+    return false, "永久等级必须是表"
+  end
+  local accepted = {}
+  for key, value in pairs(levels) do
+    local max_levels = UPGRADE_MAX_BY_KEY[key]
+    if max_levels == nil then
+      return false, "未知永久等级字段: " .. tostring(key)
+    end
+    if type(value) ~= "number"
+      or math.tointeger(value) == nil
+      or value < 0
+      or value > max_levels
+    then
+      return false, "永久等级非法: " .. tostring(key)
+    end
+    accepted[key] = math.tointeger(value)
+  end
+  local existing = state.sessions[account_id]
+  local base = existing ~= nil and existing.permanent_levels
+    or state.permanent_upgrades_by_account[account_id]
+  local merged = normalize_permanent_levels(base)
+  for key, value in pairs(accepted) do
+    merged[key] = value
+  end
+  ---@type table?
+  local session = existing
+  if session == nil then
+    session = Session.enter(state, account_id)
+  end
+  if session == nil then
+    return false, "账号标识非法"
+  end
+  session.permanent_levels = merged
+  state.permanent_upgrades_by_account[account_id] = normalize_permanent_levels(merged)
+  return true
 end
 
 ---@param state SimulationState
@@ -106,7 +160,7 @@ function Session.select_color(state, account_id, color_index)
   if state:find_snake_by_account(account_id) ~= nil then
     return nil
   end
-  local snake = Spawn.spawn_player(state, account_id, normalized, session.upgrades)
+  local snake = Spawn.spawn_player(state, account_id, normalized)
   if snake == nil then
     return nil
   end
@@ -140,7 +194,7 @@ function Session.choose_revive(state, account_id, mode)
   if Revive.remaining_ticks(state, session) > 0 then
     return nil, nil, "复活倒计时尚未归零"
   end
-  local snake = Spawn.spawn_player(state, account_id, session.color_index, session.upgrades)
+  local snake = Spawn.spawn_player(state, account_id, session.color_index)
   if snake == nil then
     return nil, nil, "出生点分配失败"
   end
@@ -155,14 +209,23 @@ end
 ---@param account_id string
 ---@return boolean
 function Session.leave(state, account_id)
-  if not valid_account_id(account_id) or state.sessions[account_id] == nil then
+  if not valid_account_id(account_id) then
     return false
   end
+  local session = state.sessions[account_id]
+  if session == nil then
+    return false
+  end
+  local entity_id = session.entity_id
   for i = 1, state.snake_capacity do
     local snake = state.snakes[i]
     if snake ~= nil and snake.in_use and snake.account_id == account_id then
+      entity_id = snake.entity_id
       state:release_snake_at(i)
     end
+  end
+  if entity_id ~= nil then
+    Skills.clear_placed_on_leave(state, entity_id)
   end
   state.sessions[account_id] = nil
   local order = state.session_order

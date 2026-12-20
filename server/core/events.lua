@@ -28,6 +28,7 @@ local EVENT_FIELDS = {
   "pickup_id",
   "pickup_kind",
   "score_delta",
+  "stat_pickup_count",
   "skill",
   "target_x_m",
   "target_y_m",

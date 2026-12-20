@@ -3,35 +3,42 @@ local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Movement = require("server.core.movement")
 local Events = require("server.core.events")
+local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
+local Skills = require("server.core.skills")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local FORWARD_ARC_COS = math.cos(math.rad(Config.ABSORPTION.FORWARD_ARC_DEG / 2))
+local DISGUISE_MINE = Protocol.SKILLS.DISGUISE_MINE
 -- 半圆边界取闭区间，容忍 90° 三角函数在浮点运算下的微小误差。
 local ARC_BOUNDARY_EPSILON_M = 1e-9
 
 local Absorption = {}
 
-local function attributes_of(snake)
-  return snake.attributes or snake
-end
-
-local function buffs_of(snake)
-  return snake.buffs or snake
-end
-
 local function is_active_snake(snake)
   return snake ~= nil and snake.in_use and not snake.leaving
 end
 
--- 后续 #14 在此接入已持技能防误顶与 DisguiseMine 豁免；本票保持所有在场拾取物可吸。
 ---@param snake table?
 ---@param pickup table?
 ---@return boolean
 function Absorption.can_absorb(snake, pickup)
-  return snake ~= nil and pickup ~= nil
+  if snake == nil or pickup == nil then
+    return false
+  end
+  local pickup_kind = pickup.pickup_kind
+  if pickup_kind == nil then
+    pickup_kind = pickup.kind
+  end
+  if type(pickup_kind) ~= "string" or pickup_kind == DISGUISE_MINE then
+    return false
+  end
+  if Config.FOOD[pickup_kind] ~= nil or Config.STAT_PICKUPS[pickup_kind] ~= nil then
+    return true
+  end
+  return Skills.is_skill(pickup_kind) and snake.held_skill == nil
 end
 
 ---@param snake table?
@@ -40,13 +47,7 @@ function Absorption.effective_radius_m(snake)
   if snake == nil then
     return 0
   end
-  local attributes = attributes_of(snake)
-  local buffs = buffs_of(snake)
-  return Formulas.effectiveMagnetRadiusM(
-    0,
-    attributes.magnet_tier or 0,
-    (buffs.vacuum_ticks or 0) > 0
-  )
+  return Attributes.magnet_radius_m(snake)
 end
 
 ---@param snake table
@@ -75,7 +76,7 @@ end
 ---@param snake table
 ---@return number
 function Absorption.attraction_speed_mps(snake)
-  return Formulas.absorptionSpeedMps(Movement.effective_speed_mps(snake))
+  return Formulas.absorptionSpeedMps(Attributes.speed_mps(snake))
 end
 
 ---@param snake table
@@ -99,10 +100,19 @@ function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m)
 end
 
 local function apply_pickup(snake, pickup_kind)
-  -- 后续 #12 / #14 按 pickup_kind 在此接入 StatPickup 与 SkillPickup 效果。
+  local stat_pickup_count = Attributes.apply_stat_pickup(snake, pickup_kind)
+  if stat_pickup_count ~= nil then
+    if Config.STAT_PICKUPS[pickup_kind].ATTRIBUTE == "SIZE" then
+      Movement.sync_segments(snake)
+    end
+    return 0, stat_pickup_count
+  end
+  if Skills.pickup(snake, pickup_kind) then
+    return 0, nil
+  end
   local food = Config.FOOD[pickup_kind]
   if food == nil then
-    return 0
+    return 0, nil
   end
   local score_delta = food.SCORE
   snake.score = snake.score + score_delta
@@ -116,7 +126,7 @@ local function apply_pickup(snake, pickup_kind)
     snake.segment_y_m = snake.segment_y_m or {}
   end
   Movement.sync_segments(snake)
-  return score_delta
+  return score_delta, nil
 end
 
 local function pick_pickup(state, events, snake, pickup)
@@ -127,7 +137,7 @@ local function pick_pickup(state, events, snake, pickup)
   if not state.pickups:remove(pickup_id) then
     return false
   end
-  local score_delta = apply_pickup(snake, pickup_kind)
+  local score_delta, stat_pickup_count = apply_pickup(snake, pickup_kind)
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.PICKUP, state.tick)
     if event ~= nil then
@@ -137,6 +147,7 @@ local function pick_pickup(state, events, snake, pickup)
       event.x_m = x_m
       event.y_m = y_m
       event.score_delta = score_delta
+      event.stat_pickup_count = stat_pickup_count
     end
   end
   return true
@@ -177,7 +188,7 @@ local function find_absorbing_snake(state, pickup)
   local owner_id = pickup.absorbed_by_entity_id or 0
   if owner_id ~= 0 then
     local owner = find_snake_by_entity_id(state, owner_id)
-    if is_active_snake(owner) then
+    if is_active_snake(owner) and Absorption.can_absorb(owner, pickup) then
       return owner
     end
     pickup.absorbed_by_entity_id = 0

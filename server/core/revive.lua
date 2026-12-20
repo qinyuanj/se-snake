@@ -22,10 +22,10 @@ function Revive.begin_waiting(state, snake)
   if session == nil then
     return false
   end
-  local upgrades = session.upgrades
+  local permanent_levels = session.permanent_levels
   local time_card_count = 0
-  if upgrades ~= nil then
-    time_card_count = upgrades.REVIVE_TIME_CARD or 0
+  if permanent_levels ~= nil then
+    time_card_count = permanent_levels.REVIVE_TIME_CARD or 0
   end
   local total_ticks = assert(math.tointeger(Formulas.reviveWaitTicks(
     session.session_revive_count or 0,
@@ -91,7 +91,7 @@ function Revive.build_local_player(state, account_id, session)
   if session == nil or session.entity_id == nil then
     return nil
   end
-  local upgrades = session.upgrades
+  local permanent_levels = session.permanent_levels
   local player = {
     entity_id = session.entity_id,
     account_id = account_id,
@@ -100,11 +100,11 @@ function Revive.build_local_player(state, account_id, session)
     lifetime_revive_count = session.lifetime_revive_count or 0,
     session_revive_count = session.session_revive_count or 0,
     upgrades = {
-      SNAKE_BODY = upgrades.SNAKE_BODY,
-      SPEED = upgrades.SPEED,
-      SIZE = upgrades.SIZE,
-      MAGNET = upgrades.MAGNET,
-      REVIVE_TIME_CARD = upgrades.REVIVE_TIME_CARD,
+      SNAKE_BODY = permanent_levels.SNAKE_BODY,
+      SPEED = permanent_levels.SPEED,
+      SIZE = permanent_levels.SIZE,
+      MAGNET = permanent_levels.MAGNET,
+      REVIVE_TIME_CARD = permanent_levels.REVIVE_TIME_CARD,
     },
   }
   local waiting = session.revive_waiting

@@ -4,7 +4,9 @@ local Events = require("server.core.events")
 local Phases = require("server.core.phases")
 local Spawn = require("server.core.spawn")
 local Absorption = require("server.core.absorption")
+local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
+local Skills = require("server.core.skills")
 
 return {
   Simulation = Simulation,
@@ -23,6 +25,17 @@ return {
     effective_radius_m = Absorption.effective_radius_m,
     is_in_forward_semicircle = Absorption.is_in_forward_semicircle,
   },
+  Attributes = {
+    speed_tier = Attributes.speed_tier,
+    size_tier = Attributes.size_tier,
+    magnet_tier = Attributes.magnet_tier,
+    speed_mps = Attributes.speed_mps,
+    diameter_m = Attributes.diameter_m,
+    head_collision_radius_m = Attributes.head_collision_radius_m,
+    segment_collision_radius_m = Attributes.segment_collision_radius_m,
+    follow_spacing_m = Attributes.follow_spacing_m,
+    magnet_radius_m = Attributes.magnet_radius_m,
+  },
   Collision = {
     effective_radius_m = Collision.effective_radius_m,
     head_on_body_contact = Collision.head_on_body_contact,
@@ -30,5 +43,11 @@ return {
     is_invulnerable = Collision.is_invulnerable,
     is_wall_contact = Collision.is_wall_contact,
     is_wall_lethal = Collision.is_wall_lethal,
+  },
+  Skills = {
+    can_cast = Skills.can_cast,
+    clear_placed_on_leave = Skills.clear_placed_on_leave,
+    duration_ticks = Skills.duration_ticks,
+    is_skill = Skills.is_skill,
   },
 }

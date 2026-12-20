@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Movement = require("server.core.movement")
+local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
 
 local Config = Kernel.Config
@@ -20,22 +21,8 @@ local SNAKE_CLEARANCE_SQ = SNAKE_CLEARANCE_M * SNAKE_CLEARANCE_M
 local SAFE_POINT_RANDOM_ATTEMPTS = 64
 local SAFE_POINT_FALLBACK_GRID_SEGMENTS = 8
 local MAX_BODY_LEVELS = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
-local MAX_SPEED_LEVELS = Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
-local MAX_SIZE_LEVELS = Config.ATTRIBUTES.SIZE.MAX_BASE_TIERS
-local MAX_MAGNET_LEVELS = Config.ATTRIBUTES.MAGNET.MAX_BASE_TIERS
 
 local Spawn = {}
-
-local function normalized_level(value, maximum)
-  local level = value or 0
-  if level < 0 then
-    return 0
-  end
-  if level > maximum then
-    return maximum
-  end
-  return level
-end
 
 ---@return number
 local function nearest_distance_sq(blockers, x_m, y_m)
@@ -137,16 +124,37 @@ end
 ---@param snake table
 ---@param account_id string
 ---@param color_index integer
----@param upgrades table?
-function Spawn.place_player(state, snake, account_id, color_index, upgrades)
-  upgrades = upgrades or {}
-  local body_levels = normalized_level(upgrades.SNAKE_BODY, MAX_BODY_LEVELS)
-  local speed_tier = normalized_level(upgrades.SPEED, MAX_SPEED_LEVELS)
-  local size_tier = normalized_level(upgrades.SIZE, MAX_SIZE_LEVELS)
-  local magnet_tier = normalized_level(upgrades.MAGNET, MAX_MAGNET_LEVELS)
+function Spawn.place_player(state, snake, account_id, color_index)
+  local session = state.sessions[account_id]
+  local permanent_levels = session ~= nil and session.permanent_levels or nil
+  local body_levels = permanent_levels ~= nil and permanent_levels.SNAKE_BODY or 0
+  if body_levels < 0 then
+    body_levels = 0
+  elseif body_levels > MAX_BODY_LEVELS then
+    body_levels = MAX_BODY_LEVELS
+  end
+  snake.kind = Protocol.ENTITY_KINDS.PLAYER
+  snake.account_id = account_id
+  snake.color_index = color_index
+  snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
+  snake.permanent_size_levels = permanent_levels ~= nil and permanent_levels.SIZE or 0
+  snake.permanent_magnet_levels = permanent_levels ~= nil and permanent_levels.MAGNET or 0
+  snake.speed_pickup_count = 0
+  snake.size_pickup_count = 0
+  snake.magnet_pickup_count = 0
+  snake.score = Formulas.initialScore(body_levels)
+  snake.speed_boots_ticks = 0
+  snake.giantize_ticks = 0
+  snake.vacuum_ticks = 0
+  snake.golden_bell_ticks = 0
+  snake.protection_ticks = SPAWN_PROTECTION_TICKS
+  snake.mud_slowed = false
+  snake.held_skill = nil
+  snake.leaving = false
+
   local blockers = collect_blockers(state, snake)
   local heading_rad = state.rng:range_float(-math.pi, math.pi)
-  local spacing_m = Formulas.effectiveFollowSpacingM(0, size_tier, false)
+  local spacing_m = Attributes.follow_spacing_m(snake)
   local dir_x = math.cos(heading_rad)
   local dir_y = math.sin(heading_rad)
   local segment_offset_x_m = -dir_x * spacing_m
@@ -157,24 +165,9 @@ function Spawn.place_player(state, snake, account_id, color_index, upgrades)
     segment_offset_x_m,
     segment_offset_y_m
   )
-  snake.kind = Protocol.ENTITY_KINDS.PLAYER
-  snake.account_id = account_id
-  snake.color_index = color_index
   snake.x_m = x_m
   snake.y_m = y_m
   snake.heading_rad = heading_rad
-  snake.score = Formulas.initialScore(body_levels)
-  snake.speed_tier = speed_tier
-  snake.size_tier = size_tier
-  snake.magnet_tier = magnet_tier
-  snake.speed_boots_ticks = 0
-  snake.giantize_ticks = 0
-  snake.vacuum_ticks = 0
-  snake.golden_bell_ticks = 0
-  snake.protection_ticks = SPAWN_PROTECTION_TICKS
-  snake.mud_slowed = false
-  snake.held_skill = nil
-  snake.leaving = false
 
   local segment_count = Formulas.segmentsFromScore(snake.score)
   if segment_count > MAX_SEGMENTS then
@@ -199,14 +192,13 @@ end
 ---@param state SimulationState
 ---@param account_id string
 ---@param color_index integer
----@param upgrades table?
 ---@return table?
-function Spawn.spawn_player(state, account_id, color_index, upgrades)
+function Spawn.spawn_player(state, account_id, color_index)
   local snake = state:allocate_snake()
   if not snake then
     return nil
   end
-  Spawn.place_player(state, snake, account_id, color_index, upgrades)
+  Spawn.place_player(state, snake, account_id, color_index)
   return snake
 end
 

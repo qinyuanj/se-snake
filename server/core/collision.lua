@@ -3,9 +3,9 @@ local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local Revive = require("server.core.revive")
+local Attributes = require("server.core.attributes")
 
 local Config = Kernel.Config
-local Formulas = Kernel.Formulas
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 
@@ -19,10 +19,6 @@ local function clamp(value, lower, upper)
     return upper
   end
   return value
-end
-
-local function attributes_of(snake)
-  return snake.attributes or snake
 end
 
 local function buffs_of(snake)
@@ -57,13 +53,7 @@ function Collision.effective_radius_m(snake)
   if snake == nil then
     return 0
   end
-  local attributes = attributes_of(snake)
-  local buffs = buffs_of(snake)
-  return Formulas.effectiveDiameterM(
-    0,
-    attributes.size_tier or 0,
-    (buffs.giantize_ticks or 0) > 0
-  ) / 2
+  return Attributes.head_collision_radius_m(snake)
 end
 
 ---@param snake table?
