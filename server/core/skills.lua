@@ -4,6 +4,7 @@ local Protocol = require("common.protocol.api").Protocol
 local Events = require("server.core.events")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Scalpel = require("server.core.scalpel")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -72,6 +73,7 @@ function Skills.can_cast(snake, skill)
   end
   return BUFF_FIELDS[skill] ~= nil
     or skill == Protocol.SKILLS.MUD_SWAMP
+    or skill == Protocol.SKILLS.SCALPEL
     or AREA_SKILLS[skill] == true
 end
 
@@ -92,6 +94,9 @@ function Skills.cast(state, snake, skill, events)
   end
   if skill == Protocol.SKILLS.FIRE_RING then
     return AreaSkills.cast_fire_ring(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.SCALPEL then
+    return Scalpel.cast(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
