@@ -1,0 +1,1089 @@
+local Protocol = require("common.protocol.api").Protocol
+
+local function encode_ok(message)
+  local wire, err = Protocol.encode(message)
+  assert.is_nil(err, tostring(err))
+  assert.is_string(wire)
+  return wire
+end
+
+local function decode_ok(wire)
+  local message, err = Protocol.decode(wire)
+  assert.is_nil(err, tostring(err))
+  assert.is_table(message)
+  return message
+end
+
+local SKILL_NAMES = {
+  "InkBomb", "FireRing", "MudSwamp", "AutoTurret", "Scalpel",
+  "GoldenBell", "Vacuum", "SpeedBoots", "Giantize", "DisguiseMine",
+}
+local REVIVE_MODES = { "free", "paradise_coin", "keep_revive" }
+local UPGRADE_PRODUCTS = { "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }
+
+local function round_trip(message)
+  return decode_ok(encode_ok(message))
+end
+
+describe("双端协议与安全编解码", function()
+  it("协议版本与通道契约向双端公开", function()
+    assert.are.equal(1, Protocol.VERSION)
+    assert.are.equal("snake:command", Protocol.CHANNELS.COMMAND)
+    assert.are.equal("snake:snapshot", Protocol.CHANNELS.SNAPSHOT)
+    assert.are.equal("snake:event", Protocol.CHANNELS.EVENT)
+    assert.are.equal("snake:revive", Protocol.CHANNELS.REVIVE)
+    assert.are.equal("snake:shop", Protocol.CHANNELS.SHOP)
+    assert.are.equal("snake:leaderboard", Protocol.CHANNELS.LEADERBOARD)
+  end)
+
+  it("进房指令可编解码往返并保留版本、通道、序号与请求 ID", function()
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 7, {
+      request_id = "acc-1:req-7",
+    })
+    local decoded = decode_ok(encode_ok(message))
+    assert.are.same(message, decoded)
+  end)
+
+  it("选色指令覆盖 1 到 12 号配色并拒绝越界配色", function()
+    for _, color_index in ipairs({ 1, 6, 12 }) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, color_index, {
+        request_id = "sel-" .. tostring(color_index),
+        color_index = color_index,
+      })
+      assert.are.same(message, round_trip(message))
+    end
+    for _, color_index in ipairs({ 0, 13, -1, 1.5 }) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 1, {
+        request_id = "sel-bad",
+        color_index = color_index,
+      })
+      local encoded, err = Protocol.encode(message)
+      assert.is_nil(encoded)
+      assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    end
+  end)
+
+  it("方向输入保留合法向量并将分量钳制到单位范围", function()
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 3, {
+      direction_x = 1,
+      direction_y = -0.5,
+    })
+    assert.are.same(message, round_trip(message))
+
+    local clamped = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
+      direction_x = 9.5,
+      direction_y = -7,
+    })
+    local decoded = round_trip(clamped)
+    assert.are.equal(9.5, clamped.direction_x)
+    assert.are.equal(1, decoded.direction_x)
+    assert.are.equal(-1, decoded.direction_y)
+
+    local released = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 5, {
+      direction_x = 0,
+      direction_y = 0,
+    })
+    assert.are.same(released, round_trip(released))
+  end)
+
+  it("释放技能指令覆盖全部十种技能并拒绝未知技能", function()
+    for i, skill in ipairs(SKILL_NAMES) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, i, {
+        request_id = "cast-" .. tostring(i),
+        skill = skill,
+      })
+      assert.are.same(message, round_trip(message))
+    end
+    local bad = Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, 20, {
+      request_id = "cast-bad",
+      skill = "UnknownSkill",
+    })
+    local encoded, err = Protocol.encode(bad)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
+  it("复活方式选择覆盖免费、乐园币与保级复活并拒绝未知方式", function()
+    for i, mode in ipairs(REVIVE_MODES) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, i, {
+        request_id = "revive-" .. tostring(i),
+        mode = mode,
+      })
+      assert.are.same(message, round_trip(message))
+    end
+    local bad = Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 9, {
+      request_id = "revive-bad",
+      mode = "resurrect",
+    })
+    local encoded, err = Protocol.encode(bad)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
+  it("商城购买请求覆盖五种永久强化并拒绝未知商品", function()
+    for i, product in ipairs(UPGRADE_PRODUCTS) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, i, {
+        request_id = "buy-" .. tostring(i),
+        product = product,
+      })
+      assert.are.same(message, round_trip(message))
+    end
+    local bad = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 9, {
+      request_id = "buy-bad",
+      product = "skin",
+    })
+    local encoded, err = Protocol.encode(bad)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
+  it("GM 指令可编解码并校验实体 ID、坐标、技能与文本边界", function()
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 2, {
+      request_id = "gm-2",
+      action = "spawn_pickup",
+      target_id = Protocol.LIMITS.MAX_ENTITY_ID,
+      x_m = 125,
+      y_m = -125,
+      pickup_kind = "Food5",
+      skill = "FireRing",
+      value = 3.25,
+      text = "调试\n中文",
+    })
+    local decoded = round_trip(message)
+    assert.are.equal(Protocol.LIMITS.MAX_ENTITY_ID, decoded.target_id)
+    assert.are.equal(Protocol.LIMITS.ARENA_MAX_M, decoded.x_m)
+    assert.are.equal(Protocol.LIMITS.ARENA_MIN_M, decoded.y_m)
+    assert.are.equal("调试\n中文", decoded.text)
+
+    local bad_entity = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 3, {
+      request_id = "gm-3",
+      action = "kill",
+      target_id = 0,
+    })
+    local encoded, err = Protocol.encode(bad_entity)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
+  it("请求 ID 与序号覆盖合法边界并拒绝空值、超长、非法字符与越界序号", function()
+    local min_request = string.rep("a", 1)
+    local max_request = string.rep("a", Protocol.LIMITS.MAX_REQUEST_ID_BYTES)
+    for i, request_id in ipairs({ min_request, max_request, "Acc_1.req:7@x" }) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, i - 1, {
+        request_id = request_id,
+      })
+      assert.are.same(message, round_trip(message))
+    end
+    local too_long = string.rep("a", Protocol.LIMITS.MAX_REQUEST_ID_BYTES + 1)
+    for _, request_id in ipairs({ "", too_long, "bad id", "bad/id", "bad\nid" }) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 0, {
+        request_id = request_id,
+      })
+      local encoded, err = Protocol.encode(message)
+      assert.is_nil(encoded)
+      assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    end
+    local max_seq_message = Protocol.new_message(
+      Protocol.MESSAGE_TYPES.ENTER_ROOM, Protocol.LIMITS.MAX_SEQ, { request_id = "seq-max" }
+    )
+    assert.are.same(max_seq_message, round_trip(max_seq_message))
+    for _, seq in ipairs({ -1, Protocol.LIMITS.MAX_SEQ + 1, 1.5 }) do
+      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
+        request_id = "seq-bad",
+      })
+      local encoded, err = Protocol.encode(message)
+      assert.is_nil(encoded)
+      assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    end
+  end)
+
+  it("协议消息类型覆盖全部客户端指令与服务端数据", function()
+    local expected = {
+      "enter_room", "select_color", "direction_input", "cast_skill",
+      "choose_revive", "purchase_request", "gm_command",
+      "snapshot", "event", "revive_countdown", "revive_result",
+      "purchase_result", "leaderboard",
+    }
+    local present = {}
+    for _, value in pairs(Protocol.MESSAGE_TYPES) do
+      present[value] = true
+    end
+    for _, name in ipairs(expected) do
+      assert.is_true(present[name] == true, "缺少消息类型: " .. name)
+    end
+  end)
+
+  it("只读状态快照可编解码往返并保留蛇、拾取物、放置物、投射物、特效与本地玩家状态", function()
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 10, {
+      tick = 120,
+      snakes = {
+        {
+          entity_id = 1,
+          kind = "player",
+          account_id = "acc-1",
+          color_index = 3,
+          x_m = -50.5,
+          y_m = 25.25,
+          heading_rad = 1.5,
+          score = 40,
+          segments = {
+            { x_m = -51, y_m = 24 },
+            { x_m = -51.5, y_m = 23 },
+          },
+          attributes = { speed_tier = 2, size_tier = 1, magnet_tier = 3 },
+          buffs = {
+            speed_boots_ticks = 900,
+            giantize_ticks = 0,
+            vacuum_ticks = 0,
+            golden_bell_ticks = 30,
+            protection_ticks = 90,
+            mud_slowed = true,
+          },
+          held_skill = "InkBomb",
+          leaving = false,
+        },
+        {
+          entity_id = 2,
+          kind = "npc",
+          color_index = 12,
+          x_m = 99,
+          y_m = -99,
+          heading_rad = -3.0,
+          score = 10,
+          segments = {},
+          attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+          buffs = {
+            speed_boots_ticks = 0,
+            giantize_ticks = 0,
+            vacuum_ticks = 0,
+            golden_bell_ticks = 0,
+            protection_ticks = 0,
+            mud_slowed = false,
+          },
+          leaving = true,
+        },
+      },
+      pickups = {
+        { entity_id = 10, pickup_kind = "Food5", x_m = 12.5, y_m = -3.5, pool = "natural" },
+        {
+          entity_id = 11,
+          pickup_kind = "Food10",
+          x_m = 13,
+          y_m = -4,
+          pool = "drop",
+          expires_in_ticks = 1800,
+          cooldown_entity_id = 1,
+          cooldown_ticks = 30,
+        },
+      },
+      placed = {
+        {
+          entity_id = 20,
+          kind = "MudSwamp",
+          owner_id = 1,
+          color_index = 3,
+          x_m = 10,
+          y_m = 10,
+          radius_m = 10,
+          remaining_ticks = 900,
+          activation_ticks = 12,
+        },
+        {
+          entity_id = 21,
+          kind = "AutoTurret",
+          owner_id = 1,
+          color_index = 3,
+          x_m = 11,
+          y_m = 10,
+          radius_m = 10,
+          remaining_ticks = 800,
+          activation_ticks = 0,
+          cooldown_ticks = 4,
+        },
+        {
+          entity_id = 22,
+          kind = "DisguiseMine",
+          owner_id = 2,
+          color_index = 12,
+          x_m = 11,
+          y_m = 9,
+          radius_m = 0,
+          remaining_ticks = 1700,
+          activation_ticks = 0,
+          disguise_as = "Food5",
+        },
+      },
+      projectiles = {
+        {
+          entity_id = 30,
+          kind = "InkBomb",
+          owner_id = 1,
+          x_m = 15,
+          y_m = 10,
+          target_x_m = 20,
+          target_y_m = 10,
+          radius_m = 5,
+          remaining_ticks = 10,
+        },
+      },
+      effects = {
+        {
+          entity_id = 40,
+          kind = "FireRing",
+          owner_id = 1,
+          x_m = -50.5,
+          y_m = 25.25,
+          radius_m = 5,
+          remaining_ticks = 9,
+        },
+        {
+          entity_id = 41,
+          kind = "ScalpelSlash",
+          owner_id = 2,
+          x_m = 99,
+          y_m = -99,
+          heading_rad = 1.0,
+          length_m = 10,
+          width_m = 2,
+          remaining_ticks = 1,
+        },
+      },
+      revive_waiting = {
+        {
+          entity_id = 50,
+          account_id = "acc-50",
+          remaining_ticks = 240,
+          total_ticks = 300,
+          session_revive_count = 2,
+          death_x_m = 1,
+          death_y_m = 2,
+        },
+      },
+      local_player = {
+        entity_id = 50,
+        account_id = "acc-50",
+        gold_beans = 120,
+        paradise_coins = 300,
+        lifetime_revive_count = 7,
+        session_revive_count = 2,
+        upgrades = { SNAKE_BODY = 2, SPEED = 5, SIZE = 3, MAGNET = 4, REVIVE_TIME_CARD = 1 },
+        revive = {
+          remaining_ticks = 240,
+          total_ticks = 300,
+          available_modes = { "free", "paradise_coin", "keep_revive" },
+        },
+      },
+    })
+    assert.are.same(message, round_trip(message))
+  end)
+
+  it("领域事件消息覆盖出生、拾取、技能、阵亡、击杀、掉落、复活、购买、榜单增量与 GM 注入", function()
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 11, {
+      events = {
+        {
+          event_type = "spawn",
+          tick = 100,
+          entity_id = 1,
+          kind = "player",
+          account_id = "acc-1",
+          color_index = 3,
+          x_m = -50,
+          y_m = 25,
+          heading_rad = 0.5,
+          protection_ticks = 90,
+        },
+        {
+          event_type = "pickup",
+          tick = 101,
+          entity_id = 1,
+          pickup_id = 10,
+          pickup_kind = "Food5",
+          x_m = 12.5,
+          y_m = -3.5,
+          score_delta = 5,
+        },
+        {
+          event_type = "skill_cast",
+          tick = 102,
+          entity_id = 1,
+          skill = "InkBomb",
+          x_m = -50,
+          y_m = 25,
+          heading_rad = 0.5,
+          target_x_m = 20,
+          target_y_m = 10,
+          radius_m = 5,
+          duration_ticks = 18,
+          length_m = 10,
+          width_m = 2,
+        },
+        {
+          event_type = "skill_hit",
+          tick = 103,
+          entity_id = 1,
+          victim_id = 2,
+          skill = "Scalpel",
+          x_m = 10,
+          y_m = 20,
+          score_delta = -10,
+        },
+        {
+          event_type = "skill_expire",
+          tick = 104,
+          entity_id = 1,
+          skill = "GoldenBell",
+          x_m = 0,
+          y_m = 0,
+        },
+        {
+          event_type = "death",
+          tick = 105,
+          entity_id = 2,
+          cause = "snake_body",
+          killer_id = 1,
+          x_m = 1,
+          y_m = 1,
+        },
+        {
+          event_type = "kill",
+          tick = 105,
+          killer_id = 1,
+          victim_id = 2,
+          cause = "snake_body",
+        },
+        {
+          event_type = "drop",
+          tick = 106,
+          pickup_id = 60,
+          pickup_kind = "Food10",
+          x_m = 2,
+          y_m = 3,
+          source_entity_id = 2,
+        },
+        {
+          event_type = "revive",
+          tick = 107,
+          entity_id = 50,
+          account_id = "acc-50",
+          mode = "keep_revive",
+          x_m = 0,
+          y_m = 0,
+          heading_rad = 1.0,
+          protection_ticks = 90,
+          score = 40,
+          session_revive_count = 3,
+          lifetime_revive_count = 8,
+        },
+        {
+          event_type = "purchase_result",
+          tick = 108,
+          entity_id = 50,
+          account_id = "acc-50",
+          request_id = "buy-1",
+          product = "REVIVE_TIME_CARD",
+          ok = true,
+          level = 2,
+          max_level = 12,
+        },
+        {
+          event_type = "leaderboard_delta",
+          tick = 109,
+          board = "revives",
+          account_id = "acc-50",
+          delta = 1,
+        },
+        {
+          event_type = "gm_inject",
+          tick = 110,
+          action = "set_score",
+          entity_id = 1,
+          x_m = 0,
+          y_m = 0,
+          value = 100,
+          text = "GM",
+        },
+      },
+    })
+    assert.are.same(message, round_trip(message))
+  end)
+
+  it("事件消息拒绝未知事件类型、空事件列表与缺失字段", function()
+    local unknown = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 1, {
+      events = { { event_type = "explode_everything", tick = 1 } },
+    })
+    local encoded, err = Protocol.encode(unknown)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    local missing = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 2, {
+      events = { { event_type = "kill", tick = 1, killer_id = 1 } },
+    })
+    encoded, err = Protocol.encode(missing)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.MISSING_FIELD, err)
+
+    local empty = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 3, { events = {} })
+    encoded, err = Protocol.encode(empty)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
+  it("复活倒计时与复活结果消息可编解码往返", function()
+    local countdown = Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_COUNTDOWN, 20, {
+      entity_id = 50,
+      account_id = "acc-50",
+      remaining_ticks = 240,
+      total_ticks = 300,
+      session_revive_count = 2,
+      available_modes = { "free", "keep_revive" },
+      death_x_m = 1,
+      death_y_m = 2,
+    })
+    assert.are.same(countdown, round_trip(countdown))
+
+    local failed = Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, 21, {
+      request_id = "rev-1",
+      entity_id = 50,
+      account_id = "acc-50",
+      mode = "paradise_coin",
+      ok = false,
+      reason = "insufficient_funds",
+    })
+    assert.are.same(failed, round_trip(failed))
+
+    local succeeded = Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, 22, {
+      request_id = "rev-2",
+      entity_id = 50,
+      mode = "free",
+      ok = true,
+    })
+    assert.are.same(succeeded, round_trip(succeeded))
+  end)
+
+  it("商城购买结果回执保留扣费、等级、限购与减时卡倒计时刷新字段", function()
+    local success = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, 22, {
+      request_id = "buy-1",
+      entity_id = 50,
+      account_id = "acc-50",
+      product = "REVIVE_TIME_CARD",
+      ok = true,
+      level = 2,
+      max_level = 12,
+      cost = 5,
+      currency = "gold_beans",
+      balance = 115,
+      revive_remaining_ticks = 120,
+    })
+    assert.are.same(success, round_trip(success))
+
+    local failure = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, 23, {
+      request_id = "buy-2",
+      entity_id = 50,
+      product = "SNAKE_BODY",
+      ok = false,
+      reason = "max_level",
+      level = 20,
+      max_level = 20,
+      cost = 0,
+      currency = "gold_beans",
+      balance = 115,
+    })
+    assert.are.same(failure, round_trip(failure))
+  end)
+
+  it("榜单数据消息覆盖人屠榜与复活榜并保留数据版本、名次与数值", function()
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 23, {
+      board = "kills",
+      data_version = 42,
+      entries = {
+        { rank = 1, account_id = "acc-1", value = 12 },
+        { rank = 2, account_id = "acc-2", value = 7 },
+      },
+    })
+    assert.are.same(message, round_trip(message))
+
+    local revives = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 24, {
+      board = "revives",
+      data_version = 43,
+      entries = {},
+    })
+    assert.are.same(revives, round_trip(revives))
+
+    local bad = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 25, {
+      board = "contribution",
+      data_version = 1,
+      entries = {},
+    })
+    local encoded, err = Protocol.encode(bad)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+  end)
+
+  it("解码拒绝版本不匹配、未知通道、未知类型与通道错配", function()
+    local enter_wire = encode_ok(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "r1",
+    }))
+    local wrong_version = enter_wire:gsub('"version":1', '"version":2', 1)
+    local decoded, err = Protocol.decode(wrong_version)
+    assert.is_nil(decoded)
+    assert.are.equal(Protocol.ERRORS.VERSION_MISMATCH, err)
+
+    local cases = {
+      {
+        '{"version":1,"channel":"snake:unknown","type":"enter_room","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.UNKNOWN_CHANNEL,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"not_a_message","seq":1}',
+        Protocol.ERRORS.UNKNOWN_TYPE,
+      },
+      {
+        '{"version":1,"channel":"snake:snapshot","type":"enter_room","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.CHANNEL_MISMATCH,
+      },
+      {
+        '{"version":1,"channel":"snake:command","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.MISSING_FIELD,
+      },
+      {
+        '{"version":1,"type":"enter_room","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.MISSING_FIELD,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"enter_room","request_id":"r"}',
+        Protocol.ERRORS.MISSING_FIELD,
+      },
+      {
+        '{"version":"1","channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.INVALID_FIELD,
+      },
+      {
+        '{"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.MISSING_FIELD,
+      },
+    }
+    for _, case in ipairs(cases) do
+      decoded, err = Protocol.decode(case[1])
+      assert.is_nil(decoded)
+      assert.are.equal(case[2], err, case[1])
+    end
+  end)
+
+  it("解码拒绝缺字段、未知字段、错误类型与显式 null", function()
+    local cases = {
+      {
+        '{"version":1,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r"}',
+        Protocol.ERRORS.MISSING_FIELD,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r","extra":1}',
+        Protocol.ERRORS.UNKNOWN_FIELD,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":123}',
+        Protocol.ERRORS.INVALID_FIELD,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":null}',
+        Protocol.ERRORS.INVALID_FIELD,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r","color_index":"3"}',
+        Protocol.ERRORS.INVALID_FIELD,
+      },
+      {
+        '{"version":1,"channel":"snake:command","type":"direction_input","seq":1,"direction_x":1}',
+        Protocol.ERRORS.MISSING_FIELD,
+      },
+    }
+    for _, case in ipairs(cases) do
+      local decoded, err = Protocol.decode(case[1])
+      assert.is_nil(decoded)
+      assert.are.equal(case[2], err, case[1])
+    end
+  end)
+
+  it("解码在原始线格式上钳制坐标、归一化角度并拒绝非有限数值", function()
+    local raw = '{"version":1,"channel":"snake:command","type":"gm_command","seq":1,'
+      .. '"request_id":"gm","action":"spawn","x_m":250.5,"y_m":-250.5}'
+    local decoded, err = Protocol.decode(raw)
+    assert.is_nil(err, tostring(err))
+    assert.are.equal(Protocol.LIMITS.ARENA_MAX_M, decoded.x_m)
+    assert.are.equal(Protocol.LIMITS.ARENA_MIN_M, decoded.y_m)
+
+    local event = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 1, {
+      events = {
+        {
+          event_type = "skill_cast",
+          tick = 1,
+          entity_id = 1,
+          skill = "Scalpel",
+          x_m = 0,
+          y_m = 0,
+          heading_rad = 3 * math.pi + 0.5,
+        },
+      },
+    })
+    local normalized = round_trip(event)
+    assert.is_near(-math.pi + 0.5, normalized.events[1].heading_rad, 1e-12)
+
+    local nan = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 1, {
+      direction_x = 0 / 0,
+      direction_y = 0,
+    })
+    local encoded, encode_err = Protocol.encode(nan)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, encode_err)
+
+    local infinity = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 2, {
+      direction_x = math.huge,
+      direction_y = 0,
+    })
+    encoded, encode_err = Protocol.encode(infinity)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, encode_err)
+  end)
+
+  it("解码对畸形 JSON、超长负载、过深嵌套与任意非字符串输入安全拒绝不抛错", function()
+    local malformed = {
+      "",
+      "not json",
+      "{",
+      '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}x',
+      '{"version":1,"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
+      '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"bad\nraw"}',
+      '{"version":1,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"\\u12"}',
+      '{"version":NaN}',
+      "[",
+      string.rep("[", Protocol.LIMITS.MAX_JSON_DEPTH + 5),
+    }
+    for _, payload in ipairs(malformed) do
+      local ok, decoded, err = pcall(Protocol.decode, payload)
+      assert.is_true(ok)
+      assert.is_nil(decoded)
+      assert.are.equal(Protocol.ERRORS.MALFORMED_WIRE, err, payload)
+    end
+
+    for _, value in ipairs({ 123, true, {}, "[]", "true" }) do
+      local ok, decoded, err = pcall(Protocol.decode, value)
+      assert.is_true(ok)
+      assert.is_nil(decoded)
+      assert.is_not_nil(err)
+    end
+
+    local oversized = string.rep(" ", Protocol.LIMITS.MAX_WIRE_BYTES + 1)
+    local decoded, err = Protocol.decode(oversized)
+    assert.is_nil(decoded)
+    assert.are.equal(Protocol.ERRORS.MESSAGE_TOO_LARGE, err)
+
+    decoded, err = Protocol.decode('{"version":1e999}')
+    assert.is_nil(decoded)
+    assert.are.equal(Protocol.ERRORS.MALFORMED_WIRE, err)
+  end)
+
+  it("字符串字段的转义、中文与 Unicode 码点可安全往返", function()
+    local text = '引号" 反斜杠\\ 换行\n 制表\t 中文'
+    local message = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 1, {
+      request_id = "gm-text",
+      action = "notify",
+      text = text,
+    })
+    assert.are.same(message, round_trip(message))
+
+    local raw = '{"version":1,"channel":"snake:command","type":"gm_command","seq":1,'
+      .. '"request_id":"gm-unicode","action":"notify","text":"\\u4e2d\\u6587\\ud83d\\ude00"}'
+    local decoded, err = Protocol.decode(raw)
+    assert.is_nil(err, tostring(err))
+    assert.are.equal("中文😀", decoded.text)
+  end)
+
+  it("消息构造器拒绝未知类型、保留字段覆盖与非表字段集合", function()
+    local message, err = Protocol.new_message("unknown_type", 1, {})
+    assert.is_nil(message)
+    assert.are.equal(Protocol.ERRORS.UNKNOWN_TYPE, err)
+
+    message, err = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      version = 99,
+      request_id = "r",
+    })
+    assert.is_nil(message)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    message, err = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, "bad")
+    assert.is_nil(message)
+    assert.are.equal(Protocol.ERRORS.INVALID_PAYLOAD, err)
+  end)
+
+  it("指令网关按类型限频并按 tick 确定性恢复额度", function()
+    local gate = Protocol.CommandGate.new()
+    local function direction(seq)
+      return Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, seq, {
+        direction_x = 1,
+        direction_y = 0,
+      })
+    end
+
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", direction(1), 0))
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", direction(2), 0))
+    local verdict, wait_ticks = gate:check("acc-1", direction(3), 0)
+    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, verdict)
+    assert.are.equal(1, wait_ticks)
+
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", direction(3), 1))
+    verdict, wait_ticks = gate:check("acc-1", direction(4), 1)
+    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, verdict)
+    assert.are.equal(1, wait_ticks)
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", direction(4), 2))
+
+    local custom = Protocol.CommandGate.new({
+      limits = {
+        [Protocol.MESSAGE_TYPES.DIRECTION_INPUT] = { capacity = 1, refill_ticks = 5 },
+      },
+    })
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, custom:check("acc-2", direction(1), 10))
+    verdict, wait_ticks = custom:check("acc-2", direction(2), 14)
+    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, verdict)
+    assert.are.equal(1, wait_ticks)
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, custom:check("acc-2", direction(2), 15))
+  end)
+
+  it("重复请求 ID 返回幂等重复且不占限频额度，异类复用判冲突", function()
+    local gate = Protocol.CommandGate.new()
+    local function purchase(seq, request_id, product)
+      return Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = request_id,
+        product = product,
+      })
+    end
+
+    local first = purchase(1, "buy-1", "SNAKE_BODY")
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", first, 0))
+    assert.are.equal(Protocol.VERDICTS.DUPLICATE, gate:check("acc-1", first, 0))
+    assert.are.equal(
+      Protocol.VERDICTS.DUPLICATE,
+      gate:check("acc-1", purchase(2, "buy-1", "SNAKE_BODY"), 0)
+    )
+
+    local conflict = Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "buy-1",
+      mode = "free",
+    })
+    assert.are.equal(Protocol.VERDICTS.REQUEST_ID_CONFLICT, gate:check("acc-1", conflict, 0))
+
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", purchase(4, "buy-2", "SPEED"), 0))
+    local verdict = gate:check("acc-1", purchase(5, "buy-3", "SIZE"), 0)
+    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, verdict)
+    assert.are.equal(Protocol.VERDICTS.DUPLICATE, gate:check("acc-1", first, 0))
+  end)
+
+  it("指令网关要求序号单调递增并把重复或倒退序号判为过期", function()
+    local gate = Protocol.CommandGate.new()
+    local function enter(seq, request_id)
+      return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
+        request_id = request_id,
+      })
+    end
+
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", enter(5, "enter-1"), 0))
+    assert.are.equal(Protocol.VERDICTS.STALE_SEQUENCE, gate:check("acc-1", enter(5, "enter-2"), 0))
+    assert.are.equal(Protocol.VERDICTS.STALE_SEQUENCE, gate:check("acc-1", enter(4, "enter-3"), 0))
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", enter(6, "enter-4"), 0))
+    assert.are.equal(Protocol.VERDICTS.DUPLICATE, gate:check("acc-1", enter(1, "enter-1"), 0))
+
+    local input = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 7, {
+      direction_x = 0,
+      direction_y = 1,
+    })
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", input, 0))
+    assert.are.equal(Protocol.VERDICTS.STALE_SEQUENCE, gate:check("acc-1", input, 0))
+  end)
+
+  it("指令网关拒绝非法输入并按客户端隔离与遗忘幂等状态", function()
+    local gate = Protocol.CommandGate.new()
+    local enter = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "same-request",
+    })
+    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+      tick = 0,
+      snakes = {},
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      revive_waiting = {},
+    })
+    local missing_request = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 1, {
+      product = "SIZE",
+    })
+
+    assert.are.equal(Protocol.VERDICTS.INVALID_MESSAGE, gate:check(nil, enter, 0))
+    assert.are.equal(Protocol.VERDICTS.INVALID_MESSAGE, gate:check("acc-1", snapshot, 0))
+    assert.are.equal(Protocol.VERDICTS.INVALID_MESSAGE, gate:check("acc-1", missing_request, 0))
+    assert.are.equal(Protocol.VERDICTS.INVALID_MESSAGE, gate:check("acc-1", enter, -1))
+    assert.are.equal(Protocol.VERDICTS.INVALID_MESSAGE, gate:check({}, enter, 0))
+
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", enter, 0))
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-2", enter, 0))
+    gate:forget("acc-1")
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", enter, 0))
+  end)
+
+  it("重复编码产生确定性线格式且解码后重编码保持字节一致", function()
+    local inputs = {
+      Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 7, { request_id = "acc-1:req-7" }),
+      Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 8, {
+        direction_x = 0.25,
+        direction_y = -0.75,
+      }),
+      Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 9, {
+        board = "revives",
+        data_version = 3,
+        entries = {
+          { rank = 1, account_id = "acc-1", value = 9 },
+          { rank = 2, account_id = "acc-2", value = 4 },
+        },
+      }),
+    }
+    for _, message in ipairs(inputs) do
+      local first = encode_ok(message)
+      local second = encode_ok(message)
+      assert.are.equal(first, second)
+      assert.are.equal(first, encode_ok(decode_ok(first)))
+    end
+  end)
+
+  it("实体 ID 上界与集合容量越界被拒绝，快照拒绝内部结构字段", function()
+    local bad_id = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 1, {
+      request_id = "gm-overflow",
+      action = "kill",
+      target_id = Protocol.LIMITS.MAX_ENTITY_ID + 1,
+    })
+    local encoded, err = Protocol.encode(bad_id)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    local entries = {}
+    for i = 1, Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES + 1 do
+      entries[i] = { rank = i, account_id = "acc-" .. tostring(i), value = i }
+    end
+    local too_many = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, {
+      board = "kills",
+      data_version = 1,
+      entries = entries,
+    })
+    encoded, err = Protocol.encode(too_many)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    local segments = {}
+    for i = 1, Protocol.LIMITS.MAX_SEGMENTS + 1 do
+      segments[i] = { x_m = 0, y_m = 0 }
+    end
+    local too_many_segments = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+      tick = 0,
+      snakes = {
+        {
+          entity_id = 1,
+          kind = "npc",
+          color_index = 1,
+          x_m = 0,
+          y_m = 0,
+          heading_rad = 0,
+          score = 10,
+          segments = segments,
+          attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+          buffs = {
+            speed_boots_ticks = 0,
+            giantize_ticks = 0,
+            vacuum_ticks = 0,
+            golden_bell_ticks = 0,
+            protection_ticks = 0,
+            mud_slowed = false,
+          },
+          leaving = false,
+        },
+      },
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      revive_waiting = {},
+    })
+    encoded, err = Protocol.encode(too_many_segments)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    local leaked = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+      tick = 0,
+      snakes = {},
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      revive_waiting = {},
+      internal_entity_pool = {},
+    })
+    encoded, err = Protocol.encode(leaked)
+    assert.is_nil(encoded)
+    assert.are.equal(Protocol.ERRORS.UNKNOWN_FIELD, err)
+  end)
+
+  it("公开协议常量表为隔离副本，外部修改不污染内部编解码与限频", function()
+    local original_channel = Protocol.CHANNELS.COMMAND
+    local original_max_entity = Protocol.LIMITS.MAX_ENTITY_ID
+    local rate_key = Protocol.MESSAGE_TYPES.DIRECTION_INPUT
+    local original_capacity = Protocol.RATE_LIMITS[rate_key].capacity
+    local ok, failure = pcall(function()
+      Protocol.CHANNELS.COMMAND = "hacked"
+      Protocol.LIMITS.MAX_ENTITY_ID = 1
+      Protocol.RATE_LIMITS[rate_key].capacity = 99
+
+      local enter = round_trip(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+        request_id = "isolated-1",
+      }))
+      assert.are.equal(original_channel, enter.channel)
+
+      local select = round_trip(Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+        request_id = "isolated-2",
+        color_index = 12,
+      }))
+      assert.are.equal(12, select.color_index)
+
+      local gate = Protocol.CommandGate.new()
+      assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", Protocol.new_message(
+        rate_key, 1, { direction_x = 0, direction_y = 1 }
+      ), 0))
+      assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", Protocol.new_message(
+        rate_key, 2, { direction_x = 0, direction_y = 1 }
+      ), 0))
+      assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, gate:check("acc-1", Protocol.new_message(
+        rate_key, 3, { direction_x = 0, direction_y = 1 }
+      ), 0))
+    end)
+    Protocol.CHANNELS.COMMAND = original_channel
+    Protocol.LIMITS.MAX_ENTITY_ID = original_max_entity
+    Protocol.RATE_LIMITS[rate_key].capacity = original_capacity
+    assert.is_true(ok, tostring(failure))
+  end)
+
+  it("协议边界与枚举同内核配置真源保持一致", function()
+    local Kernel = require("common.kernel.api")
+    assert.are.equal(Kernel.Config.ARENA.WIDTH_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
+    assert.are.equal(Kernel.Config.ARENA.HEIGHT_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
+    assert.are.equal(Kernel.Config.PALETTE.COLOR_COUNT, Protocol.LIMITS.MAX_COLOR_INDEX)
+    assert.are.equal(Kernel.Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, Protocol.LIMITS.MAX_TIER)
+
+    for _, skill in ipairs(SKILL_NAMES) do
+      assert.is_not_nil(Kernel.Config.SKILLS[skill], "内核缺少技能: " .. skill)
+    end
+    for _, product in ipairs(UPGRADE_PRODUCTS) do
+      assert.is_not_nil(Kernel.Config.PERMANENT_UPGRADES[product], "内核缺少永久强化: " .. product)
+    end
+    for _, food in ipairs({ "Food1", "Food3", "Food5", "Food10" }) do
+      assert.is_not_nil(Kernel.Config.FOOD[food], "内核缺少食物: " .. food)
+    end
+    for _, pickup in ipairs({ "SpeedPickup", "SizePickup", "MagnetPickup" }) do
+      assert.is_not_nil(Kernel.Config.STAT_PICKUPS[pickup], "内核缺少属性道具: " .. pickup)
+    end
+  end)
+end)
