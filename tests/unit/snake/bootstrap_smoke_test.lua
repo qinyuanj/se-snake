@@ -31,7 +31,7 @@ describe("bootstrap smoke", function()
   it("common 内核与协议门面暴露约定配置", function()
     assert.are.equal(30, Kernel.Config.TICK_RATE)
     assert.are.equal("Snake_GM", Kernel.Config.EVENTS.GM)
-    assert.are.equal(1, Protocol.Protocol.VERSION)
+    assert.are.equal(2, Protocol.Protocol.VERSION)
     assert.is_table(Protocol.Protocol.CHANNELS)
   end)
 
