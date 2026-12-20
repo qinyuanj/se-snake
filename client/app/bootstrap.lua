@@ -4,6 +4,7 @@ local UiKit = require("client.ui_kit.api")
 local Channel = require("client.app.channel")
 local Input = require("client.app.input")
 local Projection = require("client.app.projection")
+local VisualFeedback = require("client.feedback.api")
 
 -- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
 local StaticScope = spoke.Epoch.extend("StaticScope", {
@@ -92,6 +93,237 @@ function EuiUiFactory:create_image(_name)
   return wrap_eui_node(node)
 end
 
+-- 占位世界换算：待实机探针校准，不视为已证实的米与引擎单位换算事实。
+local PLACEHOLDER_METERS_TO_UNITS = 1
+
+local function apply_render_mesh(unit, descriptor)
+  if unit == nil or unit.SetRenderMeshWithDefaultSkin == nil then
+    return false
+  end
+  local primary = descriptor.mesh_id
+  local fallback = descriptor.fallback_mesh_id
+  local applied = false
+  if type(primary) == "string" and primary ~= "" then
+    applied = pcall(unit.SetRenderMeshWithDefaultSkin, unit, primary)
+  end
+  if not applied and type(fallback) == "string" and fallback ~= "" and fallback ~= primary then
+    applied = pcall(unit.SetRenderMeshWithDefaultSkin, unit, fallback)
+  end
+  return applied
+end
+
+local function apply_render_color(unit, color, alpha)
+  if unit == nil then
+    return
+  end
+  local rgb = color or { r = 255, g = 255, b = 255 }
+  local color3 = Color3.FromRGB(rgb.r, rgb.g, rgb.b)
+  local applied = false
+  if unit.SetSlotModelColor ~= nil and Enums ~= nil then
+    local slot_group = Enums.SkinSlotIndex
+    local color_group = Enums.ModelColorIndex
+    local slot = slot_group ~= nil and (slot_group.ALL or slot_group.SLOT_1) or nil
+    local color_index = color_group ~= nil and (color_group.MODEL_COLOR_1 or 1) or nil
+    if slot ~= nil and color_index ~= nil then
+      applied = pcall(unit.SetSlotModelColor, unit, slot, color_index, color3)
+    end
+  end
+  if not applied then
+    pcall(function()
+      unit.ModelColor1 = color3
+    end)
+  end
+  pcall(function()
+    unit.ModelAlpha = alpha or 1
+    unit.ModelVisible = true
+  end)
+end
+
+---@class ClientWorldRenderHandle
+---@field _factory table
+---@field _units any[]
+---@field _mesh_id string?
+---@field _fallback_mesh_id string?
+---@field _color_r any
+---@field _color_g any
+---@field _color_b any
+---@field _alpha any
+local WorldRenderHandle = {}
+WorldRenderHandle.__index = WorldRenderHandle
+
+local function sub_unit_count(descriptor)
+  if descriptor.shape == "trail" then
+    return 5
+  end
+  if descriptor.shape == "line" then
+    local length_m = descriptor.length_m or 0
+    local count = math.ceil(length_m)
+    if count < 2 then
+      count = 2
+    elseif count > 8 then
+      count = 8
+    end
+    return count
+  end
+  return 1
+end
+
+function WorldRenderHandle.new(factory, descriptor)
+  local handle = setmetatable({
+    _factory = factory,
+    _units = {},
+    _mesh_id = nil,
+    _fallback_mesh_id = nil,
+    _color_r = nil,
+    _color_g = nil,
+    _color_b = nil,
+    _alpha = nil,
+    _last_transforms = {},
+  }, WorldRenderHandle)
+  local count = sub_unit_count(descriptor)
+  for _ = 1, count do
+    local values = {
+      Position = Vector3.New(0, 0, 0),
+      Scale = Vector3.New(1, 1, 1),
+      ModelVisible = true,
+    }
+    if factory._parent ~= nil then
+      values.Parent = factory._parent
+    end
+    local unit = World:CreateUnit("RenderUnit", values)
+    if unit ~= nil then
+      handle._units[#handle._units + 1] = unit
+      handle._last_transforms[#handle._units] = {}
+    end
+  end
+  if #handle._units == 0 then
+    return nil
+  end
+  handle:update(descriptor)
+  return handle
+end
+
+function WorldRenderHandle:_apply_mesh(descriptor)
+  local mesh_id = descriptor.mesh_id
+  local fallback_mesh_id = descriptor.fallback_mesh_id
+  if mesh_id == self._mesh_id and fallback_mesh_id == self._fallback_mesh_id then
+    return
+  end
+  self._mesh_id = mesh_id
+  self._fallback_mesh_id = fallback_mesh_id
+  for i = 1, #self._units do
+    apply_render_mesh(self._units[i], descriptor)
+  end
+end
+
+function WorldRenderHandle:_apply_color(descriptor)
+  local color = descriptor.color
+  local r = color ~= nil and color.r or nil
+  local g = color ~= nil and color.g or nil
+  local b = color ~= nil and color.b or nil
+  local alpha = descriptor.alpha or 1
+  if r == self._color_r and g == self._color_g and b == self._color_b and alpha == self._alpha then
+    return
+  end
+  self._color_r = r
+  self._color_g = g
+  self._color_b = b
+  self._alpha = alpha
+  for i = 1, #self._units do
+    apply_render_color(self._units[i], color, alpha)
+  end
+end
+
+function WorldRenderHandle:_set_transform(index, unit, x_m, y_m, height_m, scale_x_m, scale_y_m, scale_z_m)
+  local cache = self._last_transforms[index]
+  if cache.x_m == x_m
+    and cache.y_m == y_m
+    and cache.height_m == height_m
+    and cache.scale_x_m == scale_x_m
+    and cache.scale_y_m == scale_y_m
+    and cache.scale_z_m == scale_z_m
+  then
+    return
+  end
+  cache.x_m = x_m
+  cache.y_m = y_m
+  cache.height_m = height_m
+  cache.scale_x_m = scale_x_m
+  cache.scale_y_m = scale_y_m
+  cache.scale_z_m = scale_z_m
+  local unit_scale = self._factory._meters_to_units
+  unit.Position = Vector3.New(x_m * unit_scale, height_m * unit_scale, y_m * unit_scale)
+  unit.Scale = Vector3.New(scale_x_m * unit_scale, scale_y_m * unit_scale, scale_z_m * unit_scale)
+end
+
+function WorldRenderHandle:update(descriptor)
+  self:_apply_mesh(descriptor)
+  self:_apply_color(descriptor)
+  if descriptor.shape == "trail" or descriptor.shape == "line" then
+    local origin_x_m = descriptor.origin_x_m or descriptor.x_m or 0
+    local origin_y_m = descriptor.origin_y_m or descriptor.y_m or 0
+    local target_x_m = descriptor.target_x_m or origin_x_m
+    local target_y_m = descriptor.target_y_m or origin_y_m
+    local width_m = descriptor.width_m or descriptor.diameter_m or 0.45
+    local height_m = descriptor.height_m or 0.5
+    local count = #self._units
+    for i = 1, count do
+      local ratio = (i - 0.5) / count
+      local x_m = origin_x_m + (target_x_m - origin_x_m) * ratio
+      local y_m = origin_y_m + (target_y_m - origin_y_m) * ratio
+      self:_set_transform(i, self._units[i], x_m, y_m, height_m, width_m, 0.35, width_m)
+    end
+    return
+  end
+  local x_m = descriptor.x_m or 0
+  local y_m = descriptor.y_m or 0
+  local height_m = descriptor.height_m or 0
+  local scale_x_m = descriptor.scale_x_m or 1
+  local scale_y_m = descriptor.scale_y_m or 1
+  local scale_z_m = descriptor.scale_z_m or 1
+  for i = 1, #self._units do
+    self:_set_transform(i, self._units[i], x_m, y_m, height_m, scale_x_m, scale_y_m, scale_z_m)
+  end
+end
+
+function WorldRenderHandle:destroy()
+  for i = 1, #self._units do
+    local unit = self._units[i]
+    if unit ~= nil and unit.Destroy ~= nil then
+      unit:Destroy()
+    end
+  end
+  self._units = {}
+  self._last_transforms = {}
+end
+
+---@class ClientWorldRenderFactory
+---@field _parent any?
+---@field _meters_to_units number
+local WorldRenderFactory = {}
+WorldRenderFactory.__index = WorldRenderFactory
+
+function WorldRenderFactory.new(options)
+  if World == nil or type(World.CreateUnit) ~= "function" or Vector3 == nil or Color3 == nil then
+    return nil, "visual_unavailable"
+  end
+  if type(options) ~= "table" then
+    options = {}
+  end
+  local meters_to_units = options.meters_to_units
+  if type(meters_to_units) ~= "number" or meters_to_units <= 0 then
+    meters_to_units = PLACEHOLDER_METERS_TO_UNITS
+  end
+  return setmetatable({
+    _parent = options.parent,
+    _meters_to_units = meters_to_units,
+  }, WorldRenderFactory)
+end
+
+function WorldRenderFactory:create(descriptor)
+  return WorldRenderHandle.new(self, descriptor)
+end
+
 ---@return any?
 local function resolve_eui_manager()
   if game == nil then
@@ -131,6 +363,8 @@ end
 ---@field projection ClientProjection?
 ---@field input ClientInput?
 ---@field projection_listener ClientMessageListener?
+---@field visual_model table?
+---@field visual_renderer table?
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -174,10 +408,13 @@ function Bootstrap.init(options)
   end
 
   local local_account_id = nil
+  local visual_config = nil
   if type(options) == "table" then
     local_account_id = options.local_account_id
+    visual_config = options.visual_config
   end
   local projection = Projection.new({ local_account_id = local_account_id })
+  local visual_model = VisualFeedback.Model.new({ config = visual_config })
   local input = Input.new({
     send = function(message)
       return Bootstrap.send(message)
@@ -190,6 +427,7 @@ function Bootstrap.init(options)
     connections = {},
     projection = projection,
     input = input,
+    visual_model = visual_model,
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
@@ -213,6 +451,12 @@ function Bootstrap.init(options)
       return
     end
     projection:receive_message(message)
+    if session.visual_model ~= nil then
+      session.visual_model:receive_message(message)
+      if session.visual_renderer ~= nil then
+        session.visual_renderer:sync(session.visual_model:descriptors())
+      end
+    end
   end)
   if projection_listener == nil then
     disconnect_all(session)
@@ -234,10 +478,15 @@ function Bootstrap.dispose()
       session.projection_listener:dispose()
     end
     disconnect_all(session)
+    if session.visual_renderer ~= nil then
+      session.visual_renderer:dispose()
+    end
     session.command_remote = nil
     session.projection = nil
     session.input = nil
     session.projection_listener = nil
+    session.visual_model = nil
+    session.visual_renderer = nil
   end
   channel:dispose()
   channel = Channel.new()
@@ -260,6 +509,15 @@ function Bootstrap.input()
     return nil
   end
   return session.input
+end
+
+---@return table?
+function Bootstrap.visual_model()
+  local session = active_session
+  if session == nil then
+    return nil
+  end
+  return session.visual_model
 end
 
 ---@param delta_seconds number
@@ -332,6 +590,44 @@ function Bootstrap.create_hud(parent)
     panel:Update(session.projection:view())
   end
   return panel
+end
+
+-- 世界占位渲染工厂入口：只有本宿主适配层可以接触 World/Vector3/Color3 等引擎全局。
+---@param options { parent: any?, meters_to_units: number? }?
+---@return table?, string?
+function Bootstrap.create_visual_factory(options)
+  return WorldRenderFactory.new(options)
+end
+
+-- 绑定视觉反馈渲染器：可注入离线假工厂，缺省由宿主适配工厂创建 RenderUnit。
+---@param options table?
+---@return table?, string?
+function Bootstrap.create_visual_renderer(options)
+  local session = active_session
+  if session == nil or session.visual_model == nil then
+    return nil, "not_initialized"
+  end
+  local factory, err
+  if type(options) == "table" and type(options.create) == "function" then
+    factory = options
+  elseif type(options) == "table" and options.factory ~= nil then
+    factory = options.factory
+  else
+    factory, err = Bootstrap.create_visual_factory(options)
+  end
+  if factory == nil then
+    return nil, err or "visual_unavailable"
+  end
+  if type(factory.create) ~= "function" then
+    return nil, "invalid_visual_factory"
+  end
+  if session.visual_renderer ~= nil then
+    session.visual_renderer:dispose()
+  end
+  local renderer = VisualFeedback.Renderer.new(factory)
+  session.visual_renderer = renderer
+  renderer:sync(session.visual_model:descriptors())
+  return renderer
 end
 
 return Bootstrap

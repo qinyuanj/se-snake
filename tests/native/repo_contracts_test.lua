@@ -903,6 +903,19 @@ describe("repo mechanical contracts", function()
     assert.are.equal(2, #langHits)
   end)
 
+  it("资源 ID 分层契约：common/kernel 与 common/protocol 不得出现引擎资源 URI", function()
+    local violations = {}
+    for _, root in ipairs({ "common/kernel", "common/protocol" }) do
+      for _, path in ipairs(list_lua_files_recursive(root)) do
+        local uri = read_text(path):match("[%a][%w%+%-%.]*://[%w_/%-%.]+")
+        if uri ~= nil then
+          violations[#violations + 1] = path .. ": 内核/协议禁止出现资源 URI " .. uri
+        end
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
   it("UI 原地重排契约：扫描列表内面板 Init 创建并缓存节点，Update/Relayout 零新建、零查找、零声明式适配与零临时表", function()
     assert.is_true(#UI_INPLACE_REFLOW_FILES >= 1, "UI 原地重排扫描列表不能为空")
     local violations = {}
