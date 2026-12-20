@@ -109,6 +109,9 @@ function Snapshot.create(state, local_account_id)
         if entity.cooldown_ticks ~= nil then
           placed_entry.cooldown_ticks = entity.cooldown_ticks
         end
+        if entity.disguise_as ~= nil then
+          placed_entry.disguise_as = entity.disguise_as
+        end
         placed[placed_count] = placed_entry
       end
     end

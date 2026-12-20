@@ -580,7 +580,7 @@ describe("server.core 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(Protocol.PICKUP_KINDS.GOLDEN_BELL, events[1].pickup_kind)
   end)
 
-  it("未持有、错配、未知与未实现技能释放均由服务端拒绝且不消耗", function()
+  it("未持有、错配与未知技能释放均由服务端拒绝且不消耗", function()
     local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
     local rng = FakeRng.new(natural_spawn_values(
       UNIT_CENTER,
@@ -611,15 +611,6 @@ describe("server.core 公开门面：技能持有与自身 Buff", function()
       8
     ))
     step_to(sim, 8)
-    assert.are.same({}, sim:drain_events())
-    assert.are.equal(Protocol.SKILLS.DISGUISE_MINE, sim:snapshot().snakes[1].held_skill)
-
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      cast_skill_message(5, "acc-1:cast-unimplemented", Protocol.SKILLS.DISGUISE_MINE),
-      9
-    ))
-    step_to(sim, 9)
     assert.are.same({}, sim:drain_events())
     assert.are.equal(Protocol.SKILLS.DISGUISE_MINE, sim:snapshot().snakes[1].held_skill)
 

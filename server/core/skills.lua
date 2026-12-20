@@ -7,6 +7,7 @@ local AreaSkills = require("server.core.area_skills")
 local Placed = require("server.core.placed")
 local AutoTurret = require("server.core.auto_turret")
 local Scalpel = require("server.core.scalpel")
+local DisguiseMine = require("server.core.disguise_mine")
 
 local Config = Kernel.Config
 local BUFF_FIELDS = {
@@ -77,6 +78,7 @@ function Skills.can_cast(snake, skill)
     or skill == Protocol.SKILLS.MUD_SWAMP
     or skill == Protocol.SKILLS.AUTO_TURRET
     or skill == Protocol.SKILLS.SCALPEL
+    or skill == Protocol.SKILLS.DISGUISE_MINE
     or AREA_SKILLS[skill] == true
 end
 
@@ -103,6 +105,9 @@ function Skills.cast(state, snake, skill, events)
   end
   if skill == Protocol.SKILLS.SCALPEL then
     return Scalpel.cast(state, snake, events)
+  end
+  if skill == Protocol.SKILLS.DISGUISE_MINE then
+    return DisguiseMine.cast(state, snake, events)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
