@@ -1,6 +1,6 @@
 -- 宿主持久化编排：带 schema 版本号、有限重试、错误记录与加载失败写回阻断，零引擎全局。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local MAX_SCORE = Protocol.LIMITS.MAX_SCORE

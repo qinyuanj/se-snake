@@ -1,8 +1,8 @@
 local Core = require("server.core.api")
 local State = require("server.core.state")
 local Collision = require("server.core.collision")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local FIXED_SEED = 20261220

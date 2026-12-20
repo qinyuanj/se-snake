@@ -1,5 +1,5 @@
 -- 客户端消息通道：统一校验进出站协议并分发解码后的消息，不访问引擎全局。
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 
 ---@class ClientMessageListener
 ---@field dispose fun()

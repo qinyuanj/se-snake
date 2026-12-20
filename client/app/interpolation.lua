@@ -1,6 +1,6 @@
 -- 客户端快照插值缓冲：复制权威快照样本并按渲染 tick 线性插值，不修改服务端数据。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.app.read_only")
 
 local Config = Kernel.Config

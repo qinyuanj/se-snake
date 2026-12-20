@@ -1,6 +1,6 @@
 -- 自然刷新池：按固定 tick 累加刷新额度，经注入随机源选择拾取物类型与坐标。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 

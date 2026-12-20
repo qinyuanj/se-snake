@@ -1,6 +1,6 @@
 -- AutoTurret 自动炮台：脚下放置、整数 tick 节拍攻击与到期清理。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.core.events")
 local Collision = require("server.core.collision")
 local DropPool = require("server.core.drop_pool")

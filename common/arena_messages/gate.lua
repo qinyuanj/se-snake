@@ -1,7 +1,7 @@
 -- 指令网关：按客户端维护指令限频、单调序号与请求 ID 幂等元数据。
-local constants = require("common.protocol.constants")
-local messages = require("common.protocol.messages")
-local wire = require("common.protocol.wire")
+local constants = require("common.arena_messages.constants")
+local messages = require("common.arena_messages.messages")
+local wire = require("common.arena_messages.wire")
 
 local CommandGate = {}
 CommandGate.__index = CommandGate

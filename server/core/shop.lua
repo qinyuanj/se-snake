@@ -1,6 +1,6 @@
 -- 复活商城购买：只处理核心内存校验、扣费与发货；平台支付和持久化由宿主层接入。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.core.events")
 local Revive = require("server.core.revive")
 local Accounts = require("server.core.accounts")

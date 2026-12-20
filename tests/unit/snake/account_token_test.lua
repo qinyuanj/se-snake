@@ -1,6 +1,6 @@
 -- 账号 token 编码测试：真实引擎 UserId 特殊字符必须映射到协议安全字符集。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 describe("账号标识协议安全编码", function()
   local AccountToken = Kernel.AccountToken

@@ -1,5 +1,5 @@
--- 领域事件的预分配队列：事件字段与 common.protocol 的 EVENT_SCHEMA 对齐。
-local Protocol = require("common.protocol.api").Protocol
+-- 领域事件的预分配队列：事件字段与 common.arena_messages 的 EVENT_SCHEMA 对齐。
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Events = {}
 ---@class SnakeEventQueue
@@ -63,7 +63,7 @@ local function clear_slot(slot)
   end
 end
 
--- 仅构建事件表；字段 schema 由 common.protocol 编码边界最终校验。
+-- 仅构建事件表；字段 schema 由 common.arena_messages 编码边界最终校验。
 ---@param event_type string
 ---@param tick integer
 ---@param fields table?

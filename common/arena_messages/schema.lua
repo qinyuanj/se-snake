@@ -1,6 +1,6 @@
 -- 模式驱动的安全校验、归一化与确定性序列化。
-local constants = require("common.protocol.constants")
-local wire = require("common.protocol.wire")
+local constants = require("common.arena_messages.constants")
+local wire = require("common.arena_messages.wire")
 
 local M = {}
 

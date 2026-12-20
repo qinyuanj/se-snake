@@ -1,6 +1,6 @@
 -- 客户端输入采集：归一化摇杆方向并按协议限频生成合法指令，不本地判定任何玩法结果。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local TICK_EPSILON = 1e-9

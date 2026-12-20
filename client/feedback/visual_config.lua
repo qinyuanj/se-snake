@@ -1,5 +1,5 @@
 -- 客户端视觉反馈资产映射入口：资源 ID 只允许出现在此配置层，内核与协议保持零资源依赖。
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 
 local TICK_RATE = Kernel.Config.TICK_RATE
 local VisualConfig = {}

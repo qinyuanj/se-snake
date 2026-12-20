@@ -1,7 +1,7 @@
 -- 商业化购买编排：按 校验→扣费→持久化成功→应用核心→回执 顺序执行，零引擎全局。
 -- SE CommodityService 无直接扣款 API 且 GoodsPurchaseCompleted 无订单号，故每玩家串行仅允许一个 pending。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Persistence = require("server.app.persistence")
 
 local Config = Kernel.Config

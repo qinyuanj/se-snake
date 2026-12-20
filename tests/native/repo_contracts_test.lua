@@ -546,6 +546,10 @@ local function realm_of(module_name)
   return module_name:match("^([^.]+)%.") or module_name
 end
 
+local FORBIDDEN_MODULE_EDGES = {
+  ["common.arena_rules->common.arena_messages"] = true,
+}
+
 -- 深模块边界：跨目录只能经 api.lua 门面；禁止 server<->client 与 common 反向依赖；文件级与模块级零环。
 local function check_module_boundaries(edges, module_of)
   local violations = {}
@@ -584,6 +588,11 @@ local function check_module_boundaries(edges, module_of)
           )
         end
         local mkey = sm .. "->" .. dm
+        if FORBIDDEN_MODULE_EDGES[mkey] then
+          violations[#violations + 1] = string.format(
+            "forbidden_direction: %s (%s) -> %s (%s)", src, sm, dst, dm
+          )
+        end
         if not modEdgeSeen[mkey] then
           modEdgeSeen[mkey] = true
           modAdj[sm][#modAdj[sm] + 1] = dm
@@ -718,7 +727,7 @@ describe("repo mechanical contracts", function()
     assert.are.same({}, find_spoke_reference_violations("client/app/bootstrap.lua", allowed))
     assert.are.same({}, find_spoke_reference_violations("tests/unit/snake/probe_test.lua", allowed))
 
-    local leaked = find_spoke_reference_violations("common/kernel/api.lua", allowed)
+    local leaked = find_spoke_reference_violations("common/arena_rules/api.lua", allowed)
     assert.are.equal(1, #leaked)
     assert.is_truthy(leaked[1]:find("spoke.api", 1, true))
 
@@ -792,8 +801,10 @@ describe("repo mechanical contracts", function()
       ["server.beta.inner"] = "server.beta",
       ["client.gamma.api"] = "client.gamma",
       ["client.gamma.inner"] = "client.gamma",
-      ["common.kernel.api"] = "common.kernel",
-      ["common.kernel.inner"] = "common.kernel",
+      ["common.arena_rules.api"] = "common.arena_rules",
+      ["common.arena_rules.inner"] = "common.arena_rules",
+      ["common.arena_messages.api"] = "common.arena_messages",
+      ["common.arena_messages.inner"] = "common.arena_messages",
     }
 
     local vBypass = check_module_boundaries({
@@ -804,12 +815,23 @@ describe("repo mechanical contracts", function()
     local vRealm = check_module_boundaries({
       { src = "server.alpha.inner", dst = "client.gamma.api" },
       { src = "client.gamma.inner", dst = "server.beta.api" },
-      { src = "common.kernel.inner", dst = "server.alpha.api" },
+      { src = "common.arena_rules.inner", dst = "server.alpha.api" },
     }, fakeModOf)
     assert.are.equal(3, #vRealm)
     for _, msg in ipairs(vRealm) do
       assert.is_truthy(msg:find("forbidden_realm:", 1, true), msg)
     end
+
+    local vAllowedCommon = check_module_boundaries({
+      { src = "common.arena_messages.inner", dst = "common.arena_rules.api" },
+    }, fakeModOf)
+    assert.are.same({}, vAllowedCommon)
+
+    local vForbiddenCommon = check_module_boundaries({
+      { src = "common.arena_rules.inner", dst = "common.arena_messages.api" },
+    }, fakeModOf)
+    assert.are.equal(1, #vForbiddenCommon)
+    assert.is_truthy(vForbiddenCommon[1]:find("forbidden_direction:", 1, true), vForbiddenCommon[1])
 
     local vCycle = check_module_boundaries({
       { src = "server.alpha.inner", dst = "server.beta.api" },
@@ -910,10 +932,12 @@ describe("repo mechanical contracts", function()
     assert.are.equal(2, #langHits)
   end)
 
-  it("资源 ID 分层契约：common/kernel 与 common/protocol 不得出现引擎资源 URI", function()
+  it("资源 ID 分层契约：common/arena_rules 与 common/arena_messages 不得出现引擎资源 URI", function()
     local violations = {}
-    for _, root in ipairs({ "common/kernel", "common/protocol" }) do
-      for _, path in ipairs(list_lua_files_recursive(root)) do
+    for _, root in ipairs({ "common/arena_rules", "common/arena_messages" }) do
+      local files = list_lua_files_recursive(root)
+      assert.is_true(#files > 0, root .. " 目录下未找到任何 Lua 文件")
+      for _, path in ipairs(files) do
         local uri = read_text(path):match("[%a][%w%+%-%.]*://[%w_/%-%.]+")
         if uri ~= nil then
           violations[#violations + 1] = path .. ": 内核/协议禁止出现资源 URI " .. uri

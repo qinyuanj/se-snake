@@ -1,5 +1,5 @@
 -- 外观解析：把逻辑键映射为纯 Lua 渲染外观，资源缺失时回退到基础几何与默认颜色。
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 local VisualConfig = require("client.feedback.visual_config")
 local ReadOnly = require("client.feedback.read_only")
 

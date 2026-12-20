@@ -1,6 +1,6 @@
 -- 伪装地雷：部署于蛇头身后并伪装为 Food5，计时、替换与敌方蛇头触发均由 Config 推导。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.core.events")
 local Collision = require("server.core.collision")
 local SpatialGrid = require("server.core.spatial_grid")

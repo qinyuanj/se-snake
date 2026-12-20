@@ -1,6 +1,6 @@
 -- 快照流式线格式编码器：复用输出缓冲与行记录，按快照 schema 字段序写出 JSON，不创建逐实体临时表/字符串。
-local constants = require("common.protocol.constants")
-local messages = require("common.protocol.messages")
+local constants = require("common.arena_messages.constants")
+local messages = require("common.arena_messages.messages")
 
 local M = {}
 

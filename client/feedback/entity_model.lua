@@ -1,6 +1,6 @@
 -- 基础世界实体视图模型：把投影快照转换为蛇头、蛇节、拾取物与头顶技能的占位描述。
 -- 本模块保持零引擎全局；实际 RenderUnit 创建与销毁只发生在 Bootstrap 宿主适配层。
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 local Appearance = require("client.feedback.appearance")
 local ReadOnly = require("client.feedback.read_only")
 

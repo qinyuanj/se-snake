@@ -1,4 +1,4 @@
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 
 local SKILL_IDS = {
   "InkBomb",
@@ -13,7 +13,7 @@ local SKILL_IDS = {
   "DisguiseMine",
 }
 
-describe("common.kernel 公开门面：Config 只读与基础战场配置", function()
+describe("common.arena_rules 公开门面：Config 只读与基础战场配置", function()
   it("Config 对外只读：顶层与嵌套表写入被拒绝且原值不变", function()
     assert.are.equal(30, Kernel.Config.TICK_RATE)
     assert.are.equal("Snake_GM", Kernel.Config.EVENTS.GM)

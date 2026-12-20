@@ -1,5 +1,5 @@
 -- 属性结算：永久等级与局内拾取共用基础上限，有效值统一经 Formulas 计算。
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas

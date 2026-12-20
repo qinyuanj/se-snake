@@ -1,4 +1,4 @@
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 
 local function encode_ok(message)
   local wire, err = Protocol.encode(message)
@@ -1142,7 +1142,7 @@ describe("双端协议与安全编解码", function()
   end)
 
   it("协议边界与枚举同内核配置真源保持一致", function()
-    local Kernel = require("common.kernel.api")
+    local Kernel = require("common.arena_rules.api")
     assert.are.equal(Kernel.Config.ARENA.WIDTH_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
     assert.are.equal(Kernel.Config.ARENA.HEIGHT_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
     assert.are.equal(Kernel.Config.PALETTE.COLOR_COUNT, Protocol.LIMITS.MAX_COLOR_INDEX)

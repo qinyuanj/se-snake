@@ -1,5 +1,5 @@
 -- 客户端相机目标：约 55° 俯视跟随本地蛇头，视距随体型倍率平滑拉远以覆盖投掷落点。
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 local ReadOnly = require("client.app.read_only")
 
 local Config = Kernel.Config

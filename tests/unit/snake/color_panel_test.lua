@@ -1,4 +1,4 @@
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 local UiKit = require("client.ui_kit.api")
 local VisualFeedback = require("client.feedback.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")

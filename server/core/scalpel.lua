@@ -1,6 +1,6 @@
 -- 手术刀：瞬发前方矩形斩击，命中蛇头直接击杀，仅命中蛇身自最靠前节起斩断并爆出 Food10。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.core.events")
 local Collision = require("server.core.collision")
 local DropPool = require("server.core.drop_pool")

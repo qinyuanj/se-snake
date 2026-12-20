@@ -1,6 +1,6 @@
 -- 会话选色、永久强化与出生流程：进房先进入安全等待态，合法选色后才生成玩家蛇体。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Spawn = require("server.core.spawn")
 local Revive = require("server.core.revive")
 local Skills = require("server.core.skills")

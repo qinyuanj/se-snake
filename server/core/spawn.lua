@@ -1,6 +1,6 @@
 -- 出生装配：在安全点创建或重置蛇体，并管理出生保护计时。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Accounts = require("server.core.accounts")
 local Movement = require("server.core.movement")
 local Attributes = require("server.core.attributes")
