@@ -32,6 +32,13 @@ local function select_color_message(seq, request_id, color_index)
   })
 end
 
+local function cast_skill_message(seq, request_id, skill)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
+    request_id = request_id,
+    skill = skill,
+  })
+end
+
 local function wall_spawn_rng()
   return FakeRng.new({
     unit_values = { 0.5, 1.0, 0.5 },
@@ -522,6 +529,48 @@ describe("server.core 公开门面：DropPool 阵亡掉落与生命周期", func
 
     step_until_tick(sim, left.tick + 2)
     assert.are.equal(0, #pickups_in_pool(sim:snapshot(), Protocol.PICKUP_POOLS.DROP))
+    assert.are.same({}, events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DROP))
+  end)
+
+  it("存活中主动退房同时清理已放置的 MudSwamp 且不产生掉落", function()
+    local feed_by_tick = {
+      [6] = Protocol.PICKUP_KINDS.MUD_SWAMP,
+    }
+    local roll_by_tick = {
+      [6] = 850,
+    }
+    local rng = build_natural_feed_rng(0, 0, feed_by_tick, roll_by_tick, 6)
+    local sim = Core.Simulation.new({ rng = rng })
+    assert.are.equal(true, sim:submit("acc-mud", enter_message(1, "acc-mud:enter"), SPAWN_TICK))
+    assert.are.equal(true, sim:submit(
+      "acc-mud",
+      select_color_message(2, "acc-mud:color", 7),
+      SPAWN_TICK
+    ))
+    assert.are.equal(SPAWN_TICK, sim:step())
+    sim:drain_events()
+
+    step_until_tick(sim, 7)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, sim:snapshot().snakes[1].held_skill)
+    assert.are.equal(true, sim:submit(
+      "acc-mud",
+      cast_skill_message(3, "acc-mud:cast", Protocol.SKILLS.MUD_SWAMP),
+      8
+    ))
+    step_until_tick(sim, 8)
+    local cast_snapshot = sim:snapshot()
+    assert.are.equal(1, #cast_snapshot.placed)
+    assert.are.equal(Protocol.PLACED_KINDS.MUD_SWAMP, cast_snapshot.placed[1].kind)
+    assert.is_nil(cast_snapshot.snakes[1].held_skill)
+    assert.are.equal(0, #pickups_in_pool(cast_snapshot, Protocol.PICKUP_POOLS.DROP))
+    sim:drain_events()
+
+    assert.is_true(sim:leave("acc-mud"))
+    local left = sim:snapshot("acc-mud")
+    assert.are.same({}, left.snakes)
+    assert.are.same({}, left.placed)
+    assert.are.same({}, left.revive_waiting)
+    assert.are.equal(0, #pickups_in_pool(left, Protocol.PICKUP_POOLS.DROP))
     assert.are.same({}, events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DROP))
   end)
 
