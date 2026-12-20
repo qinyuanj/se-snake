@@ -1,0 +1,87 @@
+-- 离线 UI 节点工厂替身：记录节点创建与原地字段更新，供 HUD 面板接缝测试使用。
+local FakeNode = {}
+FakeNode.__index = FakeNode
+
+local function new_node(kind, name, position, size)
+  return setmetatable({
+    kind = kind,
+    name = name,
+    Text = "",
+    Image = "",
+    Visible = false,
+    FontSize = 0,
+    Position = position,
+    Size = size,
+    set_text_calls = 0,
+    set_image_calls = 0,
+    set_visible_calls = 0,
+    set_position_calls = 0,
+    set_size_calls = 0,
+    set_font_size_calls = 0,
+  }, FakeNode)
+end
+
+function FakeNode:set_text(text)
+  self.Text = text
+  self.set_text_calls = self.set_text_calls + 1
+end
+
+function FakeNode:set_image(image)
+  self.Image = image
+  self.set_image_calls = self.set_image_calls + 1
+end
+
+function FakeNode:set_visible(visible)
+  self.Visible = visible
+  self.set_visible_calls = self.set_visible_calls + 1
+end
+
+function FakeNode:set_position(x, y)
+  self.Position.x = x
+  self.Position.y = y
+  self.set_position_calls = self.set_position_calls + 1
+end
+
+function FakeNode:set_size(width, height)
+  self.Size.width = width
+  self.Size.height = height
+  self.set_size_calls = self.set_size_calls + 1
+end
+
+function FakeNode:set_font_size(size)
+  self.FontSize = size
+  self.set_font_size_calls = self.set_font_size_calls + 1
+end
+
+function FakeNode:FindFirstChild(name)
+  error("HUD 热路径禁止 FindFirstChild: " .. tostring(name), 2)
+end
+
+local FakeUiFactory = {}
+FakeUiFactory.__index = FakeUiFactory
+
+function FakeUiFactory.new()
+  return setmetatable({
+    create_count = 0,
+    nodes = {},
+    order = {},
+  }, FakeUiFactory)
+end
+
+function FakeUiFactory:_create(kind, name)
+  local node = new_node(kind, name, { x = 0, y = 0 }, { width = 0, height = 0 })
+  self.create_count = self.create_count + 1
+  self.nodes[name] = node
+  self.order[#self.order + 1] = node
+  return node
+end
+
+function FakeUiFactory:create_label(name)
+  return self:_create("EUITextLabel", name)
+end
+
+function FakeUiFactory:create_image(name)
+  return self:_create("EUIImage", name)
+end
+
+return FakeUiFactory
