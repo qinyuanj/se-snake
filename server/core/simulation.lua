@@ -14,6 +14,8 @@ local Skills = require("server.core.skills")
 local DropPool = require("server.core.drop_pool")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
+local Npc = require("server.core.npc")
+local AutoTurret = require("server.core.auto_turret")
 local Shop = require("server.core.shop")
 
 ---@class SnakeSimulation
@@ -33,7 +35,9 @@ end
 local function step_absorption_pickup_growth(sim, _tick)
   Absorption.step(sim._state, sim._events)
 end
-local function step_entity_settlement(_sim, _tick) end
+local function step_entity_settlement(sim, _tick)
+  AutoTurret.step(sim._state, sim._events)
+end
 local function step_collision_kill(sim, _tick)
   Collision.step(sim._state, sim._events)
 end
@@ -43,7 +47,9 @@ end
 local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
 end
-local function step_npc(_sim, _tick) end
+local function step_npc(sim, _tick)
+  Npc.step(sim._state)
+end
 local function step_timers(_sim, _tick) end
 
 local function step_snapshot_events(sim, _tick)
@@ -70,7 +76,7 @@ for i = 1, #Phases do
 end
 
 -- 账号上下文（永久等级、余额、累计复活次数）跨退出重进保留；永久等级支持 options.permanent_upgrades 与 set_account_context 注入。
----@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>? }?
+---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
   options = options or {}
@@ -79,6 +85,7 @@ function Simulation.new(options)
       seed = options.seed,
       rng = options.rng,
       permanent_upgrades = options.permanent_upgrades,
+      npc_enabled = options.npc_enabled,
     }),
     _commands = Commands.new(),
     _events = Events.new_queue(),
@@ -109,6 +116,7 @@ function Simulation:step()
   Spawn.advance_protection(state)
   DropPool.advance_timers(state)
   MudSwamp.advance(state, self._events)
+  AutoTurret.advance(state, self._events)
   AreaSkills.advance(state, self._events)
   for i = 1, #Phases do
     local phase_name = Phases[i]

@@ -19,9 +19,10 @@ local ACCUMULATOR_EPSILON_S = 1e-9
 local Runtime = {}
 Runtime.__index = Runtime
 
+---@param options table?
 ---@return SnakeRuntime
-function Runtime.new()
-  local simulation = Core.Simulation.new()
+function Runtime.new(options)
+  local simulation = Core.Simulation.new(options)
   ---@cast simulation SnakeSimulation
   return setmetatable({
     _simulation = simulation,

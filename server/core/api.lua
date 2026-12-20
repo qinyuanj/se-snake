@@ -7,6 +7,7 @@ local Absorption = require("server.core.absorption")
 local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
+local Npc = require("server.core.npc")
 local DropPool = require("server.core.drop_pool")
 
 return {
@@ -50,6 +51,9 @@ return {
     clear_placed_on_leave = Skills.clear_placed_on_leave,
     duration_ticks = Skills.duration_ticks,
     is_skill = Skills.is_skill,
+  },
+  NPC = {
+    target_count = Npc.target_count,
   },
   DropPool = {
     food10_drop_count = DropPool.food10_drop_count,

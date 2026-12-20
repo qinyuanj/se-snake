@@ -137,7 +137,7 @@ function MudSwamp.update_slowed(state)
   local capacity = state.snake_capacity
   for i = 1, capacity do
     local snake = snakes[i]
-    if snake ~= nil and snake.in_use and not snake.leaving then
+    if snake ~= nil and snake.in_use then
       local slowed = false
       if placed ~= nil
         and #placed > 0
