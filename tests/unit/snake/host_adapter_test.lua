@@ -6,6 +6,13 @@ local ClientApp = require("client.app.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
 
+local function select_color_message(seq, request_id, color_index)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
+    request_id = request_id,
+    color_index = color_index,
+  })
+end
+
 describe("server.app Host 宿主适配", function()
   local fake
 
@@ -97,7 +104,7 @@ describe("server.app Host 宿主适配", function()
     assert.are.equal(1, latest.tick)
   end)
 
-  it("经共用协议接收进房指令，并在 tick 后广播事件与只读快照", function()
+  it("经共用协议接收进房与选色指令，并在 tick 后广播事件与只读快照", function()
     local events = {}
     local snapshots = {}
     fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(wire)
@@ -117,6 +124,16 @@ describe("server.app Host 宿主适配", function()
     fake:remote(Protocol.CHANNELS.COMMAND):FireServer(wire)
     fake:advance_time(FIXED_STEP_S)
 
+    assert.are.equal(0, #events)
+    assert.are.equal(1, #snapshots)
+    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, snapshots[1].type)
+    assert.are.equal(1, snapshots[1].tick)
+    assert.are.equal(0, #snapshots[1].snakes)
+
+    local color_wire = assert(Protocol.encode(select_color_message(2, "color-1", 7)))
+    fake:remote(Protocol.CHANNELS.COMMAND):FireServer(color_wire)
+    fake:advance_time(FIXED_STEP_S)
+
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, events[1].type)
     assert.are.equal(Protocol.CHANNELS.EVENT, events[1].channel)
@@ -124,12 +141,13 @@ describe("server.app Host 宿主适配", function()
     assert.are.equal(Protocol.EVENT_TYPES.SPAWN, events[1].events[1].event_type)
     assert.are.equal("acc-1", events[1].events[1].account_id)
 
-    assert.are.equal(1, #snapshots)
-    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, snapshots[1].type)
-    assert.are.equal(1, snapshots[1].tick)
-    assert.are.equal(1, #snapshots[1].snakes)
-    assert.are.equal("acc-1", snapshots[1].snakes[1].account_id)
-    assert.is_true(snapshots[1].seq > events[1].seq)
+    assert.are.equal(2, #snapshots)
+    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, snapshots[2].type)
+    assert.are.equal(2, snapshots[2].tick)
+    assert.are.equal(1, #snapshots[2].snakes)
+    assert.are.equal("acc-1", snapshots[2].snakes[1].account_id)
+    assert.are.equal(7, snapshots[2].snakes[1].color_index)
+    assert.is_true(snapshots[2].seq > events[1].seq)
   end)
 
   it("拒绝版本不匹配、非法负载与无效玩家且不污染后续合法指令", function()
@@ -178,8 +196,16 @@ describe("server.app Host 宿主适配", function()
 
     command_remote:FireServer(wire)
     fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(1, #snapshots[2].snakes)
-    assert.are.equal("acc-1", snapshots[2].snakes[1].account_id)
+    assert.are.equal(0, #events)
+    assert.are.equal(2, #snapshots)
+    assert.are.equal(0, #snapshots[2].snakes)
+
+    local color_wire = assert(Protocol.encode(select_color_message(2, "color-version", 5)))
+    command_remote:FireServer(color_wire)
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, #snapshots[3].snakes)
+    assert.are.equal("acc-1", snapshots[3].snakes[1].account_id)
+    assert.are.equal(5, snapshots[3].snakes[1].color_index)
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SPAWN, events[1].events[1].event_type)
   end)

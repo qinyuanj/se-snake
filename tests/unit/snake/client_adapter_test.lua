@@ -31,6 +31,13 @@ local function enter_room_message(seq, request_id)
   })
 end
 
+local function select_color_message(seq, request_id, color_index)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
+    request_id = request_id,
+    color_index = color_index,
+  })
+end
+
 describe("client.app Bootstrap 消息通道", function()
   local fake
 
@@ -188,7 +195,7 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     fake:uninstall()
   end)
 
-  it("客户端发送进房指令，服务端步进后广播事件与快照并由客户端解码", function()
+  it("客户端发送进房与选色指令，服务端步进后广播事件与快照并由客户端解码", function()
     assert.is_true(ServerApp.Host.mount())
     assert.is_true(ClientApp.Bootstrap.init())
     local received = {}
@@ -201,20 +208,29 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     assert.is_true(ClientApp.Bootstrap.send(request))
     fake:advance_time(FIXED_STEP_S)
 
-    assert.are.equal(2, #received)
-    assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, received[1].type)
-    assert.are.equal(Protocol.EVENT_TYPES.SPAWN, received[1].events[1].event_type)
-    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[2].type)
-    assert.are.equal(1, #received[2].snakes)
-    assert.are.equal("acc-1", received[2].snakes[1].account_id)
+    assert.are.equal(1, #received)
+    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[1].type)
+    assert.are.equal(0, #received[1].snakes)
+
+    local color_request = select_color_message(2, "color-e2e", 7)
+    assert.is_true(ClientApp.Bootstrap.send(color_request))
+    fake:advance_time(FIXED_STEP_S)
+
+    assert.are.equal(3, #received)
+    assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, received[2].type)
+    assert.are.equal(Protocol.EVENT_TYPES.SPAWN, received[2].events[1].event_type)
+    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[3].type)
+    assert.are.equal(1, #received[3].snakes)
+    assert.are.equal("acc-1", received[3].snakes[1].account_id)
+    assert.are.equal(7, received[3].snakes[1].color_index)
 
     local mismatched_wire = assert(valid_wire:gsub('"version":1', '"version":2', 1))
     assert.are_not.equal(valid_wire, mismatched_wire)
     fake:remote(Protocol.CHANNELS.COMMAND):FireServer(mismatched_wire)
     fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(3, #received)
-    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[3].type)
-    assert.are.equal(1, #received[3].snakes)
+    assert.are.equal(4, #received)
+    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[4].type)
+    assert.are.equal(1, #received[4].snakes)
 
     assert.is_true(ServerApp.Host.dispose())
     assert.is_true(ClientApp.Bootstrap.dispose())
