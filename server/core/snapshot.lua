@@ -95,7 +95,7 @@ function Snapshot.create(state, local_account_id)
       local entity = source_placed[i]
       if entity ~= nil then
         placed_count = placed_count + 1
-        placed[placed_count] = {
+        local placed_entry = {
           entity_id = entity.entity_id,
           kind = entity.kind,
           owner_id = entity.owner_id,
@@ -106,6 +106,10 @@ function Snapshot.create(state, local_account_id)
           remaining_ticks = entity.remaining_ticks,
           activation_ticks = entity.activation_ticks,
         }
+        if entity.cooldown_ticks ~= nil then
+          placed_entry.cooldown_ticks = entity.cooldown_ticks
+        end
+        placed[placed_count] = placed_entry
       end
     end
   end
