@@ -1,6 +1,7 @@
 local Core = require("server.core.api")
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
+local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -18,6 +19,13 @@ local function selectColorMessage(seq, request_id, color_index)
     fields.color_index = color_index
   end
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, fields)
+end
+
+local function chooseReviveMessage(seq, request_id)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, seq, {
+    request_id = request_id,
+    mode = Protocol.REVIVE_MODES.FREE,
+  })
 end
 
 local function fields_of(event)
@@ -323,7 +331,18 @@ describe("server.core 公开门面：权威模拟骨架", function()
   end)
 
   it("同一会话复活沿用已选配色，并在其他存活蛇净空之外重新出生", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local half_width_m = Config.ARENA.WIDTH_M / 2
+    local half_height_m = Config.ARENA.HEIGHT_M / 2
+    local margin_m = Config.SPAWN.BOUNDARY_MARGIN_M
+    local safe_min_x_m = -half_width_m + margin_m
+    local safe_max_x_m = half_width_m - margin_m
+    local second_x_unit = (-60 - safe_min_x_m) / (safe_max_x_m - safe_min_x_m)
+    local rng = FakeRng.new({
+      unit_values = { 0.5, 1.0, 0.5, 0.5, second_x_unit, 0.5 },
+      unit_default = 0.0,
+      int_default = 1,
+    })
+    local sim = Core.Simulation.new({ rng = rng })
     assert.are.equal(true, sim:submit("acc-1", enterMessage(1, "enter-r1"), 1))
     assert.are.equal(true, sim:submit("acc-1", selectColorMessage(2, "color-r1", 9), 1))
     assert.are.equal(true, sim:submit("acc-2", enterMessage(1, "enter-r2"), 1))
@@ -331,14 +350,30 @@ describe("server.core 公开门面：权威模拟骨架", function()
     assert.are.equal(1, sim:step())
     sim:drain_events()
 
-    for _ = 1, 5 do
+    local death_tick = 1 + Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+    for tick = 2, death_tick do
+      assert.are.equal(tick, sim:step())
+    end
+    sim:drain_events()
+    local waiting_entry = nil
+    for _, entry in ipairs(sim:snapshot().revive_waiting) do
+      if entry.account_id == "acc-1" then
+        waiting_entry = entry
+        break
+      end
+    end
+    assert.is_not_nil(waiting_entry)
+    for _ = 1, waiting_entry.remaining_ticks do
       sim:step()
     end
-    local before = sim:snapshot().snakes[1]
-    assert.are.equal(9, before.color_index)
-    assert.are.equal(Config.SPAWN.PROTECTION_S * Config.TICK_RATE - 5, before.buffs.protection_ticks)
+    local ready_tick = sim:snapshot().tick
+    assert.are.equal(true, sim:submit(
+      "acc-1",
+      chooseReviveMessage(3, "free-r1"),
+      ready_tick + 1
+    ))
+    assert.are.equal(ready_tick + 1, sim:step())
 
-    assert.are.equal(true, sim:revive("acc-1"))
     local snap = sim:snapshot()
     assert.are.equal(2, #snap.snakes)
     local revived = snap.snakes[1]
@@ -347,9 +382,6 @@ describe("server.core 公开门面：权威模拟骨架", function()
     assert.are.equal(Config.SPAWN.PROTECTION_S * Config.TICK_RATE, revived.buffs.protection_ticks)
     assert.is_true(Core.Spawn.is_invulnerable(revived))
 
-    local half_width_m = Config.ARENA.WIDTH_M / 2
-    local half_height_m = Config.ARENA.HEIGHT_M / 2
-    local margin_m = Config.SPAWN.BOUNDARY_MARGIN_M
     local clearance_m = Config.SPAWN.SNAKE_CLEARANCE_M
     assert.is_true(revived.x_m >= -half_width_m + margin_m)
     assert.is_true(revived.x_m <= half_width_m - margin_m)
@@ -360,12 +392,14 @@ describe("server.core 公开门面：权威模拟骨架", function()
       assert.is_true(distance_between(revived.x_m, revived.y_m, segment.x_m, segment.y_m) >= clearance_m - 1e-9)
     end
 
-    assert.are.equal(false, sim:revive("acc-unknown"))
+    assert.is_false(sim:leave("acc-unknown"))
     local waiting = Core.Simulation.new({ seed = FIXED_SEED })
     assert.are.equal(true, waiting:submit("acc-wait", enterMessage(1, "enter-wait"), 1))
     assert.are.equal(1, waiting:step())
-    assert.are.equal(false, waiting:revive("acc-wait"))
+    assert.are.equal(true, waiting:submit("acc-wait", chooseReviveMessage(2, "free-wait"), 2))
+    assert.are.equal(2, waiting:step())
     assert.are.equal(0, #waiting:snapshot().snakes)
+    assert.are.same({}, waiting:drain_events())
   end)
 
   it("GM 指令在指令阶段产出对齐协议的 GM 注入事件且不改变玩法状态", function()

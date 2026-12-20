@@ -20,6 +20,7 @@ local SNAKE_CLEARANCE_M = Config.SPAWN.SNAKE_CLEARANCE_M
 local SNAKE_CLEARANCE_SQ = SNAKE_CLEARANCE_M * SNAKE_CLEARANCE_M
 local SAFE_POINT_RANDOM_ATTEMPTS = 64
 local SAFE_POINT_FALLBACK_GRID_SEGMENTS = 8
+local MAX_BODY_LEVELS = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
 
 local Spawn = {}
 
@@ -126,6 +127,12 @@ end
 function Spawn.place_player(state, snake, account_id, color_index)
   local session = state.sessions[account_id]
   local permanent_levels = session ~= nil and session.permanent_levels or nil
+  local body_levels = permanent_levels ~= nil and permanent_levels.SNAKE_BODY or 0
+  if body_levels < 0 then
+    body_levels = 0
+  elseif body_levels > MAX_BODY_LEVELS then
+    body_levels = MAX_BODY_LEVELS
+  end
   snake.kind = Protocol.ENTITY_KINDS.PLAYER
   snake.account_id = account_id
   snake.color_index = color_index
@@ -135,7 +142,7 @@ function Spawn.place_player(state, snake, account_id, color_index)
   snake.speed_pickup_count = 0
   snake.size_pickup_count = 0
   snake.magnet_pickup_count = 0
-  snake.score = Formulas.initialScore(0)
+  snake.score = Formulas.initialScore(body_levels)
   snake.speed_boots_ticks = 0
   snake.giantize_ticks = 0
   snake.vacuum_ticks = 0

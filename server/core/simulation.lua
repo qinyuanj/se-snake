@@ -63,12 +63,17 @@ for i = 1, #Phases do
   end
 end
 
----@param options { seed: integer?, rng: SnakeRng? }?
+-- 账号级永久强化经 options.permanent_upgrades 注入，会话退出重进与免费复活均沿用该真源。
+---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
   options = options or {}
   return setmetatable({
-    _state = State.new({ seed = options.seed, rng = options.rng }),
+    _state = State.new({
+      seed = options.seed,
+      rng = options.rng,
+      permanent_upgrades = options.permanent_upgrades,
+    }),
     _commands = Commands.new(),
     _events = Events.new_queue(),
   }, Simulation)
@@ -108,20 +113,21 @@ function Simulation:step()
   return tick
 end
 
--- 返回递归只读副本，不泄露内部实体结构。
+-- 返回递归只读副本；传入 local_account_id 时附带该账号的 local_player 投影。
+---@param local_account_id string?
 ---@return table
-function Simulation:snapshot()
-  return Snapshot.create(self._state)
+function Simulation:snapshot(local_account_id)
+  return Snapshot.create(self._state, local_account_id)
 end
 
--- 会话内复活入口：沿用已选配色重新安全出生，供后续复活流程在清理蛇体后调用。
+-- 退出房间：立即清理蛇体与等待态，重进时视为新会话且会话复活次数归零。
 ---@param account_id string
----@return boolean, string?
-function Simulation:revive(account_id)
-  local snake, err = Session.revive(self._state, account_id)
-  if snake == nil then
-    return false, err
+---@return boolean
+function Simulation:leave(account_id)
+  if not Session.leave(self._state, account_id) then
+    return false
   end
+  self._commands:forget(account_id)
   return true
 end
 

@@ -76,6 +76,13 @@ local function select_color_message(seq, request_id, color_index)
   })
 end
 
+local function choose_revive_message(seq, request_id)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, seq, {
+    request_id = request_id,
+    mode = Protocol.REVIVE_MODES.FREE,
+  })
+end
+
 local function spawn_snake(sim, account_id)
   assert.are.equal(true, sim:submit(account_id, enter_message(1, account_id .. ":enter"), 1))
   assert.are.equal(true, sim:submit(
@@ -469,13 +476,22 @@ describe("server.core 公开门面：StatPickup 与三层属性上限", function
     local permanent_speed_mps = Formulas.effectiveSpeedMps(5, 0, false, false, false)
     local permanent_step_m = permanent_speed_mps / Config.TICK_RATE
     local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * permanent_step_m + COLLISION_OFFSET_M
-    local rng = FakeRng.new(natural_spawn_values(
-      UNIT_CENTER,
-      { unit_for_x(pickup_x_m) },
-      { unit_for_y(0) },
-      { WEIGHT_ROLLS.SPEED_PICKUP }
-    ))
-    local sim = Core.Simulation.new({ rng = rng })
+    local rng = FakeRng.new({
+      int_values = { WEIGHT_ROLLS.SPEED_PICKUP },
+      int_default = 1,
+      unit_values = {
+        UNIT_CENTER,
+        UNIT_CENTER,
+        UNIT_CENTER,
+        unit_for_x(pickup_x_m),
+        unit_for_y(0),
+      },
+      unit_default = 0.0,
+    })
+    local sim = Core.Simulation.new({
+      rng = rng,
+      permanent_upgrades = { ["acc-1"] = { REVIVE_TIME_CARD = 12 } },
+    })
     assert.is_true(sim:set_permanent_levels("acc-1", { SPEED = 5, SIZE = 2, MAGNET = 3 }))
     spawn_snake(sim, "acc-1")
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
@@ -483,8 +499,24 @@ describe("server.core 公开门面：StatPickup 与三层属性上限", function
     assert.are.equal(6, before_revive.attributes.speed_tier)
     assert.are.same({ speed = 1, size = 0, magnet = 0 }, before_revive.stat_pickup_counts)
 
-    assert.is_true(sim:revive("acc-1"))
+    while #sim:snapshot().snakes > 0 do
+      sim:step()
+    end
+    local waiting = sim:snapshot().revive_waiting[1]
+    assert.is_not_nil(waiting)
+    for _ = 1, waiting.remaining_ticks do
+      sim:step()
+    end
+    local ready_tick = sim:snapshot().tick
+    assert.are.equal(true, sim:submit(
+      "acc-1",
+      choose_revive_message(3, "free-attribute-reset"),
+      ready_tick + 1
+    ))
+    assert.are.equal(ready_tick + 1, sim:step())
+
     local revived = sim:snapshot().snakes[1]
+    assert.are.equal(Formulas.initialScore(0), revived.score)
     assert.are.equal(5, revived.attributes.speed_tier)
     assert.are.equal(2, revived.attributes.size_tier)
     assert.are.equal(3, revived.attributes.magnet_tier)
