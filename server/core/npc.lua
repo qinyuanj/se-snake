@@ -2,6 +2,7 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Spawn = require("server.core.spawn")
+local NpcAi = require("server.core.npc_ai")
 
 local Config = Kernel.Config
 local NPC_KIND = Protocol.ENTITY_KINDS.NPC
@@ -40,7 +41,8 @@ local function entered_real_player_count(state)
 end
 
 ---@param state SimulationState
-function Npc.step(state)
+---@param events SnakeEventQueue?
+function Npc.step(state, events)
   if state.npc_enabled == false then
     return
   end
@@ -79,12 +81,23 @@ function Npc.step(state)
     leaving_count = leaving_count + 1
   end
 
+  -- 先标记待退场再做 AI 行动：待退场 NPC 继续移动，但 Skills.can_cast 会阻止其释放技能。
+  NpcAi.step(state, events)
+
+  alive_count = 0
+  for i = 1, state.snake_capacity do
+    local snake = state.snakes[i]
+    if snake ~= nil and snake.in_use and snake.kind == NPC_KIND then
+      alive_count = alive_count + 1
+    end
+  end
   local missing = target - alive_count
   for _ = 1, missing do
     if Spawn.spawn_npc(state) == nil then
       break
     end
   end
+  NpcAi.initialize_pending(state, events)
 end
 
 return Npc
