@@ -742,6 +742,155 @@ describe("client 视觉反馈生命周期", function()
   end)
 end)
 
+describe("client 双渲染流描述符隔离与生命周期回收", function()
+  it("实体流与技能表现流分配相同描述符 ID 时可共用工厂同时显示并分别回收", function()
+    local shared_factory = FakeVisualFactory.new()
+    local entity_model = VisualFeedback.EntityModel.new()
+    local entity_renderer = VisualFeedback.Renderer.new(shared_factory)
+    local visual_model = VisualFeedback.Model.new()
+    local visual_renderer = VisualFeedback.Renderer.new(shared_factory)
+
+    local snake = snapshot_snake(7, 4, 5, 8, 300, 0)
+    snake.segments = {}
+    local snap1 = snapshot_message(1, 60, { snakes = { snake } })
+    local entity_descriptors = entity_model:sync(snap1)
+    assert.is_true(visual_model:receive_message(snap1))
+    local visual_descriptors = visual_model:descriptors()
+    assert.are.equal(1, #entity_descriptors)
+    assert.are.equal(1, #visual_descriptors)
+    assert.are.equal(1, entity_descriptors[1].id)
+    assert.are.equal(1, visual_descriptors[1].id)
+
+    entity_renderer:sync(entity_descriptors)
+    visual_renderer:sync(visual_descriptors)
+    assert.are.equal(1, entity_renderer:active_count())
+    assert.are.equal(1, visual_renderer:active_count())
+    assert.are.equal(2, shared_factory.active_count)
+    local head = shared_factory:find_active("SnakeHead")
+    local shield = shared_factory:find_active("GoldenBellShield")
+    assert.are_not.equal(head, shield)
+    assert.are.equal(head.id, shield.id)
+
+    -- 仅回收技能表现流的同 ID 句柄，实体流同 ID 句柄保持显示并继续更新。
+    local moved_snake = snapshot_snake(7, 6, 5, 8, 0, 0)
+    moved_snake.segments = {}
+    local snap2 = snapshot_message(2, 63, { snakes = { moved_snake } })
+    entity_renderer:sync(entity_model:sync(snap2))
+    assert.is_true(visual_model:receive_message(snap2))
+    visual_renderer:sync(visual_model:descriptors())
+    assert.are.equal(1, entity_renderer:active_count())
+    assert.are.equal(0, visual_renderer:active_count())
+    assert.are.equal(1, shared_factory.active_count)
+    assert.is_true(shield.destroyed)
+    assert.is_false(head.destroyed)
+    assert.is_true(head.active)
+    assert.are.equal(6, head.descriptor.x_m)
+
+    -- 反向场景：实体流与技能表现流再次分配相同 ID=1，先回收实体流句柄，技能表现流保持活跃。
+    local factory2 = FakeVisualFactory.new()
+    local entity_model2 = VisualFeedback.EntityModel.new()
+    local entity_renderer2 = VisualFeedback.Renderer.new(factory2)
+    local visual_model2 = VisualFeedback.Model.new()
+    local visual_renderer2 = VisualFeedback.Renderer.new(factory2)
+    local mine_placed = {
+      entity_id = 95,
+      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
+      owner_id = 7,
+      color_index = 8,
+      x_m = 10,
+      y_m = 12,
+      radius_m = 0,
+      remaining_ticks = 1800,
+      activation_ticks = 0,
+      disguise_as = Protocol.PICKUP_KINDS.FOOD5,
+    }
+    local plain_snake = snapshot_snake(7, 4, 5, 8, 0, 0)
+    plain_snake.segments = {}
+    local both_snap = snapshot_message(1, 70, {
+      snakes = { plain_snake },
+      placed = { mine_placed },
+    })
+    local entity_desc2 = entity_model2:sync(both_snap)
+    assert.is_true(visual_model2:receive_message(both_snap))
+    local visual_desc2 = visual_model2:descriptors()
+    assert.are.equal(1, entity_desc2[1].id)
+    assert.are.equal(1, visual_desc2[1].id)
+    entity_renderer2:sync(entity_desc2)
+    visual_renderer2:sync(visual_desc2)
+    assert.are.equal(2, factory2.active_count)
+    local head2 = factory2:find_active("SnakeHead")
+    local mine = factory2:find_active("DisguiseMine")
+
+    local mine_only_snap = snapshot_message(2, 73, { placed = { mine_placed } })
+    entity_renderer2:sync(entity_model2:sync(mine_only_snap))
+    assert.is_true(visual_model2:receive_message(mine_only_snap))
+    visual_renderer2:sync(visual_model2:descriptors())
+    assert.are.equal(0, entity_renderer2:active_count())
+    assert.are.equal(1, visual_renderer2:active_count())
+    assert.are.equal(1, factory2.active_count)
+    assert.is_true(head2.destroyed)
+    assert.is_false(mine.destroyed)
+    assert.is_true(mine.active)
+
+    local empty_snap = snapshot_message(3, 76)
+    assert.is_true(visual_model2:receive_message(empty_snap))
+    visual_renderer2:sync(visual_model2:descriptors())
+    assert.are.equal(0, visual_renderer2:active_count())
+    assert.are.equal(0, factory2.active_count)
+    assert.is_true(mine.destroyed)
+    assert.are.equal(2, factory2.destroy_count)
+  end)
+
+  it("双渲染流共用工厂时分别 dispose 只释放各自句柄且不互相干扰", function()
+    local shared_factory = FakeVisualFactory.new()
+    local entity_model = VisualFeedback.EntityModel.new()
+    local entity_renderer = VisualFeedback.Renderer.new(shared_factory)
+    local visual_model = VisualFeedback.Model.new()
+    local visual_renderer = VisualFeedback.Renderer.new(shared_factory)
+
+    local snap1 = snapshot_message(1, 60, {
+      snakes = { snapshot_snake(7, 4, 5, 8, 300, 90) },
+    })
+    entity_renderer:sync(entity_model:sync(snap1))
+    assert.is_true(visual_model:receive_message(snap1))
+    visual_renderer:sync(visual_model:descriptors())
+    assert.are.equal(2, entity_renderer:active_count())
+    assert.are.equal(2, visual_renderer:active_count())
+    assert.are.equal(4, shared_factory.active_count)
+    local head = shared_factory:find_active("SnakeHead")
+    local segment = shared_factory:find_active("SnakeSegment")
+    local golden = shared_factory:find_active("GoldenBellShield")
+    local protection = shared_factory:find_active("SpawnProtectionShield")
+
+    assert.is_true(entity_renderer:dispose())
+    assert.are.equal(0, entity_renderer:active_count())
+    assert.are.equal(2, visual_renderer:active_count())
+    assert.are.equal(2, shared_factory.active_count)
+    assert.are.equal(2, shared_factory.destroy_count)
+    assert.is_true(head.destroyed)
+    assert.is_true(segment.destroyed)
+    assert.is_false(golden.destroyed)
+    assert.is_false(protection.destroyed)
+
+    local snap2 = snapshot_message(2, 63, {
+      snakes = { snapshot_snake(7, 8, 5, 8, 297, 87) },
+    })
+    assert.is_true(visual_model:receive_message(snap2))
+    visual_renderer:sync(visual_model:descriptors())
+    assert.are.equal(8, golden.descriptor.x_m)
+    assert.are.equal(2, shared_factory.active_count)
+
+    assert.is_true(visual_renderer:dispose())
+    assert.is_true(entity_renderer:dispose())
+    assert.is_true(visual_renderer:dispose())
+    assert.are.equal(0, visual_renderer:active_count())
+    assert.are.equal(0, shared_factory.active_count)
+    assert.are.equal(4, shared_factory.destroy_count)
+    assert.is_true(golden.destroyed)
+    assert.is_true(protection.destroyed)
+  end)
+end)
+
 local function install_fake_world(fake)
   fake.enums.SkinSlotIndex = { ALL = 0, SLOT_1 = 1 }
   fake.enums.ModelColorIndex = { MODEL_COLOR_1 = 1 }
@@ -793,6 +942,7 @@ local function install_fake_world(fake)
         mesh_id = nil,
         color_calls = {},
         destroyed = false,
+        destroy_calls = 0,
         Position = values.Position,
         Scale = values.Scale,
         ModelVisible = values.ModelVisible,
@@ -813,6 +963,7 @@ local function install_fake_world(fake)
         }
       end
       function unit:Destroy()
+        self.destroy_calls = self.destroy_calls + 1
         if not self.destroyed then
           self.destroyed = true
           world.destroy_count = world.destroy_count + 1
@@ -973,6 +1124,170 @@ describe("client.app Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(2, world.destroy_count)
     assert.is_true(world.created[1].destroyed)
     assert.is_true(world.created[2].destroyed)
+  end)
+
+  it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
+    local world
+    world, restore_world = install_fake_world(fake)
+    local account_token = Kernel.AccountToken.encode("acc-7")
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7", auto_mount = true }))
+
+    local snake = snapshot_snake(7, 4, 5, 8, 300, 0)
+    snake.account_id = account_token
+    snake.segments = {}
+    local mine_placed = {
+      entity_id = 95,
+      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
+      owner_id = 7,
+      color_index = 8,
+      x_m = 10,
+      y_m = 12,
+      radius_m = 0,
+      remaining_ticks = 1800,
+      activation_ticks = 0,
+      disguise_as = Protocol.PICKUP_KINDS.FOOD5,
+    }
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(1, 60, {
+        snakes = { snake },
+        placed = { mine_placed },
+      })
+    )))
+    assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    assert.is_not_nil(world.camera.CFrame)
+
+    -- 技能表现流与实体流各自从 ID=1 起步，宿主 World 应同时持有两条流全部 RenderUnit。
+    local visual_descriptors = ClientApp.Bootstrap.visual_model():descriptors()
+    assert.are.equal(1, visual_descriptors[1].id)
+    assert.are.equal(3, #world.created)
+    assert.are.equal(0, world.destroy_count)
+
+    local head_unit = nil
+    local shield_unit = nil
+    local mine_unit = nil
+    for i = 1, #world.created do
+      local unit = world.created[i]
+      assert.is_false(unit.destroyed)
+      if unit.mesh_id == "official://mesh/54077" then
+        shield_unit = unit
+      elseif unit.Position.x == 4 and unit.Position.z == 5 then
+        head_unit = unit
+      elseif unit.Position.x == 10 and unit.Position.z == 12 then
+        mine_unit = unit
+      end
+    end
+    assert.is_not_nil(head_unit)
+    assert.is_not_nil(shield_unit)
+    assert.is_not_nil(mine_unit)
+    assert.are.same({ r = 67, g = 97, b = 238 }, head_unit.color_calls[1].color)
+    assert.are.same({ r = 255, g = 205, b = 76 }, shield_unit.color_calls[1].color)
+
+    -- 仅关闭金钟罩：技能表现流回收同 ID=1 护盾，实体流同 ID=1 蛇头继续显示并随新快照位移。
+    snake.x_m = 6
+    snake.y_m = 5
+    snake.buffs.golden_bell_ticks = 0
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(2, 63, {
+        snakes = { snake },
+        placed = { mine_placed },
+      })
+    )))
+    for _ = 1, 12 do
+      assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    end
+    assert.is_true(shield_unit.destroyed)
+    assert.are.equal(1, shield_unit.destroy_calls)
+    assert.is_false(head_unit.destroyed)
+    assert.is_false(mine_unit.destroyed)
+    assert.is_true(head_unit.Position.x > 4)
+
+    -- 移除蛇体、保留伪装地雷：实体流回收蛇头，技能表现流地雷句柄不受影响。
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(3, 66, {
+        snakes = {},
+        placed = { mine_placed },
+      })
+    )))
+    assert.is_true(head_unit.destroyed)
+    assert.are.equal(1, head_unit.destroy_calls)
+    assert.is_false(mine_unit.destroyed)
+    assert.are.equal(2, world.destroy_count)
+  end)
+
+  it("Bootstrap.dispose 释放实体流与技能表现流全部句柄且互不干扰", function()
+    local world
+    world, restore_world = install_fake_world(fake)
+    local account_token = Kernel.AccountToken.encode("acc-7")
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7", auto_mount = true }))
+
+    local snake = snapshot_snake(7, 4, 5, 8, 300, 90)
+    snake.account_id = account_token
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(1, 60, {
+        snakes = { snake },
+        pickups = {
+          {
+            entity_id = 11,
+            pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
+            x_m = 2,
+            y_m = 3,
+            pool = Protocol.PICKUP_POOLS.NATURAL,
+          },
+        },
+        placed = {
+          {
+            entity_id = 95,
+            kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
+            owner_id = 7,
+            color_index = 8,
+            x_m = 10,
+            y_m = 12,
+            radius_m = 0,
+            remaining_ticks = 1800,
+            activation_ticks = 0,
+            disguise_as = Protocol.PICKUP_KINDS.FOOD5,
+          },
+        },
+      })
+    )))
+    assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    assert.is_not_nil(world.camera.CFrame)
+    -- 实体流 3 个句柄（蛇头、蛇身节、食物）+ 技能表现流 3 个句柄（金钟罩、出生保护、伪装地雷）。
+    assert.are.equal(6, #world.created)
+    assert.are.equal(0, world.destroy_count)
+
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.equal(6, world.destroy_count)
+    for i = 1, #world.created do
+      assert.is_true(world.created[i].destroyed)
+      assert.are.equal(1, world.created[i].destroy_calls)
+    end
+
+    -- 重复 dispose 保持幂等且不再响应后续快照或事件。
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.equal(6, world.destroy_count)
+    for i = 1, #world.created do
+      assert.are.equal(1, world.created[i].destroy_calls)
+    end
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(2, 63, { snakes = { snake } })
+    )))
+    fake:remote(Protocol.CHANNELS.EVENT):FireAllClients(assert(Protocol.encode(
+      event_message(3, {
+        {
+          event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+          tick = 64,
+          entity_id = 7,
+          skill = Protocol.SKILLS.FIRE_RING,
+          x_m = 4,
+          y_m = 5,
+          heading_rad = 0,
+          radius_m = 5,
+          duration_ticks = 9,
+        },
+      })
+    )))
+    assert.are.equal(6, #world.created)
   end)
 
   it("稳态帧复用预分配 Vector3，仅按 SE API 限制保留 CFrame.LookAlong 构造", function()
