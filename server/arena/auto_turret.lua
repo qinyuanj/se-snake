@@ -1,11 +1,11 @@
 -- AutoTurret 自动炮台：脚下放置、整数 tick 节拍攻击与到期清理。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
-local Collision = require("server.core.collision")
-local DropPool = require("server.core.drop_pool")
-local Movement = require("server.core.movement")
-local SpatialGrid = require("server.core.spatial_grid")
+local Events = require("server.arena.events")
+local Collision = require("server.arena.collision")
+local DropPool = require("server.arena.drop_pool")
+local Movement = require("server.arena.movement")
+local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas

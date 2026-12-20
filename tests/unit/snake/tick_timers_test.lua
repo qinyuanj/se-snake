@@ -1,26 +1,26 @@
 -- 固定 tick 第⑨阶段计时收敛测试：阶段顺序、首拍完整时长与快照前统一推进。
-local Core = require("server.core.api")
+local Core = require("server.arena.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local State = require("server.core.state")
-local Commands = require("server.core.commands")
-local Events = require("server.core.events")
-local Tick = require("server.core.tick")
-local Movement = require("server.core.movement")
-local Absorption = require("server.core.absorption")
-local AutoTurret = require("server.core.auto_turret")
-local DisguiseMine = require("server.core.disguise_mine")
-local Collision = require("server.core.collision")
-local NaturalSpawn = require("server.core.natural_spawn")
-local Npc = require("server.core.npc")
-local Skills = require("server.core.skills")
-local Spawn = require("server.core.spawn")
-local DropPool = require("server.core.drop_pool")
-local MudSwamp = require("server.core.mud_swamp")
-local AreaSkills = require("server.core.area_skills")
-local Snapshot = require("server.core.snapshot")
-local Session = require("server.core.session")
-local Revive = require("server.core.revive")
+local State = require("server.arena.state")
+local Commands = require("server.arena.commands")
+local Events = require("server.arena.events")
+local Tick = require("server.arena.tick")
+local Movement = require("server.arena.movement")
+local Absorption = require("server.arena.absorption")
+local AutoTurret = require("server.arena.auto_turret")
+local DisguiseMine = require("server.arena.disguise_mine")
+local Collision = require("server.arena.collision")
+local NaturalSpawn = require("server.arena.natural_spawn")
+local Npc = require("server.arena.npc")
+local Skills = require("server.arena.skills")
+local Spawn = require("server.arena.spawn")
+local DropPool = require("server.arena.drop_pool")
+local MudSwamp = require("server.arena.mud_swamp")
+local AreaSkills = require("server.arena.area_skills")
+local Snapshot = require("server.arena.snapshot")
+local Session = require("server.arena.session")
+local Revive = require("server.arena.revive")
 
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
@@ -68,7 +68,7 @@ local function new_manual_snake(state, account_id, color_index)
   return snake
 end
 
-describe("server.core 固定 tick 第⑨阶段计时", function()
+describe("server.arena 固定 tick 第⑨阶段计时", function()
   it("十阶段严格按序执行，全部可变计时集中在第⑨阶段且位于快照之前", function()
     local order = {}
     local originals = {}

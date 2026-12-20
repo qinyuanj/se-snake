@@ -467,7 +467,7 @@ local SPOKE_PREFIX = "common.packages.spoke."
 local SPOKE_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
 
 local function is_spoke_importer(path)
-  return path == "server/app/host.lua"
+  return path == "server/gate/host.lua"
     or path == "client/app/bootstrap.lua"
     or path:match("^tests/") ~= nil
 end
@@ -548,6 +548,7 @@ end
 
 local FORBIDDEN_MODULE_EDGES = {
   ["common.arena_rules->common.arena_messages"] = true,
+  ["server.arena->server.gate"] = true,
 }
 
 -- 深模块边界：跨目录只能经 api.lua 门面；禁止 server<->client 与 common 反向依赖；文件级与模块级零环。
@@ -723,7 +724,7 @@ describe("repo mechanical contracts", function()
 
   it("spoke 引用边界契约负例自测：拦截泄漏给非入口文件与绕过 api.lua 的深层引用", function()
     local allowed = 'local s = require("common.packages.spoke.api")\nreturn s\n'
-    assert.are.same({}, find_spoke_reference_violations("server/app/host.lua", allowed))
+    assert.are.same({}, find_spoke_reference_violations("server/gate/host.lua", allowed))
     assert.are.same({}, find_spoke_reference_violations("client/app/bootstrap.lua", allowed))
     assert.are.same({}, find_spoke_reference_violations("tests/unit/snake/probe_test.lua", allowed))
 
@@ -731,7 +732,11 @@ describe("repo mechanical contracts", function()
     assert.are.equal(1, #leaked)
     assert.is_truthy(leaked[1]:find("spoke.api", 1, true))
 
-    local deep = find_spoke_reference_violations("server/app/host.lua",
+    local leakedGateSibling = find_spoke_reference_violations("server/gate/runtime.lua", allowed)
+    assert.are.equal(1, #leakedGateSibling)
+    assert.is_truthy(leakedGateSibling[1]:find("spoke.api", 1, true))
+
+    local deep = find_spoke_reference_violations("server/gate/host.lua",
       'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
     assert.are.equal(1, #deep)
     assert.is_truthy(deep[1]:find("深层引用", 1, true))
@@ -799,6 +804,10 @@ describe("repo mechanical contracts", function()
       ["server.alpha.inner"] = "server.alpha",
       ["server.beta.api"] = "server.beta",
       ["server.beta.inner"] = "server.beta",
+      ["server.arena.api"] = "server.arena",
+      ["server.arena.inner"] = "server.arena",
+      ["server.gate.api"] = "server.gate",
+      ["server.gate.inner"] = "server.gate",
       ["client.gamma.api"] = "client.gamma",
       ["client.gamma.inner"] = "client.gamma",
       ["common.arena_rules.api"] = "common.arena_rules",
@@ -832,6 +841,17 @@ describe("repo mechanical contracts", function()
     }, fakeModOf)
     assert.are.equal(1, #vForbiddenCommon)
     assert.is_truthy(vForbiddenCommon[1]:find("forbidden_direction:", 1, true), vForbiddenCommon[1])
+
+    local vAllowedServer = check_module_boundaries({
+      { src = "server.gate.inner", dst = "server.arena.api" },
+    }, fakeModOf)
+    assert.are.same({}, vAllowedServer)
+
+    local vForbiddenServer = check_module_boundaries({
+      { src = "server.arena.inner", dst = "server.gate.api" },
+    }, fakeModOf)
+    assert.are.equal(1, #vForbiddenServer)
+    assert.is_truthy(vForbiddenServer[1]:find("forbidden_direction:", 1, true), vForbiddenServer[1])
 
     local vCycle = check_module_boundaries({
       { src = "server.alpha.inner", dst = "server.beta.api" },

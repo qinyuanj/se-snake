@@ -1,7 +1,7 @@
 -- DropPool：事件驱动的爆出物池，独立计数、软上限淘汰、整数 tick 过期与受害者拾取冷却。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
+local Events = require("server.arena.events")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas

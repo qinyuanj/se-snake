@@ -102,7 +102,7 @@ local function distance_between(ax, ay, bx, by)
   return math.sqrt(dx * dx + dy * dy)
 end
 
-describe("server.core 公开门面：阵亡与免费复活", function()
+describe("server.arena 公开门面：阵亡与免费复活", function()
   it("阵亡后立即移除蛇体并进入等待态，快照保留死亡坐标与公式倒计时", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-1")

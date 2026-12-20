@@ -1,11 +1,11 @@
 -- 权威模拟状态：实体结构在初始化期预分配，释放槽位后循环复用。
 local Protocol = require("common.arena_messages.api").Protocol
-local Rng = require("server.core.rng")
-local Pickups = require("server.core.pickups")
-local NaturalSpawn = require("server.core.natural_spawn")
-local AreaSkills = require("server.core.area_skills")
-local Accounts = require("server.core.accounts")
-local SpatialGrid = require("server.core.spatial_grid")
+local Rng = require("server.arena.rng")
+local Pickups = require("server.arena.pickups")
+local NaturalSpawn = require("server.arena.natural_spawn")
+local AreaSkills = require("server.arena.area_skills")
+local Accounts = require("server.arena.accounts")
+local SpatialGrid = require("server.arena.spatial_grid")
 
 local MAX_SNAKES = Protocol.LIMITS.MAX_SNAKES
 local MAX_ENTITY_ID = Protocol.LIMITS.MAX_ENTITY_ID

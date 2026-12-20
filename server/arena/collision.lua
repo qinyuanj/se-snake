@@ -1,12 +1,12 @@
 -- 蛇头边界、蛇身与双蛇头碰撞判定及击杀归属。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Events = require("server.core.events")
-local Revive = require("server.core.revive")
-local Attributes = require("server.core.attributes")
-local Placed = require("server.core.placed")
-local DropPool = require("server.core.drop_pool")
-local SpatialGrid = require("server.core.spatial_grid")
+local Events = require("server.arena.events")
+local Revive = require("server.arena.revive")
+local Attributes = require("server.arena.attributes")
+local Placed = require("server.arena.placed")
+local DropPool = require("server.arena.drop_pool")
+local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2

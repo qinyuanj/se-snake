@@ -1,15 +1,15 @@
 -- 服务端纯核心门面，后续玩法规则不得在此引入引擎依赖。
-local Simulation = require("server.core.simulation")
-local Events = require("server.core.events")
-local Phases = require("server.core.phases")
-local Spawn = require("server.core.spawn")
-local Absorption = require("server.core.absorption")
-local Attributes = require("server.core.attributes")
-local Collision = require("server.core.collision")
-local Skills = require("server.core.skills")
-local Npc = require("server.core.npc")
-local NpcAi = require("server.core.npc_ai")
-local DropPool = require("server.core.drop_pool")
+local Simulation = require("server.arena.simulation")
+local Events = require("server.arena.events")
+local Phases = require("server.arena.phases")
+local Spawn = require("server.arena.spawn")
+local Absorption = require("server.arena.absorption")
+local Attributes = require("server.arena.attributes")
+local Collision = require("server.arena.collision")
+local Skills = require("server.arena.skills")
+local Npc = require("server.arena.npc")
+local NpcAi = require("server.arena.npc_ai")
+local DropPool = require("server.arena.drop_pool")
 
 return {
   Simulation = Simulation,

@@ -163,7 +163,7 @@ local function build_natural_feed_rng(
   })
 end
 
-describe("server.core 公开门面：DropPool 阵亡掉落与生命周期", function()
+describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", function()
   it("公开 DropPool 规则门面暴露掉落数量、生命周期与冷却判定", function()
     assert.are.equal(DROP_LIFETIME_TICKS, Core.DropPool.lifetime_ticks())
     assert.are.equal(3, Core.DropPool.food10_drop_count(5, 2))
@@ -575,8 +575,8 @@ describe("server.core 公开门面：DropPool 阵亡掉落与生命周期", func
   end)
 
   it("DropPool 软上限 300 淘汰最早生成项且与满额自然池计数隔离", function()
-    local State = require("server.core.state")
-    local DropPool = require("server.core.drop_pool")
+    local State = require("server.arena.state")
+    local DropPool = require("server.arena.drop_pool")
     local state = State.new({ seed = 12345 })
     local natural_cap = Config.NATURAL_SPAWN_POOL.MAX_COUNT
     while state.pickups.natural_count < natural_cap do
@@ -635,10 +635,10 @@ describe("server.core 公开门面：DropPool 阵亡掉落与生命周期", func
   end)
 
   it("受害者冷却在快照可观察并阻止直接拾取与吸附，归零后恢复", function()
-    local State = require("server.core.state")
-    local DropPool = require("server.core.drop_pool")
-    local Absorption = require("server.core.absorption")
-    local Events = require("server.core.events")
+    local State = require("server.arena.state")
+    local DropPool = require("server.arena.drop_pool")
+    local Absorption = require("server.arena.absorption")
+    local Events = require("server.arena.events")
     local queue = Events.new_queue()
 
     local state = State.new({ seed = 1 })

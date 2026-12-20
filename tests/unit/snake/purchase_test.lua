@@ -1,7 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Core = require("server.core.api")
-local ServerApp = require("server.app.api")
+local Core = require("server.arena.api")
+local ServerApp = require("server.gate.api")
 local FakeRng = require("tests.support.fake_rng")
 local FakeServices = require("tests.support.fake_services")
 
@@ -149,7 +149,7 @@ local function new_harness(opts)
   }
 end
 
-describe("server.app Purchase 购买编排与幂等", function()
+describe("server.gate Purchase 购买编排与幂等", function()
   it("严格按 校验→扣费→持久化成功→应用核心→回执 顺序执行", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS

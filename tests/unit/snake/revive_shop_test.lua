@@ -96,7 +96,7 @@ local function die_at_wall(sim, account_id)
   return death_tick, dead_entity_id, waiting
 end
 
-describe("server.core 公开门面：ReviveShop 永久强化与购买校验", function()
+describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", function()
   it("阵亡等待期间购买永久蛇身会扣费升级，并在本次复活出生时生效", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = 20 }))

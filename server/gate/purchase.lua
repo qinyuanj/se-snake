@@ -2,7 +2,7 @@
 -- SE CommodityService 无直接扣款 API 且 GoodsPurchaseCompleted 无订单号，故每玩家串行仅允许一个 pending。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Persistence = require("server.app.persistence")
+local Persistence = require("server.gate.persistence")
 
 local Config = Kernel.Config
 local GOLD_BEANS = Protocol.CURRENCIES.GOLD_BEANS

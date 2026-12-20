@@ -227,10 +227,17 @@ describe("repo Lua syntax & Luacheck static lint", function()
     assert.is_true(codes["231"] == true, "应拦截只写不读局部变量 (W231)")
 
     local validHostSample = "return function() return game, Vector3 end\n"
-    assert.are.same({}, check_source_with_stack(stack, "server/app/host.lua", validHostSample))
+    assert.are.same({}, check_source_with_stack(stack, "server/gate/host.lua", validHostSample))
+
+    local nonHostGateIssues = check_source_with_stack(stack, "server/gate/runtime.lua", validHostSample)
+    local nonHostCodes = {}
+    for _, issue in ipairs(nonHostGateIssues) do
+      nonHostCodes[issue.code] = true
+    end
+    assert.is_true(nonHostCodes["113"] == true, "server/gate 非宿主入口文件应拦截引擎全局读取 (W113)")
 
     local mutateHostGlobalSample = "Vector3 = nil\nreturn game\n"
-    local hostWriteIssues = check_source_with_stack(stack, "server/app/host.lua", mutateHostGlobalSample)
+    local hostWriteIssues = check_source_with_stack(stack, "server/gate/host.lua", mutateHostGlobalSample)
     assert.are.equal(1, #hostWriteIssues)
     assert.are.equal("121", hostWriteIssues[1].code)
   end)
