@@ -1,4 +1,6 @@
 -- 只读快照：从内部预分配实体复制独立表，再递归冻结，避免泄露可变引用。
+local Revive = require("server.core.revive")
+
 local READ_ONLY_ERROR_PREFIX = "快照为只读副本，禁止修改字段: "
 
 local Snapshot = {}
@@ -32,8 +34,9 @@ function Snapshot.finalize(state)
 end
 
 ---@param state SimulationState
+---@param local_account_id string?
 ---@return table
-function Snapshot.create(state)
+function Snapshot.create(state, local_account_id)
   local snakes = {}
   local snake_count = 0
   for i = 1, state.snake_capacity do
@@ -78,15 +81,23 @@ function Snapshot.create(state)
     end
   end
 
-  return freeze_copy({
+  local snapshot = {
     tick = state.snapshot_tick,
     snakes = snakes,
     pickups = state.pickups:snapshot(),
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
-  })
+    revive_waiting = Revive.collect_waiting(state),
+  }
+  if local_account_id ~= nil then
+    local session = state.sessions[local_account_id]
+    local local_player = Revive.build_local_player(state, local_account_id, session)
+    if local_player ~= nil then
+      snapshot.local_player = local_player
+    end
+  end
+  return freeze_copy(snapshot)
 end
 
 return Snapshot

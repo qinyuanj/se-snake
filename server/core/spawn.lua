@@ -19,8 +19,23 @@ local SNAKE_CLEARANCE_M = Config.SPAWN.SNAKE_CLEARANCE_M
 local SNAKE_CLEARANCE_SQ = SNAKE_CLEARANCE_M * SNAKE_CLEARANCE_M
 local SAFE_POINT_RANDOM_ATTEMPTS = 64
 local SAFE_POINT_FALLBACK_GRID_SEGMENTS = 8
+local MAX_BODY_LEVELS = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
+local MAX_SPEED_LEVELS = Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
+local MAX_SIZE_LEVELS = Config.ATTRIBUTES.SIZE.MAX_BASE_TIERS
+local MAX_MAGNET_LEVELS = Config.ATTRIBUTES.MAGNET.MAX_BASE_TIERS
 
 local Spawn = {}
+
+local function normalized_level(value, maximum)
+  local level = value or 0
+  if level < 0 then
+    return 0
+  end
+  if level > maximum then
+    return maximum
+  end
+  return level
+end
 
 ---@return number
 local function nearest_distance_sq(blockers, x_m, y_m)
@@ -122,10 +137,16 @@ end
 ---@param snake table
 ---@param account_id string
 ---@param color_index integer
-function Spawn.place_player(state, snake, account_id, color_index)
+---@param upgrades table?
+function Spawn.place_player(state, snake, account_id, color_index, upgrades)
+  upgrades = upgrades or {}
+  local body_levels = normalized_level(upgrades.SNAKE_BODY, MAX_BODY_LEVELS)
+  local speed_tier = normalized_level(upgrades.SPEED, MAX_SPEED_LEVELS)
+  local size_tier = normalized_level(upgrades.SIZE, MAX_SIZE_LEVELS)
+  local magnet_tier = normalized_level(upgrades.MAGNET, MAX_MAGNET_LEVELS)
   local blockers = collect_blockers(state, snake)
   local heading_rad = state.rng:range_float(-math.pi, math.pi)
-  local spacing_m = Formulas.effectiveFollowSpacingM(0, 0, false)
+  local spacing_m = Formulas.effectiveFollowSpacingM(0, size_tier, false)
   local dir_x = math.cos(heading_rad)
   local dir_y = math.sin(heading_rad)
   local segment_offset_x_m = -dir_x * spacing_m
@@ -142,10 +163,10 @@ function Spawn.place_player(state, snake, account_id, color_index)
   snake.x_m = x_m
   snake.y_m = y_m
   snake.heading_rad = heading_rad
-  snake.score = Formulas.initialScore(0)
-  snake.speed_tier = 0
-  snake.size_tier = 0
-  snake.magnet_tier = 0
+  snake.score = Formulas.initialScore(body_levels)
+  snake.speed_tier = speed_tier
+  snake.size_tier = size_tier
+  snake.magnet_tier = magnet_tier
   snake.speed_boots_ticks = 0
   snake.giantize_ticks = 0
   snake.vacuum_ticks = 0
@@ -178,13 +199,14 @@ end
 ---@param state SimulationState
 ---@param account_id string
 ---@param color_index integer
+---@param upgrades table?
 ---@return table?
-function Spawn.spawn_player(state, account_id, color_index)
+function Spawn.spawn_player(state, account_id, color_index, upgrades)
   local snake = state:allocate_snake()
   if not snake then
     return nil
   end
-  Spawn.place_player(state, snake, account_id, color_index)
+  Spawn.place_player(state, snake, account_id, color_index, upgrades)
   return snake
 end
 
