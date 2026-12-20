@@ -770,4 +770,39 @@ describe("server.core 公开门面：MudSwamp 控场与减速优先级", functio
     assert.are.equal(MUD_SPEED_MPS, Core.Attributes.speed_mps(b_landed))
     assert.is_near(b_last_landing.x_m + MUD_STEP_M, b_landed.x_m, 1e-9)
   end)
+
+  it("释放者离房时清理其留在场上的泥巴沼泽", function()
+    local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
+    local rng = FakeRng.new({
+      int_values = { MUD_SWAMP_ROLL },
+      int_default = FOOD1_ROLL,
+      unit_values = {
+        [1] = UNIT_CENTER,
+        [2] = safe_spawn_unit_for_x(0),
+        [3] = safe_spawn_unit_for_y(0),
+        [4] = unit_for_x(pickup_x_m),
+        [5] = unit_for_y(0),
+      },
+      unit_default = UNIT_CENTER,
+    })
+    local sim = Core.Simulation.new({ rng = rng })
+    spawn_snake(sim, "acc-1", 5, 1)
+    step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, sim:snapshot().snakes[1].held_skill)
+
+    local cast_tick = FIRST_NATURAL_SPAWN_TICK + 2
+    assert.are.equal(true, sim:submit(
+      "acc-1",
+      cast_skill_message(3, "acc-1:cast-mud", Protocol.SKILLS.MUD_SWAMP),
+      cast_tick
+    ))
+    step_to(sim, cast_tick)
+    assert.are.equal(1, #sim:snapshot().placed)
+
+    assert.is_true(sim:leave("acc-1"))
+    local after_leave = sim:snapshot()
+    assert.are.equal(0, #after_leave.snakes)
+    assert.are.equal(0, #after_leave.placed)
+    assert.is_false(sim:leave("acc-1"))
+  end)
 end)
