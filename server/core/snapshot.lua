@@ -81,7 +81,7 @@ function Snapshot.create(state)
   return freeze_copy({
     tick = state.snapshot_tick,
     snakes = snakes,
-    pickups = {},
+    pickups = state.pickups:snapshot(),
     placed = {},
     projectiles = {},
     effects = {},

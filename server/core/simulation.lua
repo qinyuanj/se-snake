@@ -23,7 +23,9 @@ local function step_absorption_pickup_growth(_sim, _tick) end
 local function step_entity_settlement(_sim, _tick) end
 local function step_collision_kill(_sim, _tick) end
 local function step_death_drop(_sim, _tick) end
-local function step_refresh(_sim, _tick) end
+local function step_refresh(sim, _tick)
+  sim._state.natural_spawn:step(sim._state)
+end
 local function step_npc(_sim, _tick) end
 local function step_timers(_sim, _tick) end
 
@@ -50,12 +52,12 @@ for i = 1, #Phases do
   end
 end
 
----@param options { seed: integer? }?
+---@param options { seed: integer?, rng: SnakeRng? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
   options = options or {}
   return setmetatable({
-    _state = State.new({ seed = options.seed }),
+    _state = State.new({ seed = options.seed, rng = options.rng }),
     _commands = Commands.new(),
     _events = Events.new_queue(),
   }, Simulation)
@@ -114,6 +116,12 @@ end
 ---@return table[]
 function Simulation:drain_events()
   return Events.drain(self._events)
+end
+
+---@param entity_id integer
+---@return boolean
+function Simulation:remove_pickup(entity_id)
+  return self._state.pickups:remove(entity_id)
 end
 
 return Simulation
