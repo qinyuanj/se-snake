@@ -63,7 +63,7 @@ end
 ---@param snake table?
 ---@return boolean
 local function is_enemy_snake(entity, snake)
-  if snake == nil or not snake.in_use or snake.leaving or snake.pending_death_cause ~= nil then
+  if snake == nil or not snake.in_use or snake.pending_death_cause ~= nil then
     return false
   end
   if snake.entity_id == entity.owner_id then

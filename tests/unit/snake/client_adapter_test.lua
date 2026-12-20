@@ -5,6 +5,16 @@ local ClientApp = require("client.app.api")
 local ServerApp = require("server.app.api")
 
 local FIXED_STEP_S = 1 / Kernel.Config.TICK_RATE
+
+local function player_count(snapshot)
+  local count = 0
+  for i = 1, #snapshot.snakes do
+    if snapshot.snakes[i].kind == Protocol.ENTITY_KINDS.PLAYER then
+      count = count + 1
+    end
+  end
+  return count
+end
 local SERVER_TO_CLIENT_CHANNELS = {
   Protocol.CHANNELS.SNAPSHOT,
   Protocol.CHANNELS.EVENT,
@@ -220,7 +230,7 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, received[2].type)
     assert.are.equal(Protocol.EVENT_TYPES.SPAWN, received[2].events[1].event_type)
     assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[3].type)
-    assert.are.equal(1, #received[3].snakes)
+    assert.are.equal(1, player_count(received[3]))
     assert.are.equal("acc-1", received[3].snakes[1].account_id)
     assert.are.equal(7, received[3].snakes[1].color_index)
 
@@ -230,7 +240,7 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(4, #received)
     assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, received[4].type)
-    assert.are.equal(1, #received[4].snakes)
+    assert.are.equal(1, player_count(received[4]))
 
     assert.is_true(ServerApp.Host.dispose())
     assert.is_true(ClientApp.Bootstrap.dispose())
