@@ -1,0 +1,234 @@
+local Core = require("server.core.api")
+local Kernel = require("common.kernel.api")
+local Protocol = require("common.protocol.api").Protocol
+local FakeRng = require("tests.support.fake_rng")
+
+local Config = Kernel.Config
+local FIXED_SEED = 20261220
+local TICKS_PER_SPAWN = Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
+
+local function stepFor(sim, ticks)
+  for _ = 1, ticks do
+    sim:step()
+  end
+end
+
+local function findPickup(pickups, entity_id)
+  for _, pickup in ipairs(pickups) do
+    if pickup.entity_id == entity_id then
+      return pickup
+    end
+  end
+  return nil
+end
+
+describe("server.core 公开门面：NaturalSpawnPool / 自然刷新池", function()
+  it("按 tick 精确折算每秒 5 个：每 6 tick 新增 1 个，30 tick 共 5 个", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+
+    stepFor(sim, TICKS_PER_SPAWN - 1)
+    assert.are.equal(0, #sim:snapshot().pickups)
+
+    stepFor(sim, 1)
+    assert.are.equal(1, #sim:snapshot().pickups)
+
+    stepFor(sim, Config.TICK_RATE - TICKS_PER_SPAWN)
+    assert.are.equal(Config.NATURAL_SPAWN_POOL.RATE_PER_S, #sim:snapshot().pickups)
+  end)
+
+  it("总权重 1000 的固定区间覆盖 16 种拾取物，且 Food10 不在自然池", function()
+    local expected_weights = {
+      { "Food1", 350 },
+      { "Food3", 200 },
+      { "Food5", 100 },
+      { "SpeedPickup", 50 },
+      { "SizePickup", 50 },
+      { "MagnetPickup", 50 },
+      { "InkBomb", 20 },
+      { "FireRing", 20 },
+      { "MudSwamp", 20 },
+      { "AutoTurret", 20 },
+      { "Scalpel", 20 },
+      { "GoldenBell", 20 },
+      { "Vacuum", 20 },
+      { "SpeedBoots", 20 },
+      { "Giantize", 20 },
+      { "DisguiseMine", 20 },
+    }
+
+    local rolls = {}
+    local expected_kinds = {}
+    local cumulative = 0
+    for _, entry in ipairs(expected_weights) do
+      local kind, weight = entry[1], entry[2]
+      rolls[#rolls + 1] = cumulative + 1
+      expected_kinds[#expected_kinds + 1] = kind
+      cumulative = cumulative + weight
+      rolls[#rolls + 1] = cumulative
+      expected_kinds[#expected_kinds + 1] = kind
+    end
+    assert.are.equal(Config.NATURAL_SPAWN_POOL.TOTAL_WEIGHT, cumulative)
+
+    local rng = FakeRng.new({ int_values = rolls })
+    local sim = Core.Simulation.new({ rng = rng })
+    stepFor(sim, TICKS_PER_SPAWN * #rolls)
+    local pickups = sim:snapshot().pickups
+
+    assert.are.equal(#rolls, #pickups)
+    for i = 1, #rolls do
+      assert.are.equal(expected_kinds[i], pickups[i].pickup_kind)
+      assert.are_not.equal("Food10", pickups[i].pickup_kind)
+      assert.are.equal(1, rng.int_calls[i].min_value)
+      assert.are.equal(cumulative, rng.int_calls[i].max_value)
+    end
+  end)
+
+  it("达到 100 硬上限停止新增，物品永不过期，移除空位后按刷新节奏继续补充", function()
+    local pool = Config.NATURAL_SPAWN_POOL
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+
+    stepFor(sim, Config.TICK_RATE * (pool.MAX_COUNT / pool.RATE_PER_S))
+    local full = sim:snapshot().pickups
+    assert.are.equal(pool.MAX_COUNT, #full)
+
+    stepFor(sim, Config.TICK_RATE * 10)
+    local still_full = sim:snapshot().pickups
+    assert.are.equal(pool.MAX_COUNT, #still_full)
+    assert.are.equal(full[1].entity_id, still_full[1].entity_id)
+    assert.is_nil(still_full[1].expires_in_ticks)
+
+    local removed_id = still_full[1].entity_id
+    assert.is_true(sim:remove_pickup(removed_id))
+    assert.is_false(sim:remove_pickup(removed_id))
+    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+    assert.is_nil(findPickup(sim:snapshot().pickups, removed_id))
+
+    stepFor(sim, TICKS_PER_SPAWN - 1)
+    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+    stepFor(sim, 1)
+    local refilled = sim:snapshot().pickups
+    assert.are.equal(pool.MAX_COUNT, #refilled)
+    assert.is_nil(findPickup(refilled, removed_id))
+    assert.is_not_nil(findPickup(refilled, removed_id + pool.MAX_COUNT))
+
+    local first_id = refilled[1].entity_id
+    local second_id = refilled[2].entity_id
+    local newest_id = removed_id + pool.MAX_COUNT
+    assert.is_true(sim:remove_pickup(first_id))
+    assert.is_true(sim:remove_pickup(second_id))
+    assert.are.equal(pool.MAX_COUNT - 2, #sim:snapshot().pickups)
+    stepFor(sim, TICKS_PER_SPAWN)
+    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+    stepFor(sim, TICKS_PER_SPAWN)
+    local final_pickups = sim:snapshot().pickups
+    assert.are.equal(pool.MAX_COUNT, #final_pickups)
+    assert.is_nil(findPickup(final_pickups, first_id))
+    assert.is_nil(findPickup(final_pickups, second_id))
+    assert.is_not_nil(findPickup(final_pickups, newest_id + 1))
+    assert.is_not_nil(findPickup(final_pickups, newest_id + 2))
+  end)
+
+  it("坐标按距边界 3 m 的区间均匀映射，快照可观察类型、位置与所属池", function()
+    local pool = Config.NATURAL_SPAWN_POOL
+    local half_width_m = Config.ARENA.WIDTH_M / 2
+    local half_height_m = Config.ARENA.HEIGHT_M / 2
+    local min_x_m = -half_width_m + pool.BOUNDARY_MARGIN_M
+    local max_x_m = half_width_m - pool.BOUNDARY_MARGIN_M
+    local min_y_m = -half_height_m + pool.BOUNDARY_MARGIN_M
+    local max_y_m = half_height_m - pool.BOUNDARY_MARGIN_M
+    local rng = FakeRng.new({
+      int_default = 1,
+      unit_values = { 0, 1, 0.25, 0.75 },
+    })
+    local sim = Core.Simulation.new({ rng = rng })
+
+    stepFor(sim, TICKS_PER_SPAWN * 2)
+    local snapshot = sim:snapshot()
+    local pickups = snapshot.pickups
+    assert.are.equal(2, #pickups)
+
+    assert.are.equal(4, #rng.float_calls)
+    for i = 1, #rng.float_calls do
+      local call = rng.float_calls[i]
+      if i % 2 == 1 then
+        assert.are.equal(min_x_m, call.min_value)
+        assert.are.equal(max_x_m, call.max_value)
+      else
+        assert.are.equal(min_y_m, call.min_value)
+        assert.are.equal(max_y_m, call.max_value)
+      end
+    end
+
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickups[1].pickup_kind)
+    assert.are.equal(min_x_m, pickups[1].x_m)
+    assert.are.equal(max_y_m, pickups[1].y_m)
+    assert.are.equal(Protocol.PICKUP_POOLS.NATURAL, pickups[1].pool)
+    assert.is_nil(pickups[1].expires_in_ticks)
+
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickups[2].pickup_kind)
+    assert.are.equal(min_x_m + (max_x_m - min_x_m) * 0.25, pickups[2].x_m)
+    assert.are.equal(min_y_m + (max_y_m - min_y_m) * 0.75, pickups[2].y_m)
+    assert.are.equal(Protocol.PICKUP_POOLS.NATURAL, pickups[2].pool)
+    assert.is_nil(pickups[2].expires_in_ticks)
+
+    local encoded = assert(Protocol.encode(Protocol.new_message(
+      Protocol.MESSAGE_TYPES.SNAPSHOT,
+      1,
+      snapshot
+    )))
+    assert.is_string(encoded)
+  end)
+
+  it("固定种子复现完全一致的自然刷新序列与坐标，且全部位于距边界 3 m 内", function()
+    local pool = Config.NATURAL_SPAWN_POOL
+    local half_width_m = Config.ARENA.WIDTH_M / 2
+    local half_height_m = Config.ARENA.HEIGHT_M / 2
+    local min_x_m = -half_width_m + pool.BOUNDARY_MARGIN_M
+    local max_x_m = half_width_m - pool.BOUNDARY_MARGIN_M
+    local min_y_m = -half_height_m + pool.BOUNDARY_MARGIN_M
+    local max_y_m = half_height_m - pool.BOUNDARY_MARGIN_M
+
+    local function run(seed)
+      local sim = Core.Simulation.new({ seed = seed })
+      stepFor(sim, Config.TICK_RATE * 2)
+      return sim:snapshot().pickups
+    end
+
+    local first = run(FIXED_SEED)
+    local repeat_run = run(FIXED_SEED)
+    local other_seed = run(FIXED_SEED + 1)
+    assert.are.same(first, repeat_run)
+    assert.are_not.same(first, other_seed)
+    assert.are.equal(Config.TICK_RATE * 2 / TICKS_PER_SPAWN, #first)
+
+    for _, pickup in ipairs(first) do
+      assert.are.equal(Protocol.PICKUP_POOLS.NATURAL, pickup.pool)
+      assert.is_nil(pickup.expires_in_ticks)
+      assert.is_true(pickup.x_m >= min_x_m and pickup.x_m <= max_x_m)
+      assert.is_true(pickup.y_m >= min_y_m and pickup.y_m <= max_y_m)
+    end
+  end)
+
+  it("拾取物快照为递归只读副本，外部修改不污染内部自然池", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    stepFor(sim, TICKS_PER_SPAWN)
+    local snapshot = sim:snapshot()
+    local original = snapshot.pickups[1]
+
+    local mutations = {
+      function() snapshot.pickups[1].pickup_kind = Protocol.PICKUP_KINDS.FOOD10 end,
+      function() snapshot.pickups[1].x_m = 0 end,
+      function() snapshot.pickups[1].pool = Protocol.PICKUP_POOLS.DROP end,
+    }
+    for _, mutate in ipairs(mutations) do
+      local ok = pcall(mutate)
+      assert.is_false(ok)
+    end
+
+    local fresh = sim:snapshot().pickups[1]
+    assert.are.equal(original.entity_id, fresh.entity_id)
+    assert.are.equal(original.pickup_kind, fresh.pickup_kind)
+    assert.are.equal(original.x_m, fresh.x_m)
+    assert.are.equal(original.pool, Protocol.PICKUP_POOLS.NATURAL)
+  end)
+end)

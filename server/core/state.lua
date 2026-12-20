@@ -2,6 +2,8 @@
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 local Rng = require("server.core.rng")
+local Pickups = require("server.core.pickups")
+local NaturalSpawn = require("server.core.natural_spawn")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -22,6 +24,8 @@ local DEFAULT_SEED = 1
 ---@field snake_free_top integer
 ---@field snake_free_slots integer[]
 ---@field rng SnakeRng
+---@field pickups PickupState
+---@field natural_spawn NaturalSpawnState
 local State = {}
 State.__index = State
 
@@ -54,12 +58,16 @@ local function new_snake_slot()
   }
 end
 
----@param options { seed: integer? }
+---@param options { seed: integer?, rng: SnakeRng? }
 ---@return SimulationState
 function State.new(options)
   local seed = options.seed
   if seed == nil then
     seed = DEFAULT_SEED
+  end
+  local rng = options.rng
+  if rng == nil then
+    rng = Rng.new(seed)
   end
   local snakes = {}
   local free_slots = {}
@@ -67,6 +75,7 @@ function State.new(options)
     snakes[i] = new_snake_slot()
     free_slots[i] = MAX_SNAKES - i + 1
   end
+  local pickups = Pickups.new()
   return setmetatable({
     tick = 0,
     snapshot_tick = 0,
@@ -75,7 +84,9 @@ function State.new(options)
     snake_capacity = MAX_SNAKES,
     snake_free_top = MAX_SNAKES,
     snake_free_slots = free_slots,
-    rng = Rng.new(seed),
+    rng = rng,
+    pickups = pickups,
+    natural_spawn = NaturalSpawn.new({ rng = rng }),
   }, State)
 end
 
