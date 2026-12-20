@@ -57,6 +57,43 @@ function EuiNodeAdapter:set_font_size(size)
   self._node.FontSize = size
 end
 
+---@class ClientEuiButtonAdapter
+---@field _node any
+local EuiButtonAdapter = {}
+EuiButtonAdapter.__index = EuiButtonAdapter
+
+function EuiButtonAdapter:set_text(text)
+  self._node.ButtonText = text
+end
+
+function EuiButtonAdapter:set_visible(visible)
+  self._node.Visible = visible
+end
+
+function EuiButtonAdapter:set_disabled(disabled)
+  self._node.Disabled = disabled == true
+end
+
+function EuiButtonAdapter:set_position(x, y)
+  self._node.Position = Vector2.New(x, y)
+end
+
+function EuiButtonAdapter:set_size(width, height)
+  self._node.Size = Vector2.New(width, height)
+end
+
+function EuiButtonAdapter:set_font_size(size)
+  self._node.ButtonTextFontSize = size
+end
+
+function EuiButtonAdapter:on_click(callback)
+  local on_clicked = self._node.OnClicked
+  if on_clicked ~= nil and on_clicked.Connect ~= nil then
+    return on_clicked:Connect(callback)
+  end
+  return nil
+end
+
 ---@class ClientEuiUiFactory
 ---@field _parent any
 local EuiUiFactory = {}
@@ -67,6 +104,13 @@ local function wrap_eui_node(node)
     return nil
   end
   return setmetatable({ _node = node }, EuiNodeAdapter)
+end
+
+local function wrap_eui_button(node)
+  if node == nil then
+    return nil
+  end
+  return setmetatable({ _node = node }, EuiButtonAdapter)
 end
 
 function EuiUiFactory:create_label(_name)
@@ -90,6 +134,19 @@ function EuiUiFactory:create_image(_name)
     Size = Vector2.New(0, 0),
   })
   return wrap_eui_node(node)
+end
+
+function EuiUiFactory:create_button(_name)
+  local node = World:CreateUnit("EUIButton", {
+    Parent = self._parent,
+    ButtonText = "",
+    ButtonTextFontSize = 16,
+    Disabled = false,
+    Visible = false,
+    Position = Vector2.New(0, 0),
+    Size = Vector2.New(0, 0),
+  })
+  return wrap_eui_button(node)
 end
 
 ---@return any?
@@ -131,6 +188,7 @@ end
 ---@field projection ClientProjection?
 ---@field input ClientInput?
 ---@field projection_listener ClientMessageListener?
+---@field panel_listeners ClientMessageListener[]
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -190,6 +248,7 @@ function Bootstrap.init(options)
     connections = {},
     projection = projection,
     input = input,
+    panel_listeners = {},
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
@@ -232,6 +291,13 @@ function Bootstrap.dispose()
   if session ~= nil then
     if session.projection_listener ~= nil then
       session.projection_listener:dispose()
+    end
+    local panel_listeners = session.panel_listeners
+    if panel_listeners ~= nil then
+      for i = #panel_listeners, 1, -1 do
+        panel_listeners[i]:dispose()
+      end
+      session.panel_listeners = {}
     end
     disconnect_all(session)
     session.command_remote = nil
@@ -311,6 +377,21 @@ function Bootstrap.create_ui_factory(parent)
   return setmetatable({ _parent = root }, EuiUiFactory)
 end
 
+---@param panel table
+---@param session ClientBootstrapSession?
+local function layout_and_sync_panel(panel, session)
+  local eui_manager = resolve_eui_manager()
+  if eui_manager ~= nil and eui_manager.GetDeviceResolution ~= nil then
+    local resolution = eui_manager:GetDeviceResolution()
+    if resolution ~= nil then
+      panel:Relayout(resolution.x, resolution.y)
+    end
+  end
+  if session ~= nil and session.projection ~= nil then
+    panel:Update(session.projection:view())
+  end
+end
+
 ---@param parent any?
 ---@return table?, string?
 function Bootstrap.create_hud(parent)
@@ -320,17 +401,53 @@ function Bootstrap.create_hud(parent)
   end
   local panel = UiKit.HudPanel.new(factory)
   panel:Init()
-  local eui_manager = resolve_eui_manager()
-  if eui_manager ~= nil and eui_manager.GetDeviceResolution ~= nil then
-    local resolution = eui_manager:GetDeviceResolution()
-    if resolution ~= nil then
-      panel:Relayout(resolution.x, resolution.y)
-    end
+  layout_and_sync_panel(panel, active_session)
+  return panel
+end
+
+---@param parent any?
+---@return table?, string?
+function Bootstrap.create_revive_panel(parent)
+  local factory, err = Bootstrap.create_ui_factory(parent)
+  if factory == nil then
+    return nil, err
   end
   local session = active_session
-  if session ~= nil and session.projection ~= nil then
-    panel:Update(session.projection:view())
+  ---@type table?
+  local panel
+  panel = UiKit.RevivePanel.new(factory, {
+    on_revive = function(mode)
+      if session == nil or active_session ~= session or session.input == nil then
+        return
+      end
+      local ok, _, message = session.input:choose_revive(mode)
+      if ok and panel ~= nil and message ~= nil and message.request_id ~= nil then
+        panel:begin_revive(mode, message.request_id)
+      end
+    end,
+    on_purchase = function(product)
+      if session == nil or active_session ~= session or session.input == nil then
+        return
+      end
+      local ok, _, message = session.input:purchase_request(product)
+      if ok and panel ~= nil and message ~= nil and message.request_id ~= nil then
+        panel:begin_purchase(product, message.request_id)
+      end
+    end,
+  })
+  panel:Init()
+  if session ~= nil then
+    local listener = channel:on_message(function(message)
+      if active_session ~= session then
+        return
+      end
+      panel:apply_receipt(message)
+    end)
+    if listener ~= nil then
+      session.panel_listeners[#session.panel_listeners + 1] = listener
+    end
   end
+  layout_and_sync_panel(panel, session)
   return panel
 end
 
