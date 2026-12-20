@@ -1,4 +1,17 @@
--- 离线宿主替身：模拟 SE 的 RunService、RemoteEvent 双端通道与全局注入。
+-- 离线宿主替身：模拟 SE 的 RunService、RemoteEvent、DataStoreService、CommodityService 与全局注入。
+local Kernel = require("common.kernel.api")
+local Protocol = require("common.protocol.api").Protocol
+local FakeServices = require("tests.support.fake_services")
+
+local Config = Kernel.Config
+local DEFAULT_GOODS_IDS = {
+  [Protocol.UPGRADES.SNAKE_BODY] = "snake_body",
+  [Protocol.UPGRADES.SPEED] = "speed",
+  [Protocol.UPGRADES.SIZE] = "size",
+  [Protocol.UPGRADES.MAGNET] = "magnet",
+  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "revive_time_card",
+}
+
 local Connection = {}
 Connection.__index = Connection
 
@@ -63,11 +76,25 @@ function FakeHost.new()
     _installed = false,
     _prev_game = nil,
     _prev_remote_event = nil,
+    _prev_enums = nil,
   }, FakeHost)
 
   self.heartbeat = Signal.new()
   self.run_service = { Heartbeat = self.heartbeat }
+  self.enums = FakeServices.new_enums()
+  self.data_store_service = FakeServices.DataStoreService.new()
+  self.commodity_service = FakeServices.CommodityService.new()
+  for product, raw_id in pairs(DEFAULT_GOODS_IDS) do
+    local spec = Config.PERMANENT_UPGRADES[product]
+    self.commodity_service:register_goods(raw_id, {
+      RawId = raw_id,
+      IsForSale = true,
+      Price = { [self.enums.CurrencyType.GOLD] = spec.PRICE_GOLD_BEANS },
+    })
+  end
   self.services.RunService = self.run_service
+  self.services.DataStoreService = self.data_store_service
+  self.services.CommodityService = self.commodity_service
   self.game = {
     GetService = function(_, service_name)
       return self.services[service_name]
@@ -127,8 +154,10 @@ function FakeHost:install()
   self._installed = true
   self._prev_game = _G.game
   self._prev_remote_event = _G.RemoteEvent
+  self._prev_enums = _G.Enums
   _G.game = self.game
   _G.RemoteEvent = self.RemoteEvent
+  _G.Enums = self.enums
 end
 
 function FakeHost:uninstall()
@@ -138,8 +167,10 @@ function FakeHost:uninstall()
   self._installed = false
   _G.game = self._prev_game
   _G.RemoteEvent = self._prev_remote_event
+  _G.Enums = self._prev_enums
   self._prev_game = nil
   self._prev_remote_event = nil
+  self._prev_enums = nil
 end
 
 function FakeHost:set_player(player)
@@ -152,6 +183,14 @@ end
 
 function FakeHost:outbound(event_name)
   return self.sent[event_name] or {}
+end
+
+function FakeHost:account_store(name, scope)
+  return self.data_store_service:GetDataStore(name or "snake_accounts", scope or "global")
+end
+
+function FakeHost:ordered_store(name, scope)
+  return self.data_store_service:GetOrderedDataStore(name, scope or "global")
 end
 
 return FakeHost
