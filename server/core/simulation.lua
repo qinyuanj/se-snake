@@ -1,5 +1,6 @@
 -- 权威模拟编排：固定步长推进，每个 tick 严格按十阶段顺序执行。
 local State = require("server.core.state")
+local Accounts = require("server.core.accounts")
 local Commands = require("server.core.commands")
 local Events = require("server.core.events")
 local Snapshot = require("server.core.snapshot")
@@ -10,9 +11,11 @@ local Movement = require("server.core.movement")
 local Absorption = require("server.core.absorption")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
+local DropPool = require("server.core.drop_pool")
 local MudSwamp = require("server.core.mud_swamp")
 local AreaSkills = require("server.core.area_skills")
 local Npc = require("server.core.npc")
+local Shop = require("server.core.shop")
 
 ---@class SnakeSimulation
 ---@field _state SimulationState
@@ -35,7 +38,9 @@ local function step_entity_settlement(_sim, _tick) end
 local function step_collision_kill(sim, _tick)
   Collision.step(sim._state, sim._events)
 end
-local function step_death_drop(_sim, _tick) end
+local function step_death_drop(sim, _tick)
+  Collision.settle_deaths(sim._state, sim._events)
+end
 local function step_refresh(sim, _tick)
   sim._state.natural_spawn:step(sim._state)
 end
@@ -67,7 +72,7 @@ for i = 1, #Phases do
   end
 end
 
--- 账号级永久强化经 options.permanent_upgrades 注入，会话退出重进与免费复活均沿用该真源。
+-- 账号上下文（永久等级、余额、累计复活次数）跨退出重进保留；永久等级支持 options.permanent_upgrades 与 set_account_context 注入。
 ---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
@@ -103,9 +108,10 @@ function Simulation:step()
   local state = self._state
   state.tick = state.tick + 1
   local tick = state.tick
-  -- 在 tick 边界先推进既有保护、Buff、放置物、飞行物与特效计时，保证本 tick 新获得的状态拥有完整时长。
+  -- 在 tick 边界先推进保护、Buff、掉落、放置物、飞行物与特效计时，保证本 tick 新获得的状态拥有完整时长。
   Skills.advance_buffs(state)
   Spawn.advance_protection(state)
+  DropPool.advance_timers(state)
   MudSwamp.advance(state, self._events)
   AreaSkills.advance(state, self._events)
   for i = 1, #Phases do
@@ -141,7 +147,37 @@ end
 ---@param levels table
 ---@return boolean, string?
 function Simulation:set_permanent_levels(account_id, levels)
-  return Session.set_permanent_levels(self._state, account_id, levels)
+  return Accounts.set_permanent_levels(self._state, account_id, levels)
+end
+
+-- 注入账号级只读上下文：余额、累计复活次数与永久等级；已入房会话的快照立即反映注入值。
+---@param account_id string
+---@param context { gold_beans: integer?, paradise_coins: integer?, lifetime_revive_count: integer?, permanent_levels: table? }
+---@return boolean, string?
+function Simulation:set_account_context(account_id, context)
+  return Accounts.set_context(self._state, account_id, context)
+end
+
+-- 只读预检：供宿主层在平台支付与持久化前确认可购买性，不产生任何状态变化。
+---@param account_id string
+---@param product string
+---@return table
+function Simulation:validate_purchase(account_id, product)
+  return Shop.quote(self._state, account_id, product)
+end
+
+-- 服务端确认后应用：在核心内存完成扣费与发货；平台支付与持久化顺序由宿主层（#24）编排。
+---@param account_id string
+---@param product string
+---@param request_id string?
+---@return table
+function Simulation:apply_purchase(account_id, product, request_id)
+  local result = Shop.purchase(self._state, account_id, product)
+  if request_id ~= nil then
+    result.request_id = request_id
+    Shop.push_result(self._events, self._state.tick, account_id, request_id, result)
+  end
+  return result
 end
 
 -- 取走自上次调用以来的事件副本；宿主应每个 tick 调用一次，队列容量等于单条事件消息上限。

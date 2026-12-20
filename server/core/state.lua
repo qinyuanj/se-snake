@@ -4,6 +4,7 @@ local Rng = require("server.core.rng")
 local Pickups = require("server.core.pickups")
 local NaturalSpawn = require("server.core.natural_spawn")
 local AreaSkills = require("server.core.area_skills")
+local Accounts = require("server.core.accounts")
 
 local MAX_SNAKES = Protocol.LIMITS.MAX_SNAKES
 local MAX_ENTITY_ID = Protocol.LIMITS.MAX_ENTITY_ID
@@ -22,7 +23,7 @@ local NPC_RNG_SEED_SALT = 0x9e3779b9
 ---@field npc_enabled boolean
 ---@field sessions table<string, table>
 ---@field session_order string[]
----@field permanent_upgrades_by_account table<string, table>
+---@field account_contexts table<string, SnakeAccountContext>
 ---@field pickups PickupState
 ---@field natural_spawn NaturalSpawnState
 ---@field projectiles ProjectilePool
@@ -46,6 +47,7 @@ local function new_snake_slot()
     segment_count = 0,
     segment_x_m = nil,
     segment_y_m = nil,
+    permanent_body_levels = 0,
     permanent_speed_levels = 0,
     permanent_size_levels = 0,
     permanent_magnet_levels = 0,
@@ -85,6 +87,7 @@ local function reset_snake_runtime(snake)
   snake.heading_rad = 0
   snake.score = 0
   snake.segment_count = 0
+  snake.permanent_body_levels = 0
   snake.permanent_speed_levels = 0
   snake.permanent_size_levels = 0
   snake.permanent_magnet_levels = 0
@@ -109,23 +112,6 @@ local function reset_snake_runtime(snake)
   snake.pending_killer_id = 0
   snake.pending_killer_kind = nil
   snake.pending_killer_account_id = nil
-end
-
-local function copy_permanent_upgrades(source)
-  local result = {}
-  if type(source) ~= "table" then
-    return result
-  end
-  for account_id, upgrades in pairs(source) do
-    if type(account_id) == "string" and type(upgrades) == "table" then
-      local copied = {}
-      for key, value in pairs(upgrades) do
-        copied[key] = value
-      end
-      result[account_id] = copied
-    end
-  end
-  return result
 end
 
 ---@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }
@@ -157,7 +143,7 @@ function State.new(options)
     npc_enabled = options.npc_enabled ~= false,
     sessions = {},
     session_order = {},
-    permanent_upgrades_by_account = copy_permanent_upgrades(options.permanent_upgrades),
+    account_contexts = Accounts.from_permanent_upgrades(options.permanent_upgrades),
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
     placed = {},

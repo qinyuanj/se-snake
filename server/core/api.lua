@@ -8,6 +8,7 @@ local Attributes = require("server.core.attributes")
 local Collision = require("server.core.collision")
 local Skills = require("server.core.skills")
 local Npc = require("server.core.npc")
+local DropPool = require("server.core.drop_pool")
 
 return {
   Simulation = Simulation,
@@ -53,5 +54,11 @@ return {
   },
   NPC = {
     target_count = Npc.target_count,
+  },
+  DropPool = {
+    food10_drop_count = DropPool.food10_drop_count,
+    is_in_cooldown = DropPool.is_in_cooldown,
+    lifetime_ticks = DropPool.lifetime_ticks,
+    stat_pickup_drop_count = DropPool.stat_pickup_drop_count,
   },
 }

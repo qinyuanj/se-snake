@@ -1,9 +1,48 @@
 local Core = require("server.core.api")
+local State = require("server.core.state")
+local Collision = require("server.core.collision")
 local Kernel = require("common.kernel.api")
 local Protocol = require("common.protocol.api").Protocol
 
 local Config = Kernel.Config
 local FIXED_SEED = 20261220
+local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
+local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
+local SPAWN_MARGIN_M = Config.SPAWN.BOUNDARY_MARGIN_M
+local CLEARANCE_SQ = Config.SPAWN.SNAKE_CLEARANCE_M * Config.SPAWN.SNAKE_CLEARANCE_M
+local PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+
+local function new_spawn_override_rng()
+  local queue = {}
+  local rng = {
+    queue = queue,
+  }
+  function rng:enqueue_unit(unit)
+    queue[#queue + 1] = unit
+  end
+  function rng:range_int(min_value, _max_value)
+    return min_value
+  end
+  function rng:range_float(min_value, max_value)
+    local unit = 0.5
+    if #queue > 0 then
+      unit = table.remove(queue, 1)
+    end
+    return min_value + (max_value - min_value) * unit
+  end
+  return rng
+end
+
+local function to_unit(value, min_value, max_value)
+  local unit = (value - min_value) / (max_value - min_value)
+  if unit < 0 then
+    return 0
+  end
+  if unit > 1 then
+    return 1
+  end
+  return unit
+end
 
 local function enter_message(seq, request_id)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
@@ -33,6 +72,12 @@ local function add_players(sim, account_ids, tick)
   end
 end
 
+local function remove_players(sim, ids)
+  for _, account_id in ipairs(ids) do
+    assert.is_true(sim:leave(account_id))
+  end
+end
+
 local function account_ids(prefix, count)
   local result = {}
   for index = 1, count do
@@ -51,6 +96,15 @@ local function snakes_of_kind(snapshot, kind)
   return matched
 end
 
+local function find_snake(snapshot, entity_id)
+  for _, snake in ipairs(snapshot.snakes) do
+    if snake.entity_id == entity_id then
+      return snake
+    end
+  end
+  return nil
+end
+
 local function npc_partition(snapshot)
   local alive = 0
   local leaving = 0
@@ -64,6 +118,12 @@ local function npc_partition(snapshot)
     end
   end
   return alive, active, leaving
+end
+
+local function distance_sq(ax, ay, bx, by)
+  local dx = ax - bx
+  local dy = ay - by
+  return dx * dx + dy * dy
 end
 
 describe("server.core 公开门面：NPC 数量档位与生命周期", function()
@@ -153,5 +213,285 @@ describe("server.core 公开门面：NPC 数量档位与生命周期", function(
       assert.are.equal(step_case.active, active)
       assert.are.equal(step_case.leaving, leaving)
     end
+  end)
+
+  it("12 色调色板随机分配可复现，固定种子首屏 50 NPC 覆盖全部 12 色", function()
+    local function collect_colors()
+      local sim = Core.Simulation.new({ seed = FIXED_SEED })
+      add_players(sim, account_ids("color-", 1), 1)
+      assert.are.equal(1, sim:step())
+      local colors = {}
+      for _, npc in ipairs(snakes_of_kind(sim:snapshot(), Protocol.ENTITY_KINDS.NPC)) do
+        colors[#colors + 1] = npc.color_index
+      end
+      return colors
+    end
+
+    local first = collect_colors()
+    local second = collect_colors()
+    assert.are.same(first, second)
+    assert.are.equal(50, #first)
+
+    local seen = {}
+    local distinct = 0
+    for _, color_index in ipairs(first) do
+      assert.is_true(color_index >= Protocol.LIMITS.MIN_COLOR_INDEX)
+      assert.is_true(color_index <= Config.PALETTE.COLOR_COUNT)
+      if not seen[color_index] then
+        seen[color_index] = true
+        distinct = distinct + 1
+      end
+    end
+    assert.are.equal(Config.PALETTE.COLOR_COUNT, distinct)
+  end)
+
+  it("NPC 满足安全出生边界、与真人净空、3 秒保护且可正常移动", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    add_players(sim, account_ids("safe-", 1), 1)
+    assert.are.equal(1, sim:step())
+    local spawn_snap = sim:snapshot()
+    local player = snakes_of_kind(spawn_snap, Protocol.ENTITY_KINDS.PLAYER)[1]
+    assert.is_not_nil(player)
+
+    local min_x = -HALF_WIDTH_M + SPAWN_MARGIN_M
+    local max_x = HALF_WIDTH_M - SPAWN_MARGIN_M
+    local min_y = -HALF_HEIGHT_M + SPAWN_MARGIN_M
+    local max_y = HALF_HEIGHT_M - SPAWN_MARGIN_M
+    local npcs = snakes_of_kind(spawn_snap, Protocol.ENTITY_KINDS.NPC)
+    assert.are.equal(50, #npcs)
+
+    local initial_positions = {}
+    for _, npc in ipairs(npcs) do
+      assert.is_true(npc.x_m >= min_x and npc.x_m <= max_x)
+      assert.is_true(npc.y_m >= min_y and npc.y_m <= max_y)
+      assert.is_true(distance_sq(npc.x_m, npc.y_m, player.x_m, player.y_m) >= CLEARANCE_SQ)
+      for _, segment in ipairs(player.segments) do
+        assert.is_true(distance_sq(npc.x_m, npc.y_m, segment.x_m, segment.y_m) >= CLEARANCE_SQ)
+      end
+      initial_positions[npc.entity_id] = { x_m = npc.x_m, y_m = npc.y_m }
+    end
+
+    -- 下一 tick 所有 NPC 均应开始沿航向移动。
+    assert.are.equal(2, sim:step())
+    local moved_snap = sim:snapshot()
+    for _, npc in ipairs(snakes_of_kind(moved_snap, Protocol.ENTITY_KINDS.NPC)) do
+      local before = initial_positions[npc.entity_id]
+      assert.is_true(distance_sq(npc.x_m, npc.y_m, before.x_m, before.y_m) > 0)
+    end
+
+    -- 3 秒保护期内（含第 90 tick）不会出现死亡事件。
+    sim:drain_events()
+    for tick = 3, PROTECTION_TICKS do
+      assert.are.equal(tick, sim:step())
+      for _, event in ipairs(sim:drain_events()) do
+        assert.are_not.equal(Protocol.EVENT_TYPES.DEATH, event.event_type)
+      end
+    end
+  end)
+
+  it("NPC 自然阵亡按 DropPool 掉落且不触发复活与榜单意图，待退场 NPC 阵亡后不再复活", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    add_players(sim, account_ids("drop-", 1), 1)
+    assert.are.equal(1, sim:step())
+    sim:drain_events()
+
+    local npc_deaths = {}
+    local npc_kills = 0
+    for tick = 2, PROTECTION_TICKS + 25 do
+      assert.are.equal(tick, sim:step())
+      for _, event in ipairs(sim:drain_events()) do
+        assert.are_not.equal(Protocol.EVENT_TYPES.REVIVE, event.event_type)
+        assert.are_not.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, event.event_type)
+        if event.event_type == Protocol.EVENT_TYPES.DEATH then
+          npc_deaths[#npc_deaths + 1] = event
+        elseif event.event_type == Protocol.EVENT_TYPES.KILL then
+          npc_kills = npc_kills + 1
+        end
+      end
+    end
+    assert.is_true(#npc_deaths > 0)
+    assert.is_true(npc_kills > 0)
+
+    local snap = sim:snapshot()
+    -- 1 名真人仍在场，目标仍为 50，非待退场 NPC 阵亡后应立即补位回 50。
+    assert.are.equal(50, #snakes_of_kind(snap, Protocol.ENTITY_KINDS.NPC))
+    local first_death = npc_deaths[1]
+    local found_drop = false
+    for _, pickup in ipairs(snap.pickups) do
+      if pickup.pool == Protocol.PICKUP_POOLS.DROP
+        and pickup.kind == Protocol.PICKUP_KINDS.FOOD_10
+        and distance_sq(pickup.x_m, pickup.y_m, first_death.x_m, first_death.y_m) <= 9.0
+      then
+        found_drop = true
+        break
+      end
+    end
+    assert.is_true(found_drop)
+
+    -- 真人全部离开后目标归 0，现存 NPC 全部标记为待退场，自然阵亡后不再补位。
+    local leave_tick = snap.tick + 1
+    remove_players(sim, { "drop-1" })
+    assert.are.equal(leave_tick, sim:step())
+    local after_leave = sim:snapshot()
+    local alive_after_leave, active_after_leave, leaving_after_leave = npc_partition(after_leave)
+    assert.are.equal(50, alive_after_leave)
+    assert.are.equal(0, active_after_leave)
+    assert.are.equal(50, leaving_after_leave)
+    local leaving_ids = {}
+    for _, npc in ipairs(snakes_of_kind(after_leave, Protocol.ENTITY_KINDS.NPC)) do
+      leaving_ids[npc.entity_id] = true
+    end
+
+    local leaving_died = 0
+    sim:drain_events()
+    for tick = leave_tick + 1, leave_tick + 80 do
+      assert.are.equal(tick, sim:step())
+      for _, event in ipairs(sim:drain_events()) do
+        if event.event_type == Protocol.EVENT_TYPES.DEATH and leaving_ids[event.entity_id] then
+          leaving_died = leaving_died + 1
+        end
+      end
+      if leaving_died > 0 then
+        break
+      end
+    end
+    assert.is_true(leaving_died > 0)
+    local after_leaving_death = sim:snapshot()
+    assert.are.equal(50 - leaving_died, #snakes_of_kind(after_leaving_death, Protocol.ENTITY_KINDS.NPC))
+  end)
+
+  it("真人离开跌档且当前 NPC 低于目标时按安全出生逻辑补足", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local players = account_ids("tier-", 90)
+    add_players(sim, players, 1)
+    assert.are.equal(1, sim:step())
+    assert.are.equal(0, #snakes_of_kind(sim:snapshot(), Protocol.ENTITY_KINDS.NPC))
+
+    -- 离开 10 名真人跌入 80~89 档（目标 10），立即按安全出生逻辑补足 10 名 NPC。
+    local leaving_ids = {}
+    for i = 81, 90 do
+      leaving_ids[#leaving_ids + 1] = players[i]
+    end
+    remove_players(sim, leaving_ids)
+    assert.are.equal(2, sim:step())
+    local snap = sim:snapshot()
+    assert.are.equal(80, #snakes_of_kind(snap, Protocol.ENTITY_KINDS.PLAYER))
+    local alive, active, leaving = npc_partition(snap)
+    assert.are.equal(10, alive)
+    assert.are.equal(10, active)
+    assert.are.equal(0, leaving)
+  end)
+
+  it("真人击杀 NPC 产生 KILL 归属与真人 KILLS leaderboard_delta 意图", function()
+    local rng = new_spawn_override_rng()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
+    add_players(sim, { "observer" }, 1)
+    assert.are.equal(1, sim:step())
+
+    for tick = 2, PROTECTION_TICKS + 1 do
+      assert.are.equal(tick, sim:step())
+    end
+    local snap_at_91 = sim:snapshot()
+    local target_npc = find_snake(snap_at_91, 51)
+    assert.is_not_nil(target_npc)
+    assert.are.equal(Protocol.ENTITY_KINDS.NPC, target_npc.kind)
+    local target_id = target_npc.entity_id
+
+    -- 让带出生保护的新真人恰好在目标 NPC 正前方迎面直行，确保无敌方击杀 NPC。
+    local spawn_distance_m = 6.0
+    local heading_to_npc = target_npc.heading_rad + math.pi
+    if heading_to_npc > math.pi then
+      heading_to_npc = heading_to_npc - 2 * math.pi
+    end
+    local killer_x = target_npc.x_m + math.cos(target_npc.heading_rad) * spawn_distance_m
+    local killer_y = target_npc.y_m + math.sin(target_npc.heading_rad) * spawn_distance_m
+    local min_x = -HALF_WIDTH_M + SPAWN_MARGIN_M
+    local max_x = HALF_WIDTH_M - SPAWN_MARGIN_M
+    local min_y = -HALF_HEIGHT_M + SPAWN_MARGIN_M
+    local max_y = HALF_HEIGHT_M - SPAWN_MARGIN_M
+    rng:enqueue_unit(to_unit(heading_to_npc, -math.pi, math.pi))
+    rng:enqueue_unit(to_unit(killer_x, min_x, max_x))
+    rng:enqueue_unit(to_unit(killer_y, min_y, max_y))
+
+    local join_tick = PROTECTION_TICKS + 2
+    add_players(sim, { "killer" }, join_tick)
+    assert.are.equal(join_tick, sim:step())
+    local killer_entity_id = nil
+    for _, snake in ipairs(snakes_of_kind(sim:snapshot(), Protocol.ENTITY_KINDS.PLAYER)) do
+      if snake.account_id == "killer" then
+        killer_entity_id = snake.entity_id
+        break
+      end
+    end
+    assert.is_not_nil(killer_entity_id)
+
+    local saw_kill = false
+    local saw_leaderboard_delta = false
+    sim:drain_events()
+    for tick = join_tick + 1, join_tick + 40 do
+      assert.are.equal(tick, sim:step())
+      for _, event in ipairs(sim:drain_events()) do
+        if event.event_type == Protocol.EVENT_TYPES.KILL
+          and event.killer_id == killer_entity_id
+          and event.victim_id == target_id
+        then
+          saw_kill = true
+        elseif event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA
+          and event.board == Protocol.LEADERBOARD_BOARDS.KILLS
+          and event.account_id == "killer"
+          and event.delta == 1
+        then
+          saw_leaderboard_delta = true
+        end
+      end
+      if saw_kill and saw_leaderboard_delta then
+        break
+      end
+    end
+    assert.is_true(saw_kill)
+    assert.is_true(saw_leaderboard_delta)
+  end)
+end)
+
+-- #21 尚未实现 NPC AI 主动施放技能，这里直接验证待退场 NPC 阵亡结算时的放置物清理契约。
+describe("server.core.collision：待退场 NPC 阵亡清理放置物", function()
+  it("待退场 NPC 阵亡时清理其放置物，非待退场 NPC 阵亡不影响放置物", function()
+    local state = State.new({ seed = FIXED_SEED })
+    local leaving_npc = state:allocate_npc_snake()
+    assert.is_not_nil(leaving_npc)
+    leaving_npc.kind = Protocol.ENTITY_KINDS.NPC
+    leaving_npc.leaving = true
+    leaving_npc.x_m = 0
+    leaving_npc.y_m = 0
+    leaving_npc.score = Config.SCORE.INITIAL
+    leaving_npc.segment_count = 1
+    leaving_npc.segment_x_m = { -1 }
+    leaving_npc.segment_y_m = { 0 }
+    leaving_npc.pending_death_cause = Protocol.DEATH_CAUSES.WALL
+
+    local active_npc = state:allocate_npc_snake()
+    assert.is_not_nil(active_npc)
+    active_npc.kind = Protocol.ENTITY_KINDS.NPC
+    active_npc.leaving = false
+    active_npc.x_m = 10
+    active_npc.y_m = 10
+    active_npc.score = Config.SCORE.INITIAL
+    active_npc.segment_count = 1
+    active_npc.segment_x_m = { 9 }
+    active_npc.segment_y_m = { 10 }
+    active_npc.pending_death_cause = Protocol.DEATH_CAUSES.WALL
+    local active_npc_id = active_npc.entity_id
+
+    state.placed = {
+      { id = 1, kind = Protocol.PLACED_KINDS.MUD_SWAMP, owner_id = leaving_npc.entity_id, x_m = 0, y_m = 0, radius_m = 5 },
+      { id = 2, kind = Protocol.PLACED_KINDS.MUD_SWAMP, owner_id = active_npc_id, x_m = 10, y_m = 10, radius_m = 5 },
+      { id = 3, kind = Protocol.PLACED_KINDS.MUD_SWAMP, owner_id = 999, x_m = 20, y_m = 20, radius_m = 5 },
+    }
+
+    Collision.settle_deaths(state, nil)
+
+    assert.are.equal(2, #state.placed)
+    assert.are.equal(active_npc_id, state.placed[1].owner_id)
+    assert.are.equal(999, state.placed[2].owner_id)
   end)
 end)

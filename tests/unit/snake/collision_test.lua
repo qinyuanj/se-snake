@@ -171,7 +171,7 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     assert.are.equal(SPAWN_PROTECTION_TICKS + 1, sim:step())
     assert.are.same({}, sim:snapshot().snakes)
     local events = sim:drain_events()
-    assert.are.equal(1, #events)
+    assert.are.equal(2, #events)
     local death = events[1]
     assert.are.equal(Protocol.EVENT_TYPES.DEATH, death.event_type)
     assert.are.equal(SPAWN_PROTECTION_TICKS + 1, death.tick)
@@ -182,6 +182,10 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     assert.is_near(expected_y_m, death.y_m, EPSILON)
     assert.are.same({}, events_of_type(events, Protocol.EVENT_TYPES.KILL))
     assert.are.same({}, events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA))
+    local drop_event = events[2]
+    assert.are.equal(Protocol.EVENT_TYPES.DROP, drop_event.event_type)
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop_event.pickup_kind)
+    assert.are.equal(before_expiry.entity_id, drop_event.source_entity_id)
 
     free_revive(sim, "acc-wall", "free-wall")
     local revived = sim:snapshot().snakes[1]
@@ -217,7 +221,7 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     assert.are.equal("acc-owner", survivor.account_id)
 
     local events = sim:drain_events()
-    assert.are.equal(3, #events)
+    assert.are.equal(4, #events)
     local death = events[1]
     assert.are.equal(Protocol.EVENT_TYPES.DEATH, death.event_type)
     assert.are.equal(SPAWN_PROTECTION_TICKS + 1, death.tick)
@@ -238,6 +242,9 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
       account_id = "acc-owner",
       delta = 1,
     }, events[3])
+    assert.are.equal(Protocol.EVENT_TYPES.DROP, events[4].event_type)
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, events[4].pickup_kind)
+    assert.are.equal(before_expiry.snakes[2].entity_id, events[4].source_entity_id)
 
     free_revive(sim, "acc-attacker", "free-attacker")
     assert.are.equal(2, #sim:snapshot().snakes)
@@ -327,10 +334,20 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
         delta = 1,
       },
     }
-    assert.are.equal(#expected_events, #events)
+    local drop_events = events_of_type(events, Protocol.EVENT_TYPES.DROP)
+    assert.are.equal(2, #drop_events)
+    assert.are.equal(first_id, drop_events[1].source_entity_id)
+    assert.are.equal(second_id, drop_events[2].source_entity_id)
+    local combat_events = {}
+    for _, event in ipairs(events) do
+      if event.event_type ~= Protocol.EVENT_TYPES.DROP then
+        combat_events[#combat_events + 1] = event
+      end
+    end
+    assert.are.equal(#expected_events, #combat_events)
     for i = 1, #expected_events do
       local expected = expected_events[i]
-      local actual = events[i]
+      local actual = combat_events[i]
       assert.are.equal(expected.event_type, actual.event_type)
       assert.are.equal(expected.tick, actual.tick)
       if expected.event_type == Protocol.EVENT_TYPES.DEATH then
@@ -424,7 +441,7 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
     assert.are.equal("acc-protector", snap.snakes[1].account_id)
     assert.is_true(snap.snakes[1].buffs.protection_ticks > 0)
 
-    assert.are.equal(3, #events)
+    assert.are.equal(4, #events)
     assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[1].event_type)
     assert.are.equal(collision_tick, events[1].tick)
     assert.are.equal(vulnerable_id, events[1].entity_id)
@@ -446,6 +463,9 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
       account_id = "acc-protector",
       delta = 1,
     }, events[3])
+    assert.are.equal(Protocol.EVENT_TYPES.DROP, events[4].event_type)
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, events[4].pickup_kind)
+    assert.are.equal(vulnerable_id, events[4].source_entity_id)
 
     free_revive(sim, "acc-vulnerable", "free-vulnerable")
     assert.are.equal(2, #sim:snapshot().snakes)
