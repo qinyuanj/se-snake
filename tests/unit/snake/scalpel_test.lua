@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -192,7 +192,7 @@ local function encode_snapshot(snapshot, seq)
   return decoded
 end
 
-describe("server.core 公开门面：Scalpel 手术刀", function()
+describe("server.arena 公开门面：Scalpel 手术刀", function()
   it("释放手术刀消耗头顶技能，生成 ScalpelSlash 几何快照与事件并按 tick 清理", function()
     local caster_spawn = { x_m = -80, y_m = 0, heading_rad = 0 }
     local rng = build_rng({ caster_spawn }, {

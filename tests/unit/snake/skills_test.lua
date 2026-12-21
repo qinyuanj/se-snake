@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -105,7 +105,7 @@ local function pickup_by_kind(snapshot, pickup_kind)
   return nil
 end
 
-describe("server.core 公开门面：技能持有与自身 Buff", function()
+describe("server.arena 公开门面：技能持有与自身 Buff", function()
   it("贴脸拾取新技能替换旧技能且旧技能直接消失不掉落", function()
     local first_pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
     local second_spawn_tick = FIRST_NATURAL_SPAWN_TICK * 2

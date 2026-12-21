@@ -1,6 +1,6 @@
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
-local UiKit = require("client.ui_kit.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
+local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local Config = Kernel.Config
@@ -51,9 +51,9 @@ local function make_snapshot(opts)
   }
 end
 
-describe("client.ui_kit RevivePanel 复活等待与商城面板", function()
+describe("client.arena_panels RevivePanel 复活等待与商城面板", function()
   it("Init 经注入工厂创建并缓存全部节点句柄，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.RevivePanel, "client.ui_kit.api 应公开 RevivePanel")
+    assert.is_not_nil(UiKit.RevivePanel, "client.arena_panels.api 应公开 RevivePanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)
     panel:Init()

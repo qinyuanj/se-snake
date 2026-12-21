@@ -1,6 +1,6 @@
-local Core = require("server.core.api")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Core = require("server.arena.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
 local AI = Config.NPC.AI
@@ -351,7 +351,7 @@ local function enemy_head(entity_id, distance_m, angle_deg, heading_rad)
   }
 end
 
-describe("server.core 公开门面：NPC AI 决策节拍与目标筛选", function()
+describe("server.arena 公开门面：NPC AI 决策节拍与目标筛选", function()
   it("决策间隔纯函数返回整数 tick，8 与 7 交替等价 0.25 s", function()
     local fn = Core.NPC.AI and Core.NPC.AI.decision_interval_ticks
     assert.is_function(fn)
@@ -480,7 +480,7 @@ describe("server.core 公开门面：NPC AI 决策节拍与目标筛选", functi
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 边界回场", function()
+describe("server.arena 公开门面：NPC AI 边界回场", function()
   it("距边界小于 5 m 才触发回场判定，精确 5 m 不触发", function()
     local fn = Core.NPC.AI.is_near_boundary
     assert.is_function(fn)
@@ -585,7 +585,7 @@ describe("server.core 公开门面：NPC AI 边界回场", function()
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 无目标平滑漫游", function()
+describe("server.arena 公开门面：NPC AI 无目标平滑漫游", function()
   local function run_wander(seed, ticks)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = seed, rng = rng })
@@ -645,7 +645,7 @@ describe("server.core 公开门面：NPC AI 无目标平滑漫游", function()
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 目标选择与重选", function()
+describe("server.arena 公开门面：NPC AI 目标选择与重选", function()
   it("固定种子脚本化：决策拍重选最近目标，拾取当前目标后立即重选", function()
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
@@ -812,7 +812,7 @@ describe("server.core 公开门面：NPC AI 目标选择与重选", function()
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 攻击技能释放", function()
+describe("server.arena 公开门面：NPC AI 攻击技能释放", function()
   for _, skill in ipairs({
     Protocol.SKILLS.INK_BOMB,
     Protocol.SKILLS.MUD_SWAMP,
@@ -966,7 +966,7 @@ describe("server.core 公开门面：NPC AI 攻击技能释放", function()
   end
 end)
 
-describe("server.core 公开门面：NPC AI 目标失效与筛选", function()
+describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
   it("固定种子脚本化：当前目标被移除后在非决策拍立即重选最近目标", function()
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
@@ -1205,7 +1205,7 @@ describe("server.core 公开门面：NPC AI 目标失效与筛选", function()
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 不做高级避蛇", function()
+describe("server.arena 公开门面：NPC AI 不做高级避蛇", function()
   it("固定种子脚本化：蛇身横在路径上时 NPC 仍保持直线追逐目标", function()
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
@@ -1328,7 +1328,7 @@ describe("server.core 公开门面：NPC AI 不做高级避蛇", function()
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 拾取即用技能", function()
+describe("server.arena 公开门面：NPC AI 拾取即用技能", function()
   local immediate_skills = {
     { skill = Protocol.SKILLS.GOLDEN_BELL, roll = 901, buff = "golden_bell_ticks" },
     { skill = Protocol.SKILLS.VACUUM, roll = 921, buff = "vacuum_ticks" },
@@ -1397,7 +1397,7 @@ describe("server.core 公开门面：NPC AI 拾取即用技能", function()
   end
 end)
 
-describe("server.core 公开门面：NPC AI 四种技能检测几何", function()
+describe("server.arena 公开门面：NPC AI 四种技能检测几何", function()
   it("InkBomb 仅接受前方 15~25 m 且 ±30° 内的敌方蛇头（边界闭区间）", function()
     local fn = Core.NPC.AI.is_in_ink_bomb_range
     assert.is_function(fn)
@@ -1471,7 +1471,7 @@ describe("server.core 公开门面：NPC AI 四种技能检测几何", function(
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 技能释放判定", function()
+describe("server.arena 公开门面：NPC AI 技能释放判定", function()
   local npc = { entity_id = 1, x_m = 0, y_m = 0, heading_rad = 0, in_use = true }
 
   it("Buff 类与放置类技能拾取即用，攻击类无目标时不释放", function()
@@ -1601,7 +1601,7 @@ describe("server.core 公开门面：NPC AI 技能释放判定", function()
   end)
 end)
 
-describe("server.core 公开门面：NPC AI 技能检测元数据", function()
+describe("server.arena 公开门面：NPC AI 技能检测元数据", function()
   it("攻击类技能经共享映射解析检测器、查询半径与蛇身节策略，未知技能返回 nil", function()
     local ai = Core.NPC.AI
     assert.is_function(ai.resolve_skill_detector)

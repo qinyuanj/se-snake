@@ -6,12 +6,14 @@ status: accepted
 
 se-snake 是蛋仔派对世界版百人贪吃蛇大战的地图 Lua 源码。仓库从空目录起步，本 ADR 一次定下四项难以回退的基础决定：三端分层与 `*/api.lua` 深模块边界、上游 `spoke` 纯核心包 a665942 的只读镜像、`.eggy-workspace` 与 dry-run 优先的 deploy/sync 安全契约，以及 Luacheck + 机械契约 + Judge 规约的质量门禁分工。
 
+> 路径迁移说明：三端模块目录已按 [ADR-0003](0003-module-directory-layout.md) 完成迁移，正文所列均为现行实现路径；本 ADR 的四项基础决策全部保持有效。
+
 ## 三端分层与 `*/api.lua` 深模块边界
 
-- `common/` 是零引擎依赖的纯内核与协议，只放双端共享的纯 Lua 代码：`common/kernel/api.lua` 导出 `Config`（`TICK_RATE = 30`），`common/protocol/api.lua` 导出 `Protocol`（协议版本 `VERSION = 2`，由 [ADR-0002](0002-snapshot-cadence-and-clipping.md) 从 1 升级）。
+- `common/` 是零引擎依赖的纯内核与协议，只放双端共享的纯 Lua 代码：`common/arena_rules/api.lua` 导出 `Config`（`TICK_RATE = 30`），`common/arena_messages/api.lua` 导出 `Protocol`（协议版本 `VERSION = 2`，由 [ADR-0002](0002-snapshot-cadence-and-clipping.md) 从 1 升级）。
 - `server/` 承载权威逻辑与宿主适配，`client/` 承载视图与宿主适配；任何一端不得 require 另一端的模块，三端业务源码不得出现 require 环。
 - 目录即深模块：每个目录只有一个对外门面 `api.lua`（纯转发，不承载实现）；禁止 `init.lua`；跨目录的 `require` 必须经过 `*/api.lua`，不得深层引用目录内部模块。
-- 只有宿主适配入口（`server/app/host.lua`、`client/app/bootstrap.lua`）可以接触 SE 引擎全局与 `common.packages.spoke.api`；`common/` 与其余三端源文件零引擎依赖。
+- 只有宿主适配入口（`server/gate/host.lua`、`client/gate/bootstrap.lua`）可以接触 SE 引擎全局与 `common.packages.spoke.api`；`common/` 与其余三端源文件零引擎依赖，且该授权不扩大到整个接入目录。
 - `data/` 只读，`types/` 为类型存根，`tools/` 为仓库工具链。
 
 **已否决的备选**：以 `init.lua` 作为目录入口（门面必须统一为 `api.lua`，才能用白名单机械扫描）；允许 `server/` 与 `client/` 互相 require（会让权威边界失效）；把实现写进 `*/api.lua` 的转发文件本身（门面只做转发，实现归同目录的拥有者模块）。
@@ -20,7 +22,7 @@ se-snake 是蛋仔派对世界版百人贪吃蛇大战的地图 Lua 源码。仓
 
 - 只镜像上游 `spoke` 仓库的纯核心包到 `common/packages/spoke/`：上游提交 `a665942afaeba7ac1d798d5c250c548f67d9b5c9`（短写 `a665942`），共 35 个文件。逐文件字节数与 SHA-256 记在 `docs/spoke_vendor_manifest.json`，由 `tests/native/repo_contracts_test.lua` 校验零漂移、零幽灵文件。
 - 镜像只读：不得修改 `common/packages/spoke/` 下任何文件；升级只能按新提交整体替换镜像并重算 manifest。
-- 仅 `server/app/host.lua`、`client/app/bootstrap.lua` 与 `tests/` 可经 `common.packages.spoke.api` 导入；禁止深层引用其内部模块。
+- 仅 `server/gate/host.lua`、`client/gate/bootstrap.lua` 与 `tests/` 可经 `common.packages.spoke.api` 导入，禁止深层引用其内部模块。
 - 只取纯核心包，不引入宿主扩展包，也不复制上游的文档与示例树。
 
 **已否决的备选**：git submodule 引入（离线 clone 与 CI 不可用，工具链更重）；复制后本地修补（与上游分叉，字节校验无法成立）；引入完整宿主扩展包（纯核心包已够用，宿主差异留在两个宿主适配入口内解决）。

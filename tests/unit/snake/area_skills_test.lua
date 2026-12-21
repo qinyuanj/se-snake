@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -159,7 +159,7 @@ local function encode_snapshot(snapshot, seq)
   return decoded
 end
 
-describe("server.core 公开门面：InkBomb 与 FireRing", function()
+describe("server.arena 公开门面：InkBomb 与 FireRing", function()
   it("InkBomb 落点按前方 20 m 钳制在战场内，预警事件与 18 tick 飞行快照可观察", function()
     local heading_rad = math.pi / 4
     local caster_spawn = { x_m = 88, y_m = 88, heading_rad = heading_rad }

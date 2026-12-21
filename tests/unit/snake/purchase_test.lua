@@ -1,7 +1,7 @@
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
-local Core = require("server.core.api")
-local ServerApp = require("server.app.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
+local Core = require("server.arena.api")
+local ServerApp = require("server.gate.api")
 local FakeRng = require("tests.support.fake_rng")
 local FakeServices = require("tests.support.fake_services")
 
@@ -149,7 +149,7 @@ local function new_harness(opts)
   }
 end
 
-describe("server.app Purchase 购买编排与幂等", function()
+describe("server.gate Purchase 购买编排与幂等", function()
   it("严格按 校验→扣费→持久化成功→应用核心→回执 顺序执行", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
@@ -480,5 +480,188 @@ describe("server.app Purchase 购买编排与幂等", function()
     local pending = h.purchase:get_pending("acc-1")
     assert.is_not_nil(pending)
     assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
+  end)
+
+  it("购买超时后重试随后战场应用失败时，不重复扣费发货或发成功回执，并完成本地补偿与保留人工复核", function()
+    local h = new_harness({ max_retries = 1 })
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local initial_balance = body_price * 2
+    h.account_store.data["acc-1"] = {
+      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      gold_beans = initial_balance,
+      paradise_coins = 0,
+      lifetime_kill_count = 0,
+      lifetime_revive_count = 0,
+      permanent_levels = {
+        SNAKE_BODY = 0,
+        SPEED = 0,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+    }
+    assert.is_true(h.persistence:load_account("acc-1"))
+    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
+    enter_and_die(h.sim, "acc-1")
+
+    local player = { UserId = "acc-1" }
+    local request_id = "req-timeout-then-apply-fail"
+    local req_ok, req_status = h.purchase:request_purchase(
+      player,
+      "acc-1",
+      purchase_message(3, request_id, Protocol.UPGRADES.SNAKE_BODY)
+    )
+    assert.is_true(req_ok)
+    assert.are.equal("pending", req_status)
+    assert.are.equal(1, #h.commodity.prompt_calls)
+
+    h.account_store.update_failures = 1
+    h.account_store.update_failures_after_write = 1
+    local done_ok, done_err = h.purchase:on_purchase_completed(
+      "acc-1",
+      h.goods_map.SNAKE_BODY,
+      1
+    )
+    assert.is_false(done_ok)
+    assert.is_string(done_err)
+    assert.are.equal(0, #h.receipts)
+    assert.are.equal(initial_balance - body_price, h.account_store.data["acc-1"].gold_beans)
+    assert.are.equal(1, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_not_nil(h.account_store.data["acc-1"].processed_requests[request_id])
+    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(ServerApp.Purchase.PHASE.PERSIST_FAILED, h.purchase:get_pending("acc-1").phase)
+
+    local waiting_snap = h.sim:snapshot("acc-1")
+    local wait_ticks = waiting_snap.local_player.revive.remaining_ticks
+    assert.is_true(wait_ticks > 0)
+    for _ = 1, wait_ticks do
+      h.sim:step()
+    end
+    assert.is_true(h.sim:submit("acc-1", Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+      request_id = "revive-before-retry",
+      mode = Protocol.REVIVE_MODES.FREE,
+    })))
+    h.sim:step()
+    local alive_snap = h.sim:snapshot("acc-1")
+    assert.is_nil(alive_snap.local_player.revive)
+    assert.are.equal(0, #alive_snap.revive_waiting)
+
+    local retry_ok, retry_reason = h.purchase:retry_pending("acc-1")
+    assert.is_false(retry_ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, retry_reason)
+    assert.are.equal(1, #h.commodity.prompt_calls)
+    assert.are.equal(1, #h.receipts)
+    local receipt = h.receipts[1]
+    assert.are.equal(player, receipt.player)
+    assert.are.equal(request_id, receipt.fields.request_id)
+    assert.is_false(receipt.fields.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipt.fields.reason)
+    assert.are.equal(0, receipt.fields.cost)
+    assert.are.equal(initial_balance, receipt.fields.balance)
+    assert.are.equal(0, receipt.fields.level)
+
+    local stored = h.account_store.data["acc-1"]
+    assert.are.equal(initial_balance, stored.gold_beans)
+    assert.are.equal(0, stored.permanent_levels.SNAKE_BODY)
+    assert.is_nil(stored.processed_requests[request_id])
+    for i = 1, #stored.processed_request_order do
+      assert.is_true(stored.processed_request_order[i] ~= request_id)
+    end
+    local snapshot = h.sim:snapshot("acc-1")
+    assert.are.equal(initial_balance, snapshot.local_player.gold_beans)
+    assert.are.equal(0, snapshot.local_player.upgrades.SNAKE_BODY)
+
+    local pending = h.purchase:get_pending("acc-1")
+    assert.is_not_nil(pending)
+    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
+    assert.are.equal(request_id, pending.request_id)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, pending.last_error)
+
+    local errors = h.purchase:get_errors()
+    local saw_persist = false
+    local saw_apply_core = false
+    for i = 1, #errors do
+      if errors[i].stage == "persist" then
+        saw_persist = true
+      elseif errors[i].stage == "apply_core" then
+        saw_apply_core = true
+      end
+    end
+    assert.is_true(saw_persist)
+    assert.is_true(saw_apply_core)
+
+    local second_retry_ok, second_retry_err = h.purchase:retry_pending("acc-1")
+    assert.is_false(second_retry_ok)
+    assert.are.equal("pending_not_retryable", second_retry_err)
+
+    local replay_ok, replay_status = h.purchase:request_purchase(
+      player,
+      "acc-1",
+      purchase_message(5, request_id, Protocol.UPGRADES.SNAKE_BODY)
+    )
+    assert.is_true(replay_ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.DUPLICATE, replay_status)
+    assert.are.equal(1, #h.receipts)
+
+    local next_ok, next_reason = h.purchase:request_purchase(
+      player,
+      "acc-1",
+      purchase_message(6, "req-blocked-by-manual-review", Protocol.UPGRADES.SPEED)
+    )
+    assert.is_false(next_ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, next_reason)
+    assert.are.equal(1, #h.commodity.prompt_calls)
+    assert.are.equal(2, #h.receipts)
+    assert.is_false(h.receipts[2].fields.ok)
+    assert.are.equal("req-blocked-by-manual-review", h.receipts[2].fields.request_id)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, h.receipts[2].fields.reason)
+  end)
+
+  it("余额刚好够购买时，落盘后先应用战场再同步账号上下文仍可成功发货", function()
+    local h = new_harness()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    h.account_store.data["acc-exact"] = {
+      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      gold_beans = body_price,
+      paradise_coins = 0,
+      lifetime_kill_count = 0,
+      lifetime_revive_count = 0,
+      permanent_levels = {
+        SNAKE_BODY = 0,
+        SPEED = 0,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+    }
+    assert.is_true(h.persistence:load_account("acc-exact"))
+    assert.is_true(h.sim:set_account_context(
+      "acc-exact",
+      h.persistence:get_account_context("acc-exact")
+    ))
+    enter_and_die(h.sim, "acc-exact")
+
+    local player = { UserId = "acc-exact" }
+    assert.is_true(h.purchase:request_purchase(
+      player,
+      "acc-exact",
+      purchase_message(3, "req-exact-balance", Protocol.UPGRADES.SNAKE_BODY)
+    ))
+    local done_ok, done_status = h.purchase:on_purchase_completed(
+      "acc-exact",
+      h.goods_map.SNAKE_BODY,
+      1
+    )
+    assert.is_true(done_ok)
+    assert.are.equal("completed", done_status)
+    assert.is_nil(h.purchase:get_pending("acc-exact"))
+    assert.are.equal(1, #h.receipts)
+    assert.is_true(h.receipts[1].fields.ok)
+    assert.are.equal(0, h.receipts[1].fields.balance)
+    assert.are.equal(1, h.receipts[1].fields.level)
+    assert.are.equal(0, h.account_store.data["acc-exact"].gold_beans)
+    assert.are.equal(1, h.account_store.data["acc-exact"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(0, h.sim:snapshot("acc-exact").local_player.gold_beans)
+    assert.are.equal(1, h.sim:snapshot("acc-exact").local_player.upgrades.SNAKE_BODY)
   end)
 end)

@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -128,7 +128,7 @@ local function events_of_type(events, event_type)
   return matched
 end
 
-describe("server.core 公开门面：碰撞、边界与击杀归属", function()
+describe("server.arena 公开门面：碰撞、边界与击杀归属", function()
   it("出生保护期间贴墙滑行不越界不死，保护到期后撞墙自尽且无击杀归属", function()
     local heading_rad = math.pi / 4
     local spawn = { x_m = 80, y_m = 0, heading_rad = heading_rad }
@@ -378,10 +378,10 @@ describe("server.core 公开门面：碰撞、边界与击杀归属", function()
   end)
 
   it("单方出生保护的双蛇头对撞按穿过处理，双方存活且无击杀事件", function()
-    local State = require("server.core.state")
-    local Spawn = require("server.core.spawn")
-    local Collision = require("server.core.collision")
-    local Events = require("server.core.events")
+    local State = require("server.arena.state")
+    local Spawn = require("server.arena.spawn")
+    local Collision = require("server.arena.collision")
+    local Events = require("server.arena.events")
     local state = State.new({ seed = 7 })
     local vulnerable = assert(state:allocate_snake())
     Spawn.place_player(state, vulnerable, "acc-vulnerable", 1)

@@ -1,6 +1,6 @@
-local Core = require("server.core.api")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Core = require("server.arena.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -22,7 +22,7 @@ local function findPickup(pickups, entity_id)
   return nil
 end
 
-describe("server.core 公开门面：NaturalSpawnPool / 自然刷新池", function()
+describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", function()
   it("按 tick 精确折算每秒 5 个：每 6 tick 新增 1 个，30 tick 共 5 个", function()
     local sim = Core.Simulation.new({ seed = FIXED_SEED })
 

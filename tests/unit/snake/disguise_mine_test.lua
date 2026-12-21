@@ -1,6 +1,6 @@
-local Core = require("server.core.api")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Core = require("server.arena.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -222,7 +222,7 @@ local function orbit_to(sim, account_id, target_x_m, target_y_m, max_ticks, seq_
   return find_snake(sim:snapshot(), account_id)
 end
 
-describe("server.core 公开门面：DisguiseMine 伪装地雷", function()
+describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
   it("释放在蛇头身后 2 m，输出 Food5 伪装字段，1800 tick 到期并产出协议事件", function()
     local caster_spawn = { x_m = 0, y_m = 0, heading_rad = 0 }
     local rng = build_rng({ caster_spawn }, {

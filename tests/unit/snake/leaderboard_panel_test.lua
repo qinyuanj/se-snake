@@ -1,5 +1,5 @@
-local Protocol = require("common.protocol.api").Protocol
-local UiKit = require("client.ui_kit.api")
+local Protocol = require("common.arena_messages.api").Protocol
+local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local MAX_VISIBLE_ENTRIES = 10
@@ -21,9 +21,9 @@ local function assert_node_inside_screen(node, sw, sh)
   assert.is_true(node.Size.height > 0, node.name .. " 高度应为正数")
 end
 
-describe("client.ui_kit LeaderboardPanel 榜单面板", function()
+describe("client.arena_panels LeaderboardPanel 榜单面板", function()
   it("Init 经注入工厂创建并缓存两块榜单行与平台展示区，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.LeaderboardPanel, "client.ui_kit.api 应公开 LeaderboardPanel")
+    assert.is_not_nil(UiKit.LeaderboardPanel, "client.arena_panels.api 应公开 LeaderboardPanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.LeaderboardPanel.new(factory)
     panel:Init()

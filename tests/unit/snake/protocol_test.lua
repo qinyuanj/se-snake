@@ -1,4 +1,4 @@
-local Protocol = require("common.protocol.api").Protocol
+local Protocol = require("common.arena_messages.api").Protocol
 
 local function encode_ok(message)
   local wire, err = Protocol.encode(message)
@@ -1142,7 +1142,7 @@ describe("双端协议与安全编解码", function()
   end)
 
   it("协议边界与枚举同内核配置真源保持一致", function()
-    local Kernel = require("common.kernel.api")
+    local Kernel = require("common.arena_rules.api")
     assert.are.equal(Kernel.Config.ARENA.WIDTH_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
     assert.are.equal(Kernel.Config.ARENA.HEIGHT_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
     assert.are.equal(Kernel.Config.PALETTE.COLOR_COUNT, Protocol.LIMITS.MAX_COLOR_INDEX)
@@ -1160,5 +1160,183 @@ describe("双端协议与安全编解码", function()
     for _, pickup in ipairs({ "SpeedPickup", "SizePickup", "MagnetPickup" }) do
       assert.is_not_nil(Kernel.Config.STAT_PICKUPS[pickup], "内核缺少属性道具: " .. pickup)
     end
+  end)
+
+  it("协议 v2 编码字节基线与传输信封版本校验保持不变", function()
+    assert.are.equal(2, Protocol.VERSION)
+    assert.are.equal(10, Protocol.SNAPSHOT.BROADCAST_HZ)
+    assert.are.equal(3, Protocol.SNAPSHOT.INTERVAL_TICKS)
+    assert.is_true(Protocol.SNAPSHOT.CLIP_ENABLED)
+    assert.are.equal(50, Protocol.SNAPSHOT.CLIP_RADIUS_M)
+    assert.are.equal(3, Protocol.SNAPSHOT.POSITION_DECIMALS)
+
+    local cases = {
+      {
+        message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+          request_id = "golden-enter-1",
+        }),
+        expected = '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"golden-enter-1"}',
+      },
+      {
+        message = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 2, {
+          request_id = "golden-buy-1",
+          product = Protocol.UPGRADES.SNAKE_BODY,
+        }),
+        expected = '{"version":2,"channel":"snake:command","type":"purchase_request","seq":2,"request_id":"golden-buy-1","product":"SNAKE_BODY"}',
+      },
+      {
+        message = Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, 3, {
+          request_id = "golden-revive-1",
+          entity_id = 7,
+          account_id = "acc-1",
+          mode = Protocol.REVIVE_MODES.FREE,
+          ok = false,
+          reason = Protocol.REJECTION_REASONS.INVALID_STATE,
+        }),
+        expected = '{"version":2,"channel":"snake:revive","type":"revive_result","seq":3,"request_id":"golden-revive-1","entity_id":7,"account_id":"acc-1","mode":"free","ok":false,"reason":"invalid_state"}',
+      },
+      {
+        message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 4, {
+          events = {
+            {
+              event_type = Protocol.EVENT_TYPES.GM_INJECT,
+              tick = 12,
+              action = "ping",
+              text = "ok",
+            },
+          },
+        }),
+        expected = '{"version":2,"channel":"snake:event","type":"event","seq":4,"events":[{"event_type":"gm_inject","tick":12,"action":"ping","text":"ok"}]}',
+      },
+    }
+
+    for _, entry in ipairs(cases) do
+      local wire = encode_ok(entry.message)
+      assert.are.equal(entry.expected, wire)
+      local envelope, wrap_err = Protocol.wrap_wire(wire)
+      assert.is_nil(wrap_err)
+      assert.are.same({ version = 2, wire = wire }, envelope)
+      local direct_envelope, env_err = Protocol.encode_envelope(entry.message)
+      assert.is_nil(env_err)
+      assert.are.same(envelope, direct_envelope)
+      local unwrapped, unwrap_err = Protocol.unwrap_payload(envelope)
+      assert.is_nil(unwrap_err)
+      assert.are.equal(wire, unwrapped)
+      local decoded = decode_ok(envelope)
+      assert.are.equal(wire, encode_ok(decoded))
+    end
+
+    local sample_wire = cases[1].expected
+    local bad_version, version_err = Protocol.decode_payload({
+      version = Protocol.VERSION + 1,
+      wire = sample_wire,
+    })
+    assert.is_nil(bad_version)
+    assert.are.equal(Protocol.ERRORS.VERSION_MISMATCH, version_err)
+
+    local missing_version, missing_err = Protocol.unwrap_payload({ wire = sample_wire })
+    assert.is_nil(missing_version)
+    assert.are.equal(Protocol.ERRORS.MISSING_FIELD, missing_err)
+
+    local unknown_field, unknown_err = Protocol.unwrap_payload({
+      version = Protocol.VERSION,
+      wire = sample_wire,
+      extra = true,
+    })
+    assert.is_nil(unknown_field)
+    assert.are.equal(Protocol.ERRORS.UNKNOWN_FIELD, unknown_err)
+
+    local non_string_wire, wire_err = Protocol.unwrap_payload({
+      version = Protocol.VERSION,
+      wire = 42,
+    })
+    assert.is_nil(non_string_wire)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, wire_err)
+  end)
+
+  it("流式快照编码器保持三位小数定标、标准编码字节一致与递增序号复用隔离", function()
+    local encoder = Protocol.SnapshotEncoder.new()
+
+    encoder:begin(11, 6)
+    local snake_row = encoder.snake_row
+    snake_row.entity_id = 1
+    snake_row.kind = Protocol.ENTITY_KINDS.PLAYER
+    snake_row.account_id = "acc-1"
+    snake_row.color_index = 4
+    snake_row.x_m = 12.3456
+    snake_row.y_m = -7.8904
+    snake_row.heading_rad = 1.23456
+    snake_row.score = 20
+    snake_row.segments[1] = { x_m = 11.3456, y_m = -7.8904 }
+    snake_row.segments[2] = { x_m = 10.3456, y_m = -7.8904 }
+    snake_row.attributes.speed_tier = 1
+    snake_row.attributes.size_tier = 0
+    snake_row.attributes.magnet_tier = 2
+    snake_row.stat_pickup_counts.speed = 1
+    snake_row.stat_pickup_counts.size = 0
+    snake_row.stat_pickup_counts.magnet = 2
+    snake_row.buffs.speed_boots_ticks = 0
+    snake_row.buffs.giantize_ticks = 0
+    snake_row.buffs.vacuum_ticks = 0
+    snake_row.buffs.golden_bell_ticks = 0
+    snake_row.buffs.protection_ticks = 84
+    snake_row.buffs.mud_slowed = false
+    snake_row.held_skill = Protocol.SKILLS.INK_BOMB
+    snake_row.leaving = false
+    encoder:add_snake()
+    encoder:end_snakes()
+    encoder:end_pickups()
+    encoder:end_placed()
+    encoder:end_projectiles()
+    encoder:end_effects()
+    encoder:end_revive_waiting()
+
+    local local_row = encoder.local_player_row
+    local_row.entity_id = 1
+    local_row.account_id = "acc-1"
+    local_row.gold_beans = 80
+    local_row.paradise_coins = 250
+    local_row.lifetime_revive_count = 2
+    local_row.session_revive_count = 0
+    for _, upgrade_key in ipairs(UPGRADE_PRODUCTS) do
+      local_row.upgrades[upgrade_key] = 0
+      local_row.shop[upgrade_key].level = 0
+      local_row.shop[upgrade_key].max_level = 20
+      local_row.shop[upgrade_key].price_gold_beans = 5
+      local_row.shop[upgrade_key].at_max_level = false
+    end
+    local_row.revive = nil
+    encoder:add_local_player()
+    local first_wire = encoder:finish()
+
+    local first_decoded = decode_ok(first_wire)
+    assert.are.equal(2, first_decoded.version)
+    assert.are.equal(11, first_decoded.seq)
+    assert.are.equal(6, first_decoded.tick)
+    assert.are.equal(12.346, first_decoded.snakes[1].x_m)
+    assert.are.equal(-7.89, first_decoded.snakes[1].y_m)
+    assert.are.equal(1.235, first_decoded.snakes[1].heading_rad)
+    assert.are.equal("acc-1", first_decoded.local_player.account_id)
+    assert.are.equal(first_wire, encode_ok(first_decoded))
+
+    encoder:begin(12, 9)
+    encoder:end_snakes()
+    encoder:end_pickups()
+    encoder:end_placed()
+    encoder:end_projectiles()
+    encoder:end_effects()
+    encoder:end_revive_waiting()
+    local second_wire = encoder:finish()
+
+    assert.are.equal(
+      '{"version":2,"channel":"snake:snapshot","type":"snapshot","seq":12,"tick":9,"snakes":[],"pickups":[],"placed":[],"projectiles":[],"effects":[],"revive_waiting":[]}',
+      second_wire
+    )
+    local second_decoded = decode_ok(second_wire)
+    assert.are.equal(12, second_decoded.seq)
+    assert.are.equal(9, second_decoded.tick)
+    assert.are.equal(0, #second_decoded.snakes)
+    assert.is_nil(second_decoded.local_player)
+    assert.are.equal(second_wire, encode_ok(second_decoded))
   end)
 end)

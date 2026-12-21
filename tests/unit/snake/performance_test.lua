@@ -1,11 +1,11 @@
 -- 满员性能、快照定标与热路径零新增分配契约。
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
-local ClientApp = require("client.app.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
+local ClientApp = require("client.gate.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
-local SpatialGrid = require("server.core.spatial_grid")
-local ServerApp = require("server.app.api")
+local SpatialGrid = require("server.arena.spatial_grid")
+local ServerApp = require("server.gate.api")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE

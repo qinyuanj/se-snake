@@ -1,10 +1,10 @@
 -- 真实引擎宿主适配测试：入口启动、Players 生命周期、GM 自定义事件、Task 异步与 UI/摇杆挂载。
 local FakeHost = require("tests.support.fake_host")
 local FakeServices = require("tests.support.fake_services")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
-local ServerApp = require("server.app.api")
-local ClientApp = require("client.app.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
+local ServerApp = require("server.gate.api")
+local ClientApp = require("client.gate.api")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -712,6 +712,96 @@ describe("真实引擎宿主接入与入口启动", function()
     local button = find_node(engine, "color_1_button")
     assert.is_not_nil(button)
     assert.is_true(button.TouchEnabled)
+  end)
+
+  it("视口变化后面板按各自缩放基准原地重排并同步左下原点坐标映射", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    -- 客户端帧回调每 30 帧轮询一次设备视口变化。
+    local RESOLUTION_POLL_FRAMES = 30
+    local initial_node_count = #engine.nodes
+    local hud_caption = assert(find_node(engine, "stat_score_caption"))
+    local revive_caption = assert(find_node(engine, "revive_countdown_caption"))
+    local color_title = assert(find_node(engine, "color_title"))
+    local color_1_button = assert(find_node(engine, "color_1_button"))
+    local color_4_button = assert(find_node(engine, "color_4_button"))
+    local leaderboard_title = assert(find_node(engine, "leaderboard_title"))
+    local leaderboard_kills = assert(find_node(engine, "leaderboard_kills_title"))
+    local leaderboard_revives = assert(find_node(engine, "leaderboard_revives_title"))
+    local joystick = assert(find_node(engine, "joystick_move"))
+    local skill_button = assert(find_node(engine, "btn_cast_skill"))
+    local leaderboard_toggle = assert(find_node(engine, "btn_toggle_leaderboard"))
+
+    -- 初始 1280x720 横屏基准与左下原点映射。
+    assert.are.same({ x = 16, y = 576 }, hud_caption.Position)
+    assert.are.same({ x = 64, y = 21 }, hud_caption.Size)
+    assert.are.equal(16, hud_caption.FontSize)
+    assert.are.same({ x = 373, y = 616 }, revive_caption.Position)
+    assert.are.same({ x = 120, y = 24 }, revive_caption.Size)
+    assert.are.equal(16, revive_caption.FontSize)
+    assert.are.equal(color_1_button.Position.y, color_4_button.Position.y)
+    assert.is_true(color_4_button.Position.x > color_1_button.Position.x)
+    assert.are.equal(leaderboard_kills.Position.y, leaderboard_revives.Position.y)
+    assert.is_true(leaderboard_revives.Position.x > leaderboard_kills.Position.x)
+
+    -- 视口放大至 1920x1080（1.0 基准缩放），面板与移动端控件同步原地更新。
+    engine.resolution.x = 1920
+    engine.resolution.y = 1080
+    for _ = 1, RESOLUTION_POLL_FRAMES do
+      fake:advance_frame(FIXED_STEP_S)
+    end
+    assert.are.equal(initial_node_count, #engine.nodes)
+    assert.are.same({ x = 24, y = 864 }, hud_caption.Position)
+    assert.are.same({ x = 96, y = 32 }, hud_caption.Size)
+    assert.are.equal(24, hud_caption.FontSize)
+    assert.are.same({ x = 560, y = 924 }, revive_caption.Position)
+    assert.are.same({ x = 180, y = 36 }, revive_caption.Size)
+    assert.are.equal(24, revive_caption.FontSize)
+    assert.are.same({ x = 24, y = 24 }, joystick.Position)
+    assert.are.same({ x = 160, y = 160 }, joystick.Size)
+    assert.are.same({ x = 1800, y = 24 }, skill_button.Position)
+    assert.are.same({ x = 96, y = 96 }, skill_button.Size)
+    assert.are.same({ x = 1768, y = 692 }, leaderboard_toggle.Position)
+    assert.are.same({ x = 128, y = 48 }, leaderboard_toggle.Size)
+
+    -- 视口切换至 720x1280 竖屏：HUD/复活保持 1920x1080 基准（0.375），选色/榜单切换 1080x1920 竖屏基准（2/3）。
+    engine.resolution.x = 720
+    engine.resolution.y = 1280
+    for _ = 1, RESOLUTION_POLL_FRAMES do
+      fake:advance_frame(FIXED_STEP_S)
+    end
+    assert.are.equal(initial_node_count, #engine.nodes)
+    assert.are.same({ x = 9, y = 1199 }, hud_caption.Position)
+    assert.are.same({ x = 36, y = 12 }, hud_caption.Size)
+    assert.are.equal(10, hud_caption.FontSize)
+    assert.are.same({ x = 210, y = 1221 }, revive_caption.Position)
+    assert.are.same({ x = 68, y = 14 }, revive_caption.Size)
+    assert.are.equal(10, revive_caption.FontSize)
+    assert.are.same({ x = 37, y = 749 }, color_title.Position)
+    assert.are.same({ x = 646, y = 29 }, color_title.Size)
+    assert.are.equal(19, color_title.FontSize)
+    assert.are.equal(color_1_button.Position.x, color_4_button.Position.x)
+    assert.is_true(color_4_button.Position.y < color_1_button.Position.y)
+    assert.are.equal(19, leaderboard_title.FontSize)
+    assert.are.equal(leaderboard_kills.Position.x, leaderboard_revives.Position.x)
+    assert.is_true(leaderboard_revives.Position.y < leaderboard_kills.Position.y)
+    assert.are.same({ x = 636, y = 12 }, skill_button.Position)
+    assert.are.same({ x = 72, y = 72 }, skill_button.Size)
+
+    -- 切回 960x540 横屏（0.5 基准缩放），验证坐标映射基准同步回切。
+    engine.resolution.x = 960
+    engine.resolution.y = 540
+    for _ = 1, RESOLUTION_POLL_FRAMES do
+      fake:advance_frame(FIXED_STEP_S)
+    end
+    assert.are.equal(initial_node_count, #engine.nodes)
+    assert.are.same({ x = 12, y = 432 }, hud_caption.Position)
+    assert.are.same({ x = 48, y = 16 }, hud_caption.Size)
+    assert.are.equal(12, hud_caption.FontSize)
+    assert.are.equal(color_1_button.Position.y, color_4_button.Position.y)
+    assert.is_true(color_4_button.Position.x > color_1_button.Position.x)
   end)
 
   it("client Bootstrap 按钮驱动选色、复活、ReviveShop 购买与榜单刷新", function()

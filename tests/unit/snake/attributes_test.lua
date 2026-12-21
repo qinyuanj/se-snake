@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -102,7 +102,7 @@ local function step_to(sim, target_tick)
   end
 end
 
-describe("server.core 公开门面：StatPickup 与三层属性上限", function()
+describe("server.arena 公开门面：StatPickup 与三层属性上限", function()
   it("账号会话永久等级默认 0，注入后出生快照反映有效档位且不计入局内拾取计数", function()
     local default_sim = Core.Simulation.new({ seed = FIXED_SEED })
     local default_born = spawn_snake(default_sim, "acc-default")

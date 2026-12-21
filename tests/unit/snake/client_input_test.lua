@@ -1,13 +1,13 @@
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
-local ClientApp = require("client.app.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
+local ClientApp = require("client.gate.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
 
 local function new_capturing_input()
   local sent = {}
   local input
-  input = assert(ClientApp.Input, "client.app.api 应公开 Input 模块").new({
+  input = assert(ClientApp.Input, "client.gate.api 应公开 Input 模块").new({
     send = function(message)
       sent[#sent + 1] = { message = message, tick = input:tick() }
       return true
@@ -33,7 +33,7 @@ local function assert_legal_commands(sent)
   end
 end
 
-describe("client.app Input 输入采集与节流", function()
+describe("client.gate Input 输入采集与节流", function()
   it("采集摇杆方向并归一化到单位圆，死区归零，非法值不上报", function()
     local input, sent = new_capturing_input()
 

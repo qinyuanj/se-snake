@@ -1,16 +1,16 @@
 -- 满员离线压测夹具：100 条蛇 + 100 自然拾取物 + 300 爆出物 + 60 放置物。
 -- 仅用于性能与分配压测，不承载业务规则断言；通过 core 内部模块直接构造确定性场景。
-local Protocol = require("common.protocol.api").Protocol
-local State = require("server.core.state")
-local Session = require("server.core.session")
-local Spawn = require("server.core.spawn")
-local Skills = require("server.core.skills")
-local DropPool = require("server.core.drop_pool")
-local Snapshot = require("server.core.snapshot")
-local Commands = require("server.core.commands")
-local Events = require("server.core.events")
-local Tick = require("server.core.tick")
-local NpcAi = require("server.core.npc_ai")
+local Protocol = require("common.arena_messages.api").Protocol
+local State = require("server.arena.state")
+local Session = require("server.arena.session")
+local Spawn = require("server.arena.spawn")
+local Skills = require("server.arena.skills")
+local DropPool = require("server.arena.drop_pool")
+local Snapshot = require("server.arena.snapshot")
+local Commands = require("server.arena.commands")
+local Events = require("server.arena.events")
+local Tick = require("server.arena.tick")
+local NpcAi = require("server.arena.npc_ai")
 
 local NATURAL_POOL = Protocol.PICKUP_POOLS.NATURAL
 local SNAKE_COUNT = 100

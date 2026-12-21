@@ -215,7 +215,7 @@ describe("repo Lua syntax & Luacheck static lint", function()
       "end",
       "return M",
     }, "\n")
-    local pureIssues = check_source_with_stack(stack, "common/kernel/probe.lua", badPureSample)
+    local pureIssues = check_source_with_stack(stack, "common/arena_rules/probe.lua", badPureSample)
     local codes = {}
     for _, issue in ipairs(pureIssues) do
       codes[issue.code] = true
@@ -227,11 +227,35 @@ describe("repo Lua syntax & Luacheck static lint", function()
     assert.is_true(codes["231"] == true, "应拦截只写不读局部变量 (W231)")
 
     local validHostSample = "return function() return game, Vector3 end\n"
-    assert.are.same({}, check_source_with_stack(stack, "server/app/host.lua", validHostSample))
+    assert.are.same({}, check_source_with_stack(stack, "server/gate/host.lua", validHostSample))
+
+    local nonHostGateIssues = check_source_with_stack(stack, "server/gate/runtime.lua", validHostSample)
+    local nonHostCodes = {}
+    for _, issue in ipairs(nonHostGateIssues) do
+      nonHostCodes[issue.code] = true
+    end
+    assert.is_true(nonHostCodes["113"] == true, "server/gate 非宿主入口文件应拦截引擎全局读取 (W113)")
 
     local mutateHostGlobalSample = "Vector3 = nil\nreturn game\n"
-    local hostWriteIssues = check_source_with_stack(stack, "server/app/host.lua", mutateHostGlobalSample)
+    local hostWriteIssues = check_source_with_stack(stack, "server/gate/host.lua", mutateHostGlobalSample)
     assert.are.equal(1, #hostWriteIssues)
     assert.are.equal("121", hostWriteIssues[1].code)
+
+    local validClientHostSample = "return function() return game, Vector3, World end\n"
+    assert.are.same({}, check_source_with_stack(stack, "client/gate/bootstrap.lua", validClientHostSample))
+
+    for _, siblingPath in ipairs({ "client/gate/input.lua", "client/gate/projection.lua" }) do
+      local siblingIssues = check_source_with_stack(stack, siblingPath, validClientHostSample)
+      local siblingCodes = {}
+      for _, issue in ipairs(siblingIssues) do
+        siblingCodes[issue.code] = true
+      end
+      assert.is_true(siblingCodes["113"] == true, siblingPath .. " 应拦截引擎全局读取 (W113)")
+    end
+
+    local mutateClientGlobalSample = "World = nil\nreturn game\n"
+    local clientWriteIssues = check_source_with_stack(stack, "client/gate/bootstrap.lua", mutateClientGlobalSample)
+    assert.are.equal(1, #clientWriteIssues)
+    assert.are.equal("121", clientWriteIssues[1].code)
   end)
 end)

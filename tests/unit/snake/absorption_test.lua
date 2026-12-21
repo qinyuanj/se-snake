@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -72,7 +72,7 @@ local function natural_spawn_values(heading_unit, x_units, y_units, rolls)
   }
 end
 
-describe("server.core 公开门面：吸附拾取与 Food 积分成长", function()
+describe("server.arena 公开门面：吸附拾取与 Food 积分成长", function()
   it("初始 10 分且 R=0 时仅在蛇头碰撞范围内拾取 Food1 并从自然池移除", function()
     local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
     local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * step_m + CLEARANCE_OFFSET_M

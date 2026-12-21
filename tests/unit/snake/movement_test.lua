@@ -1,9 +1,9 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
-local ClientApp = require("client.app.api")
-local ServerApp = require("server.app.api")
+local ClientApp = require("client.gate.api")
+local ServerApp = require("server.gate.api")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas

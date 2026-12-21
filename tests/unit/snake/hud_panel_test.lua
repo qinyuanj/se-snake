@@ -1,4 +1,4 @@
-local UiKit = require("client.ui_kit.api")
+local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local function make_snake(opts)
@@ -34,9 +34,9 @@ local function make_view(snake)
   }
 end
 
-describe("client.ui_kit HUD 面板", function()
+describe("client.arena_panels HUD 面板", function()
   it("Init 经注入工厂创建并缓存全部节点句柄，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.HudPanel, "client.ui_kit.api 应公开 HudPanel")
+    assert.is_not_nil(UiKit.HudPanel, "client.arena_panels.api 应公开 HudPanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()

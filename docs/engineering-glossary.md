@@ -115,7 +115,7 @@ _Avoid_: 服务器、后端环境
 _Avoid_: 宿主文件夹、工作区
 
 **Host adapter / 宿主适配**：
-把本仓纯逻辑接到 SE 引擎的编排层，入口为 server/app/host.lua 与 client/app/bootstrap.lua。
+把本仓纯逻辑接到 SE 引擎的编排层，入口为 server/gate/host.lua 与 client/gate/bootstrap.lua。
 _Avoid_: 驱动层、driver
 
 **Toolchain / 工具链**：

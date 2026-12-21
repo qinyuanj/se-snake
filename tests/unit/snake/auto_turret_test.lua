@@ -1,6 +1,6 @@
 local Core = require("tests.support.player_core")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api").Protocol
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
@@ -245,7 +245,7 @@ local function steer_to(sim, account_id, target_x_m, target_y_m, tick)
   ))
 end
 
-describe("server.core 公开门面：AutoTurret 自动炮台", function()
+describe("server.arena 公开门面：AutoTurret 自动炮台", function()
   it("AutoTurret 释放在施放者脚下并同色，快照与协议可观察整数冷却", function()
     local cast_tick = 104
     local natural_spawn_tick = cast_tick - 2

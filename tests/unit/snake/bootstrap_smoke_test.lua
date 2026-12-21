@@ -1,17 +1,17 @@
 -- 骨架烟雾：七个公开 api.lua 门面、两端入口与 Spoke 基本响应式原语可用。
 local spoke = require("common.packages.spoke.api")
-local Kernel = require("common.kernel.api")
-local Protocol = require("common.protocol.api")
-local ServerApp = require("server.app.api")
-local ClientApp = require("client.app.api")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api")
+local ServerApp = require("server.gate.api")
+local ClientApp = require("client.gate.api")
 
 local FACADE_MODULES = {
-  "common.kernel.api",
-  "common.protocol.api",
-  "server.app.api",
-  "server.core.api",
-  "client.app.api",
-  "client.ui_kit.api",
+  "common.arena_rules.api",
+  "common.arena_messages.api",
+  "server.gate.api",
+  "server.arena.api",
+  "client.gate.api",
+  "client.arena_panels.api",
   "common.packages.spoke.api",
 }
 
@@ -35,7 +35,7 @@ describe("bootstrap smoke", function()
     assert.is_table(Protocol.Protocol.CHANNELS)
   end)
 
-  it("server.app.api 与 client.app.api 暴露宿主适配入口", function()
+  it("server.gate.api 与 client.gate.api 暴露宿主适配入口", function()
     assert.is_table(ServerApp.Host)
     assert.is_function(ServerApp.Host.mount)
     assert.is_function(ServerApp.Host.dispose)

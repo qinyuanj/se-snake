@@ -1,8 +1,8 @@
-local Kernel = require("common.kernel.api")
+local Kernel = require("common.arena_rules.api")
 local Formulas = Kernel.Formulas
 local Config = Kernel.Config
 
-describe("common.kernel 公开门面：Formulas 共享纯公式", function()
+describe("common.arena_rules 公开门面：Formulas 共享纯公式", function()
   it("蛇身节数按 floor(Score / 10) 换算并覆盖进位边界", function()
     assert.are.equal(0, Formulas.segmentsFromScore(0))
     assert.are.equal(0, Formulas.segmentsFromScore(9))
