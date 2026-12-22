@@ -254,11 +254,13 @@ function EuiUiFactory:create_label(name)
 end
 
 function EuiUiFactory:create_image(name)
+  -- SE 的 EUIImage 默认按比例解释九宫格边距；本仓配置使用像素值。
   local node = self:_create_unit("EUIImage", {
     Name = name,
     Parent = self._parent,
     Anchor = Vector2.New(0, 0),
     Image = "",
+    StretchAreaPercentEnabled = false,
     Visible = false,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
