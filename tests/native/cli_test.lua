@@ -29,18 +29,28 @@ describe("CLI", function()
       assert.are.equal(0, code, out)
       assert.matches("用法", out)
       local names = {}
+      local command_lines = {}
       local in_commands = false
+      local saw_exit_header = false
       for line in out:gmatch("[^\n]+") do
         if line:find("子命令：", 1, true) then
           in_commands = true
+        elseif in_commands and line:match("^退出码[:：]") then
+          saw_exit_header = true
+          break
         elseif in_commands then
-          local name = line:match("^  ([%w%-]+)%s+%S")
-          if name then
-            names[#names + 1] = name
-          elseif #names > 0 then
-            break
-          end
+          command_lines[#command_lines + 1] = line
         end
+      end
+      assert.is_true(saw_exit_header, "帮助缺少「退出码」章节头")
+      while #command_lines > 0 and command_lines[#command_lines]:match("^%s*$") do
+        table.remove(command_lines)
+      end
+      for _, line in ipairs(command_lines) do
+        local name, summary = line:match("^  ([%w%-]+)%s+(%S.*)$")
+        assert.is_not_nil(name, "子命令章节存在无法解析的行: " .. line)
+        assert.is_not_nil(summary, "子命令摘要为空: " .. line)
+        names[#names + 1] = name
       end
       assert.are.same(EXPECTED_COMMANDS, names)
     end
