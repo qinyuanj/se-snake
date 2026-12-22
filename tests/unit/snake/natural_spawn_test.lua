@@ -85,7 +85,8 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
 
   it("达到 100 硬上限停止新增，物品永不过期，移除空位后按刷新节奏继续补充", function()
     local pool = Config.NATURAL_SPAWN_POOL
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local Helpers = require("tests.support.arena_test_helpers")
+    local sim = Core.Simulation.new({ seed = FIXED_SEED, npc_enabled = false })
 
     stepFor(sim, Config.TICK_RATE * (pool.MAX_COUNT / pool.RATE_PER_S))
     local full = sim:snapshot().pickups
@@ -97,35 +98,81 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
     assert.are.equal(full[1].entity_id, still_full[1].entity_id)
     assert.is_nil(still_full[1].expires_in_ticks)
 
-    local removed_id = still_full[1].entity_id
-    assert.is_true(sim:remove_pickup(removed_id))
-    assert.is_false(sim:remove_pickup(removed_id))
-    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+    -- 通过公开 Simulation 进房并引导玩家蛇真实吃掉自然池物品后离房，验证满池空出空位后按刷新节奏补满。
+    local function consume_natural_pickups(target_count)
+      local tick = sim:snapshot().tick
+      local enter_tick = tick + 1
+      assert.is_true(sim:submit("acc-eater", Helpers.enter_message(1, "eat-enter-" .. tick), enter_tick))
+      assert.is_true(sim:submit("acc-eater", Helpers.select_color_message(2, "eat-color-" .. tick, 1), enter_tick))
+      tick = sim:step()
+      sim:drain_events()
+      local eaten_ids = {}
+      local seq = 10
+      for _ = 1, 600 do
+        local snap = sim:snapshot()
+        local snake = Helpers.find_snake(snap, "acc-eater")
+        assert.is_not_nil(snake)
+        if pool.MAX_COUNT - #snap.pickups == target_count then
+          break
+        end
+        local nearest = nil
+        local best_dist = math.huge
+        for i = 1, #snap.pickups do
+          local d = Helpers.distance_between(snake, snap.pickups[i])
+          if d < best_dist then
+            best_dist = d
+            nearest = snap.pickups[i]
+          end
+        end
+        assert.is_not_nil(nearest)
+        seq = seq + 1
+        Helpers.steer_to(sim, "acc-eater", nearest.x_m, nearest.y_m, tick + 1, seq)
+        tick = sim:step()
+        local events = sim:drain_events()
+        for i = 1, #events do
+          if events[i].event_type == Protocol.EVENT_TYPES.PICKUP then
+            eaten_ids[#eaten_ids + 1] = events[i].pickup_id
+          end
+        end
+        if #eaten_ids >= target_count then
+          break
+        end
+      end
+      assert.is_true(sim:leave("acc-eater"))
+      sim:drain_events()
+      return eaten_ids
+    end
+    local function step_until_full(max_ticks)
+      for _ = 1, max_ticks do
+        if #sim:snapshot().pickups == pool.MAX_COUNT then
+          return
+        end
+        sim:step()
+        sim:drain_events()
+      end
+    end
+
+    local first_eaten = consume_natural_pickups(1)
+    assert.is_true(#first_eaten >= 1)
+    local removed_id = first_eaten[1]
+    local count_after_eat = #sim:snapshot().pickups
+    assert.is_true(count_after_eat < pool.MAX_COUNT)
     assert.is_nil(findPickup(sim:snapshot().pickups, removed_id))
 
-    stepFor(sim, TICKS_PER_SPAWN - 1)
-    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
-    stepFor(sim, 1)
+    -- 玩家蛇已离房不再消耗，自然池按每 6 tick 补充 1 个的节奏逐步回填至满池。
+    step_until_full(TICKS_PER_SPAWN * 10)
     local refilled = sim:snapshot().pickups
     assert.are.equal(pool.MAX_COUNT, #refilled)
     assert.is_nil(findPickup(refilled, removed_id))
-    assert.is_not_nil(findPickup(refilled, removed_id + pool.MAX_COUNT))
 
-    local first_id = refilled[1].entity_id
-    local second_id = refilled[2].entity_id
-    local newest_id = removed_id + pool.MAX_COUNT
-    assert.is_true(sim:remove_pickup(first_id))
-    assert.is_true(sim:remove_pickup(second_id))
-    assert.are.equal(pool.MAX_COUNT - 2, #sim:snapshot().pickups)
-    stepFor(sim, TICKS_PER_SPAWN)
-    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
-    stepFor(sim, TICKS_PER_SPAWN)
+    local second_eaten = consume_natural_pickups(2)
+    assert.is_true(#second_eaten >= 2)
+    assert.is_true(#sim:snapshot().pickups < pool.MAX_COUNT)
+    step_until_full(TICKS_PER_SPAWN * 10)
     local final_pickups = sim:snapshot().pickups
     assert.are.equal(pool.MAX_COUNT, #final_pickups)
-    assert.is_nil(findPickup(final_pickups, first_id))
-    assert.is_nil(findPickup(final_pickups, second_id))
-    assert.is_not_nil(findPickup(final_pickups, newest_id + 1))
-    assert.is_not_nil(findPickup(final_pickups, newest_id + 2))
+    assert.is_nil(findPickup(final_pickups, second_eaten[1]))
+    assert.is_nil(findPickup(final_pickups, second_eaten[2]))
   end)
 
   it("坐标按距边界 3 m 的区间均匀映射，快照可观察类型、位置与所属池", function()

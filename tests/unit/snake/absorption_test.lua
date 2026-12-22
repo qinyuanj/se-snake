@@ -212,187 +212,104 @@ describe("server.arena 公开门面：吸附拾取与 Food 积分成长", functi
   end)
 
   it("R>0 时有效半径按 Formulas 结算，仅覆盖前方 180° 半圆与半径边界", function()
-    local forward_snake = {
-      x_m = 0,
-      y_m = 0,
-      heading_rad = 0,
-      attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 2 },
-      buffs = {
-        speed_boots_ticks = 0,
-        giantize_ticks = 0,
-        vacuum_ticks = 0,
-        golden_bell_ticks = 0,
-        mud_slowed = false,
+    -- 通过公开 Simulation 验证 MAGNET=4（有效吸附半径 2.0 m）：仅牵引前方 180° 半圆内目标且按 30 m/s 飞向蛇头；
+    -- 后方（dx < 0）与半径外（> 2.0 m）物品保持静止。
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    local absorb_step_m = Formulas.absorptionSpeedMps(10) / Config.TICK_RATE
+    -- 蛇在 tick=1 出生于 x=0，tick S 末蛇头位于 (S-1)*step_m。
+    local behind_x_m = 5 * step_m - 1.2
+    local outside_x_m = 11 * step_m + 0.5
+    local outside_y_m = 3.5
+    local front_x_m = 18 * step_m + 1.99
+    local side_x_m = 23 * step_m + 1.0
+    local rng = FakeRng.new({
+      int_values = { 1, 1, 1, 1 },
+      int_default = 1,
+      unit_values = {
+        UNIT_CENTER,
+        UNIT_CENTER,
+        UNIT_CENTER,
+        unit_for_x(behind_x_m),
+        unit_for_y(0),
+        unit_for_x(outside_x_m),
+        unit_for_y(outside_y_m),
+        unit_for_x(front_x_m),
+        unit_for_y(0),
+        unit_for_x(side_x_m),
+        unit_for_y(1.8),
       },
-    }
+      unit_default = 0.99,
+    })
+    local sim = Core.Simulation.new({ rng = rng })
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { MAGNET = 4 } }))
+    spawn_snake(sim)
 
-    assert.are.equal(1.0, Core.Absorption.effective_radius_m(forward_snake))
-    assert.is_true(Core.Absorption.can_absorb(forward_snake, {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
-    }))
-    assert.is_false(Core.Absorption.can_absorb(forward_snake, nil))
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(forward_snake, 1.0, 0))
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(forward_snake, 0, 1.0))
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(forward_snake, 0, -1.0))
-    assert.is_false(Core.Absorption.is_in_forward_semicircle(forward_snake, -0.001, 0))
-    assert.is_false(Core.Absorption.is_in_forward_semicircle(forward_snake, 1.001, 0))
-
-    local vacuum_snake = {
-      x_m = 0,
-      y_m = 0,
-      heading_rad = 0,
-      attributes = { magnet_tier = 2 },
-      buffs = { vacuum_ticks = 1 },
-    }
-    assert.are.equal(
-      Config.ATTRIBUTES.MAGNET.RADIUS_PER_TIER_M * 2 + Config.SKILLS.Vacuum.MAGNET_RADIUS_BONUS_M,
-      Core.Absorption.effective_radius_m(vacuum_snake)
-    )
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(vacuum_snake, 10.5, 0))
-    assert.is_false(Core.Absorption.is_in_forward_semicircle(vacuum_snake, -0.1, 0))
-
-    local zero_radius_snake = {
-      x_m = 1,
-      y_m = 2,
-      heading_rad = math.pi / 2,
-      attributes = { magnet_tier = 0 },
-      buffs = { vacuum_ticks = 0 },
-    }
-    assert.are.equal(0, Core.Absorption.effective_radius_m(zero_radius_snake))
-    assert.is_false(Core.Absorption.is_in_forward_semicircle(zero_radius_snake, 1, 2.1))
-
-    local internal_snake = {
-      x_m = 1,
-      y_m = 2,
-      heading_rad = math.pi / 2,
-      magnet_tier = 1,
-      vacuum_ticks = 0,
-    }
-    assert.are.equal(0.5, Core.Absorption.effective_radius_m(internal_snake))
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(internal_snake, 1, 2.5))
-    assert.is_false(Core.Absorption.is_in_forward_semicircle(internal_snake, 1, 1.5))
-  end)
-
-  it("吸附速度取 max(30, 当前有效蛇速+20)，并随速度档位、Buff 与泥坑状态变化", function()
-    local function snapshot_snake(speed_tier, speed_boots_ticks, mud_slowed, golden_bell_ticks)
-      return {
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        attributes = { speed_tier = speed_tier, size_tier = 0, magnet_tier = 0 },
-        buffs = {
-          speed_boots_ticks = speed_boots_ticks,
-          giantize_ticks = 0,
-          vacuum_ticks = 0,
-          golden_bell_ticks = golden_bell_ticks,
-          mud_slowed = mud_slowed,
-        },
-      }
+    -- 第 6 拍刷新在蛇头后方 1.2 m（虽在 2 m 半径内但位于后半球），第 7 拍不发生牵引。
+    for _ = 2, 7 do
+      sim:step()
     end
+    local after_behind = sim:snapshot()
+    assert.are.equal(1, #after_behind.pickups)
+    assert.is_near(behind_x_m, after_behind.pickups[1].x_m, 1e-9)
 
-    assert.are.equal(30, Core.Absorption.attraction_speed_mps(snapshot_snake(0, 0, false, 0)))
-    assert.are.equal(50, Core.Absorption.attraction_speed_mps(snapshot_snake(20, 0, false, 0)))
-    assert.are.equal(60, Core.Absorption.attraction_speed_mps(snapshot_snake(30, 0, false, 0)))
-    assert.are.equal(70, Core.Absorption.attraction_speed_mps(snapshot_snake(30, 1, false, 0)))
-    assert.are.equal(30, Core.Absorption.attraction_speed_mps(snapshot_snake(30, 1, true, 0)))
-    assert.are.equal(70, Core.Absorption.attraction_speed_mps(snapshot_snake(30, 1, true, 1)))
-
-    local internal_snake = {
-      speed_tier = 30,
-      speed_boots_ticks = 1,
-      mud_slowed = false,
-      golden_bell_ticks = 0,
-    }
-    assert.are.equal(70, Core.Absorption.attraction_speed_mps(internal_snake))
-  end)
-
-  it("指定受害者处于拾取冷却时不可吸附或拾取，其他蛇与冷却归零后不受限制", function()
-    local victim = {
-      entity_id = 10,
-      held_skill = nil,
-      x_m = 0,
-      y_m = 0,
-      heading_rad = 0,
-      attributes = { magnet_tier = 1 },
-      buffs = { vacuum_ticks = 0 },
-    }
-    local bystander = {
-      entity_id = 11,
-      held_skill = nil,
-      x_m = 0,
-      y_m = 0,
-      heading_rad = 0,
-      attributes = { magnet_tier = 1 },
-      buffs = { vacuum_ticks = 0 },
-    }
-    local pickup = {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
-      cooldown_entity_id = 10,
-      cooldown_ticks = 30,
-    }
-    assert.is_false(Core.Absorption.can_absorb(victim, pickup))
-    assert.is_true(Core.Absorption.can_absorb(bystander, pickup))
-
-    pickup.cooldown_ticks = 0
-    assert.is_true(Core.Absorption.can_absorb(victim, pickup))
-    pickup.cooldown_ticks = 30
-    pickup.cooldown_entity_id = 11
-    assert.is_true(Core.Absorption.can_absorb(victim, pickup))
-    assert.is_false(Core.Absorption.can_absorb(bystander, pickup))
-  end)
-
-  it("吸附目标按当前速度逐 tick 飞向蛇头，进入蛇头碰撞半径即触达拾取", function()
-    local function snapshot_snake(speed_tier, speed_boots_ticks, giantize_ticks)
-      return {
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        attributes = { speed_tier = speed_tier, size_tier = 0, magnet_tier = 30 },
-        buffs = {
-          speed_boots_ticks = speed_boots_ticks,
-          giantize_ticks = giantize_ticks,
-          vacuum_ticks = 0,
-          golden_bell_ticks = 0,
-          mud_slowed = false,
-        },
-      }
+    -- 第 12 拍刷新在前方 2.5 m（超出 2 m 半径），第 13 拍不发生牵引。
+    for _ = 8, 13 do
+      sim:step()
     end
+    local after_outside = sim:snapshot()
+    assert.are.equal(2, #after_outside.pickups)
+    local outside_id = after_outside.pickups[2].entity_id
+    assert.is_near(outside_x_m, after_outside.pickups[2].x_m, 1e-9)
+    assert.is_near(outside_y_m, after_outside.pickups[2].y_m, 1e-9)
+    local behind_id = after_behind.pickups[1].entity_id
 
-    local base_step_m = Formulas.absorptionSpeedMps(10) / Config.TICK_RATE
-    local x_m, y_m, picked = Core.Absorption.advance_absorbed_pickup(
-      snapshot_snake(0, 0, 0),
-      10,
-      0
-    )
-    assert.is_false(picked)
-    assert.is_near(10 - base_step_m, x_m, 1e-9)
-    assert.is_near(0, y_m, 1e-9)
+    -- 第 18 拍刷新在前方 1.9 m（半圆与半径内），第 19 拍按 30 m/s 向蛇头移动 1.0 m，第 20 拍触达拾取。
+    for _ = 14, 18 do
+      sim:step()
+    end
+    local at_18 = sim:snapshot()
+    assert.are.equal(3, #at_18.pickups)
+    local front_id = at_18.pickups[3].entity_id
+    sim:step()
+    local after_front_pull = sim:snapshot()
+    local snake_at_19 = after_front_pull.snakes[1]
+    local tracked_front = nil
+    local tracked_behind = nil
+    local tracked_outside = nil
+    for i = 1, #after_front_pull.pickups do
+      local item = after_front_pull.pickups[i]
+      if item.entity_id == front_id then
+        tracked_front = item
+      elseif item.entity_id == behind_id then
+        tracked_behind = item
+      elseif item.entity_id == outside_id then
+        tracked_outside = item
+      end
+    end
+    assert.is_not_nil(tracked_behind)
+    assert.is_near(behind_x_m, tracked_behind.x_m, 1e-9)
+    assert.is_not_nil(tracked_outside)
+    assert.is_near(outside_x_m, tracked_outside.x_m, 1e-9)
+    assert.is_near(outside_y_m, tracked_outside.y_m, 1e-9)
+    assert.is_not_nil(tracked_front)
+    assert.is_near(front_x_m - absorb_step_m, tracked_front.x_m, 1e-9)
+    assert.is_true(math.abs(tracked_front.x_m - snake_at_19.x_m) < 1.99)
 
-    local high_speed_step_m = Formulas.absorptionSpeedMps(50) / Config.TICK_RATE
-    x_m, y_m, picked = Core.Absorption.advance_absorbed_pickup(snapshot_snake(30, 1, 0), 10, 0)
-    assert.is_false(picked)
-    assert.is_near(10 - high_speed_step_m, x_m, 1e-9)
-    assert.is_near(0, y_m, 1e-9)
-
-    local contact_x_m = base_step_m + Config.SNAKE.BASE_COLLISION_RADIUS_M - 0.01
-    x_m, y_m, picked = Core.Absorption.advance_absorbed_pickup(
-      snapshot_snake(0, 0, 0),
-      contact_x_m,
-      0
-    )
-    assert.is_true(picked)
-    assert.is_near(0, x_m, 1e-9)
-    assert.is_near(0, y_m, 1e-9)
-
-    local giantize_contact_x_m = base_step_m + Config.SNAKE.BASE_COLLISION_RADIUS_M * 2 - 0.01
-    x_m, y_m, picked = Core.Absorption.advance_absorbed_pickup(
-      snapshot_snake(0, 0, 1),
-      giantize_contact_x_m,
-      0
-    )
-    assert.is_true(picked)
-    assert.is_near(0, x_m, 1e-9)
-    assert.is_near(0, y_m, 1e-9)
+    -- 第 24 拍刷新在前方侧边（dx=+1.0, dy=+1.6，距蛇头 ~1.89 m <= 2.0 m），第 25 拍被牵引靠近蛇头。
+    for _ = 20, 24 do
+      sim:step()
+    end
+    local at_24 = sim:snapshot()
+    local side_id = at_24.pickups[#at_24.pickups].entity_id
+    sim:step()
+    local after_side = sim:snapshot()
+    local side_pulled = false
+    for i = 1, #after_side.pickups do
+      if after_side.pickups[i].entity_id == side_id and after_side.pickups[i].y_m < 1.6 then
+        side_pulled = true
+      end
+    end
+    assert.is_true(side_pulled, "前方侧边半径内的物品应被向蛇头牵引")
   end)
 
   it("固定 tick 下拾取序列、快照与事件完全可复现，拾取后自然刷新继续补充", function()

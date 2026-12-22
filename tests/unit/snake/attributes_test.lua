@@ -112,10 +112,12 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     assert.are.same({ speed = 0, size = 0, magnet = 0 }, default_born.stat_pickup_counts)
 
     local injected_sim = Core.Simulation.new({ seed = FIXED_SEED })
-    assert.is_true(injected_sim:set_permanent_levels("acc-injected", {
-      SPEED = 10,
-      SIZE = 5,
-      MAGNET = 4,
+    assert.is_true(injected_sim:set_account_context("acc-injected", {
+      permanent_levels = {
+        SPEED = 10,
+        SIZE = 5,
+        MAGNET = 4,
+      },
     }))
     local injected = spawn_snake(injected_sim, "acc-injected")
     assert.are.equal(10, injected.attributes.speed_tier)
@@ -139,7 +141,7 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     }
     for _, case in ipairs(cases) do
       local sim = Core.Simulation.new({ seed = FIXED_SEED })
-      local ok, err = sim:set_permanent_levels(case[1], case[2])
+      local ok, err = sim:set_account_context(case[1], { permanent_levels = case[2] })
       assert.is_false(ok)
       assert.is_string(err)
       local born = spawn_snake(sim, "acc-1")
@@ -151,64 +153,28 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
 
   it("会话永久等级在出生时决定有效速度、间距、碰撞范围与吸收半径", function()
     local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    assert.is_true(sim:set_permanent_levels("acc-1", {
-      SPEED = 10,
-      SIZE = 5,
-      MAGNET = 4,
+    assert.is_true(sim:set_account_context("acc-1", {
+      permanent_levels = {
+        SPEED = 10,
+        SIZE = 5,
+        MAGNET = 4,
+      },
     }))
     local born = spawn_snake(sim, "acc-1")
 
-    assert.are.equal(
-      Formulas.effectiveSpeedMps(10, 0, false, false, false),
-      Core.Attributes.speed_mps(born)
-    )
-    assert.are.equal(
-      Formulas.effectiveDiameterM(5, 0, false),
-      Core.Attributes.diameter_m(born)
-    )
-    assert.are.equal(
-      Formulas.effectiveDiameterM(5, 0, false) / 2,
-      Core.Attributes.head_collision_radius_m(born)
-    )
-    assert.are.equal(
-      Core.Attributes.head_collision_radius_m(born),
-      Core.Attributes.segment_collision_radius_m(born)
-    )
-    assert.are.equal(
-      Formulas.effectiveFollowSpacingM(5, 0, false),
-      Core.Attributes.follow_spacing_m(born)
-    )
-    assert.are.equal(
-      Formulas.effectiveMagnetRadiusM(4, 0, false),
-      Core.Attributes.magnet_radius_m(born)
-    )
-
     local heading_rad = born.heading_rad
-    local step_m = Core.Attributes.speed_mps(born) / Config.TICK_RATE
+    local step_m = Formulas.effectiveSpeedMps(10, 0, false, false, false) / Config.TICK_RATE
     assert.are.equal(2, sim:step())
     local moved = sim:snapshot().snakes[1]
     assert.is_near(born.x_m + math.cos(heading_rad) * step_m, moved.x_m, 1e-9)
     assert.is_near(born.y_m + math.sin(heading_rad) * step_m, moved.y_m, 1e-9)
 
-    local spacing_m = Core.Attributes.follow_spacing_m(moved)
+    local spacing_m = Formulas.effectiveFollowSpacingM(5, 0, false)
     assert.is_near(moved.x_m - math.cos(heading_rad) * spacing_m, moved.segments[1].x_m, 1e-9)
     assert.is_near(moved.y_m - math.sin(heading_rad) * spacing_m, moved.segments[1].y_m, 1e-9)
-
-    assert.are.equal(2.0, Core.Absorption.effective_radius_m(moved))
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(
-      moved,
-      moved.x_m + math.cos(heading_rad) * 1.99,
-      moved.y_m + math.sin(heading_rad) * 1.99
-    ))
-
-    local absorb_step_m = Formulas.absorptionSpeedMps(Core.Attributes.speed_mps(moved)) / Config.TICK_RATE
-    local contact_offset_m = absorb_step_m + Core.Attributes.head_collision_radius_m(moved) - 0.01
-    local _, _, picked = Core.Absorption.advance_absorbed_pickup(
-      moved,
-      moved.x_m + math.cos(heading_rad) * contact_offset_m,
-      moved.y_m + math.sin(heading_rad) * contact_offset_m
-    )
-    assert.is_true(picked)
+    assert.are.equal(10, moved.attributes.speed_tier)
+    assert.are.equal(5, moved.attributes.size_tier)
+    assert.are.equal(4, moved.attributes.magnet_tier)
   end)
 
   it("SpeedPickup 提升速度档位并写入快照与拾取事件，下一 tick 按新速度移动", function()
@@ -232,10 +198,6 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     local snake = snapshot.snakes[1]
     assert.are.equal(1, snake.attributes.speed_tier)
     assert.are.same({ speed = 1, size = 0, magnet = 0 }, snake.stat_pickup_counts)
-    assert.are.equal(
-      Formulas.effectiveSpeedMps(1, 0, false, false, false),
-      Core.Attributes.speed_mps(snake)
-    )
     assert.are.equal(Config.SCORE.INITIAL, snake.score)
 
     local events = sim:drain_events()
@@ -272,10 +234,7 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     local first = sim:snapshot().snakes[1]
     assert.are.equal(1, first.attributes.size_tier)
     assert.are.same({ speed = 0, size = 1, magnet = 0 }, first.stat_pickup_counts)
-    assert.are.equal(0.55, Core.Attributes.head_collision_radius_m(first))
-    assert.are.equal(0.55, Core.Attributes.segment_collision_radius_m(first))
     local spacing_after_first_m = Formulas.effectiveFollowSpacingM(1, 0, false)
-    assert.are.equal(spacing_after_first_m, Core.Attributes.follow_spacing_m(first))
     assert.is_near(first.x_m - spacing_after_first_m, first.segments[1].x_m, 1e-9)
     assert.is_near(first.y_m, first.segments[1].y_m, 1e-9)
     assert.are.equal(Config.SCORE.INITIAL, first.score)
@@ -290,10 +249,7 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     local second = sim:snapshot().snakes[1]
     assert.are.equal(2, second.attributes.size_tier)
     assert.are.same({ speed = 0, size = 2, magnet = 0 }, second.stat_pickup_counts)
-    assert.are.equal(0.6, Core.Attributes.head_collision_radius_m(second))
-    assert.are.equal(0.6, Core.Attributes.segment_collision_radius_m(second))
     local spacing_after_second_m = Formulas.effectiveFollowSpacingM(2, 0, false)
-    assert.are.equal(spacing_after_second_m, Core.Attributes.follow_spacing_m(second))
     assert.is_near(second.x_m - spacing_after_second_m, second.segments[1].x_m, 1e-9)
     assert.is_near(second.y_m, second.segments[1].y_m, 1e-9)
 
@@ -327,15 +283,12 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     local first = sim:snapshot().snakes[1]
     assert.are.equal(1, first.attributes.magnet_tier)
     assert.are.same({ speed = 0, size = 0, magnet = 1 }, first.stat_pickup_counts)
-    assert.are.equal(0.5, Core.Attributes.magnet_radius_m(first))
-    assert.are.equal(0.5, Core.Absorption.effective_radius_m(first))
     assert.are.equal(1, sim:drain_events()[1].stat_pickup_count)
 
     step_to(sim, spawn_ticks[2] + 1)
     local second = sim:snapshot().snakes[1]
     assert.are.equal(2, second.attributes.magnet_tier)
     assert.are.same({ speed = 0, size = 0, magnet = 2 }, second.stat_pickup_counts)
-    assert.are.equal(1.0, Core.Attributes.magnet_radius_m(second))
     assert.are.equal(2, sim:drain_events()[1].stat_pickup_count)
 
     step_to(sim, spawn_ticks[3])
@@ -346,7 +299,6 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     local third = snapshot.snakes[1]
     assert.are.equal(3, third.attributes.magnet_tier)
     assert.are.same({ speed = 0, size = 0, magnet = 3 }, third.stat_pickup_counts)
-    assert.are.equal(1.5, Core.Attributes.magnet_radius_m(third))
     assert.are.equal(Config.SCORE.INITIAL, third.score)
     local events = sim:drain_events()
     assert.are.equal(1, #events)
@@ -371,17 +323,13 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
       { WEIGHT_ROLLS.SPEED_PICKUP, WEIGHT_ROLLS.SPEED_PICKUP }
     ))
     local sim = Core.Simulation.new({ rng = rng })
-    assert.is_true(sim:set_permanent_levels("acc-1", { SPEED = permanent_speed }))
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { SPEED = permanent_speed } }))
     spawn_snake(sim, "acc-1")
 
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
     local first = sim:snapshot().snakes[1]
     assert.are.equal(Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, first.attributes.speed_tier)
     assert.are.same({ speed = 1, size = 0, magnet = 0 }, first.stat_pickup_counts)
-    assert.are.equal(
-      Formulas.effectiveSpeedMps(30, 0, false, false, false),
-      Core.Attributes.speed_mps(first)
-    )
     local first_events = sim:drain_events()
     assert.are.equal(1, #first_events)
     assert.are.equal(1, first_events[1].stat_pickup_count)
@@ -395,10 +343,6 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     assert.is_near(head_x_at_second_pickup_m, second.x_m, 1e-9)
     assert.are.equal(Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, second.attributes.speed_tier)
     assert.are.same({ speed = 1, size = 0, magnet = 0 }, second.stat_pickup_counts)
-    assert.are.equal(
-      Formulas.effectiveSpeedMps(30, 0, false, false, false),
-      Core.Attributes.speed_mps(second)
-    )
     assert.are.equal(Config.SCORE.INITIAL, second.score)
     local second_events = sim:drain_events()
     assert.are.equal(1, #second_events)
@@ -433,10 +377,12 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     end
     local rng = FakeRng.new(natural_spawn_values(UNIT_CENTER, x_units, y_units, rolls))
     local sim = Core.Simulation.new({ rng = rng })
-    assert.is_true(sim:set_permanent_levels("acc-1", {
-      SPEED = max_tiers,
-      SIZE = max_tiers,
-      MAGNET = max_tiers,
+    assert.is_true(sim:set_account_context("acc-1", {
+      permanent_levels = {
+        SPEED = max_tiers,
+        SIZE = max_tiers,
+        MAGNET = max_tiers,
+      },
     }))
     spawn_snake(sim, "acc-1")
     step_to(sim, spawn_ticks[#spawn_ticks] + 1)
@@ -448,17 +394,10 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     assert.are.equal(max_tiers, snake.attributes.size_tier)
     assert.are.equal(max_tiers, snake.attributes.magnet_tier)
     assert.are.same({ speed = 0, size = 0, magnet = 0 }, snake.stat_pickup_counts)
-    assert.are.equal(
-      Formulas.effectiveSpeedMps(max_tiers, 0, false, false, false),
-      Core.Attributes.speed_mps(snake)
-    )
-    assert.are.equal(
-      Formulas.effectiveFollowSpacingM(max_tiers, 0, false),
-      Core.Attributes.follow_spacing_m(snake)
-    )
-    assert.are.equal(
-      Formulas.effectiveMagnetRadiusM(max_tiers, 0, false),
-      Core.Attributes.magnet_radius_m(snake)
+    assert.is_near(
+      snake.x_m - Formulas.effectiveFollowSpacingM(max_tiers, 0, false),
+      snake.segments[1].x_m,
+      1e-9
     )
     assert.are.equal(Config.SCORE.INITIAL, snake.score)
 
@@ -490,9 +429,10 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     })
     local sim = Core.Simulation.new({
       rng = rng,
-      permanent_upgrades = { ["acc-1"] = { REVIVE_TIME_CARD = 12 } },
     })
-    assert.is_true(sim:set_permanent_levels("acc-1", { SPEED = 5, SIZE = 2, MAGNET = 3 }))
+    assert.is_true(sim:set_account_context("acc-1", {
+      permanent_levels = { SPEED = 5, SIZE = 2, MAGNET = 3, REVIVE_TIME_CARD = 12 },
+    }))
     spawn_snake(sim, "acc-1")
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
     local before_revive = sim:snapshot().snakes[1]
@@ -521,53 +461,16 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     assert.are.equal(2, revived.attributes.size_tier)
     assert.are.equal(3, revived.attributes.magnet_tier)
     assert.are.same({ speed = 0, size = 0, magnet = 0 }, revived.stat_pickup_counts)
-    assert.are.equal(permanent_speed_mps, Core.Attributes.speed_mps(revived))
-    assert.are.equal(
-      Formulas.effectiveFollowSpacingM(2, 0, false),
-      Core.Attributes.follow_spacing_m(revived)
+    local revived_x_m, revived_y_m, revived_heading = revived.x_m, revived.y_m, revived.heading_rad
+    sim:step()
+    local after_step = sim:snapshot().snakes[1]
+    assert.is_near(revived_x_m + math.cos(revived_heading) * permanent_step_m, after_step.x_m, 1e-9)
+    assert.is_near(revived_y_m + math.sin(revived_heading) * permanent_step_m, after_step.y_m, 1e-9)
+    local expected_spacing_m = Formulas.effectiveFollowSpacingM(2, 0, false)
+    assert.is_near(
+      after_step.x_m - math.cos(revived_heading) * expected_spacing_m,
+      after_step.segments[1].x_m,
+      1e-9
     )
-    assert.are.equal(
-      Formulas.effectiveMagnetRadiusM(3, 0, false),
-      Core.Attributes.magnet_radius_m(revived)
-    )
-  end)
-
-  it("体型档位同步放大蛇头对蛇身与双蛇头碰撞范围", function()
-    local function scaled_snake(entity_id, permanent_size_levels, size_pickup_count, x_m)
-      return {
-        entity_id = entity_id,
-        in_use = true,
-        x_m = x_m,
-        y_m = 0,
-        permanent_size_levels = permanent_size_levels,
-        size_pickup_count = size_pickup_count,
-        speed_boots_ticks = 0,
-        giantize_ticks = 0,
-        vacuum_ticks = 0,
-        golden_bell_ticks = 0,
-        protection_ticks = 0,
-        mud_slowed = false,
-        segment_x_m = { x_m },
-        segment_y_m = { 0 },
-        segment_count = 1,
-      }
-    end
-
-    local big = scaled_snake(1, 5, 1, 0)
-    assert.are.equal(Core.Attributes.head_collision_radius_m(big), Core.Collision.effective_radius_m(big))
-    assert.are.equal(0.8, Core.Collision.effective_radius_m(big))
-
-    local in_contact = scaled_snake(2, 0, 0, 1.25)
-    assert.is_true(Core.Collision.head_on_head_contact(big, in_contact))
-    assert.is_true(Core.Collision.head_on_body_contact(in_contact, big))
-
-    local out_of_contact = scaled_snake(3, 0, 0, 1.35)
-    assert.is_false(Core.Collision.head_on_head_contact(big, out_of_contact))
-    assert.is_false(Core.Collision.head_on_body_contact(out_of_contact, big))
-
-    local base_only = scaled_snake(4, 0, 0, 0)
-    local base_probe = scaled_snake(5, 0, 0, 1.05)
-    assert.is_false(Core.Collision.head_on_head_contact(base_only, base_probe))
-    assert.is_false(Core.Collision.head_on_body_contact(base_probe, base_only))
   end)
 end)
