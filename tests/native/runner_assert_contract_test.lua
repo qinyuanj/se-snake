@@ -1,4 +1,7 @@
 local luassert = require("luassert")
+local fs = require("tests.support.fs_fixture")
+local interpreter = require("tests.support.interpreter")
+local seam = require("tools.seam")
 
 describe("测试执行器与 luassert 语义契约", function()
   it("测试文件全局 assert 与 require 模块全局 _G.assert 都是同一 luassert 实例", function()
@@ -83,5 +86,84 @@ describe("测试执行器与 luassert 语义契约", function()
     assert.is_false(pcall(function() assert.are.same(one_item, two_items) end))
     assert.are.same(one_item, one_copy)
     assert.are.same({}, make_proxy({}))
+  end)
+
+  it("fast_runner 子进程为断言失败、运行时错误与钩子错误保留分类和调用栈", function()
+    local repo_root = fs.repo_root()
+    local sandbox = repo_root .. "/tmp/runner-stack-contract"
+    fs.rmrf(sandbox)
+    fs.mkdirp(sandbox .. "/tests")
+    fs.write_file(sandbox .. "/.busted",
+      'return { _all = { pattern = "_test", recursive = false }, fast = { ROOT = { "tests" } } }\n')
+    fs.write_file(sandbox .. "/tests/stack_probe_test.lua", table.concat({
+      "local function stack_sentinel_deep_assert()",
+      '  assert.are.equal("expected-value-sentinel", "actual-value-sentinel")',
+      "end",
+      "local function stack_sentinel_runtime_error()",
+      '  error("runtime-error-sentinel")',
+      "end",
+      "local function stack_sentinel_before_hook()",
+      '  error("before-hook-error-sentinel")',
+      "end",
+      'describe("runner failures", function()',
+      '  it("deep assert case", function()',
+      "    stack_sentinel_deep_assert()",
+      "  end)",
+      '  it("runtime error case", function()',
+      "    stack_sentinel_runtime_error()",
+      "  end)",
+      "end)",
+      'describe("runner hook failure", function()',
+      "  before_each(stack_sentinel_before_hook)",
+      '  it("body sentinel case", function()',
+      '    error("body-after-hook-should-not-run")',
+      "  end)",
+      "end)",
+      "",
+    }, "\n"))
+
+    local code, out = seam.capture({
+      argv = {
+        interpreter.path(),
+        repo_root .. "/tools/fast_runner.lua",
+        "--run=fast",
+        "tests/stack_probe_test.lua",
+      },
+      cwd = sandbox,
+      tmp_dir = sandbox,
+    })
+    fs.rmrf(sandbox)
+
+    assert.are.equal(1, code, out)
+    assert.is_truthy(out:find("0 successes / 1 failures / 2 errors / 0 pending", 1, true), out)
+    assert.is_nil(out:find("body-after-hook-should-not-run", 1, true), out)
+
+    local failure_start = out:find("Failure -> ", 1, true)
+    local error_start = failure_start and out:find("Error -> ", failure_start, true)
+    assert.is_not_nil(failure_start, out)
+    assert.is_not_nil(error_start, out)
+    local failure_report = out:sub(failure_start, error_start - 1)
+    assert.is_truthy(failure_report:find("stack traceback:", 1, true), failure_report)
+    assert.is_truthy(failure_report:find("stack_sentinel_deep_assert", 1, true), failure_report)
+    assert.is_truthy(failure_report:find("stack_probe_test.lua", 1, true), failure_report)
+    assert.is_nil(failure_report:find("stack_sentinel_runtime_error", 1, true), failure_report)
+
+    local error_reports = out:sub(error_start)
+    local trace_count = 0
+    for _ in error_reports:gmatch("stack traceback:") do
+      trace_count = trace_count + 1
+    end
+    assert.are.equal(2, trace_count, error_reports)
+
+    local second_error_start = out:find("Error -> ", error_start + 1, true)
+    assert.is_not_nil(second_error_start, error_reports)
+    local runtime_error_report = out:sub(error_start, second_error_start - 1)
+    local hook_error_report = out:sub(second_error_start)
+    for _, sentinel in ipairs({ "runtime-error-sentinel", "stack_sentinel_runtime_error" }) do
+      assert.is_truthy(runtime_error_report:find(sentinel, 1, true), sentinel .. "\n" .. runtime_error_report)
+    end
+    assert.is_truthy(hook_error_report:find("before-hook-error-sentinel", 1, true), hook_error_report)
+    assert.is_truthy(hook_error_report:find("stack_probe_test.lua", 1, true), hook_error_report)
+    assert.is_not_nil(hook_error_report:match("stack_probe_test%.lua:%d+: in"), hook_error_report)
   end)
 end)
