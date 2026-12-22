@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   full:
-    name: busted-full
+    name: test-full
     runs-on: windows-latest
     steps:
       - name: 检出仓库

@@ -191,7 +191,16 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
     local function run(seed)
       local sim = Core.Simulation.new({ seed = seed })
       stepFor(sim, Config.TICK_RATE * 2)
-      return sim:snapshot().pickups
+      -- luassert 的深比较按 next 读原始键，只读代理表本体为空表；
+      -- 展开为普通表，确保相同/不同断言比较真实字段而非恒等的空外壳。
+      local proxies = sim:snapshot().pickups
+      local items = {}
+      for i = 1, #proxies do
+        local item = {}
+        for k, v in pairs(proxies[i]) do item[k] = v end
+        items[i] = item
+      end
+      return items
     end
 
     local first = run(FIXED_SEED)
