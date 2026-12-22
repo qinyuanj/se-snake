@@ -709,6 +709,11 @@ describe("真实引擎宿主接入与入口启动", function()
     local swatch = find_node(engine, "color_1_swatch")
     assert.is_not_nil(swatch)
     assert.are.same({ r = 230, g = 57, b = 70, a = 255 }, swatch.Color)
+    assert.are.equal("EUIImage", swatch.unit_type)
+    assert.is_false(
+      swatch.StretchAreaPercentEnabled,
+      "color_1_swatch 的 StretchAreaPercentEnabled 应为 false（像素九宫格）"
+    )
     local button = find_node(engine, "color_1_button")
     assert.is_not_nil(button)
     assert.is_true(button.TouchEnabled)
