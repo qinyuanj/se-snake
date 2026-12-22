@@ -14,8 +14,29 @@ end
 
 local function make_fake(state)
   state = state or {}
-  local calls = { argv = {}, sleeps = {}, logs = {}, ticks = 0, status = 0 }
+  local calls = { argv = {}, exec = {}, sleeps = {}, logs = {}, ticks = 0, status = 0, trace_count = 0 }
   local ticks = state.ticks or { 10, 12 }
+  local tick_reads = 0
+  local view_node = setmetatable({}, {
+    __index = function(_, key)
+      if key == "latest_tick" then
+        tick_reads = tick_reads + 1
+        return ticks[math.min(tick_reads, #ticks)]
+      end
+      return nil
+    end,
+  })
+  local input_node = {}
+  local bootstrap = {
+    view = function()
+      if state.view_missing or state.mount_ok == false then return nil end
+      return view_node
+    end,
+    input = function()
+      if state.input_missing or state.mount_ok == false then return nil end
+      return input_node
+    end,
+  }
   local deps = {
     locate = function()
       if state.locate_missing then return nil, "找不到 editor-cli" end
@@ -39,16 +60,33 @@ local function make_fake(state)
       end
       if has_arg(argv, "exec") then
         local code_text = argv[#argv]
-        if code_text:find("input()", 1, true) then
-          local mounted = state.mount_ok
-          if mounted == nil then mounted = true end
-          return 0, encode({ success = true, execution_mode = "sync_eval", result = mounted }), ""
+        local platform
+        for index, value in ipairs(argv) do
+          if value == "--platform" then platform = argv[index + 1] end
         end
-        calls.ticks = calls.ticks + 1
-        local tick = ticks[calls.ticks] or ticks[#ticks]
-        return 0, encode({ success = true, execution_mode = "sync_eval", result = tick }), ""
+        calls.exec[#calls.exec + 1] = { argv = argv, platform = platform }
+        if platform ~= "client" then
+          return 1, encode({ success = false, error = "非客户端平台" }), ""
+        end
+        local chunk, load_err = load(code_text, "smoke_client_probe", "t", {
+          require = function(module_name)
+            if module_name ~= "client.gate.api" then
+              error("探针意外 require: " .. tostring(module_name))
+            end
+            return { Bootstrap = bootstrap }
+          end,
+        })
+        if not chunk then
+          return 0, encode({ success = false, error = tostring(load_err) }), ""
+        end
+        local ok, result = pcall(chunk)
+        if not ok then
+          return 0, encode({ success = false, error = tostring(result) }), ""
+        end
+        return 0, encode({ success = true, execution_mode = "sync_eval", result = result }), ""
       end
       if has_arg(argv, "trace") then
+        calls.trace_count = calls.trace_count + 1
         local count = state.error_count or 0
         return 0, encode({ success = true, summary = { errorCount = count },
           errors = count == 0 and {} or { { message = "boom" } } }), ""
@@ -57,6 +95,14 @@ local function make_fake(state)
     end,
   }
   return deps, calls
+end
+
+local function assert_client_execs(calls, expected_count)
+  assert.are.equal(expected_count, #calls.exec)
+  for _, entry in ipairs(calls.exec) do
+    assert.are.equal("client", entry.platform, "客户端探针必须传 --platform client")
+    assert.is_true(has_arg(entry.argv, "--json"))
+  end
 end
 
 local function called_play(calls, action)
@@ -90,6 +136,11 @@ describe("实机试玩冒烟 smoke", function()
     assert.is_true(called_play(calls, "restart"))
     assert.is_false(called_play(calls, "start"))
     assert.are.same({ 1000 }, calls.sleeps)
+    assert_client_execs(calls, 3)
+    assert.are.equal(1, calls.trace_count)
+    local logs = table.concat(calls.logs, "\n")
+    assert.is_truthy(logs:find("客户端挂载检查通过", 1, true), logs)
+    assert.is_truthy(logs:find("实机试玩冒烟通过", 1, true), logs)
   end)
 
   it("--no-restart 在运行中不重启、未运行时改为 play start", function()
@@ -108,19 +159,37 @@ describe("实机试玩冒烟 smoke", function()
     assert.is_true(called_play(idle_calls, "start"))
   end)
 
-  it("客户端未挂载时退出 1", function()
-    local deps = make_fake({ mount_ok = false })
-    assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
+  it("客户端 view 或 input 任一未挂载时退出 1 且不进入 tick 与日志检查", function()
+    for _, state in ipairs({ { view_missing = true }, { input_missing = true } }) do
+      local deps, calls = make_fake(state)
+      assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
+      assert_client_execs(calls, 1)
+      assert.are.equal(0, calls.trace_count)
+      assert.are.same({}, calls.sleeps)
+      local logs = table.concat(calls.logs, "\n")
+      assert.is_truthy(logs:find("客户端未挂载", 1, true), logs)
+      assert.is_nil(logs:find("latest_tick", 1, true), logs)
+      assert.is_nil(logs:find("log trace 检查通过", 1, true), logs)
+    end
   end)
 
   it("latest_tick 不增长时退出 1", function()
-    local deps = make_fake({ ticks = { 42, 42 } })
+    local deps, calls = make_fake({ ticks = { 42, 42 } })
     assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
+    assert_client_execs(calls, 3)
+    assert.are.equal(0, calls.trace_count)
+    local logs = table.concat(calls.logs, "\n")
+    assert.is_truthy(logs:find("latest_tick 未增长", 1, true), logs)
+    assert.is_nil(logs:find("log trace 检查通过", 1, true), logs)
   end)
 
   it("log trace 有错误时退出 1", function()
-    local deps = make_fake({ error_count = 2 })
+    local deps, calls = make_fake({ error_count = 2 })
     assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
+    assert_client_execs(calls, 3)
+    assert.are.equal(1, calls.trace_count)
+    local logs = table.concat(calls.logs, "\n")
+    assert.is_truthy(logs:find("log trace 存在错误", 1, true), logs)
   end)
 
   it("超时未进入 playing 时退出 1", function()

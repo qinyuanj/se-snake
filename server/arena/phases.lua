@@ -28,7 +28,9 @@ local Phases = setmetatable({}, {
     return #backing
   end,
   __pairs = function()
-    return next, backing, nil
+    return function(_, key)
+      return next(backing, key)
+    end, nil, nil
   end,
   __metatable = false,
 })

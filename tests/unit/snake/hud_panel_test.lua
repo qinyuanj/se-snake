@@ -325,6 +325,15 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(60, view.buffs.vacuum.remaining_ticks)
     assert.are.equal(30, view.buffs.golden_bell.remaining_ticks)
     assert.are.equal(90, view.protection.remaining_ticks)
+    assert.are.equal(7, view.attributes.speed_tier)
+    assert.are.equal(12, view.attributes.size_tier)
+    assert.are.equal(3, view.attributes.magnet_tier)
+    assert.are.equal("GoldenBell", view.held_skill)
+    assert.is_true(view.buffs.speed_boots.active)
+    assert.is_near(299 / Kernel.Config.TICK_RATE, view.buffs.speed_boots.remaining_s, 1e-9)
+    assert.is_true(view.debuffs.mud_swamp.active)
+    assert.is_nil(view.debuffs.mud_swamp.remaining_ticks)
+    assert.is_nil(view.debuffs.mud_swamp.remaining_s)
     assert.has_error(function()
       view.score = 1
     end)
@@ -333,6 +342,12 @@ describe("client.arena_panels HUD 面板", function()
     end)
     assert.has_error(function()
       view.protection.active = false
+    end)
+    assert.has_error(function()
+      view.attributes.speed_tier = 1
+    end)
+    assert.has_error(function()
+      view.debuffs.mud_swamp.active = false
     end)
 
     panel:Update(make_view(make_snake({
@@ -395,7 +410,20 @@ describe("client.arena_panels HUD 面板", function()
       "status_protection_time",
     })
     assert.is_false(panel:view().has_snake)
+    assert.is_nil(panel:view().held_skill)
     assert.is_nil(panel:view().held_skill_name)
+    assert.is_nil(panel:view().held_skill_icon)
+    assert.is_false(panel:view().buffs.speed_boots.active)
+    assert.are.equal(0, panel:view().buffs.speed_boots.remaining_ticks)
+    assert.are.equal(0, panel:view().buffs.speed_boots.remaining_s)
+    assert.is_false(panel:view().debuffs.mud_swamp.active)
+    assert.are.equal(initial_count, factory.create_count)
+
+    panel:Update(make_view(make_snake({ score = 8 })))
+    assert.is_true(panel:view().has_snake)
+    assert.is_nil(panel:view().held_skill)
+    assert.is_nil(panel:view().held_skill_name)
+    assert.is_nil(panel:view().held_skill_icon)
     assert.are.equal(initial_count, factory.create_count)
 
     -- 权威积分/档位不由节数或插值帧推导，剩余倒计时也不随客户端插值 advance 本地递减。
@@ -430,6 +458,9 @@ describe("client.arena_panels HUD 面板", function()
     panel:Update(arena_view:view())
     assert.are.equal("3", score_value.Text)
     assert.are.equal("21", factory.nodes.stat_magnet_value.Text)
+    assert.are.equal("4", factory.nodes.stat_segments_value.Text)
+    assert.are.equal("9", factory.nodes.stat_speed_value.Text)
+    assert.are.equal("4", factory.nodes.stat_size_value.Text)
     assert.are.equal("0.1s", speed_boots_time.Text)
     assert.are.equal(1, panel:view().buffs.speed_boots.remaining_ticks)
 
@@ -438,6 +469,42 @@ describe("client.arena_panels HUD 面板", function()
     assert.is_false(panel:view().buffs.speed_boots.active)
     assert_hidden(factory, { "status_speed_boots_time" })
     assert.are.equal(initial_count, factory.create_count)
+  end)
+
+  it("仅按 local_player.entity_id 选取本地蛇而不受首项高分远端蛇干扰", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory)
+    panel:Init()
+    local remote_snake = make_snake({
+      entity_id = 8,
+      account_id = "acc-2",
+      score = 999,
+      attributes = { speed_tier = 1, size_tier = 2, magnet_tier = 3 },
+    })
+    local local_snake = make_snake({
+      entity_id = 7,
+      account_id = "acc-1",
+      score = 37,
+      segments = { { x_m = -1, y_m = 0 }, { x_m = -2, y_m = 0 } },
+      attributes = { speed_tier = 7, size_tier = 12, magnet_tier = 4 },
+    })
+    panel:Update({
+      local_player = { entity_id = 7 },
+      snakes = { remote_snake, local_snake },
+    })
+    assert.are.equal("37", factory.nodes.stat_score_value.Text)
+    assert.are.equal("2", factory.nodes.stat_segments_value.Text)
+    assert.are.equal("7", factory.nodes.stat_speed_value.Text)
+    assert.are.equal("12", factory.nodes.stat_size_value.Text)
+    assert.are.equal("4", factory.nodes.stat_magnet_value.Text)
+    assert.are.equal(37, panel:view().score)
+
+    panel:Update({
+      local_player = { entity_id = 7 },
+      snakes = { remote_snake },
+    })
+    assert.is_false(panel:view().has_snake)
+    assert.are.equal("0", factory.nodes.stat_score_value.Text)
   end)
 
   it("Relayout 在 1920x1080 与 1920x886 以世界矩形校验视口、字号、同行不重叠且零新建节点", function()
