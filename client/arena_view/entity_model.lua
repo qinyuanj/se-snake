@@ -6,6 +6,7 @@ local ReadOnly = require("client.arena_view.read_only")
 
 local Formulas = Kernel.Formulas
 
+local EMPTY = ReadOnly.wrap({})
 local HELD_SKILL_CLEARANCE_M = 0.6
 
 ---@class ClientEntityModel
@@ -106,8 +107,8 @@ end
 ---@param entry table
 function EntityModel:_update_snake_head(snake, entry)
   local backing = entry.backing
-  local attributes = snake.attributes or {}
-  local buffs = snake.buffs or {}
+  local attributes = snake.attributes or EMPTY
+  local buffs = snake.buffs or EMPTY
   local diameter_m = Formulas.effectiveDiameterM(
     attributes.size_tier or 0,
     0,
@@ -177,8 +178,8 @@ end
 function EntityModel:sync(view)
   self._generation = self._generation + 1
   local generation = self._generation
-  local snakes = view ~= nil and view.snakes or {}
-  local pickups = view ~= nil and view.pickups or {}
+  local snakes = view ~= nil and view.snakes or EMPTY
+  local pickups = view ~= nil and view.pickups or EMPTY
 
   for i = 1, #snakes do
     local snake = snakes[i]
@@ -191,8 +192,8 @@ function EntityModel:sync(view)
     self:_update_snake_head(snake, head)
     head.seen_generation = generation
 
-    local attributes = snake.attributes or {}
-    local buffs = snake.buffs or {}
+    local attributes = snake.attributes or EMPTY
+    local buffs = snake.buffs or EMPTY
     local diameter_m = Formulas.effectiveDiameterM(
       attributes.size_tier or 0,
       0,

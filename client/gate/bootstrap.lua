@@ -4,7 +4,6 @@ local Kernel = require("common.arena_rules.api")
 local UiKit = require("client.arena_panels.api")
 local Channel = require("client.gate.channel")
 local Input = require("client.gate.input")
-local Projection = require("client.gate.projection")
 local VisualFeedback = require("client.arena_view.api")
 
 -- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
@@ -1401,14 +1400,14 @@ end
 ---@param session ClientBootstrapSession
 ---@return boolean
 local function sync_camera(session)
-  if session.projection == nil or Vector3 == nil or type(Vector3.New) ~= "function" then
+  if session.arena_view == nil or Vector3 == nil or type(Vector3.New) ~= "function" then
     return false
   end
   local camera_unit = resolve_current_camera()
   if camera_unit == nil then
     return false
   end
-  local view = session.projection:view()
+  local view = session.arena_view:view()
   ---@type { has_target: boolean?, x_m: number?, y_m: number?, pitch_deg: number?, distance_m: number? }
   local camera_view = view.camera
   if camera_view == nil or not camera_view.has_target then
@@ -1519,23 +1518,11 @@ local function update_skill_button(session, view)
 end
 
 ---@param session ClientBootstrapSession
-local function sync_world_entities(session)
-  if session.entity_model == nil or session.projection == nil then
-    return false
-  end
-  local descriptors = session.entity_model:sync(session.projection:view())
-  if session.entity_renderer ~= nil then
-    session.entity_renderer:sync(descriptors)
-  end
-  return true
-end
-
----@param session ClientBootstrapSession
 local function sync_visible_panels(session)
-  if session.projection == nil then
+  if session.arena_view == nil then
     return
   end
-  local view = session.projection:view()
+  local view = session.arena_view:view()
   local color_visible = false
   if session.color_panel ~= nil then
     session.color_panel:Update(view)
@@ -1954,7 +1941,7 @@ local function is_auto_mount_complete(session)
     and session.joystick ~= nil
     and session.skill_button ~= nil
     and session.leaderboard_toggle ~= nil
-    and session.entity_renderer ~= nil
+    and session.visual_attached
     and (not dev_gm_enabled() or session.gm_panel ~= nil)
 end
 
@@ -1973,21 +1960,9 @@ local function auto_mount_session(session)
   if session.revive_panel == nil then
     session.revive_panel = run_mount_step(session, Bootstrap.create_revive_panel, nil)
   end
-  if session.visual_renderer == nil then
-    session.visual_renderer = run_mount_step(session, Bootstrap.create_visual_renderer, nil)
-  end
-  if session.entity_renderer == nil then
-    local factory = run_mount_step(session, Bootstrap.create_visual_factory, nil)
-    if factory ~= nil then
-      local ok = pcall(function()
-        session.entity_model = VisualFeedback.EntityModel.new({ config = session.visual_config })
-        session.entity_renderer = VisualFeedback.Renderer.new(factory)
-      end)
-      if not ok then
-        session.entity_model = nil
-        session.entity_renderer = nil
-      end
-    end
+  if not session.visual_attached then
+    local attached = run_mount_step(session, Bootstrap.create_visual_renderer, nil)
+    session.visual_attached = attached ~= nil
   end
   if session.joystick == nil then
     run_mount_step(session, create_joystick, session)
@@ -2025,14 +2000,10 @@ end
 ---@field command_remote ClientBootstrapRemoteEvent?
 ---@field inbound_remotes ClientBootstrapRemoteEvent[]
 ---@field connections ClientBootstrapConnection[]
----@field projection ClientProjection?
+---@field arena_view ClientArenaView?
 ---@field input ClientInput?
 ---@field projection_listener ClientMessageListener?
----@field visual_model table?
----@field visual_renderer table?
----@field entity_model table?
----@field entity_renderer table?
----@field visual_config table?
+---@field visual_attached boolean
 ---@field panel_listeners ClientMessageListener[]
 ---@field local_account_id string?
 ---@field ui_layout { width: number, height: number }
@@ -2095,11 +2066,8 @@ local function cleanup_client_session(session)
     session.panel_listeners = {}
   end
   disconnect_all(session)
-  if session.visual_renderer ~= nil then
-    pcall(session.visual_renderer.dispose, session.visual_renderer)
-  end
-  if session.entity_renderer ~= nil then
-    pcall(session.entity_renderer.dispose, session.entity_renderer)
+  if session.arena_view ~= nil then
+    pcall(session.arena_view.dispose, session.arena_view)
   end
   local ui_factories = session.ui_factories
   if ui_factories ~= nil then
@@ -2122,14 +2090,10 @@ local function cleanup_client_session(session)
   end
   session.command_remote = nil
   session.inbound_remotes = {}
-  session.projection = nil
+  session.arena_view = nil
   session.input = nil
   session.projection_listener = nil
-  session.visual_model = nil
-  session.visual_renderer = nil
-  session.entity_model = nil
-  session.entity_renderer = nil
-  session.visual_config = nil
+  session.visual_attached = false
   session.hud_panel = nil
   session.color_panel = nil
   session.revive_panel = nil
@@ -2196,8 +2160,10 @@ function Bootstrap.init(options)
   else
     local_account_id = Kernel.AccountToken.encode(local_account_id)
   end
-  local projection = Projection.new({ local_account_id = local_account_id })
-  local visual_model = VisualFeedback.Model.new({ config = visual_config })
+  local arena_view = VisualFeedback.ArenaView.new({
+    local_account_id = local_account_id,
+    config = visual_config,
+  })
   local input = Input.new({
     send = function(message)
       return Bootstrap.send(message)
@@ -2210,12 +2176,9 @@ function Bootstrap.init(options)
     gm_remote = gm_remote,
     inbound_remotes = {},
     connections = {},
-    projection = projection,
+    arena_view = arena_view,
     input = input,
-    visual_model = visual_model,
-    entity_model = nil,
-    entity_renderer = nil,
-    visual_config = visual_config,
+    visual_attached = false,
     panel_listeners = {},
     local_account_id = local_account_id,
     ui_layout = { width = 0, height = 0 },
@@ -2270,14 +2233,7 @@ function Bootstrap.init(options)
     if active_session ~= session then
       return
     end
-    local accepted = projection:receive_message(message)
-    if session.visual_model ~= nil then
-      session.visual_model:receive_message(message)
-      if session.visual_renderer ~= nil then
-        pcall(session.visual_renderer.sync, session.visual_renderer, session.visual_model:descriptors())
-      end
-    end
-    pcall(sync_world_entities, session)
+    local accepted = arena_view:receive_message(message)
     if accepted then
       pcall(sync_visible_panels, session)
     end
@@ -2300,8 +2256,8 @@ function Bootstrap.init(options)
       local resolved_account_id = resolve_local_account_id()
       if resolved_account_id ~= nil then
         session.local_account_id = resolved_account_id
-        if session.projection ~= nil then
-          session.projection:set_local_account_id(resolved_account_id)
+        if session.arena_view ~= nil then
+          session.arena_view:set_local_account_id(resolved_account_id)
         end
       end
     end
@@ -2316,16 +2272,16 @@ function Bootstrap.init(options)
         end
       end
     end
-    if valid_delta and session.projection ~= nil then
-      session.projection:advance(delta_seconds)
+    if valid_delta and session.arena_view ~= nil then
+      session.arena_view:advance(delta_seconds)
     end
     if valid_delta and session.input ~= nil then
       session.input:advance(delta_seconds)
     end
     if session.auto_enter_room
-      and session.projection ~= nil
+      and session.arena_view ~= nil
       and session.input ~= nil
-      and session.projection:view().local_player == nil
+      and session.arena_view:view().local_player == nil
     then
       if valid_delta then
         session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
@@ -2335,7 +2291,6 @@ function Bootstrap.init(options)
         pcall(session.input.enter_room, session.input)
       end
     end
-    pcall(sync_world_entities, session)
     pcall(sync_camera, session)
     session.frame_counter = session.frame_counter + 1
     if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
@@ -2376,13 +2331,22 @@ function Bootstrap.dispose()
   return true
 end
 
----@return ClientProjection?
+---@return ClientArenaView?
 function Bootstrap.projection()
   local session = active_session
   if session == nil then
     return nil
   end
-  return session.projection
+  return session.arena_view
+end
+
+---@return table?
+function Bootstrap.view()
+  local session = active_session
+  if session == nil or session.arena_view == nil then
+    return nil
+  end
+  return session.arena_view:view()
 end
 
 ---@return ClientInput?
@@ -2397,24 +2361,23 @@ end
 ---@return table?
 function Bootstrap.visual_model()
   local session = active_session
-  if session == nil then
+  if session == nil or session.arena_view == nil then
     return nil
   end
-  return session.visual_model
+  return session.arena_view:visual_model()
 end
 
 ---@param delta_seconds number
 ---@return boolean
 function Bootstrap.advance(delta_seconds)
   local session = active_session
-  if session == nil or session.projection == nil or session.input == nil then
+  if session == nil or session.arena_view == nil or session.input == nil then
     return false
   end
   if is_finite_number(delta_seconds) then
-    session.projection:advance(delta_seconds)
+    session.arena_view:advance(delta_seconds)
     session.input:advance(delta_seconds)
   end
-  pcall(sync_world_entities, session)
   pcall(sync_camera, session)
   return true
 end
@@ -2538,8 +2501,8 @@ local function layout_and_sync_panel(panel, session)
     end
     panel:Relayout(width, height)
   end
-  if session ~= nil and session.projection ~= nil then
-    panel:Update(session.projection:view())
+  if session ~= nil and session.arena_view ~= nil then
+    panel:Update(session.arena_view:view())
   end
 end
 
@@ -2677,7 +2640,7 @@ end
 ---@return table?, string?
 function Bootstrap.create_visual_renderer(options)
   local session = active_session
-  if session == nil or session.visual_model == nil then
+  if session == nil or session.arena_view == nil then
     return nil, "not_initialized"
   end
   local factory, err
@@ -2694,13 +2657,12 @@ function Bootstrap.create_visual_renderer(options)
   if type(factory.create) ~= "function" then
     return nil, "invalid_visual_factory"
   end
-  if session.visual_renderer ~= nil then
-    session.visual_renderer:dispose()
+  local attached, attach_error = session.arena_view:attach_factory(factory)
+  if not attached then
+    return nil, attach_error
   end
-  local renderer = VisualFeedback.Renderer.new(factory)
-  session.visual_renderer = renderer
-  renderer:sync(session.visual_model:descriptors())
-  return renderer
+  session.visual_attached = true
+  return session.arena_view
 end
 
 return Bootstrap

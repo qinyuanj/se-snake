@@ -1117,11 +1117,12 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 60, {
       snakes = { snapshot_snake(7, 4, 5, 8, 300, 90) },
     }))))
-    assert.are.equal(2, #world.created)
+    assert.are.equal(4, #world.created)
     assert.is_true(ClientApp.Bootstrap.dispose())
-    assert.are.equal(2, world.destroy_count)
-    assert.is_true(world.created[1].destroyed)
-    assert.is_true(world.created[2].destroyed)
+    assert.are.equal(4, world.destroy_count)
+    for i = 1, #world.created do
+      assert.is_true(world.created[i].destroyed)
+    end
   end)
 
   it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
