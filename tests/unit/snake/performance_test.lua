@@ -80,12 +80,13 @@ describe("满员性能与热路径契约", function()
     -- 预热越过 90 tick 出生保护期，确保计量窗内 100 蛇处于无保护实战稳态且每拍事件队列清空。
     for _ = 1, SPAWN_PROTECTION_TICKS + 5 do
       room:step()
+      room:drain_events()
     end
     assert.are.equal(100, room:alive_snake_count())
     assert.are.equal(0, room:protected_snake_count())
     assert.are.equal(400, room:pickup_count())
     assert.are.equal(60, room:placed_count())
-    assert.are.equal(0, room.event_overflow_count)
+    assert.are.same({}, room:drain_events())
 
     collectgarbage("collect")
     collectgarbage("collect")
@@ -100,11 +101,178 @@ describe("满员性能与热路径契约", function()
     assert.are.equal(100, room:alive_snake_count(), "计量窗内 100 蛇必须持续满员存活")
     assert.are.equal(400, room:pickup_count(), "计量窗内 400 拾取物必须保持满载")
     assert.are.equal(60, room:placed_count(), "计量窗内 60 放置物必须保持满载")
-    assert.are.equal(0, room.event_overflow_count, "事件队列每拍排空后不得溢出")
-    assert.are.equal(0, room.events._count, "单拍结束后事件队列必须已排空")
+    assert.are.same({}, room:drain_events(), "稳态窗口结束后真实排空应无残留事件")
+    assert.are.same({}, room:drain_events(), "重复排空必须返回空队列")
     assert.is_true(
       delta_kb <= 0.5,
       "主循环稳态堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
+    )
+  end)
+
+  it("满载炮台命中与爆出掉落热分支在单拍步进下零新增堆分配并产出完整事件", function()
+    local room = FullRoom.new({ segment_scores = { 80 } })
+    for _ = 1, SPAWN_PROTECTION_TICKS + 5 do
+      room:step()
+      room:drain_events()
+    end
+    assert.are.equal(100, room:alive_snake_count())
+    assert.are.equal(0, room:protected_snake_count())
+
+    -- 预热一拍炮台命中与掉落，排除首次事件/掉落槽扩容干扰。
+    room:stage_turret_hits(10)
+    room:step()
+    assert.is_true(#room:drain_events() >= 20)
+    assert.are.same({}, room:drain_events())
+
+    local total_delta_kb = 0
+    for _ = 1, 6 do
+      local staged = room:stage_turret_hits(10)
+      assert.are.same({}, room:drain_events())
+      collectgarbage("collect")
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before_kb = heap_kb()
+      room:step()
+      total_delta_kb = total_delta_kb + (heap_kb() - before_kb)
+      collectgarbage("restart")
+
+      local drained = room:drain_events()
+      local hit_by_turret = {}
+      local drop_by_victim = {}
+      local hit_count = 0
+      local drop_count = 0
+      for i = 1, #drained do
+        local event = drained[i]
+        if event.event_type == Protocol.EVENT_TYPES.SKILL_HIT then
+          hit_count = hit_count + 1
+          hit_by_turret[event.entity_id] = event
+        elseif event.event_type == Protocol.EVENT_TYPES.DROP then
+          drop_count = drop_count + 1
+          drop_by_victim[event.source_entity_id] = event
+        end
+      end
+      assert.are.equal(10, hit_count, "每拍应产出 10 条炮台命中事件")
+      assert.are.equal(10, drop_count, "每拍应产出 10 条受击爆出掉落事件")
+      for i = 1, #staged do
+        local pair = staged[i]
+        local hit = assert(hit_by_turret[pair.turret_id], "缺少预期炮台命中事件")
+        assert.are.equal(pair.victim_id, hit.victim_id)
+        assert.are.equal(Protocol.SKILLS.AUTO_TURRET, hit.skill)
+        assert.are.equal(-10, hit.score_delta)
+        local drop = assert(drop_by_victim[pair.victim_id], "缺少预期受击爆出掉落事件")
+        assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop.pickup_kind)
+        assert.is_true(drop.pickup_id > 0)
+        assert.are.equal(pair.victim_id, drop.source_entity_id)
+      end
+      assert.are.same({}, room:drain_events(), "真实排空后事件队列必须清空")
+    end
+    assert.are.equal(100, room:alive_snake_count())
+    assert.is_true(
+      total_delta_kb <= 0.5,
+      "满载炮台命中与掉落热分支累计堆增长应接近 0 KB，实际 " .. tostring(total_delta_kb) .. " KB"
+    )
+  end)
+
+  it("满载贴脸拾取热分支在单拍步进下零新增堆分配并产出完整事件", function()
+    local room = FullRoom.new()
+    for _ = 1, SPAWN_PROTECTION_TICKS + 5 do
+      room:step()
+      room:drain_events()
+    end
+    assert.are.equal(100, room:alive_snake_count())
+
+    room:stage_head_pickups(10, Protocol.PICKUP_KINDS.FOOD10)
+    room:step()
+    assert.are.equal(10, #room:drain_events())
+    assert.are.same({}, room:drain_events())
+
+    local total_delta_kb = 0
+    for _ = 1, 6 do
+      local staged = room:stage_head_pickups(10, Protocol.PICKUP_KINDS.FOOD10)
+      assert.are.same({}, room:drain_events())
+      collectgarbage("collect")
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before_kb = heap_kb()
+      room:step()
+      total_delta_kb = total_delta_kb + (heap_kb() - before_kb)
+      collectgarbage("restart")
+
+      local drained = room:drain_events()
+      local pickup_by_snake = {}
+      local pickup_count = 0
+      for i = 1, #drained do
+        local event = drained[i]
+        if event.event_type == Protocol.EVENT_TYPES.PICKUP then
+          pickup_count = pickup_count + 1
+          pickup_by_snake[event.entity_id] = event
+        end
+      end
+      assert.are.equal(10, pickup_count, "每拍应产出 10 条贴脸拾取事件")
+      for i = 1, #staged do
+        local pair = staged[i]
+        local event = assert(pickup_by_snake[pair.snake_id], "缺少预期拾取事件")
+        assert.are.equal(pair.pickup_id, event.pickup_id)
+        assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, event.pickup_kind)
+        assert.are.equal(10, event.score_delta)
+      end
+      assert.are.same({}, room:drain_events(), "真实排空后事件队列必须清空")
+    end
+    assert.are.equal(100, room:alive_snake_count())
+    assert.is_true(
+      total_delta_kb <= 0.5,
+      "满载贴脸拾取热分支累计堆增长应接近 0 KB，实际 " .. tostring(total_delta_kb) .. " KB"
+    )
+  end)
+
+  it("致死撞墙与死亡掉落边界拍在单拍步进下零新增堆分配并产出完整事件", function()
+    local sim = Core.Simulation.new({
+      npc_enabled = false,
+      rng = scripted_rng({ 0, 88, 0 }),
+    })
+    assert(sim:submit("wall-victim", enter_room_message(1, "wall-enter"), 1))
+    assert(sim:submit("wall-victim", select_color_message(2, "wall-color", 1), 1))
+    sim:step()
+    local snake = assert(find_snake_by_account(sim:snapshot(), "wall-victim"))
+    local snake_id = snake.entity_id
+    sim:drain_events()
+
+    for _ = 2, SPAWN_PROTECTION_TICKS do
+      sim:step()
+      sim:drain_events()
+    end
+    assert.is_not_nil(find_snake_by_account(sim:snapshot(), "wall-victim"))
+    assert.are.same({}, sim:drain_events())
+
+    collectgarbage("collect")
+    collectgarbage("collect")
+    collectgarbage("stop")
+    local before_kb = heap_kb()
+    sim:step()
+    local delta_kb = heap_kb() - before_kb
+    collectgarbage("restart")
+
+    local drained = sim:drain_events()
+    local death_event = nil
+    local drop_event = nil
+    for i = 1, #drained do
+      local event = drained[i]
+      if event.event_type == Protocol.EVENT_TYPES.DEATH then
+        death_event = event
+      elseif event.event_type == Protocol.EVENT_TYPES.DROP then
+        drop_event = event
+      end
+    end
+    assert.is_not_nil(death_event, "撞墙边界拍必须产出死亡事件")
+    assert.are.equal(snake_id, death_event.entity_id)
+    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_event.cause)
+    assert.is_not_nil(drop_event, "撞墙死亡边界拍必须产出死亡掉落事件")
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop_event.pickup_kind)
+    assert.are.equal(snake_id, drop_event.source_entity_id)
+    assert.are.same({}, sim:drain_events(), "真实排空后事件队列必须清空")
+    assert.is_true(
+      delta_kb <= 0.5,
+      "致死撞墙边界拍堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
     )
   end)
 
@@ -112,6 +280,7 @@ describe("满员性能与热路径契约", function()
     local room = FullRoom.new({ npc_count = 20 })
     for _ = 1, 30 do
       room:step_npc_ai()
+      room:drain_events()
     end
     collectgarbage("collect")
     collectgarbage("collect")
@@ -122,6 +291,8 @@ describe("满员性能与热路径契约", function()
     end
     local delta_kb = heap_kb() - before_kb
     collectgarbage("restart")
+    room:drain_events()
+    assert.are.same({}, room:drain_events())
     assert.is_true(
       delta_kb <= 0.5,
       "NPC 决策稳态堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"

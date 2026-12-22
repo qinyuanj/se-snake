@@ -13,6 +13,7 @@ local SNAKE_COLS = 10
 local NATURAL_COUNT = 100
 local DROP_COUNT = 300
 local PLACED_PER_KIND = 20
+local BASE_STEP_M = 10 / 30
 local PICKUP_KINDS = {
   Protocol.PICKUP_KINDS.FOOD1,
   Protocol.PICKUP_KINDS.FOOD3,
@@ -125,7 +126,7 @@ function FullRoom.new(options)
     }), 1))
   end
   sim:step()
-  sim._events._count = 0
+  sim:drain_events()
 
   for i = 1, NATURAL_COUNT do
     local x_m, y_m = corridor_position(i, 10, -86, 19)
@@ -160,34 +161,89 @@ function FullRoom.new(options)
       break
     end
   end
+  sim:drain_events()
 
   return setmetatable({
     sim = sim,
     state = state,
     events = sim._events,
     account_ids = account_ids,
-    last_event_count = 0,
-    event_overflow_count = 0,
   }, FullRoom)
 end
 
 function FullRoom:step()
-  local tick = self.sim:step()
-  local event_count = self.events._count
-  self.last_event_count = event_count
-  if event_count >= self.events._capacity then
-    self.event_overflow_count = self.event_overflow_count + 1
-  end
-  -- 模拟宿主每拍排空事件队列，避免跨拍积压溢出同时保持热循环零分配。
-  self.events._count = 0
-  return tick
+  return self.sim:step()
+end
+
+function FullRoom:drain_events()
+  return self.sim:drain_events()
 end
 
 function FullRoom:step_npc_ai()
   self.state.tick = self.state.tick + 1
   NpcAi.step(self.state, self.events)
-  self.events._count = 0
   return self.state.tick
+end
+
+-- 在非计量准备阶段将指定数量自动炮台移至非归属蛇头附近并清零冷却，供下一拍触发真实命中与掉落。
+function FullRoom:stage_turret_hits(count)
+  local staged = {}
+  local turrets = {}
+  for i = 1, #self.state.placed do
+    local placed = self.state.placed[i]
+    if placed.kind == Protocol.PLACED_KINDS.AUTO_TURRET then
+      turrets[#turrets + 1] = placed
+    end
+  end
+  assert(#turrets >= count, "可用自动炮台数量不足")
+  local target_cursor = PLACED_PER_KIND + 1
+  for i = 1, count do
+    local turret = turrets[i]
+    local victim = nil
+    while target_cursor <= self.state.snake_capacity do
+      local candidate = self.state.snakes[target_cursor]
+      target_cursor = target_cursor + 1
+      if candidate ~= nil
+        and candidate.in_use
+        and candidate.entity_id ~= turret.owner_id
+        and candidate.score >= 20
+      then
+        victim = candidate
+        break
+      end
+    end
+    assert(victim ~= nil, "可用受击目标蛇数量不足")
+    turret.x_m = victim.x_m + 1
+    turret.y_m = victim.y_m
+    turret.cooldown_ticks = 0
+    turret.remaining_ticks = 600
+    staged[i] = {
+      turret_id = turret.entity_id,
+      victim_id = victim.entity_id,
+    }
+  end
+  return staged
+end
+
+-- 在非计量准备阶段向指定数量存活蛇前方生成贴脸拾取物，供下一拍触发真实拾取事件。
+function FullRoom:stage_head_pickups(count, pickup_kind)
+  local staged = {}
+  local cursor = 1
+  while #staged < count and cursor <= self.state.snake_capacity do
+    local snake = self.state.snakes[cursor]
+    cursor = cursor + 1
+    if snake ~= nil and snake.in_use then
+      local x_m = snake.x_m + math.cos(snake.heading_rad) * BASE_STEP_M
+      local y_m = snake.y_m + math.sin(snake.heading_rad) * BASE_STEP_M
+      local pickup_id = assert(DropPool.spawn(self.state, nil, pickup_kind, x_m, y_m, nil, 0, 0))
+      staged[#staged + 1] = {
+        snake_id = snake.entity_id,
+        pickup_id = pickup_id,
+      }
+    end
+  end
+  assert(#staged == count, "可用贴脸拾取目标蛇数量不足")
+  return staged
 end
 
 function FullRoom:alive_snake_count()

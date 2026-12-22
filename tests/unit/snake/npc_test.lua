@@ -7,6 +7,11 @@ local FIXED_SEED = 20261220
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 local SPAWN_MARGIN_M = Config.SPAWN.BOUNDARY_MARGIN_M
+local NATURAL_MIN_X_M = -HALF_WIDTH_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local NATURAL_MAX_X_M = HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local NATURAL_MAX_Y_M = HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local BASE_STEP_M = Config.MOVEMENT.BASE_SPEED_MPS / Config.TICK_RATE
 local CLEARANCE_SQ = Config.SPAWN.SNAKE_CLEARANCE_M * Config.SPAWN.SNAKE_CLEARANCE_M
 local PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
 
@@ -25,6 +30,35 @@ local function new_spawn_override_rng()
     local unit = 0.5
     if #queue > 0 then
       unit = table.remove(queue, 1)
+    end
+    return min_value + (max_value - min_value) * unit
+  end
+  return rng
+end
+
+local function new_script_rng()
+  local rng = {
+    floats = {},
+    ints = {},
+    float_default = 0.005,
+    int_default = 1,
+  }
+  function rng:push_float(value)
+    self.floats[#self.floats + 1] = value
+  end
+  function rng:push_int(value)
+    self.ints[#self.ints + 1] = value
+  end
+  function rng:range_int(_min_value, _max_value)
+    if #self.ints > 0 then
+      return table.remove(self.ints, 1)
+    end
+    return self.int_default
+  end
+  function rng:range_float(min_value, max_value)
+    local unit = self.float_default
+    if #self.floats > 0 then
+      unit = table.remove(self.floats, 1)
     end
     return min_value + (max_value - min_value) * unit
   end
@@ -570,13 +604,47 @@ describe("server.arena.collision：待退场 NPC 阵亡清理放置物", functio
       assert.are.equal(tick, leave_sim:step())
       local after = leave_sim:snapshot()
       local present = present_placed_ids(after)
-      for _, event in ipairs(leave_sim:drain_events()) do
+      local events = leave_sim:drain_events()
+      local dead_ids = {}
+      for _, event in ipairs(events) do
+        if event.event_type == Protocol.EVENT_TYPES.DEATH then
+          dead_ids[event.entity_id] = true
+        end
+      end
+      for _, event in ipairs(events) do
         if event.event_type == Protocol.EVENT_TYPES.DEATH then
           local npc = npc_by_id[event.entity_id]
           local owned = owned_by[event.entity_id]
           if npc ~= nil and npc.leaving and owned ~= nil then
             for _, placed_id in ipairs(owned) do
               assert.is_nil(present[placed_id], "待退场 NPC 阵亡后其放置物应立即清理")
+            end
+            local other_placed = {}
+            for _, placed in ipairs(before.placed) do
+              if placed.owner_id ~= event.entity_id
+                and not dead_ids[placed.owner_id]
+                and placed.kind ~= Protocol.PLACED_KINDS.DISGUISE_MINE
+                and (placed.remaining_ticks or 0) > 2
+              then
+                other_placed[#other_placed + 1] = placed
+              end
+            end
+            assert.is_true(
+              #other_placed >= 1,
+              "待退场 NPC 阵亡拍应同时存在未过期、非当拍死者的他方放置物对照"
+            )
+            local after_placed_by_id = {}
+            for _, placed in ipairs(after.placed) do
+              after_placed_by_id[placed.entity_id] = placed
+            end
+            for _, placed in ipairs(other_placed) do
+              local kept = after_placed_by_id[placed.entity_id]
+              assert.is_not_nil(
+                kept,
+                "清理待退场 NPC 放置物不得误删他方放置物 #" .. tostring(placed.entity_id)
+              )
+              assert.are.equal(placed.owner_id, kept.owner_id)
+              assert.are.equal(placed.kind, kept.kind)
             end
             cleaned_leaving = cleaned_leaving + 1
           end
@@ -587,5 +655,129 @@ describe("server.arena.collision：待退场 NPC 阵亡清理放置物", functio
       end
     end
     assert.is_true(cleaned_leaving >= 1, "应观测到待退场 NPC 阵亡后其放置物被清理的真实案例")
+  end)
+
+  it("待退场 NPC 合法拾取即用技能后在存活期间不得施放，而活跃对照同拍立即施放", function()
+    local function boundary_dist(snake)
+      return math.min(
+        snake.x_m + HALF_WIDTH_M,
+        HALF_WIDTH_M - snake.x_m,
+        snake.y_m + HALF_HEIGHT_M,
+        HALF_HEIGHT_M - snake.y_m
+      )
+    end
+
+    local function find_isolated_npc(snapshot)
+      local best = nil
+      local best_sq = -1
+      for _, snake in ipairs(snakes_of_kind(snapshot, Protocol.ENTITY_KINDS.NPC)) do
+        if boundary_dist(snake) >= 20 then
+          local min_sq = math.huge
+          for _, other in ipairs(snapshot.snakes) do
+            if other.entity_id ~= snake.entity_id then
+              local dsq = distance_sq(snake.x_m, snake.y_m, other.x_m, other.y_m)
+              if dsq < min_sq then
+                min_sq = dsq
+              end
+            end
+          end
+          if min_sq >= 400 and min_sq > best_sq then
+            best = snake
+            best_sq = min_sq
+          end
+        end
+      end
+      return best
+    end
+
+    local function run_immediate_skill_case(skill, roll, make_leaving)
+      local rng = new_script_rng()
+      local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
+      add_players(sim, { "solo-1" }, 1)
+      for _ = 1, 5 do
+        sim:step()
+        sim:drain_events()
+      end
+      local actor5 = assert(find_isolated_npc(sim:snapshot()))
+      local npc_id = actor5.entity_id
+      local target_x_m = actor5.x_m + math.cos(actor5.heading_rad) * BASE_STEP_M
+      local target_y_m = actor5.y_m + math.sin(actor5.heading_rad) * BASE_STEP_M
+      rng:push_int(roll)
+      rng:push_float(to_unit(target_x_m, NATURAL_MIN_X_M, NATURAL_MAX_X_M))
+      rng:push_float(to_unit(target_y_m, NATURAL_MIN_Y_M, NATURAL_MAX_Y_M))
+      assert.are.equal(6, sim:step())
+      sim:drain_events()
+
+      if make_leaving then
+        assert.is_true(sim:leave("solo-1"))
+      end
+      assert.are.equal(7, sim:step())
+      local events7 = sim:drain_events()
+      local snap7 = sim:snapshot()
+      local actor7 = assert(find_snake(snap7, npc_id), "目标 NPC 在第 7 拍必须仍存活")
+
+      local saw_pickup = false
+      local saw_cast = false
+      for _, event in ipairs(events7) do
+        if event.event_type == Protocol.EVENT_TYPES.PICKUP
+          and event.entity_id == npc_id
+          and event.pickup_kind == skill
+        then
+          saw_pickup = true
+        elseif event.event_type == Protocol.EVENT_TYPES.SKILL_CAST
+          and event.entity_id == npc_id
+          and event.skill == skill
+        then
+          saw_cast = true
+        end
+      end
+      assert.is_true(saw_pickup, "对照组与待退场组都必须真实合法拾取 " .. skill)
+
+      local owned_placed = 0
+      for _, placed in ipairs(snap7.placed) do
+        if placed.owner_id == npc_id then
+          owned_placed = owned_placed + 1
+        end
+      end
+
+      if make_leaving then
+        assert.is_true(actor7.leaving, "最后一名真人退房后该 NPC 必须处于待退场态")
+        assert.is_false(saw_cast, "待退场 NPC 持有 " .. skill .. " 时不得触发 SKILL_CAST")
+        assert.are.equal(skill, actor7.held_skill, "待退场 NPC 未施放时应继续持有技能")
+        assert.are.equal(0, owned_placed, "待退场 NPC 不得生成新放置物")
+        if skill == Protocol.SKILLS.GOLDEN_BELL then
+          assert.are.equal(0, actor7.buffs.golden_bell_ticks)
+        end
+        -- 下一存活拍同样不得施放。
+        assert.are.equal(8, sim:step())
+        local events8 = sim:drain_events()
+        for _, event in ipairs(events8) do
+          assert.is_false(
+            event.event_type == Protocol.EVENT_TYPES.SKILL_CAST and event.entity_id == npc_id,
+            "待退场 NPC 后续存活拍仍不得触发 SKILL_CAST"
+          )
+        end
+        local actor8 = assert(find_snake(sim:snapshot(), npc_id))
+        assert.is_true(actor8.leaving)
+        assert.are.equal(skill, actor8.held_skill)
+      else
+        assert.is_false(actor7.leaving, "活跃对照 NPC 必须保持非待退场态")
+        assert.is_true(saw_cast, "活跃对照 NPC 拾取 " .. skill .. " 后应同拍立即施放")
+        assert.is_nil(actor7.held_skill, "活跃对照施放后应消耗技能")
+        if skill == Protocol.SKILLS.DISGUISE_MINE then
+          assert.are.equal(1, owned_placed, "活跃对照施放 DisguiseMine 后应生成放置物")
+        elseif skill == Protocol.SKILLS.GOLDEN_BELL then
+          assert.is_true(actor7.buffs.golden_bell_ticks > 0, "活跃对照施放 GoldenBell 后应生效 Buff")
+        end
+      end
+    end
+
+    for _, case in ipairs({
+      { skill = Protocol.SKILLS.DISGUISE_MINE, roll = 990 },
+      { skill = Protocol.SKILLS.GOLDEN_BELL, roll = 901 },
+    }) do
+      run_immediate_skill_case(case.skill, case.roll, false)
+      run_immediate_skill_case(case.skill, case.roll, true)
+    end
   end)
 end)
