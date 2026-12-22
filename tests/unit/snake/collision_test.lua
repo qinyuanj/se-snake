@@ -2,6 +2,7 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
+local ArenaScenarios = require("tests.support.arena_scenarios")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -378,37 +379,12 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
   end)
 
   it("单方出生保护的双蛇头对撞按穿过处理，双方存活且无击杀事件", function()
-    local State = require("server.arena.state")
-    local Spawn = require("server.arena.spawn")
-    local Collision = require("server.arena.collision")
-    local Events = require("server.arena.events")
-    local state = State.new({ seed = 7 })
-    local vulnerable = assert(state:allocate_snake())
-    Spawn.place_player(state, vulnerable, "acc-vulnerable", 1)
-    local protector = assert(state:allocate_snake())
-    Spawn.place_player(state, protector, "acc-protector", 2)
-    vulnerable.segment_count = 0
-    protector.segment_count = 0
-    vulnerable.x_m = -0.25
-    vulnerable.y_m = 0
-    vulnerable.heading_rad = 0
-    vulnerable.protection_ticks = 0
-    vulnerable.protection_start_tick = 0
-    vulnerable.protection_expires_tick = 0
-    protector.x_m = 0.25
-    protector.y_m = 0
-    protector.heading_rad = math.pi
-    state.tick = 120
-    protector.protection_ticks = SPAWN_PROTECTION_TICKS
-    protector.protection_start_tick = state.tick
-    protector.protection_expires_tick = state.tick + SPAWN_PROTECTION_TICKS
-    local queue = Events.new_queue()
-    Collision.step(state, queue)
-    assert.are.same({}, Events.drain(queue))
-    assert.is_true(vulnerable.in_use)
-    assert.is_true(protector.in_use)
-    assert.is_nil(vulnerable.pending_death_cause)
-    assert.is_nil(protector.pending_death_cause)
+    local result = ArenaScenarios.protected_head_on_collision()
+    assert.are.same({}, result.events)
+    assert.is_true(result.vulnerable_in_use)
+    assert.is_true(result.protector_in_use)
+    assert.is_nil(result.vulnerable_pending_death_cause)
+    assert.is_nil(result.protector_pending_death_cause)
   end)
 
   it("公开碰撞几何随体型与巨大化缩放，自身蛇身不参与判定", function()
@@ -584,7 +560,6 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
       buffs = { protection_ticks = 0, golden_bell_ticks = 1, giantize_ticks = 0 },
     }
     assert.is_true(Core.Collision.is_invulnerable(snapshot_golden))
-    assert.is_true(Core.Spawn.is_invulnerable(snapshot_golden))
     assert.is_false(Core.Collision.is_wall_lethal(snapshot_golden))
     assert.is_false(Core.Collision.is_wall_lethal({
       x_m = 0,

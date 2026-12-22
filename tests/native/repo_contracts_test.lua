@@ -149,6 +149,145 @@ local function strip_comments_only(src)
   return scan_lua(src).noComments
 end
 
+local function skip_lua_space(src, position)
+  local _, last = src:find("^[ \t\r\n]*", position)
+  return last + 1
+end
+
+local decode_short_string
+
+local function read_static_string_literal(src, position)
+  local first = src:byte(position)
+  if first == BYTE_DQUOTE or first == BYTE_SQUOTE then
+    local cursor = position + 1
+    while cursor <= #src do
+      local current = src:byte(cursor)
+      if current == BYTE_BACKSLASH then
+        cursor = cursor + 2
+      elseif current == first then
+        return decode_short_string(src:sub(position + 1, cursor - 1)), cursor + 1
+      else
+        cursor = cursor + 1
+      end
+    end
+    return nil, position
+  end
+  local equals = src:match("^%[(=*)%[", position)
+  if equals ~= nil then
+    local close = "]" .. equals .. "]"
+    local close_start, close_end = src:find(close, position + 2 + #equals, true)
+    if close_start ~= nil then
+      local value = src:sub(position + 2 + #equals, close_start - 1)
+      if value:sub(1, 1) == "\n" then
+        value = value:sub(2)
+      end
+      return value, close_end + 1
+    end
+  end
+  return nil, position
+end
+
+decode_short_string = function(raw)
+  local simple = {
+    a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v",
+    ["\\"] = "\\", ['"'] = '"', ["'"] = "'",
+  }
+  local out = {}
+  local i = 1
+  while i <= #raw do
+    local current = raw:byte(i)
+    if current ~= BYTE_BACKSLASH then
+      out[#out + 1] = raw:sub(i, i)
+      i = i + 1
+    else
+      local escape = raw:sub(i + 1, i + 1)
+      local mapped = simple[escape]
+      if mapped ~= nil then
+        out[#out + 1] = mapped
+        i = i + 2
+      elseif escape == "z" then
+        i = i + 2
+        while i <= #raw and raw:sub(i, i):match("%s") do
+          i = i + 1
+        end
+      elseif escape == "x" then
+        local hex = raw:sub(i + 2, i + 3)
+        if not hex:match("^%x%x$") then
+          return nil
+        end
+        out[#out + 1] = string.char(tonumber(hex, 16))
+        i = i + 4
+      elseif escape == "u" and raw:sub(i + 2, i + 2) == "{" then
+        local close = raw:find("}", i + 3, true)
+        local hex = close and raw:sub(i + 3, close - 1) or ""
+        local codepoint = hex:match("^%x+$") and tonumber(hex, 16) or nil
+        if codepoint == nil or codepoint > 0x10FFFF or (codepoint >= 0xD800 and codepoint <= 0xDFFF) then
+          return nil
+        end
+        local ok, char = pcall(utf8.char, codepoint)
+        if not ok then
+          return nil
+        end
+        out[#out + 1] = char
+        i = close + 1
+      elseif escape == "\n" then
+        out[#out + 1] = "\n"
+        i = i + 2
+      elseif escape == "\r" then
+        out[#out + 1] = "\n"
+        i = raw:sub(i + 2, i + 2) == "\n" and i + 3 or i + 2
+      elseif escape:match("^%d$") then
+        local digits = raw:sub(i + 1):match("^%d%d?%d?")
+        local value = tonumber(digits, 10)
+        if value == nil or value > 255 then
+          return nil
+        end
+        out[#out + 1] = string.char(value)
+        i = i + 1 + #digits
+      else
+        return nil
+      end
+    end
+  end
+  return table.concat(out)
+end
+
+local function find_static_requires(src)
+  local scanned = scan_lua(src)
+  local code = scanned.code
+  local no_comments = scanned.noComments
+  local requires = {}
+  local position = 1
+  while true do
+    local first, last = code:find("require", position, true)
+    if first == nil then
+      break
+    end
+    local before = first > 1 and code:sub(first - 1, first - 1) or ""
+    local after = code:sub(last + 1, last + 1)
+    if before:match("[%w_%.]") == nil and after:match("[%w_]") == nil then
+      local literal_position = skip_lua_space(no_comments, last + 1)
+      local parenthesized = code:sub(literal_position, literal_position) == "("
+      if parenthesized then
+        literal_position = skip_lua_space(no_comments, literal_position + 1)
+      end
+      local module_name, next_position = read_static_string_literal(src, literal_position)
+      if module_name ~= nil then
+        local trailing = skip_lua_space(no_comments, next_position)
+        local static_call = true
+        if parenthesized then
+          static_call = no_comments:sub(trailing, trailing) == ")"
+        end
+        if static_call then
+          requires[#requires + 1] = module_name
+        end
+      end
+    end
+    position = last + 1
+  end
+  return requires
+end
+
 local function walk_files_recursive(root, opts)
   opts = opts or {}
   local out = {}
@@ -315,7 +454,6 @@ local function find_comment_language_violations(path, src)
   return violations
 end
 
--- JUD-10 UI 原地重排扫描列表：新增动态 UI 面板须登记在此，由下方机械契约验证。
 local UI_INPLACE_REFLOW_FILES = {
   "client/arena_panels/color_panel.lua",
   "client/arena_panels/gm_panel.lua",
@@ -475,8 +613,8 @@ end
 
 local function find_spoke_reference_violations(path, src)
   local violations = {}
-  local code = strip_comments_only(src)
-  for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
+  for _, raw_dst in ipairs(find_static_requires(src)) do
+    local dst = raw_dst:gsub("/", ".")
     if dst == SPOKE_API then
       if not is_spoke_importer(path) then
         violations[#violations + 1] = path .. ": 只有宿主适配入口与 tests/ 可引用 " .. SPOKE_API
@@ -495,6 +633,97 @@ local function collect_spoke_reference_violations()
       for _, message in ipairs(find_spoke_reference_violations(path, read_text(path))) do
         violations[#violations + 1] = message
       end
+    end
+  end
+  table.sort(violations)
+  return violations
+end
+
+local UNIT_FACADE_WHITELIST = {
+  ["tests/unit/snake/tick_timers_test.lua"] = {
+    invariant = "固定十阶段调度顺序必须直接替换各阶段处理器并精确断言调用次序。",
+    modules = {
+      ["server.arena.movement"] = true,
+      ["server.arena.absorption"] = true,
+      ["server.arena.auto_turret"] = true,
+      ["server.arena.disguise_mine"] = true,
+      ["server.arena.collision"] = true,
+      ["server.arena.natural_spawn"] = true,
+      ["server.arena.npc"] = true,
+      ["server.arena.skills"] = true,
+      ["server.arena.spawn"] = true,
+      ["server.arena.drop_pool"] = true,
+      ["server.arena.mud_swamp"] = true,
+      ["server.arena.area_skills"] = true,
+      ["server.arena.snapshot"] = true,
+    },
+  },
+  ["tests/unit/snake/performance_test.lua"] = {
+    invariant = "空间网格与候选缓冲预分配容量及首拍身份复用无法由公开业务输出等价证明。",
+    modules = {
+      ["server.arena.spatial_grid"] = true,
+    },
+  },
+}
+
+local UNIT_FACADE_MODULE_PREFIXES = {
+  "common.arena_rules.",
+  "common.arena_messages.",
+  "server.arena.",
+  "server.gate.",
+  "client.gate.",
+  "client.arena_view.",
+  "client.arena_panels.",
+}
+
+local function validate_unit_facade_whitelist(whitelist)
+  local violations = {}
+  for path, entry in pairs(whitelist) do
+    if path:match("^tests/unit/") == nil or path:match("%.lua$") == nil or path:find("*", 1, true) then
+      violations[#violations + 1] = path .. ": 白名单键必须是精确 tests/unit Lua 文件路径"
+    end
+    if type(entry.invariant) ~= "string" or entry.invariant == "" then
+      violations[#violations + 1] = path .. ": 白名单必须说明守护的实现不变量"
+    end
+    if type(entry.modules) ~= "table" then
+      violations[#violations + 1] = path .. ": 白名单 modules 必须是精确模块集合"
+    else
+      for module_name in pairs(entry.modules) do
+        if type(module_name) ~= "string" or module_name:find("*", 1, true) then
+          violations[#violations + 1] = path .. ": 白名单禁止目录通配目标 " .. tostring(module_name)
+        end
+      end
+    end
+  end
+  table.sort(violations)
+  return violations
+end
+
+local function find_unit_facade_violations(path, src, whitelist)
+  local violations = {}
+  if path:match("^tests/unit/") == nil then
+    return violations
+  end
+  local allowed = (whitelist or UNIT_FACADE_WHITELIST)[path]
+  local allowed_modules = allowed and allowed.modules or nil
+  for _, raw_dst in ipairs(find_static_requires(src)) do
+    local dst = raw_dst:gsub("/", ".")
+    for _, prefix in ipairs(UNIT_FACADE_MODULE_PREFIXES) do
+      if dst:sub(1, #prefix) == prefix and dst ~= prefix .. "api"
+        and not (allowed_modules and allowed_modules[dst])
+      then
+        violations[#violations + 1] = path .. ": 单测禁止绕过 api.lua 深层引用 " .. dst
+      end
+    end
+  end
+  return violations
+end
+
+local function collect_unit_facade_violations()
+  local violations = validate_unit_facade_whitelist(UNIT_FACADE_WHITELIST)
+  for _, path in ipairs(list_lua_files_recursive("tests/unit")) do
+    for _, message in ipairs(find_unit_facade_violations(path, read_text(path))) do
+      violations[#violations + 1] = message
     end
   end
   table.sort(violations)
@@ -740,7 +969,7 @@ describe("repo mechanical contracts", function()
     assert.are.equal(1, #leakedGateSibling)
     assert.is_truthy(leakedGateSibling[1]:find("spoke.api", 1, true))
 
-    for _, clientSibling in ipairs({ "client/gate/input.lua", "client/gate/projection.lua" }) do
+    for _, clientSibling in ipairs({ "client/gate/input.lua", "client/arena_view/projection.lua" }) do
       local leakedClientSibling = find_spoke_reference_violations(clientSibling, allowed)
       assert.are.equal(1, #leakedClientSibling)
       assert.is_truthy(leakedClientSibling[1]:find("spoke.api", 1, true))
@@ -755,6 +984,121 @@ describe("repo mechanical contracts", function()
       'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
     assert.are.equal(1, #deepClient)
     assert.is_truthy(deepClient[1]:find("深层引用", 1, true))
+
+    local commented_spoke = "require -- 实参前注释\n (\n --[[ 括号内注释 ]] 'common.packages.spoke.api'\n)"
+    local escaped_spoke = [=[require("common\x2epackages\x2espoke.api")]=]
+    local field_spoke = "require 'common.packages.spoke.api'.epoch"
+    for _, source in ipairs({ commented_spoke, escaped_spoke, field_spoke }) do
+      assert.are.equal(1, #find_spoke_reference_violations("server/gate/runtime.lua", source))
+      assert.are.same({}, find_spoke_reference_violations("server/gate/host.lua", source))
+      assert.are.same({}, find_spoke_reference_violations("client/gate/bootstrap.lua", source))
+    end
+    local escaped_slash_deep = [=[require("common\x2fpackages\x2fspoke\x2fruntime\x2fepoch")]=]
+    local deep_hits = find_spoke_reference_violations("server/gate/host.lua", escaped_slash_deep)
+    assert.are.equal(1, #deep_hits)
+    assert.is_truthy(deep_hits[1]:find("深层引用", 1, true))
+    assert.are.same({}, find_spoke_reference_violations("server/gate/runtime.lua", [==[
+      local data = "require('common.packages.spoke.api')"
+      local block = [=[require("common.packages.spoke.api")]=]
+      -- require("common.packages.spoke.api")
+      return data, block
+    ]==]))
+  end)
+
+  it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()
+    local violations = collect_unit_facade_violations()
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+    assert.are.same({}, validate_unit_facade_whitelist(UNIT_FACADE_WHITELIST))
+  end)
+
+  it("单元测试门面准入正负例自测：放行门面与支撑层，拦截深引及白名单越权", function()
+    local facade = 'local Core = require("server.arena.api")\n'
+      .. 'local Layout = require("client.arena_panels.api")\n'
+      .. 'local Spoke = require("common.packages.spoke.api")\n'
+    assert.are.same({}, find_unit_facade_violations("tests/unit/snake/probe_test.lua", facade))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/support/probe.lua",
+      'local State = require("server.arena.state")'
+    ))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/native/repo_contracts_test.lua",
+      'local State = require("server.arena.state")'
+    ))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/unit/snake/probe_test.lua",
+      '-- require("server.arena.state")\nreturn require("server.main") and require("client.main")'
+    ))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/unit/snake/probe_test.lua",
+      'local note = [[require("server.arena.state")]]\n'
+        .. 'local dynamic = require("server.arena." .. module_name)'
+    ))
+
+    local deep = find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
+      'local State = require("server.arena.state")',
+      'local Layout = require("client.arena_panels.ui_layout")',
+      'local LongState = require [[server.arena.state]]',
+      'local SlashState = require("server/arena/state")',
+    }, "\n"))
+    assert.are.equal(4, #deep)
+    assert.is_truthy(deep[1]:find("server.arena.state", 1, true))
+    assert.is_truthy(deep[2]:find("client.arena_panels.ui_layout", 1, true))
+    assert.is_truthy(deep[3]:find("server.arena.state", 1, true))
+    assert.is_truthy(deep[4]:find("server.arena.state", 1, true))
+
+    local syntax_hits = find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
+      [=[local A = require("server\x2earena.state")]=],
+      "local B = require 'server.arena.state'.new",
+      "local C = require -- 调用后注释\n (\n --[[ 实参前块注释 ]] 'server/arena/state'\n)",
+      [=[local D = require("server\u{2e}arena\046state")]=],
+    }, "\n"))
+    assert.are.equal(4, #syntax_hits)
+    for _, hit in ipairs(syntax_hits) do
+      assert.is_truthy(hit:find("server.arena.state", 1, true), hit)
+    end
+
+    assert.are.same({}, find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
+      [=[local A = require( -- 注释
+      "server\x2earena\x2eapi" )]=],
+      "local B = require [[server.arena.api]]",
+      [=[local C = [[require('server.arena.state')]]]=],
+      [=[local D = "require('server.arena.state')"]=],
+      "-- require('server.arena.state')",
+      "local E = require('server.arena.' .. module_name)",
+    }, "\n")))
+
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/unit/snake/performance_test.lua",
+      'local SpatialGrid = require("server.arena.spatial_grid")'
+    ))
+    local overreach = find_unit_facade_violations("tests/unit/snake/performance_test.lua", table.concat({
+      'local SpatialGrid = require("server.arena.spatial_grid")',
+      'local Revive = require("server.arena.revive")',
+    }, "\n"))
+    assert.are.equal(1, #overreach)
+    assert.is_truthy(overreach[1]:find("server.arena.revive", 1, true))
+    local wrongPath = find_unit_facade_violations(
+      "tests/unit/snake/other_test.lua",
+      'local SpatialGrid = require("server.arena.spatial_grid")'
+    )
+    assert.are.equal(1, #wrongPath)
+  end)
+
+  it("单元测试门面白名单负例自测：禁止目录通配、非单测路径与缺失不变量说明", function()
+    local violations = validate_unit_facade_whitelist({
+      ["tests/unit/snake"] = {
+        invariant = "目录路径不得作为豁免",
+        modules = { ["server.arena.*"] = true },
+      },
+      ["tests/unit/snake/probe_test.lua"] = {
+        modules = { ["server.arena.state"] = true },
+      },
+      ["tests/support/probe.lua"] = {
+        invariant = "支撑层不需要白名单",
+        modules = { ["server.arena.state"] = true },
+      },
+    })
+    assert.are.equal(4, #violations)
   end)
 
   it("目录即深模块边界契约：三端业务源码零环、无跨端 require、无 init.lua、跨目录必经 api.lua", function()

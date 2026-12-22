@@ -4,7 +4,7 @@
 
 - 三端边界：`common/` 零引擎依赖的纯内核与协议；`server/` 权威逻辑与宿主适配；`client/` 视图与宿主适配；`data/` 只读；`common/packages/spoke/` 只读上游镜像；`tools/` 工具链。
 - 验证命令：`lua tools/cli.lua --help`、`lua tools/cli.lua test fast`、`lua tools/cli.lua test full`、`lua tools/cli.lua sync`、`lua tools/cli.lua deploy`、`lua tools/cli.lua docs search`、`lua tools/cli.lua emmylua`。
-- 机械契约：`tests/native/lint_test.lua` 与 `tests/native/repo_contracts_test.lua`；语义审查规约见 `CODING_STANDARD.md`。
+- 编码与 Standards 审查：读 [代码标准](CODING_STANDARD.md)；机械契约见 `tests/native/lint_test.lua` 与 `tests/native/repo_contracts_test.lua`。
 - 语言：思考、回复、注释与文档使用中文；代码标识符、文件名与命令保留英文。
 
 ## Agent skills

@@ -31,7 +31,7 @@ status: accepted
   - 节点在引擎中的绝对坐标 = 沿父链逐级累加 `Position`。
 - **统一 `Anchor = (0, 0)`**：所有 UI 节点显式锚定左下角，避免引擎按默认中心锚点二次偏移。
 - **父子容器是真容器**：面板的底板、卡片是真实的 `EUIImage` 父节点，子节点的坐标相对该父容器左下角原点换算；节点句柄在 `Init` 阶段一次性创建并缓存，运行期只做原地重排。
-- **原地重排生命周期**：运行期只更新 `Position`/`Size`/`FontSize`，重排路径零 `CreateUnit`、零 `FindFirstChild` 查找、零声明式适配字段。
+- **原地重排生命周期**：宿主读取 `EuiManager:GetDeviceResolution()`，面板在 `Relayout(sw, sh)` 中原地更新 `Position`/`Size`/`FontSize`，重排路径零 `CreateUnit`、零 `FindFirstChild` 查找、零声明式适配字段。
 - **隐藏不等于销毁**：无头顶技能时右上技能卡整卡隐藏、右下技能键置灰禁用，节点本身仍保留在树上，不在运行期增删节点。
 
 ## 宿主 UI 原语实测约束（2026-12 SE 试玩取证）
@@ -73,7 +73,7 @@ status: accepted
 
 ## 后果
 
-- 面板文件数量增加（`ui_tokens.lua`、`ui_layout.lua`、`hud_config.lua`、`gm_config.lua`、`ui-design-mock.html`），必须同步纳入 `tests/native/repo_contracts_test.lua` 的 UI 原地重排扫描名单与资源 URI 扫描根。
+- 新增动态 UI 面板时，同步加入 `tests/native/repo_contracts_test.lua` 的 UI 原地重排扫描名单，并确认新文件的资源 URI 纳入扫描。
 - 视觉方向在改动前须先出单文件 HTML 预览（`client/arena_panels/ui-design-mock.html`），`:root` 为唯一真源，并排候选且对近似渲染明确标注 ⚠️。
 - 部署流程新增开发态分支，验收链必须包含生产态 dry-run → 复核 → `--apply` → 复核宿主 `GM_ENABLED = false`、客户端零 GM 节点、服务端无开发通道。
 

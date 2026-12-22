@@ -11,6 +11,7 @@ local Commands = require("server.arena.commands")
 local Events = require("server.arena.events")
 local Tick = require("server.arena.tick")
 local NpcAi = require("server.arena.npc_ai")
+local Revive = require("server.arena.revive")
 
 local NATURAL_POOL = Protocol.PICKUP_POOLS.NATURAL
 local SNAKE_COUNT = 100
@@ -116,6 +117,19 @@ function FullRoom:step_npc_ai()
   self.state.tick = self.state.tick + 1
   NpcAi.step(self.state, self.events)
   return self.state.tick
+end
+
+function FullRoom:begin_revive_waiting(account_id)
+  local snake = assert(self.state:find_snake_by_account(account_id))
+  local entity_id = snake.entity_id
+  assert(Revive.begin_waiting(self.state, snake))
+  for i = 1, self.state.snake_capacity do
+    if self.state.snakes[i] == snake then
+      assert(self.state:release_snake_at(i))
+      return entity_id
+    end
+  end
+  error("复活等待蛇必须占用蛇槽")
 end
 
 function FullRoom:write_snapshot(seq, local_account_id, encoder)

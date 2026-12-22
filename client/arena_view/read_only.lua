@@ -4,7 +4,11 @@ local READ_ONLY_ERROR_PREFIX = "视觉反馈只读视图，禁止修改字段: "
 local ReadOnly = {}
 
 function ReadOnly.wrap(backing)
-  return setmetatable({}, {
+  local proxy = {}
+  local function iterate(_, key)
+    return next(backing, key)
+  end
+  return setmetatable(proxy, {
     __index = backing,
     __newindex = function(_, key)
       error(READ_ONLY_ERROR_PREFIX .. tostring(key), 2)
@@ -13,7 +17,7 @@ function ReadOnly.wrap(backing)
       return #backing
     end,
     __pairs = function()
-      return next, backing, nil
+      return iterate, proxy, nil
     end,
     __metatable = false,
   })

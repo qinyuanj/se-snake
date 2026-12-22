@@ -1,6 +1,6 @@
 -- 客户端相机目标：约 55° 俯视跟随本地蛇头，视距随体型倍率平滑拉远以覆盖投掷落点。
 local Kernel = require("common.arena_rules.api")
-local ReadOnly = require("client.gate.read_only")
+local ReadOnly = require("client.arena_view.read_only")
 
 local Config = Kernel.Config
 local PITCH_DEG = Config.CAMERA.PITCH_DEG
@@ -12,18 +12,12 @@ local SIZE_DISTANCE_GAIN = 0.25
 local DISTANCE_SMOOTHING_RATE_PER_S = 6
 local SNAP_EPSILON_M = 1e-4
 
----@class ClientCamera
+---@class ClientArenaCamera
 ---@field _backing table
 ---@field _view table
 ---@field _ever_followed boolean
 local Camera = {}
 Camera.__index = Camera
-
-Camera.PITCH_DEG = PITCH_DEG
-Camera.BASE_DISTANCE_M = BASE_DISTANCE_M
-Camera.SIZE_DISTANCE_GAIN = SIZE_DISTANCE_GAIN
-Camera.DISTANCE_SMOOTHING_RATE_PER_S = DISTANCE_SMOOTHING_RATE_PER_S
-Camera.SNAP_EPSILON_M = SNAP_EPSILON_M
 
 function Camera.target_distance_m(size_scale)
   local scale = size_scale
@@ -37,7 +31,7 @@ function Camera.target_distance_m(size_scale)
   return BASE_DISTANCE_M * (1 + (scale - 1) * SIZE_DISTANCE_GAIN)
 end
 
----@return ClientCamera
+---@return ClientArenaCamera
 function Camera.new()
   local backing = {
     pitch_deg = PITCH_DEG,

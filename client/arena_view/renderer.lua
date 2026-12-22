@@ -3,7 +3,6 @@
 ---@field _factory table
 ---@field _handles table<integer, table>
 ---@field _generation integer
----@field _active_count integer
 local Renderer = {}
 Renderer.__index = Renderer
 
@@ -17,12 +16,10 @@ function Renderer.new(factory)
     _factory = factory,
     _handles = {},
     _generation = 0,
-    _active_count = 0,
   }, Renderer)
 end
 
 ---@param descriptors table
----@return integer
 function Renderer:sync(descriptors)
   self._generation = self._generation + 1
   local generation = self._generation
@@ -36,7 +33,6 @@ function Renderer:sync(descriptors)
       local handle = self._factory:create(descriptor)
       if handle ~= nil then
         handles[id] = { handle = handle, generation = generation }
-        self._active_count = self._active_count + 1
       end
     else
       slot.generation = generation
@@ -49,28 +45,27 @@ function Renderer:sync(descriptors)
     local next_key = next(handles, key)
     local slot = handles[key]
     if slot.generation ~= generation then
-      handles[key] = nil
-      self._active_count = self._active_count - 1
-      slot.handle:destroy()
+      local ok, destroyed = pcall(slot.handle.destroy, slot.handle)
+      if ok and destroyed ~= false then
+        handles[key] = nil
+      end
     end
     key = next_key
   end
-  return self._active_count
 end
 
 function Renderer:dispose()
   local handles = self._handles
-  for _, slot in pairs(handles) do
-    slot.handle:destroy()
+  local all_destroyed = true
+  for key, slot in pairs(handles) do
+    local ok, destroyed = pcall(slot.handle.destroy, slot.handle)
+    if ok and destroyed ~= false then
+      handles[key] = nil
+    else
+      all_destroyed = false
+    end
   end
-  self._handles = {}
-  self._active_count = 0
-  return true
-end
-
----@return integer
-function Renderer:active_count()
-  return self._active_count
+  return all_destroyed
 end
 
 return Renderer

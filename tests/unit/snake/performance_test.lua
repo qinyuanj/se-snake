@@ -2,15 +2,18 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ClientApp = require("client.gate.api")
+local ArenaViewApi = require("client.arena_view.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
-local Revive = require("server.arena.revive")
+local NoAllocVisualFactory = require("tests.support.no_alloc_visual_factory")
 local SpatialGrid = require("server.arena.spatial_grid")
 local ServerApp = require("server.gate.api")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local KB = 1024
+local CLIENT_WARMUP_FRAMES = 8
+local CLIENT_MEASURED_FRAMES = 120
 
 local function heap_kb()
   return collectgarbage("count")
@@ -140,21 +143,26 @@ describe("满员性能与热路径契约", function()
     local local_account_id = room.account_ids[1]
     local wire = room:write_snapshot(1, local_account_id, encoder)
     local message = assert(Protocol.decode(wire))
-    local projection = ClientApp.Projection.new({ local_account_id = local_account_id })
-    assert.is_true(projection:receive_message(message))
-    local entity_model = ClientApp.VisualFeedback.EntityModel.new()
-    for _ = 1, 8 do
-      projection:advance(1 / 60)
-      entity_model:sync(projection:view())
+    local factory = NoAllocVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({
+      local_account_id = local_account_id,
+      factory = factory,
+    })
+    assert.is_true(arena_view:receive_message(message))
+    for _ = 1, CLIENT_WARMUP_FRAMES do
+      arena_view:advance(1 / 60)
     end
+    assert.is_true(factory.create_count > 0, "帧性能夹具必须创建实体渲染句柄")
+    assert.is_true(factory.update_count > 0, "预热必须实际执行实体描述同步")
     collectgarbage("collect")
     collectgarbage("collect")
     collectgarbage("stop")
     local before_kb = heap_kb()
-    for _ = 1, 120 do
-      projection:advance(1 / 60)
-      entity_model:sync(projection:view())
+    local updates_before = factory.update_count
+    for _ = 1, CLIENT_MEASURED_FRAMES do
+      arena_view:advance(1 / 60)
     end
+    assert.is_true(factory.update_count > updates_before, "计量帧必须实际执行实体描述同步")
     local delta_kb = heap_kb() - before_kb
     collectgarbage("restart")
     assert.is_true(
@@ -328,14 +336,8 @@ describe("宿主快照广播定标行为", function()
     far_snake.y_m = death_y_m
     far_snake.segment_count = 0
 
-    local local_entity_id = local_snake.entity_id
-    assert.is_true(Revive.begin_waiting(state, local_snake))
-    for i = 1, state.snake_capacity do
-      if state.snakes[i] == local_snake then
-        assert.is_true(state:release_snake_at(i))
-        break
-      end
-    end
+    local local_entity_id = room:begin_revive_waiting(local_account_id)
+    assert.are.equal(1, local_entity_id, "夹具必须返回释放前的本地蛇实体 ID")
 
     local encoder = Protocol.SnapshotEncoder.new()
     local wire = room:write_snapshot(1, local_account_id, encoder)

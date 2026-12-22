@@ -1,13 +1,14 @@
 -- 客户端快照插值缓冲：复制权威快照样本并按渲染 tick 线性插值，不修改服务端数据。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ReadOnly = require("client.gate.read_only")
+local ReadOnly = require("client.arena_view.read_only")
 
 local Config = Kernel.Config
 local TWO_PI = math.pi * 2
 local TICK_RATE = Config.TICK_RATE
+local EMPTY = ReadOnly.wrap({})
 
----@class ClientInterpolationBuffer
+---@class ClientArenaInterpolationBuffer
 ---@field _tick_rate number
 ---@field _local_account_id string?
 ---@field _prev table?
@@ -299,7 +300,7 @@ local function write_revive_waiting_record(record, source)
   backing.death_y_m = source.death_y_m
 end
 
----@class ClientInterpolationSlot
+---@class ClientArenaInterpolationSlot
 ---@field local_account_id string?
 ---@field tick integer
 ---@field seq integer
@@ -318,7 +319,7 @@ local Slot = {}
 Slot.__index = Slot
 
 ---@param local_account_id string?
----@return ClientInterpolationSlot
+---@return ClientArenaInterpolationSlot
 function Slot.new(local_account_id)
   return setmetatable({
     local_account_id = local_account_id,
@@ -338,7 +339,7 @@ function Slot.new(local_account_id)
   }, Slot)
 end
 
----@param slot ClientInterpolationSlot
+---@param slot ClientArenaInterpolationSlot
 local function update_slot_local_entity_id(slot)
   local local_entity_id = nil
   if slot.local_player_present then
@@ -401,7 +402,7 @@ function Slot:write_snapshot(message)
     self.pickup_count = i
   end
 
-  local revive_waiting = message.revive_waiting or {}
+  local revive_waiting = message.revive_waiting or EMPTY
   for i = 1, #revive_waiting do
     local source = revive_waiting[i]
     local record = self.revive_waiting[i]
@@ -492,7 +493,7 @@ local function write_interpolated_pickup(destination, current, previous, alpha)
 end
 
 ---@param options table?
----@return ClientInterpolationBuffer
+---@return ClientArenaInterpolationBuffer
 function Interpolation.new(options)
   options = options or {}
   local sample_backing = {}
@@ -586,26 +587,6 @@ function Interpolation:set_local_account_id(account_id)
     self._curr.local_account_id = account_id
     update_slot_local_entity_id(self._curr)
   end
-end
-
-function Interpolation:latest_seq()
-  local current = self._curr
-  if current == nil then
-    return nil
-  end
-  return current.seq
-end
-
-function Interpolation:latest_tick()
-  local current = self._curr
-  if current == nil then
-    return nil
-  end
-  return current.tick
-end
-
-function Interpolation:render_tick()
-  return self._render_tick
 end
 
 ---@return table

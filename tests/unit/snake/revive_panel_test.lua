@@ -1,8 +1,8 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
-local LayoutUtil = require("client.arena_panels.layout_util")
-local Tokens = require("client.arena_panels.ui_tokens")
+local LayoutUtil = UiKit.LayoutUtil
+local Tokens = UiKit.Tokens
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local Config = Kernel.Config

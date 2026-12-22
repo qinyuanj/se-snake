@@ -3,6 +3,7 @@ local HostTestHelpers = require("tests.support.host_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
+local GateHarness = require("tests.support.server_gate_harness")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -568,6 +569,25 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[2].reason)
   end)
 
+  it("无榜单事件的拍不调度榜单事务任务", function()
+    local tasks = install_deferred_task_queue(fake)
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "no-leaderboard-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "no-leaderboard-color",
+      color_index = 1,
+    }))
+
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(0, tasks.pending_count())
+    tasks.resume()
+  end)
+
   it("同账号同榜同拍两条不同增量 ID 经 Host 均被计入人屠榜与账号真源", function()
     local account_store = fake:account_store()
     local kills_store = fake:ordered_store("snake_kills")
@@ -870,5 +890,89 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.same({
       { rank = 1, account_id = "acc-2", value = 1 },
     }, message.entries)
+  end)
+
+  it("离场后的延迟普通指令不得恢复在线资格并放行后续榜单写回", function()
+    local tasks = install_deferred_task_queue(fake)
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "offline-command-enter-1",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "offline-command-color-1",
+      color_index = 1,
+    }))
+    wait_until_revive_waiting(fake, player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "offline-command-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+
+    tasks.pause()
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
+      direction_x = 1,
+      direction_y = 0,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(2, tasks.pending_count())
+    fake:remove_player(player)
+    assert.are.equal(2, tasks.flush())
+
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+  end)
+end)
+
+describe("账号事务上下文同步就绪门控", function()
+  it("档案已 LOADED 但上下文同步失败时重复入站安全重试且成功后才就绪", function()
+    local persistence = GateHarness.Persistence.new({
+      account_store = {
+        get_async = function()
+          return true, nil, nil
+        end,
+      },
+    })
+    local sync_calls = 0
+    local sync_ok = false
+    local arena = {
+      sync_account_context = function(_, account_id, context)
+        assert.are.equal("acc-sync", account_id)
+        assert.is_table(context)
+        sync_calls = sync_calls + 1
+        return sync_ok, sync_ok and nil or "context_sync_failed"
+      end,
+    }
+    local transactions = GateHarness.Transactions.Account.new({
+      persistence = persistence,
+      arena = arena,
+    })
+
+    local ready, err = transactions:ensure_ready("acc-sync")
+    assert.is_false(ready)
+    assert.are.equal("context_sync_failed", err)
+    assert.are.equal("loaded", persistence:get_status("acc-sync"))
+
+    ready, err = transactions:ensure_ready("acc-sync")
+    assert.is_false(ready)
+    assert.are.equal("context_sync_failed", err)
+    assert.are.equal(2, sync_calls)
+
+    sync_ok = true
+    assert.is_true(transactions:ensure_ready("acc-sync"))
+    assert.are.equal(3, sync_calls)
+    assert.is_true(transactions:ensure_ready("acc-sync"))
+    assert.are.equal(3, sync_calls)
   end)
 end)

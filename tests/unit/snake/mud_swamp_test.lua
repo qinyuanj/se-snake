@@ -2,8 +2,7 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
-local State = require("server.arena.state")
-local MudSwamp = require("server.arena.mud_swamp")
+local ArenaScenarios = require("tests.support.arena_scenarios")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -809,61 +808,16 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
   end)
 
   it("放置物记录 owner_account_id，同账号复活后的新实体 ID 不被自己旧泥坑减速", function()
-    local state = State.new({ seed = 1, npc_enabled = false })
-    state.tick = 10
-    local old_snake = assert(state:allocate_snake())
-    old_snake.kind = Protocol.ENTITY_KINDS.PLAYER
-    old_snake.account_id = "acc-owner"
-    old_snake.color_index = 3
-    old_snake.x_m = -5
-    old_snake.y_m = 0
-    old_snake.heading_rad = 0
-    old_snake.in_use = true
-    old_snake.held_skill = Protocol.SKILLS.MUD_SWAMP
-    assert.is_true(MudSwamp.cast(state, old_snake, nil))
-
-    local placed = assert(state.placed[1])
-    assert.are.equal("acc-owner", placed.owner_account_id)
-    local old_entity_id = old_snake.entity_id
-    local old_slot_index = nil
-    for i = 1, state.snake_capacity do
-      if state.snakes[i] == old_snake then
-        old_slot_index = i
-        break
-      end
-    end
-    assert.is_not_nil(old_slot_index)
-    assert.is_true(state:release_snake_at(old_slot_index))
-
-    state.tick = placed.activation_tick
-    assert.is_true(state.tick >= placed.activation_tick)
-    assert.is_true(state.tick < placed.expires_tick)
-
-    local revived = assert(state:allocate_snake())
-    assert.is_true(revived.entity_id ~= old_entity_id)
-    revived.kind = Protocol.ENTITY_KINDS.PLAYER
-    revived.account_id = "acc-owner"
-    revived.color_index = 3
-    revived.x_m = placed.x_m
-    revived.y_m = placed.y_m
-    revived.heading_rad = 0
-    revived.in_use = true
-    revived.protection_ticks = 0
-    revived.protection_expires_tick = 0
-
-    local enemy = assert(state:allocate_snake())
-    enemy.kind = Protocol.ENTITY_KINDS.PLAYER
-    enemy.account_id = "acc-enemy"
-    enemy.color_index = 4
-    enemy.x_m = placed.x_m
-    enemy.y_m = placed.y_m
-    enemy.heading_rad = 0
-    enemy.in_use = true
-    enemy.protection_ticks = 0
-    enemy.protection_expires_tick = 0
-
-    MudSwamp.update_slowed(state)
-    assert.is_false(revived.mud_slowed)
-    assert.is_true(enemy.mud_slowed)
+    local result = ArenaScenarios.same_account_revive_mud_swamp()
+    assert.are.equal("acc-owner", result.placed_owner_account_id)
+    assert.is_true(result.revived_entity_id ~= result.old_entity_id)
+    local expected_activation_tick = 10 + assert(math.tointeger(
+      Config.SKILLS.MudSwamp.LANDING_S * TICK_RATE
+    ))
+    assert.are.equal(expected_activation_tick, result.activation_tick)
+    assert.are.equal(expected_activation_tick, result.update_tick)
+    assert.is_true(result.update_tick < result.expires_tick)
+    assert.is_false(result.revived_mud_slowed)
+    assert.is_true(result.enemy_mud_slowed)
   end)
 end)

@@ -1,6 +1,6 @@
 # 百人贪吃蛇大战的模块架构
 
-状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`）；后续缩小接口的独立重构尚未开始。
+状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`）；客户端视图已在 #57、#58 完成深视图演进与公开接口收口。
 
 目录先告诉读者去哪找战场判定、复活商城和榜单，再说明代码怎么运行。借鉴 Skynet 的[薄启动脚本](https://github.com/cloudwu/skynet/blob/master/examples/login/main.lua)和[按职责命名的接入模块](https://github.com/cloudwu/skynet/blob/master/service/gate.lua)。不引入 Actor、邮箱、消息总线或 Skynet 运行环境。`gate` 指本端的 SE 接入和接线，不代表战场规则或玩家数据归接入层所有。
 
@@ -14,11 +14,13 @@
 | `common/protocol` | `common/arena_messages` | 指令、快照、事件、回执和榜单消息；编码与指令闸口是模块实现，不用 `netpack` 概括整个模块 |
 | `server/core` | `server/arena` | 战场权威状态、十阶段推进和按账号裁剪的快照 |
 | `server/app` | `server/gate` | 玩家接入、拍驱动和消息分流。首批原样迁移内部的 `host.lua`、`runtime.lua`、`purchase.lua` 和 `persistence.lua` |
-| `client/app` | `client/gate` | 会话装配、远程事件、帧回调和 SE 句柄。现有投影与输入文件首批也只迁路径 |
-| `client/feedback` | `client/arena_view` | 蛇体、拾取物和技能的渲染描述与差分同步 |
+| `client/app` | `client/gate` | 会话装配、远程事件、帧回调、输入和 SE 句柄；投影、插值与相机已收入视图深模块 |
+| `client/feedback` | `client/arena_view` | 会话型 `ArenaView`：快照校验、插值、相机、共享视觉配置，以及实体与技能两条渲染描述流 |
 | `client/ui_kit` | `client/arena_panels` | 选色、HUD、复活商城和榜单。各自的模型与面板保留明确文件名，共用现有布局工具 |
 
 依赖方向沿用现状。两个 `main.lua` 只调用本端挂载接口，不读取引擎全局。`server/gate` 依赖 `server/arena`；`client/gate` 依赖 `client/arena_view` 和 `client/arena_panels`。面板只为选色单向读取视觉配色。两端可依赖共享模块，`common/arena_messages` 可依赖 `common/arena_rules`，反向不允许。跨目录只经唯一的转发门面 `api.lua`，禁止跨端 `require` 和依赖环。`common/packages/spoke/` 保持只读。
+
+`server/gate/api.lua` 只公开 `Host`。损坏档案、存储冲突与购买补偿的底层异常测试经 `tests/support/server_gate_harness.lua` 注入存储替身，覆盖不减少，但测试专用构造器不进入生产门面。
 
 不为消除一条单向引用把 RGB、布局工具或只读代理搬到双端规则模块。配色表现留在客户端；色号范围、校验与线格式在首批不变。面板工厂保留实际尺寸和坐标转换，各面板继续决定自己的缩放基准。不为归档和榜单造一个叫 `datacenter` 的模块，也不把时钟与帧回调统一叫 `watchdog`。
 
@@ -32,19 +34,21 @@
 
 ### 复活商城与玩家档案
 
-- 购买流程拥有单账号单笔待处理状态。平台完成通知不带订单号，必须保留回调匹配与付后复核。已扣费但存档失败时，用原 `request_id` 补完，不重启支付。落盘后先应用战场内状态，再同步存档中的账号上下文；颠倒顺序会让余额刚好够的玩家在应用时被拒绝。成功回执只在战场应用成功后发送。应用失败保留现行账务补偿、人工复核和运维入口；本地补偿不等于平台退款。见[现有购买实现](../../server/gate/purchase.lua#L401)。
-- 账号档案是累计击杀和累计复活次数的真源。档案原子更新按原增量 ID 去重，随后以累计值更新 `OrderedDataStore` 并更新榜单版本；后续步骤失败用原 ID 补写，不再次计数。同账号、同榜、同拍的两条有效事件须分别计数。迁移保留异步任务实际执行时的会话有效性和玩家在线检查；加载失败仍阻断写回。只有人屠榜和复活榜从这个流程取数，贡献榜与投币榜目前只展示平台来源。见[增量写入](../../server/gate/persistence.lua#L801)和[宿主事件处理](../../server/gate/host.lua#L764)。
+- 购买流程拥有单账号单笔待处理状态。平台完成通知不带订单号，必须保留回调匹配与付后复核。已扣费但存档失败时，用原 `request_id` 补完，不重启支付。落盘后先应用战场内状态，再同步存档中的账号上下文；颠倒顺序会让余额刚好够的玩家在应用时被拒绝。成功回执只在战场应用与上下文同步都成功后发送；同步失败保留人工复核，补偿路径同样传播同步错误。应用失败保留现行账务补偿、人工复核和运维入口；本地补偿不等于平台退款。见[现有购买实现](../../server/gate/purchase.lua#L408)。
+- 账号档案是累计击杀和累计复活次数的真源。档案原子更新按原增量 ID 去重，随后以累计值更新 `OrderedDataStore` 并更新榜单版本；后续步骤失败用原 ID 补写，不再次计数。同账号、同榜、同拍的两条有效事件须分别计数。迁移保留异步任务实际执行时的会话有效性和玩家在线检查；加载失败仍阻断写回，离场后的延迟普通指令不得恢复在线资格。只有人屠榜和复活榜从这个流程取数，贡献榜与投币榜目前只展示平台来源。见[增量写入](../../server/gate/persistence.lua#L801)、[宿主事件接线](../../server/gate/host.lua#L916)和[榜单事务](../../server/gate/transactions.lua#L70)。
 
 ### 战场视图与面板
 
-- 保留两条输入流。实体与相机消费接受后的快照和每帧时间差，技能表现消费快照与事件。快照投影返回拒绝不能成为所有消息的拦截条件。两条流各自分配描述符 ID，各自持有 `Renderer`，可共用工厂，不共用句柄表。销毁会话时释放两边的句柄。见[接收回调](../../client/gate/bootstrap.lua#L1155)和[渲染器](../../client/arena_view/renderer.lua#L26)。
-- 所有已挂载且消费快照的面板都接收接受后的快照，包括隐藏的复活面板。面板模型根据最新快照决定显隐，接入只协调遮挡。榜单消息和购买、复活回执仍走各自入口。面板发出意图，不本地结算；保留 `Init` 创建节点与 `Update`、`Relayout` 原地更新。选色失败后如何退出等待态是单独的行为变更，不并入目录迁移。见[当前面板更新](../../client/gate/bootstrap.lua#L733)。
+- `client.arena_view.api` 只公开 `ArenaView` 与共享 `Config`。`ArenaView` 统一接收下行消息：快照通过协议校验和单调序号/拍号门禁后才同时驱动实体与技能表现，事件不被快照门禁拦截；无渲染工厂时可纯数据运行。投影、插值、相机、外观、描述模型与渲染同步器均为模块内部实现，不再经 `client.gate.api` 或视图门面导出。
+- 保留两条独立渲染流。实体与相机消费接受后的快照和每帧时间差，技能表现消费快照与事件。两条流各自分配描述符 ID、持有 `Renderer` 和句柄表，仅共用由宿主注入的单一工厂与同一份已解析外观；描述符 ID 相同也不互相回收。渲染异常在视图内部隔离，会话销毁逐句柄释放两边句柄，失败句柄保留供幂等重试。见[深视图](../../client/arena_view/arena_view.lua)和[渲染器](../../client/arena_view/renderer.lua)。
+- `client.gate.api` 只保留 `Bootstrap` 与 `Input`。宿主通过 `Bootstrap.attach_visual_factory` 幂等挂接单一工厂，该动作只返回成功布尔值，不交出活动会话；通过 `Bootstrap.view()` 返回的复用只读快照观察实体、面板输入和相机目标。World 就绪可独立于 UI 触发冷启动补挂。不再暴露 `projection()`、`visual_model()` 或手工拼装渲染流的入口。米到引擎单位、左下角坐标和相机副作用仍留在宿主适配层。
+- 所有已挂载且消费快照的面板都接收接受后的快照，包括隐藏的复活面板。面板模型根据最新快照决定显隐，接入只协调遮挡。榜单消息和购买、复活回执仍走各自入口。面板发出意图，不本地结算；保留 `Init` 创建节点与 `Update`、`Relayout` 原地更新。选色失败后如何退出等待态是单独的行为变更，不并入目录迁移。见[当前面板更新](../../client/gate/bootstrap.lua#L1521)。
 
 ## 落地顺序与验收
 
 1. 写 ADR 记录新目录，并标明 [ADR-0001](../adr/0001-repository-foundation.md) 和 ADR-0002 中哪些实现路径随迁移更新，哪些决策仍有效。旧路径在对应文件迁移前继续生效。先用现有测试固定行为；缺少的场景先在旧路径上补断言，用宿主或工厂替身观察结果，不读写私有状态。
 2. 分共享端、服务端、客户端迁路径。同一步更新被迁模块的所有 `require`、调用方测试、路径引用与门禁；不留别名。引擎全局与 Spoke 的授权跟着 `host.lua`、`bootstrap.lua` 两个文件原样移动，不扩展到整个 `gate` 目录。资源 URI 扫描根、面板扫描名单与 Luacheck 负例分别跟文件一起迁，不提前换路径。每一步运行 `lua tools/cli.lua test fast --no-cache` 和 `lua tools/cli.lua emmylua`。
-3. 之后再用独立变更缩小接口。先验证能否把客户端的投影、插值和相机目标放入 `arena_view`，由 SE 接入注入工厂，调用方无需了解两条渲染流。购买或档案只有在能封装各自状态、让调用方少知道事务细节时才另开目录。先迁消费者并补等价行为测试，再删除旧导出。仅因名字不喜欢，不合并纯 Lua 拍驱动与 SE 宿主适配。
+3. 客户端视图接口收口已由 #57、#58 完成：投影、插值和相机目标放入 `arena_view`，SE 接入只注入工厂并读取只读快照，调用方无需了解两条渲染流。原浅层投影、插值、相机和手工双流测试已由 `ArenaView` 公开行为测试替换，旧 `client/gate` 实现与导出一并删除。购买或档案后续只有在能封装各自状态、让调用方少知道事务细节时才另开目录；同样先迁消费者并补等价行为测试，再删除旧导出。仅因名字不喜欢，不合并纯 Lua 拍驱动与 SE 宿主适配。
 
 以下是迁移验收用例，不表示当前测试已覆盖每种组合。用现有测试补齐缺项后再迁移。
 
@@ -53,6 +57,6 @@
 | 购买超时后重试，战场应用失败 | 重试不重复扣费、发货或发送成功回执；应用失败走补偿和复核 | [`purchase_test.lua`](../../tests/unit/snake/purchase_test.lua)、[`host_persistence_test.lua`](../../tests/unit/snake/host_persistence_test.lua) |
 | 榜单部分写入后重试 | 同一 ID 只计一次；同拍不同 ID 均计入；按当前规则跳过不符合资格的玩家 | [`persistence_test.lua`](../../tests/unit/snake/persistence_test.lua)、[`host_persistence_test.lua`](../../tests/unit/snake/host_persistence_test.lua) |
 | 一次补多拍、两个玩家同时收包 | 事件与回执不延迟到整批拍结束；每个玩家只收到自己的裁剪快照和账号视图；协议字节不变 | [`host_adapter_test.lua`](../../tests/unit/snake/host_adapter_test.lua)、[`protocol_test.lua`](../../tests/unit/snake/protocol_test.lua) |
-| 阵亡、视口变化、两条渲染流的 ID 相同 | 隐藏面板能随阵亡快照显示；布局基准不变；实体和特效可同时显示并独立回收 | [`revive_host_test.lua`](../../tests/unit/snake/revive_host_test.lua)、[`real_engine_adapter_test.lua`](../../tests/unit/snake/real_engine_adapter_test.lua)、[`visual_feedback_test.lua`](../../tests/unit/snake/visual_feedback_test.lua) |
+| 阵亡、视口变化、两条渲染流的 ID 相同 | 隐藏面板能随阵亡快照显示；布局基准不变；实体和特效可同时显示并独立回收 | [`revive_host_test.lua`](../../tests/unit/snake/revive_host_test.lua)、[`real_engine_adapter_test.lua`](../../tests/unit/snake/real_engine_adapter_test.lua)、[`arena_view_session_test.lua`](../../tests/unit/snake/arena_view_session_test.lua)、[`visual_feedback_test.lua`](../../tests/unit/snake/visual_feedback_test.lua) |
 
 合并前跑完整离线车道 `lua tools/cli.lua test full --no-cache`，复核现有[满员性能契约](../../tests/unit/snake/performance_test.lua)。若后续要部署到 SE，先用 `lua tools/cli.lua deploy` 预演并复核旧路径删除清单。含删除的写入仍按 ADR-0001 单独授权，离线通过不代表编辑器内已验证。

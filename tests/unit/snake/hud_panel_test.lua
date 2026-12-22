@@ -1,7 +1,7 @@
 local UiKit = require("client.arena_panels.api")
-local Layout = require("client.arena_panels.ui_layout")
-local LayoutUtil = require("client.arena_panels.layout_util")
-local Tokens = require("client.arena_panels.ui_tokens")
+local Layout = UiKit.Layout
+local LayoutUtil = UiKit.LayoutUtil
+local Tokens = UiKit.Tokens
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local MIN_FONT_SIZE = 12

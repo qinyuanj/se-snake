@@ -1,8 +1,8 @@
 -- 纯 Lua 视觉反馈模型：只消费客户端快照与领域事件，不自行判定命中、伤害或击杀结果。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Appearance = require("client.arena_view.appearance")
 local ReadOnly = require("client.arena_view.read_only")
+local SnakeGeometry = require("client.arena_view.snake_geometry")
 local VisualConfig = require("client.arena_view.visual_config")
 
 local Config = Kernel.Config
@@ -21,6 +21,7 @@ local TURRET_DURATION_TICKS = assert(math.tointeger(Config.SKILLS.AutoTurret.DUR
 local TURRET_ATTACK_TICKS = VisualConfig.TIMING.AutoTurretAttackTicks
 local GOLDEN_BELL_TICKS = assert(math.tointeger(Config.SKILLS.GoldenBell.DURATION_S * TICK_RATE))
 local SPAWN_PROTECTION_TICKS = assert(math.tointeger(Config.SPAWN.PROTECTION_S * TICK_RATE))
+local EMPTY = ReadOnly.wrap({})
 -- 墨汁炸弹爆炸为服务端瞬发判定，该时长仅控制客户端爆炸视觉淡出。
 local EXPLOSION_TICKS = VisualConfig.TIMING.InkBombExplosionTicks
 
@@ -65,7 +66,7 @@ function Model.new(options)
   options = options or {}
   local view_backing = {}
   return setmetatable({
-    _appearance = Appearance.new(options.config),
+    _appearance = options.appearance,
     _tick = -1,
     _snapshot_gen = 0,
     _next_id = 0,
@@ -88,12 +89,6 @@ function Model.new(options)
     _shield_entries = {},
     _transients = {},
   }, Model)
-end
-
----@param key string
----@return table
-function Model:appearance(key)
-  return self._appearance:resolve(key)
 end
 
 ---@param kind string
@@ -762,9 +757,11 @@ end
 ---@param tick integer
 ---@param effects table[]
 ---@param generation integer
-function Model:_reconcile_effects(tick, effects, generation)
+---@param snapshot_tick integer?
+function Model:_reconcile_effects(tick, effects, generation, snapshot_tick)
   local entries = self._effect_entries
   local by_entity = self._effect_by_entity
+  local unconfirmed_cutoff_tick = snapshot_tick or tick
   for i = 1, #effects do
     local source = effects[i]
     local kind = source.kind
@@ -821,7 +818,7 @@ function Model:_reconcile_effects(tick, effects, generation)
         state.active = false
         Model.deactivate(state.entry)
         by_entity[state.entity_id] = nil
-      elseif state.entity_id == nil and tick > state.started_tick then
+      elseif state.entity_id == nil and unconfirmed_cutoff_tick > state.started_tick then
         state.active = false
         Model.deactivate(state.entry)
       else
@@ -947,16 +944,10 @@ end
 ---@param snakes table[]
 ---@param generation integer
 function Model:_reconcile_snakes(snakes, generation)
-  local formulas = Kernel.Formulas
   for i = 1, #snakes do
     local snake = snakes[i]
-    local buffs = snake.buffs or {}
-    local attributes = snake.attributes or {}
-    local diameter_m = formulas.effectiveDiameterM(
-      attributes.size_tier or 0,
-      0,
-      (buffs.giantize_ticks or 0) > 0
-    )
+    local buffs = snake.buffs or EMPTY
+    local diameter_m = SnakeGeometry.diameter_m(snake)
     self:_upsert_shield(
       "GoldenBellShield",
       "GoldenBellShield",
@@ -1305,35 +1296,19 @@ function Model:apply_snapshot(snapshot)
     return false
   end
   local tick = snapshot.tick or math.max(self._tick, 0)
-  if self._tick >= 0 and tick < self._tick then
-    return false
-  end
-  self._tick = tick
+  self._tick = math.max(self._tick, tick)
+  local visual_tick = self._tick
   self._snapshot_gen = self._snapshot_gen + 1
   local generation = self._snapshot_gen
-  self:_advance_transients(tick)
-  self:_reconcile_snakes(snapshot.snakes or {}, generation)
-  self:_reconcile_ink_bombs(tick, snapshot.projectiles or {}, generation)
-  self:_reconcile_mud_swamps(tick, snapshot.placed or {}, generation)
-  self:_reconcile_effects(tick, snapshot.effects or {}, generation)
-  self:_reconcile_turrets(tick, snapshot.placed or {}, generation)
-  self:_reconcile_mines(tick, snapshot.placed or {}, generation)
+  self:_advance_transients(visual_tick)
+  self:_reconcile_snakes(snapshot.snakes or EMPTY, generation)
+  self:_reconcile_ink_bombs(visual_tick, snapshot.projectiles or EMPTY, generation)
+  self:_reconcile_mud_swamps(visual_tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_effects(visual_tick, snapshot.effects or EMPTY, generation, tick)
+  self:_reconcile_turrets(visual_tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_mines(visual_tick, snapshot.placed or EMPTY, generation)
   self:_refresh_view()
   return true
-end
-
----@param message table
----@return boolean
-function Model:receive_message(message)
-  if type(message) ~= "table" then
-    return false
-  end
-  if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
-    return self:apply_snapshot(message)
-  elseif message.type == Protocol.MESSAGE_TYPES.EVENT then
-    return self:apply_events(message.events or {})
-  end
-  return false
 end
 
 function Model:_refresh_view()

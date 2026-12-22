@@ -1,11 +1,9 @@
 -- 基础世界实体视图模型：把投影快照转换为蛇头、蛇节、拾取物与头顶技能的占位描述。
 -- 本模块保持零引擎全局；实际 RenderUnit 创建与销毁只发生在 Bootstrap 宿主适配层。
-local Kernel = require("common.arena_rules.api")
-local Appearance = require("client.arena_view.appearance")
 local ReadOnly = require("client.arena_view.read_only")
+local SnakeGeometry = require("client.arena_view.snake_geometry")
 
-local Formulas = Kernel.Formulas
-
+local EMPTY = ReadOnly.wrap({})
 local HELD_SKILL_CLEARANCE_M = 0.6
 
 ---@class ClientEntityModel
@@ -60,7 +58,7 @@ function EntityModel.new(options)
   end
   local descriptors = {}
   return setmetatable({
-    _appearance = Appearance.new(options.config),
+    _appearance = options.appearance,
     _generation = 0,
     _next_id = 0,
     _entries = {},
@@ -104,15 +102,9 @@ end
 
 ---@param snake table
 ---@param entry table
-function EntityModel:_update_snake_head(snake, entry)
+---@param diameter_m number
+function EntityModel:_update_snake_head(snake, entry, diameter_m)
   local backing = entry.backing
-  local attributes = snake.attributes or {}
-  local buffs = snake.buffs or {}
-  local diameter_m = Formulas.effectiveDiameterM(
-    attributes.size_tier or 0,
-    0,
-    (buffs.giantize_ticks or 0) > 0
-  )
   backing.entity_id = snake.entity_id
   backing.owner_id = snake.entity_id
   backing.color_index = snake.color_index
@@ -177,27 +169,21 @@ end
 function EntityModel:sync(view)
   self._generation = self._generation + 1
   local generation = self._generation
-  local snakes = view ~= nil and view.snakes or {}
-  local pickups = view ~= nil and view.pickups or {}
+  local snakes = view ~= nil and view.snakes or EMPTY
+  local pickups = view ~= nil and view.pickups or EMPTY
 
   for i = 1, #snakes do
     local snake = snakes[i]
     local entity_id = snake.entity_id
+    local diameter_m = SnakeGeometry.diameter_m(snake)
     local head = self._heads[entity_id]
     if head == nil then
       head = self:_new_entry("SnakeHead", "SnakeHead")
       self._heads[entity_id] = head
     end
-    self:_update_snake_head(snake, head)
+    self:_update_snake_head(snake, head, diameter_m)
     head.seen_generation = generation
 
-    local attributes = snake.attributes or {}
-    local buffs = snake.buffs or {}
-    local diameter_m = Formulas.effectiveDiameterM(
-      attributes.size_tier or 0,
-      0,
-      (buffs.giantize_ticks or 0) > 0
-    )
     local segments = self._segments[entity_id]
     if segments == nil then
       segments = {}
@@ -277,11 +263,6 @@ function EntityModel:sync(view)
   for i = write + 1, #descriptors do
     descriptors[i] = nil
   end
-  return self._descriptor_view
-end
-
----@return table
-function EntityModel:descriptors()
   return self._descriptor_view
 end
 
