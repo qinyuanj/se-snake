@@ -19,7 +19,6 @@ return {
   PHASES = Phases,
   Spawn = {
     choose_safe_point = Spawn.choose_safe_point,
-    is_invulnerable = Spawn.is_invulnerable,
   },
   Absorption = {
     advance_absorbed_pickup = Absorption.advance_absorbed_pickup,
@@ -29,9 +28,6 @@ return {
     is_in_forward_semicircle = Absorption.is_in_forward_semicircle,
   },
   Attributes = {
-    speed_tier = Attributes.speed_tier,
-    size_tier = Attributes.size_tier,
-    magnet_tier = Attributes.magnet_tier,
     speed_mps = Attributes.speed_mps,
     diameter_m = Attributes.diameter_m,
     head_collision_radius_m = Attributes.head_collision_radius_m,
@@ -51,7 +47,6 @@ return {
     can_cast = Skills.can_cast,
     clear_placed_on_leave = Skills.clear_placed_on_leave,
     duration_ticks = Skills.duration_ticks,
-    is_skill = Skills.is_skill,
   },
   NPC = {
     target_count = Npc.target_count,

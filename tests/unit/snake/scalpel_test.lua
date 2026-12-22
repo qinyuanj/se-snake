@@ -703,7 +703,7 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.equal(30, target_before.score)
     assert.are.equal(3, #target_before.segments)
     assert.is_true(target_before.buffs.protection_ticks > 0)
-    assert.is_true(Core.Spawn.is_invulnerable(target_before))
+    assert.is_true(Core.Collision.is_invulnerable(target_before))
     assert.is_true(target_before.x_m - caster_before.x_m < Config.SKILLS.Scalpel.LENGTH_M)
     sim:drain_events()
 

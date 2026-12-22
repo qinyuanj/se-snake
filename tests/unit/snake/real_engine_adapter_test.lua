@@ -5,9 +5,10 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
 local ClientApp = require("client.gate.api")
-local UiLayout = require("client.arena_panels.ui_layout")
-local UiTokens = require("client.arena_panels.ui_tokens")
-local LayoutUtil = require("client.arena_panels.layout_util")
+local UiKit = require("client.arena_panels.api")
+local UiLayout = UiKit.Layout
+local UiTokens = UiKit.Tokens
+local LayoutUtil = UiKit.LayoutUtil
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE

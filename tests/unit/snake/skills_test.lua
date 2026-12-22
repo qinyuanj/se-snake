@@ -292,7 +292,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(0, snake.buffs.speed_boots_ticks)
     assert.are.equal(0, snake.buffs.vacuum_ticks)
     assert.are.equal(0, snake.buffs.giantize_ticks)
-    assert.is_true(Core.Spawn.is_invulnerable(snake))
     assert.is_true(Core.Collision.is_invulnerable(snake))
 
     local events = sim:drain_events()
@@ -316,7 +315,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     local still_guarded = sim:snapshot().snakes[1]
     assert.are.equal(0, still_guarded.buffs.protection_ticks)
     assert.are.equal(full_ticks - (protection_expired_tick - cast_tick), still_guarded.buffs.golden_bell_ticks)
-    assert.is_true(Core.Spawn.is_invulnerable(still_guarded))
+    assert.is_true(Core.Collision.is_invulnerable(still_guarded))
 
     local turn_west = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
       direction_x = -1,
@@ -326,7 +325,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     step_to(sim, cast_tick + full_ticks)
     local expired = sim:snapshot().snakes[1]
     assert.are.equal(0, expired.buffs.golden_bell_ticks)
-    assert.is_false(Core.Spawn.is_invulnerable(expired))
+    assert.is_false(Core.Collision.is_invulnerable(expired))
   end)
 
   it("重复释放同种 Buff 只刷新满时长整数 tick 且不叠加", function()
@@ -372,7 +371,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(full_ticks, refreshed.buffs.golden_bell_ticks)
     assert.are.equal("integer", math.type(refreshed.buffs.golden_bell_ticks))
     assert.is_nil(refreshed.held_skill)
-    assert.is_true(Core.Spawn.is_invulnerable(refreshed))
+    assert.is_true(Core.Collision.is_invulnerable(refreshed))
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)

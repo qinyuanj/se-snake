@@ -584,7 +584,6 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
       buffs = { protection_ticks = 0, golden_bell_ticks = 1, giantize_ticks = 0 },
     }
     assert.is_true(Core.Collision.is_invulnerable(snapshot_golden))
-    assert.is_true(Core.Spawn.is_invulnerable(snapshot_golden))
     assert.is_false(Core.Collision.is_wall_lethal(snapshot_golden))
     assert.is_false(Core.Collision.is_wall_lethal({
       x_m = 0,

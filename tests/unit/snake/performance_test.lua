@@ -2,6 +2,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ClientApp = require("client.gate.api")
+local VisualFeedback = require("client.arena_view.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
 local Revive = require("server.arena.revive")
@@ -142,7 +143,7 @@ describe("满员性能与热路径契约", function()
     local message = assert(Protocol.decode(wire))
     local projection = ClientApp.Projection.new({ local_account_id = local_account_id })
     assert.is_true(projection:receive_message(message))
-    local entity_model = ClientApp.VisualFeedback.EntityModel.new()
+    local entity_model = VisualFeedback.EntityModel.new()
     for _ = 1, 8 do
       projection:advance(1 / 60)
       entity_model:sync(projection:view())

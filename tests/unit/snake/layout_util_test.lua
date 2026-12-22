@@ -1,6 +1,6 @@
 -- 客户端 UI 布局公共工具测试：分辨率校验、取整、缩放字号与跨面板复用契约。
 local UiKit = require("client.arena_panels.api")
-local LayoutUtil = require("client.arena_panels.layout_util")
+local LayoutUtil = UiKit.LayoutUtil
 
 local function read_source(path)
   local file = assert(io.open(path, "rb"))
@@ -11,8 +11,6 @@ end
 
 describe("client.arena_panels 布局公共工具", function()
   it("通过 UiKit 门面导出并可正确执行分辨率校验、取整与缩放字号", function()
-    assert.are.equal(LayoutUtil, UiKit.LayoutUtil)
-
     assert.is_true(LayoutUtil.valid_resolution(1920))
     assert.is_true(LayoutUtil.valid_resolution(0.5))
     assert.is_false(LayoutUtil.valid_resolution(nil))
