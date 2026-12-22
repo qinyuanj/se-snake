@@ -128,7 +128,6 @@ end
 
 describe("client.arena_panels RevivePanel 复活等待与商城面板", function()
   it("Init 在真实父子容器内创建全量节点并登记 14588/31003/11081 资产与 Token", function()
-    assert.is_not_nil(UiKit.RevivePanel, "client.arena_panels.api 应公开 RevivePanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)
     panel:Init()
@@ -258,6 +257,10 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_false(keep_button.Disabled)
     assert.is_true(keep_button.TouchEnabled)
     assert.are.equal("可复活", factory.nodes.revive_mode_keep_revive_status.Text)
+    assert.are.equal("免费", factory.nodes.revive_mode_free_price.Text)
+    assert.are.equal("5 金豆", factory.nodes.revive_mode_keep_revive_price.Text)
+    assert.are.equal("免费复活", button_label(free_button).Text)
+    assert.are.equal("保级复活", button_label(keep_button).Text)
 
     assert.are.equal("永久蛇身", factory.nodes.revive_shop_SNAKE_BODY_name.Text)
     assert.are.equal("5 金豆", factory.nodes.revive_shop_SNAKE_BODY_price.Text)
@@ -284,6 +287,23 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("6.0s", countdown_node.Text)
     assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
 
+    -- 非匹配 request_id 回执不得解锁按钮或修改等级/余额。
+    assert.is_false(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
+      request_id = "wrong-buy-req",
+      product = Protocol.UPGRADES.REVIVE_TIME_CARD,
+      ok = true,
+      level = 9,
+      max_level = 12,
+      currency = Protocol.CURRENCIES.GOLD_BEANS,
+      balance = 1,
+      revive_remaining_ticks = 0,
+    }))
+    assert.is_true(card_button.Disabled)
+    assert.is_false(card_button.TouchEnabled)
+    assert.are.equal("0/12", factory.nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
+    assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
+
     assert.is_true(panel:apply_receipt({
       type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
       request_id = "buy-card-1",
@@ -302,6 +322,24 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("1.0s", countdown_node.Text)
     assert.are.equal("购买成功", factory.nodes.revive_feedback_text.Text)
+
+    -- 同 tick 或更早的旧快照不得覆盖刚确认的回执余额、等级与减时后倒计时。
+    panel:Update(make_snapshot({
+      tick = 100,
+      gold_beans = 20,
+      paradise_coins = 80,
+      shop = make_shop({
+        SPEED = { level = 2, max_level = 30, price_gold_beans = 15, at_max_level = false },
+      }),
+      revive = {
+        remaining_ticks = 180,
+        total_ticks = 240,
+        available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
+      },
+    }))
+    assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
+    assert.are.equal("1/12", factory.nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
+    assert.are.equal("1.0s", countdown_node.Text)
 
     assert.is_true(panel:begin_purchase(Protocol.UPGRADES.SPEED, "buy-speed-fail"))
     assert.is_true(panel:apply_receipt({
@@ -327,9 +365,33 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_false(keep_button:simulate_click())
     assert.are.equal("待确认", factory.nodes.revive_mode_keep_revive_status.Text)
 
+    assert.is_false(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT,
+      request_id = "rev-other",
+      mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+      ok = true,
+    }))
+    assert.is_true(panel:view().visible)
+    assert.is_true(keep_button.Disabled)
+    assert.are.equal("待确认", factory.nodes.revive_mode_keep_revive_status.Text)
+
     assert.is_true(panel:apply_receipt({
       type = Protocol.MESSAGE_TYPES.REVIVE_RESULT,
       request_id = "rev-1",
+      mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+      ok = false,
+      reason = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
+    }))
+    assert.is_true(panel:view().visible)
+    assert.is_false(keep_button.Disabled)
+    assert.is_true(keep_button.TouchEnabled)
+    assert.are.equal("复活失败: 余额不足", factory.nodes.revive_feedback_text.Text)
+
+    assert.is_true(panel:begin_revive(Protocol.REVIVE_MODES.KEEP_REVIVE, "rev-1b"))
+    assert.is_false(keep_button.TouchEnabled)
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT,
+      request_id = "rev-1b",
       mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
       ok = true,
     }))
@@ -341,6 +403,66 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     end
     assert.are.equal(initial_count, factory.create_count)
     assert.are.equal(countdown_node, factory.nodes.revive_countdown_value)
+
+    -- 复活成功后可由后续等待快照重新展开；零倒计时且条件满足时免费/乐园币入口可用，商城五种商品独立投影。
+    local ready_view = panel:Update(make_snapshot({
+      tick = 340,
+      gold_beans = 50,
+      paradise_coins = 100,
+      shop = make_shop({
+        SNAKE_BODY = { level = 20, max_level = 20, price_gold_beans = 5, at_max_level = true },
+        SPEED = { level = 3, max_level = 30, price_gold_beans = 15, at_max_level = false },
+        SIZE = { level = 30, max_level = 30, price_gold_beans = 10, at_max_level = true },
+        MAGNET = { level = 1, max_level = 30, price_gold_beans = 20, at_max_level = false },
+        REVIVE_TIME_CARD = { level = 2, max_level = 12, price_gold_beans = 5, at_max_level = false },
+      }),
+      revive = {
+        remaining_ticks = 0,
+        total_ticks = 240,
+        available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN },
+      },
+    }))
+    assert.is_true(factory.nodes.revive_countdown_value:is_effectively_visible())
+    assert.are.equal("0.0s", countdown_node.Text)
+    assert.are.equal("100", factory.nodes.revive_paradise_coins_value.Text)
+    assert.is_false(free_button.Disabled)
+    assert.is_true(free_button.TouchEnabled)
+    assert.are.equal("可复活", factory.nodes.revive_mode_free_status.Text)
+    local coin_button = factory.nodes.revive_mode_paradise_coin_button
+    assert.is_false(coin_button.Disabled)
+    assert.is_true(coin_button.TouchEnabled)
+    assert.are.equal("乐园币复活", button_label(coin_button).Text)
+    assert.are.equal("100 乐园币", factory.nodes.revive_mode_paradise_coin_price.Text)
+    assert.are.equal("可复活", factory.nodes.revive_mode_paradise_coin_status.Text)
+    assert.is_true(keep_button.Disabled)
+    assert.is_false(keep_button.TouchEnabled)
+    assert.are.equal("不可用", factory.nodes.revive_mode_keep_revive_status.Text)
+
+    local shop_expectations = {
+      { id = "SNAKE_BODY", label = "永久蛇身", price = "5 金豆", level = "20/20", status = "已满级", disabled = true },
+      { id = "SPEED", label = "永久加速", price = "15 金豆", level = "3/30", status = "购买", disabled = false },
+      { id = "SIZE", label = "永久变大", price = "10 金豆", level = "30/30", status = "已满级", disabled = true },
+      { id = "MAGNET", label = "永久吸力", price = "20 金豆", level = "1/30", status = "购买", disabled = false },
+      { id = "REVIVE_TIME_CARD", label = "减时卡", price = "5 金豆", level = "2/12", status = "购买", disabled = false },
+    }
+    for _, expected in ipairs(shop_expectations) do
+      local prefix = "revive_shop_" .. expected.id
+      assert.are.equal(expected.label, factory.nodes[prefix .. "_name"].Text)
+      assert.are.equal(expected.price, factory.nodes[prefix .. "_price"].Text)
+      assert.are.equal(expected.level, factory.nodes[prefix .. "_level"].Text)
+      assert.are.equal(expected.status, factory.nodes[prefix .. "_status"].Text)
+      local button = factory.nodes[prefix .. "_button"]
+      assert.are.equal(expected.disabled, button.Disabled)
+      assert.are.equal(not expected.disabled, button.TouchEnabled)
+    end
+    assert.is_false(panel:begin_purchase(Protocol.UPGRADES.SNAKE_BODY, "req-max"))
+    assert.has_error(function()
+      ready_view.remaining_ticks = 1
+    end)
+    assert.has_error(function()
+      ready_view.shop_by_id.SPEED.enabled = false
+    end)
+    assert.are.equal(initial_count, factory.create_count)
   end)
 
   it("1920x1080、720x1280、2402x1080 多画幅几何、父子局部坐标、引擎左下换算、字号与资产均正确", function()

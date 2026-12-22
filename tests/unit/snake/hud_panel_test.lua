@@ -1,10 +1,14 @@
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
+local ArenaViewApi = require("client.arena_view.api")
 local Layout = UiKit.Layout
 local LayoutUtil = UiKit.LayoutUtil
 local Tokens = UiKit.Tokens
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local MIN_FONT_SIZE = 12
+local TICK_S = 1 / Kernel.Config.TICK_RATE
 
 local function make_snake(opts)
   opts = opts or {}
@@ -37,6 +41,33 @@ local function make_view(snake)
     local_entity_id = snake and snake.entity_id or 7,
     snakes = snake and { snake } or {},
   }
+end
+
+local function snapshot_message(seq, tick, snake)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
+    tick = tick,
+    snakes = { snake },
+    pickups = {},
+    placed = {},
+    projectiles = {},
+    effects = {},
+    revive_waiting = {},
+    local_player = {
+      entity_id = 7,
+      account_id = "acc-1",
+      gold_beans = 0,
+      paradise_coins = 0,
+      lifetime_revive_count = 0,
+      session_revive_count = 0,
+      upgrades = {
+        SNAKE_BODY = 0,
+        SPEED = 0,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+    },
+  })
 end
 
 local function node(factory, name)
@@ -160,7 +191,6 @@ end
 
 describe("client.arena_panels HUD 面板", function()
   it("Init 经注入工厂创建并缓存全部节点句柄，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.HudPanel, "client.arena_panels.api 应公开 HudPanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
@@ -222,7 +252,7 @@ describe("client.arena_panels HUD 面板", function()
       held_skill = "GoldenBell",
       buffs = {
         speed_boots_ticks = 299,
-        giantize_ticks = 0,
+        giantize_ticks = 150,
         vacuum_ticks = 60,
         golden_bell_ticks = 30,
         protection_ticks = 90,
@@ -266,11 +296,10 @@ describe("client.arena_panels HUD 面板", function()
     assert_visible(factory, "status_speed_boots_time")
     assert.are.equal("10.0s", speed_boots_time.Text)
 
-    assert_hidden(factory, {
-      "status_giantize_icon",
-      "status_giantize_name",
-      "status_giantize_time",
-    })
+    assert_visible(factory, "status_giantize_icon")
+    assert_visible(factory, "status_giantize_name")
+    assert_visible(factory, "status_giantize_time")
+    assert.are.equal("5.0s", factory.nodes.status_giantize_time.Text)
 
     assert_visible(factory, "status_vacuum_time")
     assert.are.equal("2.0s", factory.nodes.status_vacuum_time.Text)
@@ -289,6 +318,22 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal("出生保护", factory.nodes.status_protection_name.Text)
     assert_visible(factory, "status_protection_time")
     assert.are.equal("3.0s", factory.nodes.status_protection_time.Text)
+
+    local view = panel:view()
+    assert.are.equal(299, view.buffs.speed_boots.remaining_ticks)
+    assert.are.equal(150, view.buffs.giantize.remaining_ticks)
+    assert.are.equal(60, view.buffs.vacuum.remaining_ticks)
+    assert.are.equal(30, view.buffs.golden_bell.remaining_ticks)
+    assert.are.equal(90, view.protection.remaining_ticks)
+    assert.has_error(function()
+      view.score = 1
+    end)
+    assert.has_error(function()
+      view.buffs.speed_boots.remaining_ticks = 1
+    end)
+    assert.has_error(function()
+      view.protection.active = false
+    end)
 
     panel:Update(make_view(make_snake({
       score = 10,
@@ -349,6 +394,49 @@ describe("client.arena_panels HUD 面板", function()
       "status_protection_name",
       "status_protection_time",
     })
+    assert.is_false(panel:view().has_snake)
+    assert.is_nil(panel:view().held_skill_name)
+    assert.are.equal(initial_count, factory.create_count)
+
+    -- 权威积分/档位不由节数或插值帧推导，剩余倒计时也不随客户端插值 advance 本地递减。
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+    assert.is_true(arena_view:receive_message(snapshot_message(1, 10, make_snake({
+      score = 3,
+      segments = {
+        { x_m = -1, y_m = 0 },
+        { x_m = -2, y_m = 0 },
+        { x_m = -3, y_m = 0 },
+        { x_m = -4, y_m = 0 },
+      },
+      attributes = { speed_tier = 9, size_tier = 4, magnet_tier = 21 },
+      buffs = {
+        speed_boots_ticks = 1,
+        giantize_ticks = 0,
+        vacuum_ticks = 0,
+        golden_bell_ticks = 0,
+        protection_ticks = 0,
+        mud_slowed = false,
+      },
+    }))))
+    panel:Update(arena_view:view())
+    assert.are.equal("3", score_value.Text)
+    assert.are.equal("4", factory.nodes.stat_segments_value.Text)
+    assert.are.equal("9", factory.nodes.stat_speed_value.Text)
+    assert.are.equal("4", factory.nodes.stat_size_value.Text)
+    assert.are.equal("21", factory.nodes.stat_magnet_value.Text)
+    assert.are.equal("0.1s", speed_boots_time.Text)
+
+    arena_view:advance(10 * TICK_S)
+    panel:Update(arena_view:view())
+    assert.are.equal("3", score_value.Text)
+    assert.are.equal("21", factory.nodes.stat_magnet_value.Text)
+    assert.are.equal("0.1s", speed_boots_time.Text)
+    assert.are.equal(1, panel:view().buffs.speed_boots.remaining_ticks)
+
+    assert.is_true(arena_view:receive_message(snapshot_message(2, 12, make_snake())))
+    panel:Update(arena_view:view())
+    assert.is_false(panel:view().buffs.speed_boots.active)
+    assert_hidden(factory, { "status_speed_boots_time" })
     assert.are.equal(initial_count, factory.create_count)
   end)
 

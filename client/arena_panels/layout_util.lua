@@ -10,12 +10,6 @@ function LayoutUtil.valid_resolution(value)
     and value ~= math.huge
 end
 
----@param value number
----@return number
-function LayoutUtil.round(value)
-  return math.floor(value + 0.5)
-end
-
 ---@param base_size number
 ---@param scale number
 ---@param min_font_size integer
@@ -32,12 +26,6 @@ end
 ---@return integer
 function LayoutUtil.round4(value)
   return math.floor(value / 4 + 0.5) * 4
-end
-
----@param value number
----@return integer
-function LayoutUtil.floor4(value)
-  return math.floor(value / 4) * 4
 end
 
 return LayoutUtil

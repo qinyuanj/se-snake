@@ -76,7 +76,6 @@ end
 
 describe("client.arena_panels LeaderboardPanel 榜单面板", function()
   it("Init 经注入工厂创建并缓存两块榜单行与平台展示区，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.LeaderboardPanel, "client.arena_panels.api 应公开 LeaderboardPanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.LeaderboardPanel.new(factory)
     panel:Init()

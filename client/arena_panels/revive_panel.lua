@@ -189,15 +189,13 @@ function RevivePanel.new(factory, options)
   end
   local on_revive = nil
   local on_purchase = nil
-  local model = nil
   if type(options) == "table" then
     on_revive = options.on_revive
     on_purchase = options.on_purchase
-    model = options.model
   end
   return setmetatable({
     _factory = factory,
-    _model = model or ReviveModel.new(),
+    _model = ReviveModel.new(),
     _on_revive = on_revive,
     _on_purchase = on_purchase,
     _initialized = false,
