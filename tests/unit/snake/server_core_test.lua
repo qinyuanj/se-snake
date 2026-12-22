@@ -294,7 +294,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local initial = sim:snapshot().snakes[1]
     assert.are.equal(initial_ticks, initial.buffs.protection_ticks)
     assert.are.equal("integer", math.type(initial.buffs.protection_ticks))
-    assert.is_true(Core.Spawn.is_invulnerable(initial))
+    assert.is_true(Core.Collision.is_invulnerable(initial))
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(initial_ticks, events[1].protection_ticks)
@@ -303,31 +303,31 @@ describe("server.arena 公开门面：权威模拟骨架", function()
       sim:step()
       local current = sim:snapshot().snakes[1]
       assert.are.equal(remaining, current.buffs.protection_ticks)
-      assert.is_true(Core.Spawn.is_invulnerable(current))
+      assert.is_true(Core.Collision.is_invulnerable(current))
     end
 
     sim:step()
     local expired = sim:snapshot().snakes[1]
     assert.are.equal(0, expired.buffs.protection_ticks)
-    assert.is_false(Core.Spawn.is_invulnerable(expired))
+    assert.is_false(Core.Collision.is_invulnerable(expired))
     sim:step()
     assert.are.equal(0, sim:snapshot().snakes[1].buffs.protection_ticks)
   end)
 
   it("统一无敌判定同时覆盖出生保护与金钟罩，并支持权威态与快照态", function()
-    assert.is_true(Core.Spawn.is_invulnerable({ protection_ticks = 1, golden_bell_ticks = 0 }))
-    assert.is_true(Core.Spawn.is_invulnerable({ protection_ticks = 0, golden_bell_ticks = 1 }))
-    assert.is_false(Core.Spawn.is_invulnerable({ protection_ticks = 0, golden_bell_ticks = 0 }))
-    assert.is_true(Core.Spawn.is_invulnerable({
+    assert.is_true(Core.Collision.is_invulnerable({ protection_ticks = 1, golden_bell_ticks = 0 }))
+    assert.is_true(Core.Collision.is_invulnerable({ protection_ticks = 0, golden_bell_ticks = 1 }))
+    assert.is_false(Core.Collision.is_invulnerable({ protection_ticks = 0, golden_bell_ticks = 0 }))
+    assert.is_true(Core.Collision.is_invulnerable({
       buffs = { protection_ticks = 1, golden_bell_ticks = 0 },
     }))
-    assert.is_true(Core.Spawn.is_invulnerable({
+    assert.is_true(Core.Collision.is_invulnerable({
       buffs = { protection_ticks = 0, golden_bell_ticks = 1 },
     }))
-    assert.is_false(Core.Spawn.is_invulnerable({
+    assert.is_false(Core.Collision.is_invulnerable({
       buffs = { protection_ticks = 0, golden_bell_ticks = 0 },
     }))
-    assert.is_false(Core.Spawn.is_invulnerable(nil))
+    assert.is_false(Core.Collision.is_invulnerable(nil))
   end)
 
   it("同一会话复活沿用已选配色，并在其他存活蛇净空之外重新出生", function()
@@ -380,7 +380,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local other = snap.snakes[2]
     assert.are.equal(9, revived.color_index)
     assert.are.equal(Config.SPAWN.PROTECTION_S * Config.TICK_RATE, revived.buffs.protection_ticks)
-    assert.is_true(Core.Spawn.is_invulnerable(revived))
+    assert.is_true(Core.Collision.is_invulnerable(revived))
 
     local clearance_m = Config.SPAWN.SNAKE_CLEARANCE_M
     assert.is_true(revived.x_m >= -half_width_m + margin_m)
