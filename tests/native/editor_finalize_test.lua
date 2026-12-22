@@ -91,7 +91,7 @@ describe("editor_finalize 严格 validate", function()
     assert.are.equal(0, cli.calls.push)
   end)
 
-  it("validate 退出 0 但 meta.warnings 非空时失败", function()
+  it("validate 的 meta.warnings 或 data.warnings 非空时失败", function()
     local cli = fake_cli({
       validate = respond(0, {
         ok = true,
@@ -104,13 +104,11 @@ describe("editor_finalize 严格 validate", function()
     assert.are.equal("validate-failed", res.reason)
     assert.matches("meta.warnings", res.message, 1, true)
     assert.are.equal(0, cli.calls.diff)
-  end)
 
-  it("validate data.warnings 非空时失败", function()
-    local cli = fake_cli({
+    cli = fake_cli({
       validate = respond(0, { ok = true, data = { valid = true, issues = {}, warnings = { "w" } }, meta = {} }),
     })
-    local res = finalize.run(WS, {}, cli)
+    res = finalize.run(WS, {}, cli)
     assert.are.equal("validate-failed", res.reason)
     assert.matches("data.warnings", res.message, 1, true)
   end)
@@ -195,16 +193,14 @@ describe("editor_finalize diff 判定", function()
     end
   end)
 
-  it("diff 输出不是合法 JSON 时 fail-closed", function()
+  it("diff 非法 JSON 或 only-on-map 缺路径时 fail-closed", function()
     local res = finalize.preflight(WS, {}, fake_cli({
       diffs = { editor_cli.parse_json_response(0, "changelist: only-local=0", "") },
     }))
     assert.are.equal("failed", res.status)
     assert.are.equal("diff-failed", res.reason)
-  end)
 
-  it("only-on-map 只有计数没有路径时 fail-closed", function()
-    local res = finalize.preflight(WS, { allow_delete = true }, fake_cli({
+    res = finalize.preflight(WS, { allow_delete = true }, fake_cli({
       diffs = { respond(0, { ok = true, data = { channel = "editor", changelist = {
         ["only-local"] = 0, differs = 0, ["only-on-map"] = 2, unchanged = 3,
       } } }) },
@@ -285,9 +281,13 @@ describe("editor_finalize 推送与删除", function()
     assert.are.equal(0, cli.calls.push)
   end)
 
-  it("preflight 授权后通过", function()
+  it("preflight 在删除授权或 realms 匹配时放行", function()
     local res = finalize.preflight(WS, { allow_delete = true },
       fake_cli({ diffs = { diff_ok({ map_only = { "server/old.lua" } }) } }))
+    assert.are.same({ status = "ok" }, res)
+
+    res = finalize.preflight(WS, { realms = { "server" } },
+      fake_cli({ diffs = { diff_ok({ map_only = { "client/old.lua" } }) } }))
     assert.are.same({ status = "ok" }, res)
   end)
 
@@ -301,12 +301,6 @@ describe("editor_finalize 推送与删除", function()
     local cli = fake_cli({ diffs = { mixed } })
     assert.are.equal("mixed-map-only", finalize.run(WS, { allow_delete = true }, cli).reason)
     assert.are.equal(0, cli.calls.push)
-  end)
-
-  it("opts.realms 决定三端归属", function()
-    local res = finalize.preflight(WS, { realms = { "server" } },
-      fake_cli({ diffs = { diff_ok({ map_only = { "client/old.lua" } }) } }))
-    assert.are.same({ status = "ok" }, res)
   end)
 
   it("仅三端外文件时 verified，记录 foreign 且不带 delete", function()

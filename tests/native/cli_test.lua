@@ -1,4 +1,3 @@
-local cli = require("tools.cli")
 local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
 local seam = require("tools.seam")
@@ -23,25 +22,26 @@ local function run_cli(args)
 end
 
 describe("CLI", function()
-  it("公开命令封闭为有序 9 个子命令且每项都有模块与摘要", function()
-    local names = {}
-    for _, command in ipairs(cli.commands) do
-      names[#names + 1] = command.name
-      assert.is_string(command.mod)
-      assert.is_string(command.summary)
-    end
-    assert.are.equal(9, #names)
-    assert.are.same(EXPECTED_COMMANDS, names)
-  end)
-
   it("顶层帮助列出全部命令，缺省与 -h 都退出 0", function()
     for _, args in ipairs({ {}, { "--help" }, { "-h" } }) do
       local code, out = run_cli(args)
       assert.are.equal(0, code, out)
       assert.matches("用法", out)
-      for _, name in ipairs(EXPECTED_COMMANDS) do
-        assert.is_truthy(out:find(name, 1, true), "顶层帮助缺少 " .. name)
+      local names = {}
+      local in_commands = false
+      for line in out:gmatch("[^\n]+") do
+        if line:find("子命令：", 1, true) then
+          in_commands = true
+        elseif in_commands then
+          local name = line:match("^  ([%w%-]+)%s+%S")
+          if name then
+            names[#names + 1] = name
+          elseif #names > 0 then
+            break
+          end
+        end
       end
+      assert.are.same(EXPECTED_COMMANDS, names)
     end
   end)
 
