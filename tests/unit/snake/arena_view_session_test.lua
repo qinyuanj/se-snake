@@ -13,6 +13,12 @@ local GOLDEN_BELL_TICKS = assert(math.tointeger(
 local INK_BOMB_FLIGHT_TICKS = assert(math.tointeger(
   Kernel.Config.SKILLS.InkBomb.FLIGHT_S * Kernel.Config.TICK_RATE
 ))
+local FIRE_RING_EFFECT_TICKS = assert(math.tointeger(
+  Kernel.Config.SKILLS.FireRing.EXPAND_EFFECT_DURATION_S * Kernel.Config.TICK_RATE
+))
+local SCALPEL_EFFECT_TICKS = assert(math.tointeger(
+  Kernel.Config.SKILLS.Scalpel.SLASH_EFFECT_DURATION_S * Kernel.Config.TICK_RATE
+))
 local TURRET_ATTACK_TICKS = ArenaViewApi.Config.TIMING.AutoTurretAttackTicks
 
 local function make_snake(account_id, golden_bell_ticks, entity_id)
@@ -39,14 +45,14 @@ local function make_snake(account_id, golden_bell_ticks, entity_id)
   }
 end
 
-local function make_snapshot(seq, tick, snakes)
+local function make_snapshot(seq, tick, snakes, effects)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
     tick = tick,
     snakes = snakes or {},
     pickups = {},
     placed = {},
     projectiles = {},
-    effects = {},
+    effects = effects or {},
     revive_waiting = {},
   })
 end
@@ -338,6 +344,191 @@ describe("client ArenaView 双流生命周期", function()
     assert.are.equal(expected_remaining, attack.descriptor.remaining_ticks)
     assert.are.equal(expected_progress, attack.descriptor.progress)
     assert.are.equal(53, arena_view:view().latest_tick)
+  end)
+
+  it("事件推进视觉水位后旧快照不回收未确认 FireRing 且仍更新其余状态", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 50)))
+    assert.is_false(arena_view:receive_message(make_event(2, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 54,
+        entity_id = 7,
+        skill = Protocol.SKILLS.FIRE_RING,
+        x_m = 5,
+        y_m = 6,
+        heading_rad = 0,
+        radius_m = 5,
+        duration_ticks = FIRE_RING_EFFECT_TICKS,
+      },
+    })))
+    assert.is_false(arena_view:receive_message(make_event(3, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 55,
+        entity_id = 8,
+        skill = Protocol.SKILLS.INK_BOMB,
+        x_m = 0,
+        y_m = 0,
+        heading_rad = 0,
+        target_x_m = 20,
+        target_y_m = 0,
+        radius_m = 5,
+        duration_ticks = INK_BOMB_FLIGHT_TICKS,
+      },
+    })))
+    local ring = factory:find_active("FireRing")
+    assert.is_false(ring.destroyed)
+
+    local delayed = make_snapshot(4, 53, {
+      make_snake("acc-1", GOLDEN_BELL_TICKS, 7),
+    })
+    delayed.effects = {}
+    assert.is_true(arena_view:receive_message(delayed))
+
+    assert.are.equal(53, arena_view:view().latest_tick)
+    assert.is_false(ring.destroyed)
+    assert.is_true(ring.active)
+    assert.are.equal(ring, factory:find_active("FireRing"))
+    local shield = factory:find_active("GoldenBellShield")
+    assert.are.equal(7, shield.descriptor.entity_id)
+    assert.are.equal(GOLDEN_BELL_TICKS, shield.descriptor.remaining_ticks)
+    assert.are.equal(1, #factory:active_records("InkBombWarning"))
+
+    assert.is_true(arena_view:receive_message(make_snapshot(5, 56)))
+    assert.is_true(ring.destroyed)
+    assert.are.equal(0, #factory:active_records("FireRing"))
+  end)
+
+  it("事件推进视觉水位后旧快照不回收未确认 ScalpelSlash 且非旧快照仍按原行为回收", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 50)))
+    assert.is_false(arena_view:receive_message(make_event(2, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 54,
+        entity_id = 8,
+        skill = Protocol.SKILLS.SCALPEL,
+        x_m = 1,
+        y_m = 2,
+        heading_rad = 0,
+        length_m = 10,
+        width_m = 2,
+        duration_ticks = SCALPEL_EFFECT_TICKS,
+      },
+    })))
+    assert.is_false(arena_view:receive_message(make_event(3, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 55,
+        entity_id = 7,
+        skill = Protocol.SKILLS.INK_BOMB,
+        x_m = 0,
+        y_m = 0,
+        heading_rad = 0,
+        target_x_m = 20,
+        target_y_m = 0,
+        radius_m = 5,
+        duration_ticks = INK_BOMB_FLIGHT_TICKS,
+      },
+    })))
+    local slash = factory:find_active("ScalpelSlash")
+    assert.are.equal(10, slash.descriptor.length_m)
+
+    assert.is_true(arena_view:receive_message(make_snapshot(4, 53, {
+      make_snake("acc-1", GOLDEN_BELL_TICKS, 7),
+    })))
+    assert.are.equal(53, arena_view:view().latest_tick)
+    assert.is_false(slash.destroyed)
+    assert.is_true(slash.active)
+    assert.are.equal(slash, factory:find_active("ScalpelSlash"))
+    assert.are.equal(10, slash.descriptor.length_m)
+    assert.is_not_nil(factory:find_active("GoldenBellShield"))
+
+    assert.is_true(arena_view:receive_message(make_snapshot(5, 56)))
+    assert.is_true(slash.destroyed)
+    assert.are.equal(0, #factory:active_records("ScalpelSlash"))
+  end)
+
+  it("事件特效获权威快照确认后仍随真实快照消失回收", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
+    assert.is_false(arena_view:receive_message(make_event(1, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 60,
+        entity_id = 7,
+        skill = Protocol.SKILLS.FIRE_RING,
+        x_m = 5,
+        y_m = 6,
+        heading_rad = 0,
+        radius_m = 5,
+        duration_ticks = FIRE_RING_EFFECT_TICKS,
+      },
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 60,
+        entity_id = 8,
+        skill = Protocol.SKILLS.SCALPEL,
+        x_m = 1,
+        y_m = 2,
+        heading_rad = 0,
+        length_m = 10,
+        width_m = 2,
+        duration_ticks = SCALPEL_EFFECT_TICKS,
+      },
+    })))
+    local ring = factory:find_active("FireRing")
+    local slash = factory:find_active("ScalpelSlash")
+
+    assert.is_true(arena_view:receive_message(make_snapshot(2, 60, nil, {
+      {
+        entity_id = 70,
+        kind = Protocol.EFFECT_KINDS.FIRE_RING,
+        owner_id = 7,
+        x_m = 5,
+        y_m = 6,
+        radius_m = 5,
+        remaining_ticks = FIRE_RING_EFFECT_TICKS,
+      },
+      {
+        entity_id = 80,
+        kind = Protocol.EFFECT_KINDS.SCALPEL_SLASH,
+        owner_id = 8,
+        x_m = 1,
+        y_m = 2,
+        heading_rad = 0,
+        length_m = 10,
+        width_m = 2,
+        remaining_ticks = SCALPEL_EFFECT_TICKS,
+      },
+    })))
+    assert.are.equal(ring, factory:find_active("FireRing"))
+    assert.are.equal(slash, factory:find_active("ScalpelSlash"))
+    assert.are.equal(70, ring.descriptor.entity_id)
+    assert.are.equal(80, slash.descriptor.entity_id)
+
+    local next_snapshot = make_snapshot(3, 62, nil, {
+      {
+        entity_id = 70,
+        kind = Protocol.EFFECT_KINDS.FIRE_RING,
+        owner_id = 7,
+        x_m = 5,
+        y_m = 6,
+        radius_m = 5,
+        remaining_ticks = FIRE_RING_EFFECT_TICKS - 2,
+      },
+    })
+    assert.is_true(arena_view:receive_message(next_snapshot))
+    assert.is_true(slash.destroyed)
+    assert.is_false(ring.destroyed)
+    assert.are.equal(FIRE_RING_EFFECT_TICKS - 2, ring.descriptor.remaining_ticks)
+
+    assert.is_true(arena_view:receive_message(make_snapshot(4, 64)))
+    assert.is_true(ring.destroyed)
+    assert.are.equal(0, #factory:active_records("FireRing"))
   end)
 
   it("两流渲染异常分别隔离且不阻断相机推进", function()

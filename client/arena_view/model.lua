@@ -757,9 +757,11 @@ end
 ---@param tick integer
 ---@param effects table[]
 ---@param generation integer
-function Model:_reconcile_effects(tick, effects, generation)
+---@param snapshot_tick integer?
+function Model:_reconcile_effects(tick, effects, generation, snapshot_tick)
   local entries = self._effect_entries
   local by_entity = self._effect_by_entity
+  local unconfirmed_cutoff_tick = snapshot_tick or tick
   for i = 1, #effects do
     local source = effects[i]
     local kind = source.kind
@@ -816,7 +818,7 @@ function Model:_reconcile_effects(tick, effects, generation)
         state.active = false
         Model.deactivate(state.entry)
         by_entity[state.entity_id] = nil
-      elseif state.entity_id == nil and tick > state.started_tick then
+      elseif state.entity_id == nil and unconfirmed_cutoff_tick > state.started_tick then
         state.active = false
         Model.deactivate(state.entry)
       else
@@ -1302,7 +1304,7 @@ function Model:apply_snapshot(snapshot)
   self:_reconcile_snakes(snapshot.snakes or EMPTY, generation)
   self:_reconcile_ink_bombs(visual_tick, snapshot.projectiles or EMPTY, generation)
   self:_reconcile_mud_swamps(visual_tick, snapshot.placed or EMPTY, generation)
-  self:_reconcile_effects(visual_tick, snapshot.effects or EMPTY, generation)
+  self:_reconcile_effects(visual_tick, snapshot.effects or EMPTY, generation, tick)
   self:_reconcile_turrets(visual_tick, snapshot.placed or EMPTY, generation)
   self:_reconcile_mines(visual_tick, snapshot.placed or EMPTY, generation)
   self:_refresh_view()
