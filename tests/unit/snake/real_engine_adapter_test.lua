@@ -582,11 +582,11 @@ describe("真实引擎宿主接入与入口启动", function()
     local gm_signal = player:GetCustomEventSignal(Config.EVENTS.GM)
     assert.is_not_nil(gm_signal)
     gm_signal:Fire({
-      action = "set_score",
+      action = "score.set",
       target_id = entity_id,
       x_m = 12.5,
       y_m = -4.5,
-      value = 10,
+      value = 999,
       text = "GM",
     })
     fake:advance_time(FIXED_STEP_S)
@@ -599,9 +599,9 @@ describe("真实引擎宿主接入与入口启动", function()
 
     -- 非法 payload 与普通 GM 载荷一律被静默拒绝。
     gm_signal:Fire("not-a-table")
-    gm_signal:Fire({ action = "set_score", unknown = 1 })
+    gm_signal:Fire({ action = "score.set", unknown = 1 })
     gm_signal:Fire({ action = "bad action!" })
-    gm_signal:Fire({ action = "set_score", x_m = 101 })
+    gm_signal:Fire({ action = "score.set", x_m = 101 })
     gm_signal:Fire({})
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(0, #events)
@@ -609,7 +609,7 @@ describe("真实引擎宿主接入与入口启动", function()
     -- 普通玩家 RemoteEvent 直接发送 gm_command 必须被拒绝，且不破坏后续正常指令。
     local forged = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 3, {
       request_id = "forged-gm",
-      action = "set_score",
+      action = "score.set",
       target_id = entity_id,
       value = 999,
     })
@@ -620,17 +620,25 @@ describe("真实引擎宿主接入与入口启动", function()
     local snapshot_after_forge = assert(Protocol.decode(
       fake:outbound(Protocol.CHANNELS.SNAPSHOT)[#fake:outbound(Protocol.CHANNELS.SNAPSHOT)].payload
     ))
-    assert.are.equal(score_before, snapshot_after_forge.snakes[1].score)
+    local snake_after_forge = assert(HostTestHelpers.find_snake_by_account(snapshot_after_forge, "acc-1"))
+    assert.are.equal(score_before, snake_after_forge.score)
+    assert.are.equal(0, #events)
 
-    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
-      direction_x = 1,
-      direction_y = 0,
+    -- 被拒绝的伪造 GM 不得占用 seq=3，同序号合法转向仍须改变蛇头朝向。
+    local heading_before_turn = snake_after_forge.heading_rad
+    local turn_target_x = -math.sin(heading_before_turn)
+    local turn_target_y = math.cos(heading_before_turn)
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 3, {
+      direction_x = turn_target_x,
+      direction_y = turn_target_y,
     }))
-    fake:advance_time(FIXED_STEP_S)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local latest = assert(Protocol.decode(
       fake:outbound(Protocol.CHANNELS.SNAPSHOT)[#fake:outbound(Protocol.CHANNELS.SNAPSHOT)].payload
     ))
     assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, latest.type)
+    local snake_after_turn = assert(HostTestHelpers.find_snake_by_account(latest, "acc-1"))
+    assert.are_not.equal(heading_before_turn, snake_after_turn.heading_rad)
   end)
 
   it("每玩家快照携带 local_player 并在复活成功后回传 REVIVE_RESULT 回执", function()

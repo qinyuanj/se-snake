@@ -601,6 +601,100 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[2].reason)
   end)
 
+  it("购买落盘后超时且玩家仍具复活资格时，retry_pending_purchase 幂等补完只扣一次并发唯一成功回执", function()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local initial_balance = body_price * 2
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(
+      initial_balance,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+
+    local receipts = {}
+    fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(wire)
+      receipts[#receipts + 1] = assert(Protocol.decode(wire))
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "host-positive-enter-1",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "host-positive-color-1",
+      color_index = 2,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    local request_id = "host-timeout-positive-1"
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(0, #receipts)
+
+    -- Host 默认共 4 次尝试：前 3 次写前失败，第 4 次落盘后超时，玩家全程未复活。
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    assert.are.equal(initial_balance - body_price, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_not_nil(account_store.data["acc-1"].processed_requests[request_id])
+    assert.are.equal(0, #receipts)
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local failed_snap = assert(latest_snapshot_for(fake, player))
+    assert.is_not_nil(failed_snap.local_player)
+    assert.is_not_nil(failed_snap.local_player.revive)
+    assert.are.equal(1, #failed_snap.revive_waiting)
+    assert.are.equal(initial_balance, failed_snap.local_player.gold_beans)
+    assert.are.equal(0, failed_snap.local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+
+    local retry_ok, retry_status = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_true(retry_ok)
+    assert.are.equal("completed", retry_status)
+    assert.are.equal(initial_balance - body_price, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].ok)
+    assert.are.equal(request_id, receipts[1].request_id)
+    assert.are.equal(1, receipts[1].level)
+    assert.are.equal(body_price, receipts[1].cost)
+    assert.are.equal(initial_balance - body_price, receipts[1].balance)
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local completed_snap = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(initial_balance - body_price, completed_snap.local_player.gold_beans)
+    assert.are.equal(1, completed_snap.local_player.upgrades.SNAKE_BODY)
+    assert.is_not_nil(completed_snap.local_player.revive)
+    assert.are.equal(1, #completed_snap.revive_waiting)
+
+    -- 补完一次后 pending 已清除，不可再次补完或重复回执。
+    local again_ok, again_err = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_false(again_ok)
+    assert.are.equal("no_pending_purchase", again_err)
+    assert.are.equal(1, #receipts)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(initial_balance - body_price, account_store.data["acc-1"].gold_beans)
+    local order_count = 0
+    for i = 1, #account_store.data["acc-1"].processed_request_order do
+      if account_store.data["acc-1"].processed_request_order[i] == request_id then
+        order_count = order_count + 1
+      end
+    end
+    assert.are.equal(1, order_count)
+  end)
+
   it("无榜单事件的拍不调度榜单事务任务", function()
     local tasks = install_deferred_task_queue(fake)
     assert.is_true(ServerApp.Host.mount())
