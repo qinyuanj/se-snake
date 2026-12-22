@@ -674,6 +674,7 @@ describe("server.gate Host 宿主适配", function()
           count = count + 1
         end
       end
+      return count
     end
     local count_before_leave = count_snapshots_for(player1)
     fake:remove_player(player1)
