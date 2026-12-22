@@ -4,6 +4,7 @@ local Protocol = require("common.arena_messages.api").Protocol
 local ClientApp = require("client.gate.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
+local Revive = require("server.arena.revive")
 local SpatialGrid = require("server.arena.spatial_grid")
 local ServerApp = require("server.gate.api")
 
@@ -304,5 +305,47 @@ describe("宿主快照广播定标行为", function()
     assert.is_true(#snapshot.pickups > 0, "裁剪快照必须包含近处拾取物")
     assert.is_true(pickup_ids[near_pickup.entity_id], "确定性近处拾取物必须保留")
     assert.is_nil(pickup_ids[far_pickup.entity_id], "确定性远处拾取物必须剔除")
+  end)
+
+  it("复活等待快照以死亡坐标裁剪并移除本地蛇", function()
+    local room = FullRoom.new()
+    local state = room.state
+    local local_account_id = room.account_ids[1]
+    local local_snake = assert(state:find_snake_by_account(local_account_id))
+    local near_snake = assert(state:find_snake_by_account(room.account_ids[2]))
+    local far_snake = assert(state:find_snake_by_account(room.account_ids[3]))
+    local radius_m = Protocol.SNAPSHOT.CLIP_RADIUS_M
+    local death_x_m = 2 * radius_m
+    local death_y_m = -radius_m
+
+    local_snake.x_m = death_x_m
+    local_snake.y_m = death_y_m
+    local_snake.segment_count = 0
+    near_snake.x_m = death_x_m + radius_m - 5
+    near_snake.y_m = death_y_m
+    near_snake.segment_count = 0
+    far_snake.x_m = death_x_m + radius_m + 15
+    far_snake.y_m = death_y_m
+    far_snake.segment_count = 0
+
+    local local_entity_id = local_snake.entity_id
+    assert.is_true(Revive.begin_waiting(state, local_snake))
+    for i = 1, state.snake_capacity do
+      if state.snakes[i] == local_snake then
+        assert.is_true(state:release_snake_at(i))
+        break
+      end
+    end
+
+    local encoder = Protocol.SnapshotEncoder.new()
+    local wire = room:write_snapshot(1, local_account_id, encoder)
+    local snapshot = assert(Protocol.decode(wire))
+    local snake_ids = {}
+    for i = 1, #snapshot.snakes do
+      snake_ids[snapshot.snakes[i].entity_id] = true
+    end
+    assert.is_nil(snake_ids[local_entity_id], "复活等待期间本地蛇必须不存在")
+    assert.is_true(snake_ids[near_snake.entity_id], "死亡坐标附近的其他蛇必须保留")
+    assert.is_nil(snake_ids[far_snake.entity_id], "死亡坐标远处的其他蛇必须剔除")
   end)
 end)
