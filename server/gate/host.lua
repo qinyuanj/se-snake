@@ -1,4 +1,3 @@
-local spoke = require("common.packages.spoke.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Runtime = require("server.gate.runtime")
@@ -61,28 +60,7 @@ for _, pickup_kind in pairs(Protocol.PICKUP_KINDS) do
   GM_PICKUP_SET[pickup_kind] = true
 end
 
--- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
-local StaticScope = spoke.Epoch.extend("StaticScope", {
-  auto_arm_tick_after_init = false,
-  constructor = function(self, block)
-    if block ~= nil and type(block) ~= "function" then
-      error("StaticScope.new expects a block function", 2)
-    end
-    self._block = block
-  end,
-  init = function(self, s)
-    local block = self._block
-    self._block = nil
-    if block ~= nil then
-      block(s)
-    end
-    return nil
-  end,
-})
-
-local Host = {
-  StaticScope = StaticScope,
-}
+local Host = {}
 
 ---@class ServerHostConnection
 ---@field Disconnect fun(self: ServerHostConnection)

@@ -1,4 +1,3 @@
-local spoke = require("common.packages.spoke.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Kernel = require("common.arena_rules.api")
 local UiKit = require("client.arena_panels.api")
@@ -6,28 +5,7 @@ local Channel = require("client.gate.channel")
 local Input = require("client.gate.input")
 local ArenaViewApi = require("client.arena_view.api")
 
--- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
-local StaticScope = spoke.Epoch.extend("StaticScope", {
-  auto_arm_tick_after_init = false,
-  constructor = function(self, initFn)
-    if initFn ~= nil and type(initFn) ~= "function" then
-      error("StaticScope.new expects a block function", 2)
-    end
-    self._init_fn = initFn
-  end,
-  init = function(self, s)
-    local initFn = self._init_fn
-    self._init_fn = nil
-    if initFn ~= nil then
-      initFn(s)
-    end
-    return nil
-  end,
-})
-
-local Bootstrap = {
-  StaticScope = StaticScope,
-}
+local Bootstrap = {}
 
 ---@type ClientBootstrapSession?
 local active_session = nil

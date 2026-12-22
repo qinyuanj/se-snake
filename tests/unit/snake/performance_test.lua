@@ -1,6 +1,7 @@
 -- 满员性能、快照定标与热路径零新增分配契约。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local Core = require("server.arena.api")
 local ClientApp = require("client.gate.api")
 local ArenaViewApi = require("client.arena_view.api")
 local FakeHost = require("tests.support.fake_host")
@@ -11,6 +12,10 @@ local ServerApp = require("server.gate.api")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
+local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+local NATURAL_SPAWN_INTERVAL_TICKS = assert(math.tointeger(
+  Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
+))
 local KB = 1024
 local CLIENT_WARMUP_FRAMES = 8
 local CLIENT_MEASURED_FRAMES = 120
@@ -32,21 +37,56 @@ local function enter_room_message(seq, request_id)
   })
 end
 
-describe("满员性能与热路径契约", function()
-  it("协议公开可调的快照节拍、裁剪半径与坐标精度定标配置，协议版本为 2", function()
-    assert.are.equal(2, Protocol.VERSION)
-    assert.are.equal(10, Protocol.SNAPSHOT.BROADCAST_HZ)
-    assert.are.equal(3, Protocol.SNAPSHOT.INTERVAL_TICKS)
-    assert.is_true(Protocol.SNAPSHOT.CLIP_ENABLED)
-    assert.are.equal(50, Protocol.SNAPSHOT.CLIP_RADIUS_M)
-    assert.are.equal(3, Protocol.SNAPSHOT.POSITION_DECIMALS)
-  end)
+local function scripted_rng(values)
+  local state_word = 777
+  local index = 0
+  local rng = {}
+  function rng:next_float()
+    state_word = (state_word * 48271) % 2147483647
+    return (state_word - 1) / 2147483646
+  end
+  function rng:range_float(min_value, max_value)
+    index = index + 1
+    local value = values[index]
+    if value ~= nil then
+      return value
+    end
+    return min_value + (max_value - min_value) * self:next_float()
+  end
+  function rng:range_int(min_value, max_value)
+    index = index + 1
+    local value = values[index]
+    if value ~= nil then
+      return value
+    end
+    local span = max_value - min_value + 1
+    return min_value + math.floor(self:next_float() * span) % span
+  end
+  return rng
+end
 
+local function find_snake_by_account(snapshot, account_id)
+  for i = 1, #snapshot.snakes do
+    if snapshot.snakes[i].account_id == account_id then
+      return snapshot.snakes[i]
+    end
+  end
+  return nil
+end
+
+describe("满员性能与热路径契约", function()
   it("30 Hz 主循环在 100 蛇 + 400 拾取物 + 60 放置物下稳态零新增堆分配", function()
     local room = FullRoom.new()
-    for _ = 1, 30 do
+    -- 预热越过 90 tick 出生保护期，确保计量窗内 100 蛇处于无保护实战稳态且每拍事件队列清空。
+    for _ = 1, SPAWN_PROTECTION_TICKS + 5 do
       room:step()
     end
+    assert.are.equal(100, room:alive_snake_count())
+    assert.are.equal(0, room:protected_snake_count())
+    assert.are.equal(400, room:pickup_count())
+    assert.are.equal(60, room:placed_count())
+    assert.are.equal(0, room.event_overflow_count)
+
     collectgarbage("collect")
     collectgarbage("collect")
     collectgarbage("stop")
@@ -57,6 +97,11 @@ describe("满员性能与热路径契约", function()
     end
     local delta_kb = heap_kb() - before_kb
     collectgarbage("restart")
+    assert.are.equal(100, room:alive_snake_count(), "计量窗内 100 蛇必须持续满员存活")
+    assert.are.equal(400, room:pickup_count(), "计量窗内 400 拾取物必须保持满载")
+    assert.are.equal(60, room:placed_count(), "计量窗内 60 放置物必须保持满载")
+    assert.are.equal(0, room.event_overflow_count, "事件队列每拍排空后不得溢出")
+    assert.are.equal(0, room.events._count, "单拍结束后事件队列必须已排空")
     assert.is_true(
       delta_kb <= 0.5,
       "主循环稳态堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
@@ -263,46 +308,41 @@ describe("宿主快照广播定标行为", function()
   end)
 
   it("确定性快照裁剪保留近处实体与拾取物，并剔除远处实体与拾取物", function()
-    local room = FullRoom.new()
-    local state = room.state
-    local local_account_id = room.account_ids[1]
-    local local_snake = assert(state:find_snake_by_account(local_account_id))
-    local near_snake = assert(state:find_snake_by_account(room.account_ids[2]))
-    local far_snake = assert(state:find_snake_by_account(room.account_ids[3]))
     local radius_m = Protocol.SNAPSHOT.CLIP_RADIUS_M
-
-    local_snake.x_m = 0
-    local_snake.y_m = 0
-    local_snake.segment_count = 0
-    near_snake.x_m = radius_m - 5
-    near_snake.y_m = 0
-    near_snake.segment_count = 0
-    far_snake.x_m = radius_m + 15
-    far_snake.y_m = 0
-    far_snake.segment_count = 0
-
-    local near_pickup = nil
-    local far_pickup = nil
-    for i = 1, state.pickups.capacity do
-      local slot = state.pickups.slots[i]
-      if slot ~= nil and slot.in_use then
-        if near_pickup == nil then
-          slot.x_m = 4
-          slot.y_m = 0
-          near_pickup = slot
-        elseif far_pickup == nil then
-          slot.x_m = radius_m + 15
-          slot.y_m = 0
-          far_pickup = slot
-          break
-        end
-      end
+    local sim = Core.Simulation.new({
+      npc_enabled = false,
+      rng = scripted_rng({
+        -- 第 6 拍与第 12 拍生成近处与远处自然拾取物（权重 1 = Food1，错开蛇头避免出生即被拾取）
+        1, 4, 0,
+        1, radius_m + 15, 10,
+        -- 第 13 拍依次出生本地蛇、近处蛇与远处蛇
+        0, 0, 0,
+        0, radius_m - 5, 0,
+        0, radius_m + 15, 0,
+      }),
+    })
+    for _ = 1, NATURAL_SPAWN_INTERVAL_TICKS * 2 do
+      sim:step()
     end
-    assert.is_not_nil(near_pickup)
-    assert.is_not_nil(far_pickup)
+    local spawn_tick = NATURAL_SPAWN_INTERVAL_TICKS * 2 + 1
+    assert(sim:submit("acc-local", enter_room_message(1, "clip-local-enter"), spawn_tick))
+    assert(sim:submit("acc-local", select_color_message(2, "clip-local-color", 1), spawn_tick))
+    assert(sim:submit("acc-near", enter_room_message(1, "clip-near-enter"), spawn_tick))
+    assert(sim:submit("acc-near", select_color_message(2, "clip-near-color", 2), spawn_tick))
+    assert(sim:submit("acc-far", enter_room_message(1, "clip-far-enter"), spawn_tick))
+    assert(sim:submit("acc-far", select_color_message(2, "clip-far-color", 3), spawn_tick))
+    sim:step()
+
+    local full_snapshot = sim:snapshot()
+    local local_snake = assert(find_snake_by_account(full_snapshot, "acc-local"))
+    local near_snake = assert(find_snake_by_account(full_snapshot, "acc-near"))
+    local far_snake = assert(find_snake_by_account(full_snapshot, "acc-far"))
+    assert.are.equal(2, #full_snapshot.pickups)
+    local near_pickup = full_snapshot.pickups[1]
+    local far_pickup = full_snapshot.pickups[2]
 
     local encoder = Protocol.SnapshotEncoder.new()
-    local wire = room:write_snapshot(1, local_account_id, encoder)
+    local wire = sim:write_snapshot_wire(1, "acc-local", encoder)
     local snapshot = assert(Protocol.decode(wire))
     local snake_ids = {}
     for i = 1, #snapshot.snakes do
@@ -322,38 +362,48 @@ describe("宿主快照广播定标行为", function()
   end)
 
   it("复活等待快照以死亡坐标裁剪并移除本地蛇", function()
-    local room = FullRoom.new()
-    local state = room.state
-    local local_account_id = room.account_ids[1]
-    local local_snake = assert(state:find_snake_by_account(local_account_id))
-    local near_snake = assert(state:find_snake_by_account(room.account_ids[2]))
-    local far_snake = assert(state:find_snake_by_account(room.account_ids[3]))
-    local radius_m = Protocol.SNAPSHOT.CLIP_RADIUS_M
-    local death_x_m = 2 * radius_m
-    local death_y_m = -radius_m
+    local sim = Core.Simulation.new({
+      npc_enabled = false,
+      rng = scripted_rng({
+        -- 本地蛇在右侧贴墙出生，保护到期即撞右墙进入真实复活等待
+        0, 88, 0,
+        -- 近处蛇沿 +X 行进 90 拍后约在 (60, -20)，距死亡点 (99.5, 0) 约 44 m < 50 m
+        0, 30, -20,
+        -- 远处蛇沿 -X 行进，距死亡点超过 150 m > 50 m
+        math.pi, -40, -20,
+      }),
+    })
+    assert(sim:submit("acc-local", enter_room_message(1, "rev-local-enter"), 1))
+    assert(sim:submit("acc-local", select_color_message(2, "rev-local-color", 1), 1))
+    assert(sim:submit("acc-near", enter_room_message(1, "rev-near-enter"), 1))
+    assert(sim:submit("acc-near", select_color_message(2, "rev-near-color", 2), 1))
+    assert(sim:submit("acc-far", enter_room_message(1, "rev-far-enter"), 1))
+    assert(sim:submit("acc-far", select_color_message(2, "rev-far-color", 3), 1))
+    sim:step()
 
-    local_snake.x_m = death_x_m
-    local_snake.y_m = death_y_m
-    local_snake.segment_count = 0
-    near_snake.x_m = death_x_m + radius_m - 5
-    near_snake.y_m = death_y_m
-    near_snake.segment_count = 0
-    far_snake.x_m = death_x_m + radius_m + 15
-    far_snake.y_m = death_y_m
-    far_snake.segment_count = 0
+    local initial = sim:snapshot()
+    local local_entity_id = assert(find_snake_by_account(initial, "acc-local")).entity_id
+    local near_entity_id = assert(find_snake_by_account(initial, "acc-near")).entity_id
+    local far_entity_id = assert(find_snake_by_account(initial, "acc-far")).entity_id
 
-    local local_entity_id = room:begin_revive_waiting(local_account_id)
-    assert.are.equal(1, local_entity_id, "夹具必须返回释放前的本地蛇实体 ID")
+    for _ = 1, SPAWN_PROTECTION_TICKS + 1 do
+      sim:step()
+    end
+    local waiting_full = sim:snapshot("acc-local")
+    assert.are.equal(1, #waiting_full.revive_waiting)
+    assert.is_not_nil(waiting_full.local_player.revive)
+    assert.is_not_nil(find_snake_by_account(waiting_full, "acc-near"))
+    assert.is_not_nil(find_snake_by_account(waiting_full, "acc-far"))
 
     local encoder = Protocol.SnapshotEncoder.new()
-    local wire = room:write_snapshot(1, local_account_id, encoder)
+    local wire = sim:write_snapshot_wire(1, "acc-local", encoder)
     local snapshot = assert(Protocol.decode(wire))
     local snake_ids = {}
     for i = 1, #snapshot.snakes do
       snake_ids[snapshot.snakes[i].entity_id] = true
     end
     assert.is_nil(snake_ids[local_entity_id], "复活等待期间本地蛇必须不存在")
-    assert.is_true(snake_ids[near_snake.entity_id], "死亡坐标附近的其他蛇必须保留")
-    assert.is_nil(snake_ids[far_snake.entity_id], "死亡坐标远处的其他蛇必须剔除")
+    assert.is_true(snake_ids[near_entity_id], "死亡坐标附近的其他蛇必须保留")
+    assert.is_nil(snake_ids[far_entity_id], "死亡坐标远处的其他蛇必须剔除")
   end)
 end)

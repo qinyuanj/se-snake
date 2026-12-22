@@ -917,19 +917,12 @@ local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
     },
   },
   ["tests/support/full_room.lua"] = {
-    reason = "满房集成夹具直接编排内部状态与协议模块，待满房门面收敛后移除。",
+    reason = "满房性能夹具经公开 Simulation 建房，仅保留满载掉落、放置物与 NPC 压测装配所需的最小内部依赖。",
     modules = {
-      ["server.arena.state"] = true,
-      ["server.arena.session"] = true,
       ["server.arena.spawn"] = true,
       ["server.arena.skills"] = true,
       ["server.arena.drop_pool"] = true,
-      ["server.arena.snapshot"] = true,
-      ["server.arena.commands"] = true,
-      ["server.arena.events"] = true,
-      ["server.arena.tick"] = true,
       ["server.arena.npc_ai"] = true,
-      ["server.arena.revive"] = true,
     },
   },
   ["tests/support/server_gate_harness.lua"] = {
