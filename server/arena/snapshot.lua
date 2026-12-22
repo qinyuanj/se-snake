@@ -354,16 +354,24 @@ function Snapshot.write_wire(state, seq, local_account_id, encoder)
   if local_account_id ~= nil then
     local_snake = find_local_snake(state, local_account_id)
   end
-  if local_snake == nil then
-    clip_enabled = false
-  end
   local center_x_m = 0
   local center_y_m = 0
   ---@type number
   local radius_sq = 0
-  if clip_enabled then
+  if local_snake ~= nil then
     center_x_m = local_snake.x_m
     center_y_m = local_snake.y_m
+  elseif clip_enabled then
+    local session = state.sessions[local_account_id]
+    local waiting = session ~= nil and session.revive_waiting or nil
+    if waiting ~= nil and waiting.death_x_m ~= nil and waiting.death_y_m ~= nil then
+      center_x_m = waiting.death_x_m
+      center_y_m = waiting.death_y_m
+    else
+      clip_enabled = false
+    end
+  end
+  if clip_enabled then
     local radius_m = Protocol.SNAPSHOT.CLIP_RADIUS_M
     radius_sq = radius_m * radius_m
   end
