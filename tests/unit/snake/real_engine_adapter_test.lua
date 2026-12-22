@@ -764,6 +764,16 @@ describe("真实引擎宿主接入与入口启动", function()
 
     local skill_button = find_node(engine, "btn_cast_skill")
     assert.is_not_nil(skill_button)
+    assert.are.equal("EUIImage", skill_button.unit_type)
+    assert.are.same({ x = 0, y = 0 }, skill_button.Anchor)
+    assert.are.equal("official://image/10059", skill_button.Image)
+    local skill_label = find_node(engine, "btn_cast_skill_text")
+    assert.is_not_nil(skill_label)
+    assert.are.equal("释放技能", skill_label.Text)
+    assert.are.equal(20, skill_label.FontSize)
+    -- 1280×720 下右下技能键逻辑矩形为 (1168,624,80,80)，换算左下原点 y = 720 - 624 - 80 = 16。
+    assert.are.same({ x = 1168, y = 16 }, skill_button.Position)
+    assert.are.same({ x = 80, y = 80 }, skill_button.Size)
     assert.is_false(skill_button.TouchEnabled, "无技能时技能键必须禁用")
 
     local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
