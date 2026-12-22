@@ -4,7 +4,8 @@ local FakeServices = require("tests.support.fake_services")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
-local ServerGateHarness = require("tests.support.server_gate_harness")
+local HostTestHelpers = require("tests.support.host_test_helpers")
+local make_account_record = HostTestHelpers.make_account_record
 local ClientApp = require("client.gate.api")
 local UiKit = require("client.arena_panels.api")
 local UiLayout = UiKit.Layout
@@ -380,20 +381,7 @@ describe("真实引擎宿主接入与入口启动", function()
   it("Host.mount 补齐在线玩家并在 PlayerAdding/PlayerRemoving 中经函数形态幂等清理且不掉落", function()
     fake:add_player(fake.local_player)
     local account_store = fake:account_store()
-    account_store.data["acc-1"] = {
-      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
-      gold_beans = 20,
-      paradise_coins = 100,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
+    account_store.data["acc-1"] = make_account_record(20, 100, nil, 0, 0)
 
     assert.is_true(ServerApp.Host.mount())
     assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
@@ -516,7 +504,7 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:add_player(fake.local_player)
     assert.is_true(reentrant_sent, "账号加载 GetAsync 期间应已触发重入指令")
     assert.are.equal(
-      ServerGateHarness.Persistence.STATUS.LOADED,
+      "loaded",
       ServerApp.Host.get_account_status("acc-1")
     )
     account_store.on_call = nil
@@ -535,20 +523,13 @@ describe("真实引擎宿主接入与入口启动", function()
   it("DataStore 与 OrderedDataStore 的真实调用全部发生在 Task:Spawn 协程内", function()
     local account_store = fake:account_store()
     local revives_store = fake:ordered_store("snake_revives")
-    account_store.data["acc-1"] = {
-      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
-      gold_beans = 0,
-      paradise_coins = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
     local min_depth = math.huge
     local calls = 0
     local function observe()
@@ -650,20 +631,7 @@ describe("真实引擎宿主接入与入口启动", function()
 
   it("每玩家快照携带 local_player 并在复活成功后回传 REVIVE_RESULT 回执", function()
     local account_store = fake:account_store()
-    account_store.data["acc-1"] = {
-      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
-      gold_beans = 20,
-      paradise_coins = 100,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
+    account_store.data["acc-1"] = make_account_record(20, 100, nil, 0, 0)
     assert.is_true(ServerApp.Host.mount())
     fake:add_player(fake.local_player)
     enter_and_select(fake, 6)
@@ -996,20 +964,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     local account_store = fake:account_store()
-    account_store.data["acc-1"] = {
-      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
-      gold_beans = 50,
-      paradise_coins = 100,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
+    account_store.data["acc-1"] = make_account_record(50, 100, nil, 0, 0)
     fake.commodity_service.auto_complete = true
     assert.is_true(ServerApp.Host.mount())
     fake:add_player(fake.local_player)
@@ -1275,20 +1230,13 @@ describe("真实引擎宿主接入与入口启动", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     local account_store = fake:account_store()
-    account_store.data["acc-1"] = {
-      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
-      gold_beans = 50,
-      paradise_coins = 100,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 20,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
+    account_store.data["acc-1"] = make_account_record(50, 100, {
+      SNAKE_BODY = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS,
+      SPEED = 0,
+      SIZE = 0,
+      MAGNET = 0,
+      REVIVE_TIME_CARD = 0,
+    }, 0, 0)
     assert.is_true(ServerApp.Host.mount())
     fake:add_player(fake.local_player)
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
@@ -1401,123 +1349,165 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.same(expected_order, loaded_keys)
   end)
 
-  it("Host.mount 在初始在线玩家读档 Task:Spawn 抛错时回滚且可重试", function()
-    fake.players_service:add_online(fake.local_player)
-    local original_spawn = fake.task_service.Spawn
-    fake.task_service.Spawn = function()
-      error("simulated_task_spawn_failure")
-    end
-    local ok, err = ServerApp.Host.mount()
-    assert.is_false(ok)
-    assert.is_string(err)
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-
-    fake.task_service.Spawn = original_spawn
-    assert.is_true(ServerApp.Host.mount())
-    assert.are.equal(1, fake.heartbeat:listener_count())
-  end)
-
-  it("初始在线玩家 LoseClient:Connect 抛错时 Host.mount 回滚且重试成功", function()
-    fake.players_service:add_online(fake.local_player)
-    local lose_signal = fake.local_player.LoseClient
-    local original_connect = lose_signal.Connect
-    lose_signal.Connect = function()
-      error("simulated_lose_client_connect_failure")
-    end
-    local ok, err = ServerApp.Host.mount()
-    assert.is_false(ok)
-    assert.is_string(err)
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-
-    lose_signal.Connect = original_connect
-    assert.is_true(ServerApp.Host.mount())
-    assert.are.equal(1, fake.heartbeat:listener_count())
-    assert.are.equal(1, lose_signal:listener_count())
-  end)
-
-  it("Host.mount 在 GetPlayers 抛错时干净回滚且再次调用可恢复", function()
-    local original_get_players = fake.players_service.GetPlayers
-    fake.players_service.GetPlayers = function()
-      error("simulated_offline_players")
+  it("Host.mount 故障矩阵：各故障点干净回滚全部订阅且恢复后可重试成功", function()
+    local function assert_clean_rollback(case_name)
+      assert.are.equal(0, fake.heartbeat:listener_count(), case_name)
+      assert.are.equal(0, fake.players_service.PlayerAdded:listener_count(), case_name)
+      assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count(), case_name)
+      assert.are.equal(
+        0,
+        fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count(),
+        case_name
+      )
+      assert.are.equal(
+        0,
+        fake.commodity_service.GoodsPurchaseCompleted:listener_count(),
+        case_name
+      )
+      assert.are.equal(0, fake.local_player.LoseClient:listener_count(), case_name)
     end
 
-    local ok, err = ServerApp.Host.mount()
-    assert.is_false(ok)
-    assert.is_string(err)
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-    assert.are.equal(0, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
+    local cases = {
+      {
+        name = "初始在线玩家读档 Task:Spawn 抛错",
+        arrange = function()
+          fake.players_service:add_online(fake.local_player)
+          local original_spawn = fake.task_service.Spawn
+          fake.task_service.Spawn = function()
+            error("simulated_task_spawn_failure")
+          end
+          return function()
+            fake.task_service.Spawn = original_spawn
+          end
+        end,
+        after_retry = function()
+          assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+        end,
+      },
+      {
+        name = "初始在线玩家 LoseClient:Connect 抛错",
+        arrange = function()
+          fake.players_service:add_online(fake.local_player)
+          local lose_signal = fake.local_player.LoseClient
+          local original_connect = lose_signal.Connect
+          lose_signal.Connect = function()
+            error("simulated_lose_client_connect_failure")
+          end
+          return function()
+            lose_signal.Connect = original_connect
+          end
+        end,
+        after_retry = function()
+          assert.are.equal(1, fake.local_player.LoseClient:listener_count())
+        end,
+      },
+      {
+        name = "GetPlayers 抛错",
+        arrange = function()
+          local original_get_players = fake.players_service.GetPlayers
+          fake.players_service.GetPlayers = function()
+            error("simulated_offline_players")
+          end
+          return function()
+            fake.players_service.GetPlayers = original_get_players
+          end
+        end,
+      },
+      {
+        name = "RemoteEvent.New 第 4 次抛错",
+        arrange = function()
+          local original_new = fake.RemoteEvent.New
+          local calls = 0
+          fake.RemoteEvent.New = function(name)
+            calls = calls + 1
+            if calls == 4 then
+              error("simulated_remote_new_failure")
+            end
+            return original_new(name)
+          end
+          return function()
+            fake.RemoteEvent.New = original_new
+          end
+        end,
+      },
+      {
+        name = "RemoteEvent.New 返回缺失 OnServerEvent 的实例",
+        arrange = function()
+          local original_new = fake.RemoteEvent.New
+          fake.RemoteEvent.New = function(name)
+            if name == Protocol.CHANNELS.COMMAND then
+              return { FireAllClients = function() end }
+            end
+            return original_new(name)
+          end
+          return function()
+            fake.RemoteEvent.New = original_new
+          end
+        end,
+      },
+      {
+        name = "GetDataStore 抛错",
+        arrange = function()
+          local ds_service = fake.data_store_service
+          local original_get_store = ds_service.GetDataStore
+          ds_service.GetDataStore = function()
+            error("simulated_data_store_unready")
+          end
+          return function()
+            ds_service.GetDataStore = original_get_store
+          end
+        end,
+      },
+      {
+        name = "GoodsPurchaseCompleted Connect 抛错",
+        arrange = function()
+          local board_signal = fake.commodity_service.GoodsPurchaseCompleted
+          local original_connect = board_signal.Connect
+          board_signal.Connect = function()
+            error("simulated_connect_failure")
+          end
+          return function()
+            board_signal.Connect = original_connect
+          end
+        end,
+        after_retry = function()
+          fake:add_player(fake.local_player)
+          assert.is_not_nil(enter_and_select(fake, 3).local_player)
+        end,
+      },
+    }
 
-    fake.players_service.GetPlayers = original_get_players
-    assert.is_true(ServerApp.Host.mount())
-    assert.are.equal(1, fake.heartbeat:listener_count())
-  end)
+    for index = 1, #cases do
+      local case = cases[index]
+      assert.is_true(ServerApp.Host.dispose())
+      fake:remove_player(fake.local_player)
+      local restore = case.arrange()
+      local ok, err = ServerApp.Host.mount()
+      assert.is_false(ok, case.name)
+      assert.is_string(err, case.name)
+      assert_clean_rollback(case.name)
 
-  it("Host.mount 在 RemoteEvent.New 抛错或缺失 OnServerEvent 时回滚且可重试", function()
-    local original_new = fake.RemoteEvent.New
-    local calls = 0
-    fake.RemoteEvent.New = function(name)
-      calls = calls + 1
-      if calls == 4 then
-        error("simulated_remote_new_failure")
+      restore()
+      assert.is_true(ServerApp.Host.mount(), case.name)
+      assert.are.equal(1, fake.heartbeat:listener_count(), case.name)
+      assert.are.equal(1, fake.players_service.PlayerAdded:listener_count(), case.name)
+      assert.are.equal(1, fake.players_service.PlayerRemoving:listener_count(), case.name)
+      assert.are.equal(
+        1,
+        fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count(),
+        case.name
+      )
+      assert.are.equal(
+        1,
+        fake.commodity_service.GoodsPurchaseCompleted:listener_count(),
+        case.name
+      )
+      if case.after_retry ~= nil then
+        case.after_retry()
       end
-      return original_new(name)
+      assert.is_true(ServerApp.Host.dispose(), case.name)
+      fake:remove_player(fake.local_player)
     end
-    assert.is_false(ServerApp.Host.mount())
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-
-    fake.RemoteEvent.New = function(name)
-      if name == Protocol.CHANNELS.COMMAND then
-        return { FireAllClients = function() end }
-      end
-      return original_new(name)
-    end
-    local ok = ServerApp.Host.mount()
-    assert.is_false(ok)
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-
-    fake.RemoteEvent.New = original_new
-    assert.is_true(ServerApp.Host.mount())
-    assert.are.equal(1, fake.heartbeat:listener_count())
-  end)
-
-  it("Host.mount 在 GetDataStore 或信号 Connect 抛错时回滚已建连接且可重试", function()
-    local ds_service = fake.data_store_service
-    local original_get_store = ds_service.GetDataStore
-    ds_service.GetDataStore = function()
-      error("simulated_data_store_unready")
-    end
-    assert.is_false(ServerApp.Host.mount())
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
-
-    ds_service.GetDataStore = original_get_store
-    local board_signal = fake.commodity_service.GoodsPurchaseCompleted
-    local original_connect = board_signal.Connect
-    board_signal.Connect = function()
-      error("simulated_connect_failure")
-    end
-    local ok, err = ServerApp.Host.mount()
-    assert.is_false(ok)
-    assert.is_string(err)
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
-    assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-
-    board_signal.Connect = original_connect
-    assert.is_true(ServerApp.Host.mount())
-    assert.are.equal(1, fake.heartbeat:listener_count())
-    fake:add_player(fake.local_player)
-    assert.is_not_nil(enter_and_select(fake, 3).local_player)
   end)
 
   local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq)

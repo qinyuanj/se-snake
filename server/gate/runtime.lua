@@ -274,15 +274,6 @@ function Runtime:leave(account_id)
   return simulation:leave(account_id)
 end
 
----@param message table
----@return string?, string?
-function Runtime:encode_message(message)
-  if self._simulation == nil then
-    return nil, "not_mounted"
-  end
-  return Protocol.encode(message)
-end
-
 ---@param delta_seconds number
 ---@return integer 本次累加推进的 tick 数
 function Runtime:advance(delta_seconds)
