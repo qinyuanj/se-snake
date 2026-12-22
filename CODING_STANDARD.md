@@ -14,7 +14,7 @@
 
 公式、状态谓词和映射由拥有其语义的模块维护；调用方从已有 `Config`、`Protocol` 或归属模块读取或推导领域数值。新的领域数值用带语义与单位的具名常量。只有双端共享规则进入 `common/`；单端逻辑留在本端。
 
-`api.lua` 纯转发门面与两端独立的 `StaticScope` 用于维持边界，不以 `Middle Man` 或 `Duplicated Code` 为由撤掉。
+`api.lua` 纯转发门面用于维持边界，不以 `Middle Man` 为由撤掉。两端历史 `StaticScope` 已拆除，不再作为当前边界策略保留。
 
 ### JUD-2 热路径分配
 

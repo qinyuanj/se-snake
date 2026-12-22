@@ -549,65 +549,75 @@ local function run_protected(fn)
   return ok, err, trace
 end
 
+local function report_hook_error(file_path, name, hook_kind, err, trace)
+  errors_cnt = errors_cnt + 1
+  fail_reports[#fail_reports + 1] = string.format(
+    "Error -> %s\n%s (%s)\n%s\n%s",
+    file_path,
+    name,
+    hook_kind,
+    tostring(err),
+    trace or ""
+  )
+end
+
 local function run_suite(suite, prefix, file_path)
   local full_prefix = prefix == "" and suite.name or (prefix .. " " .. suite.name)
+  local setup_ok = true
   for i = 1, #suite.setup do
-    local ok, err = xpcall(suite.setup[i], debug.traceback)
+    local ok, err, trace = run_protected(suite.setup[i])
     if not ok then
-      errors_cnt = errors_cnt + 1
-      fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s (setup)\n%s", file_path, full_prefix, tostring(err))
-      return
+      setup_ok = false
+      report_hook_error(file_path, full_prefix, "setup", err, trace)
     end
   end
-  for i = 1, #suite.children do
-    local child = suite.children[i]
-    if child.kind == "describe" then
-      run_suite(child, full_prefix, file_path)
-    elseif child.kind == "pending" then
-      pending_cnt = pending_cnt + 1
-    else
-      local full_name = full_prefix == "" and child.name or (full_prefix .. " " .. child.name)
-      if matches_filters(full_name, opts.filters, opts.filter_outs) then
-        local befores, afters = {}, {}
-        collect_hooks(suite, "before_each", befores)
-        collect_hooks(suite, "after_each", afters)
-        local ok, err = true, nil
-        local trace = nil
-        local hook_err = false
-        for bi = 1, #befores do
-          ok, err, trace = run_protected(befores[bi])
-          if not ok then
-            hook_err = true
-            break
+  if setup_ok then
+    for i = 1, #suite.children do
+      local child = suite.children[i]
+      if child.kind == "describe" then
+        run_suite(child, full_prefix, file_path)
+      elseif child.kind == "pending" then
+        pending_cnt = pending_cnt + 1
+      else
+        local full_name = full_prefix == "" and child.name or (full_prefix .. " " .. child.name)
+        if matches_filters(full_name, opts.filters, opts.filter_outs) then
+          local befores, afters = {}, {}
+          collect_hooks(suite, "before_each", befores)
+          collect_hooks(suite, "after_each", afters)
+          local before_ok = true
+          for bi = 1, #befores do
+            local bok, berr, btrace = run_protected(befores[bi])
+            if not bok then
+              before_ok = false
+              report_hook_error(file_path, full_name, "before_each", berr, btrace)
+            end
           end
-        end
-        if ok then
-          ok, err, trace = run_protected(child.fn)
-        end
-        for ai = #afters, 1, -1 do
-          local aok, aerr, atrace = run_protected(afters[ai])
-          if ok and not aok then
-            ok, err, trace = false, aerr, atrace
-            hook_err = true
+          if before_ok then
+            local ok, err, trace = run_protected(child.fn)
+            if ok then
+              successes = successes + 1
+            elseif errortype(err) == "failure" then
+              failures = failures + 1
+              fail_reports[#fail_reports + 1] = string.format("Failure -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
+            else
+              errors_cnt = errors_cnt + 1
+              fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
+            end
           end
-        end
-        if ok then
-          successes = successes + 1
-        elseif not hook_err and errortype(err) == "failure" then
-          failures = failures + 1
-          fail_reports[#fail_reports + 1] = string.format("Failure -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
-        else
-          errors_cnt = errors_cnt + 1
-          fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
+          for ai = #afters, 1, -1 do
+            local aok, aerr, atrace = run_protected(afters[ai])
+            if not aok then
+              report_hook_error(file_path, full_name, "after_each", aerr, atrace)
+            end
+          end
         end
       end
     end
   end
   for i = #suite.teardown, 1, -1 do
-    local ok, err = xpcall(suite.teardown[i], debug.traceback)
+    local ok, err, trace = run_protected(suite.teardown[i])
     if not ok then
-      errors_cnt = errors_cnt + 1
-      fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s (teardown)\n%s", file_path, full_prefix, tostring(err))
+      report_hook_error(file_path, full_prefix, "teardown", err, trace)
     end
   end
 end

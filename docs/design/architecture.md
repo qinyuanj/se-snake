@@ -24,10 +24,10 @@
 
 `Host` 的以下公开方法属于正式运维 API（与 open issue #61 User Story 9 对齐），不是纯测试观察接口：
 
-- `Host.load_account(player)`：校验并解析玩家账号、重挂该玩家连接并经宿主任务服务重载档案；未挂载、非法玩家或重载失败返回明确失败与错误码。
-- `Host.retry_pending_purchase(account_id)` 与 `Host.retry_pending_leaderboards()`：按既有幂等规则补完单账号待决购买（不重启支付）和待写榜单增量；未挂载或补写失败返回失败原因。
-- `Host.refresh_leaderboard(board, limit)`：读取榜单快照并构造协议榜单消息向客户端广播，保留同步/异步任务完成与错误返回语义。
-- `Host.get_account_status(account_id)` 与 `Host.get_account_errors()`：排障查询入口，分别返回账号档案状态字符串（`unloaded`/`loading`/`loaded`/`load_failed`，未挂载时返回 `unloaded`）以及持久化与购买错误的深拷贝列表（未挂载时返回空列表），不交出内部可变状态。
+- `Host.load_account(player)`：校验并解析玩家账号、重挂该玩家连接并经宿主任务服务重载档案；未挂载或非法玩家同步返回 `false, "not_mounted"` / `false, "invalid_player"`。重载任务同步完成时返回底层 `reload` 的 `(ok, err)`；经 `TaskService:Spawn` 延后执行时立即返回 `true, nil`，仅表示任务已受理/排队而非重载已成功完成。稍后任务失败不会再传给本次调用的调用方；持久化加载失败记录可经 `Host.get_account_errors()` 查询，档案加载结果可结合 `Host.get_account_status()` 观察。
+- `Host.retry_pending_purchase(account_id)` 与 `Host.retry_pending_leaderboards()`：按既有幂等规则补完单账号待决购买（不重启支付）和待写榜单增量；未挂载同步返回 `false, "not_mounted"`。任务同步完成时返回补写的 `(ok, err)`；经 `Spawn` 延后执行时同样立即返回 `true, nil` 表示已受理而非补写已完成，后续异步失败不回到原调用返回值，持久化/购买路径写入的错误记录可经 `Host.get_account_errors()` 查询。
+- `Host.refresh_leaderboard(board, limit)`：读取榜单快照并构造协议榜单消息向客户端广播；未挂载返回 `false, nil, "not_mounted"`，任务同步完成时返回 `(ok, message, err)`，经 `Spawn` 延后执行时立即返回 `true, nil, nil` 表示已受理。
+- `Host.get_account_status(account_id)` 与 `Host.get_account_errors()`：排障查询入口，分别返回账号档案状态字符串（`unloaded`/`loading`/`loaded`/`load_failed`，未挂载时返回 `unloaded`）以及错误记录深拷贝分组表 `{ persistence = table[], purchase = table[] }`（未挂载时返回 `{ persistence = {}, purchase = {} }`，挂载但购买模块为空时 `purchase` 也是空列表），不交出内部可变状态。
 
 测试同样可以通过这些公开运维边界验证运维契约，但不得另加只为测试观察内部状态的方法或读取内部可变表。
 

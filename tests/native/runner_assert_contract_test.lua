@@ -74,7 +74,12 @@ describe("测试执行器与 luassert 语义契约", function()
       return setmetatable({}, {
         __index = backing,
         __len = function() return #backing end,
-        __pairs = function() return next, backing, nil end,
+        __pairs = function()
+          local closure_backing = backing
+          return function(_, key)
+            return next(closure_backing, key)
+          end, nil, nil
+        end,
         __metatable = false,
       })
     end
@@ -165,5 +170,106 @@ describe("测试执行器与 luassert 语义契约", function()
     assert.is_truthy(hook_error_report:find("before-hook-error-sentinel", 1, true), hook_error_report)
     assert.is_truthy(hook_error_report:find("stack_probe_test.lua", 1, true), hook_error_report)
     assert.is_not_nil(hook_error_report:match("stack_probe_test%.lua:%d+: in"), hook_error_report)
+  end)
+
+  it("fast_runner 子进程与 Busted 一致分离 after_each 计数并给钩子 table 断言失败保留栈", function()
+    local repo_root = fs.repo_root()
+    local sandbox = repo_root .. "/tmp/runner-hook-count-contract"
+    fs.rmrf(sandbox)
+    fs.mkdirp(sandbox .. "/tests")
+    fs.write_file(sandbox .. "/.busted",
+      'return { _all = { pattern = "_test", recursive = false }, fast = { ROOT = { "tests" } } }\n')
+    fs.write_file(sandbox .. "/tests/hook_probe_test.lua", table.concat({
+      "local function stack_sentinel_body_both()",
+      '  assert.are.equal("body-both-expected-sentinel", "body-both-actual-sentinel")',
+      "end",
+      "local function stack_sentinel_after_both()",
+      '  assert.are.equal("after-both-expected-sentinel", "after-both-actual-sentinel")',
+      "end",
+      "local function stack_sentinel_after_only()",
+      '  assert.are.equal("after-only-expected-sentinel", "after-only-actual-sentinel")',
+      "end",
+      "local function stack_sentinel_setup_table()",
+      '  assert.are.equal("setup-table-expected-sentinel", "setup-table-actual-sentinel")',
+      "end",
+      "local function stack_sentinel_teardown_table()",
+      '  assert.are.equal("teardown-table-expected-sentinel", "teardown-table-actual-sentinel")',
+      "end",
+      'describe("body and after both fail", function()',
+      "  after_each(function() stack_sentinel_after_both() end)",
+      '  it("body fails first", function() stack_sentinel_body_both() end)',
+      "end)",
+      'describe("after only fails", function()',
+      "  after_each(function() stack_sentinel_after_only() end)",
+      '  it("body passes", function() assert.is_true(true) end)',
+      "end)",
+      'describe("setup and teardown table failure", function()',
+      "  setup(function() stack_sentinel_setup_table() end)",
+      "  teardown(function() stack_sentinel_teardown_table() end)",
+      '  it("skipped body", function() error("setup-body-should-not-run") end)',
+      "end)",
+      "",
+    }, "\n"))
+
+    local code, out = seam.capture({
+      argv = {
+        interpreter.path(),
+        repo_root .. "/tools/fast_runner.lua",
+        "--run=fast",
+        "tests/hook_probe_test.lua",
+      },
+      cwd = sandbox,
+      tmp_dir = sandbox,
+    })
+    fs.rmrf(sandbox)
+
+    assert.are.equal(1, code, out)
+    assert.is_truthy(out:find("1 successes / 1 failures / 4 errors / 0 pending", 1, true), out)
+    assert.is_nil(out:find("setup-body-should-not-run", 1, true), out)
+
+    local _, failure_count = out:gsub("Failure %-> ", "")
+    local _, error_count = out:gsub("Error %-> ", "")
+    local _, trace_count = out:gsub("stack traceback:", "")
+    assert.are.equal(1, failure_count, out)
+    assert.are.equal(4, error_count, out)
+    assert.are.equal(5, trace_count, out)
+
+    local failure_start = assert(out:find("Failure -> ", 1, true))
+    local next_error_start = assert(out:find("Error -> ", failure_start, true))
+    local body_failure_report = out:sub(failure_start, next_error_start - 1)
+    assert.is_truthy(body_failure_report:find("body-both-expected-sentinel", 1, true))
+    assert.is_truthy(body_failure_report:find("stack_sentinel_body_both", 1, true))
+    assert.is_nil(body_failure_report:find("stack_sentinel_after_both", 1, true))
+
+    local error_starts = {}
+    local search_pos = 1
+    while true do
+      local found_at = out:find("Error -> ", search_pos, true)
+      if found_at == nil then
+        break
+      end
+      error_starts[#error_starts + 1] = found_at
+      search_pos = found_at + 1
+    end
+    local expectations = {
+      { sentinel = "stack_sentinel_after_both", message = "after-both-expected-sentinel", label = "(after_each)" },
+      { sentinel = "stack_sentinel_after_only", message = "after-only-expected-sentinel", label = "(after_each)" },
+      { sentinel = "stack_sentinel_setup_table", message = "setup-table-expected-sentinel", label = "(setup)" },
+      { sentinel = "stack_sentinel_teardown_table", message = "teardown-table-expected-sentinel", label = "(teardown)" },
+    }
+    for _, expected in ipairs(expectations) do
+      local found_report = false
+      for index, start_at in ipairs(error_starts) do
+        local end_at = error_starts[index + 1] or (#out + 1)
+        local report = out:sub(start_at, end_at - 1)
+        if report:find(expected.sentinel, 1, true) then
+          found_report = true
+          assert.is_truthy(report:find(expected.message, 1, true), report)
+          assert.is_truthy(report:find(expected.label, 1, true), report)
+          assert.is_truthy(report:find("stack traceback:", 1, true), report)
+        end
+      end
+      assert.is_true(found_report, expected.sentinel .. " 缺少独立错误报告\n" .. out)
+    end
   end)
 end)

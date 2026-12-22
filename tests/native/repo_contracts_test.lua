@@ -2,6 +2,7 @@
 local lfs = require("lfs")
 local json = require("dkjson")
 local sha256 = require("tools.sha256")
+local lua_literal = require("tools.lua_literal")
 
 local textCache = {}
 local luaScanCache = {}
@@ -150,7 +151,7 @@ local function skip_lua_space(src, position)
   return last + 1
 end
 
-local decode_short_string
+local decode_short_string = lua_literal.decode_short_string
 
 local function read_static_string_literal(src, position)
   local first = src:byte(position)
@@ -183,71 +184,6 @@ local function read_static_string_literal(src, position)
   return nil, position
 end
 
-decode_short_string = function(raw)
-  local simple = {
-    a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v",
-    ["\\"] = "\\", ['"'] = '"', ["'"] = "'",
-  }
-  local out = {}
-  local i = 1
-  while i <= #raw do
-    local current = raw:byte(i)
-    if current ~= BYTE_BACKSLASH then
-      out[#out + 1] = raw:sub(i, i)
-      i = i + 1
-    else
-      local escape = raw:sub(i + 1, i + 1)
-      local mapped = simple[escape]
-      if mapped ~= nil then
-        out[#out + 1] = mapped
-        i = i + 2
-      elseif escape == "z" then
-        i = i + 2
-        while i <= #raw and raw:sub(i, i):match("%s") do
-          i = i + 1
-        end
-      elseif escape == "x" then
-        local hex = raw:sub(i + 2, i + 3)
-        if not hex:match("^%x%x$") then
-          return nil
-        end
-        out[#out + 1] = string.char(tonumber(hex, 16))
-        i = i + 4
-      elseif escape == "u" and raw:sub(i + 2, i + 2) == "{" then
-        local close = raw:find("}", i + 3, true)
-        local hex = close and raw:sub(i + 3, close - 1) or ""
-        local codepoint = hex:match("^%x+$") and tonumber(hex, 16) or nil
-        if codepoint == nil or codepoint > 0x10FFFF or (codepoint >= 0xD800 and codepoint <= 0xDFFF) then
-          return nil
-        end
-        local ok, char = pcall(utf8.char, codepoint)
-        if not ok then
-          return nil
-        end
-        out[#out + 1] = char
-        i = close + 1
-      elseif escape == "\n" then
-        out[#out + 1] = "\n"
-        i = i + 2
-      elseif escape == "\r" then
-        out[#out + 1] = "\n"
-        i = raw:sub(i + 2, i + 2) == "\n" and i + 3 or i + 2
-      elseif escape:match("^%d$") then
-        local digits = raw:sub(i + 1):match("^%d%d?%d?")
-        local value = tonumber(digits, 10)
-        if value == nil or value > 255 then
-          return nil
-        end
-        out[#out + 1] = string.char(value)
-        i = i + 1 + #digits
-      else
-        return nil
-      end
-    end
-  end
-  return table.concat(out)
-end
-
 local function find_static_requires(src)
   local scanned = scan_lua(src)
   local code = scanned.code
@@ -261,7 +197,14 @@ local function find_static_requires(src)
     end
     local before = first > 1 and code:sub(first - 1, first - 1) or ""
     local after = code:sub(last + 1, last + 1)
-    if before:match("[%w_%.]") == nil and after:match("[%w_]") == nil then
+    local is_global_require = false
+    if before == "." then
+      local prefix = code:sub(1, first - 1)
+      local owner_start, owner = prefix:match("()([%a_][%w_]*)%s*%.$")
+      is_global_require = owner == "_G"
+        and (owner_start == 1 or prefix:sub(owner_start - 1, owner_start - 1):match("[%w_%.]") == nil)
+    end
+    if (before:match("[%w_%.]") == nil or is_global_require) and after:match("[%w_]") == nil then
       local literal_position = skip_lua_space(no_comments, last + 1)
       local parenthesized = code:sub(literal_position, literal_position) == "("
       if parenthesized then
@@ -1187,6 +1130,70 @@ describe("repo mechanical contracts", function()
     assert.is_truthy(slashDeep[1]:find("common.packages.spoke.runtime.epoch", 1, true), slashDeep[1])
   end)
 
+  it("短字符串解码共用实现处理合法转义并拒绝畸形输入", function()
+    assert.are.equal("A\x41\n\46", decode_short_string("\\x41\\x41\\n\\046"))
+    assert.are.equal("中", decode_short_string("\\u{4e2d}"))
+    assert.are.equal("ab", decode_short_string("a\\z \t\n b"))
+    assert.is_nil(decode_short_string("\\xG1"))
+    assert.is_nil(decode_short_string("\\256"))
+    assert.is_nil(decode_short_string("\\u{D800}"))
+    assert.is_nil(decode_short_string("\\q"))
+    assert.is_nil(decode_short_string("abc\\"))
+  end)
+
+  it("显式 _G.require 参与跨端、门面与环诊断而 obj.require 不成边", function()
+    local sample = table.concat({
+      'local a = _G.require("server.arena.api")',
+      'local b = _G.require ("client.gate.inner")',
+      'local c = obj.require("server.arena.inner")',
+      'local d = factory.require("server.gate.inner")',
+    }, "\n")
+    assert.are.same({ "server.arena.api", "client.gate.inner" }, find_static_requires(sample))
+
+    local module_of = {
+      ["server.alpha.api"] = "server.alpha",
+      ["server.alpha.inner"] = "server.alpha",
+      ["server.beta.api"] = "server.beta",
+      ["server.beta.inner"] = "server.beta",
+      ["client.gamma.api"] = "client.gamma",
+    }
+    local prefixes = { "server.alpha", "server.beta", "client.gamma" }
+
+    local realm_edges = collect_module_require_edges({
+      { path = "server/alpha/probe.lua", src = '_G.require("client.gamma.api")', src_module = "server.alpha.inner" },
+      { path = "server/alpha/other.lua", src = 'obj.require("client.gamma.inner")', src_module = "server.alpha.inner" },
+    }, module_of, prefixes)
+    local realm_violations = check_module_boundaries(realm_edges, module_of)
+    assert.are.equal(1, #realm_violations)
+    assert.is_truthy(realm_violations[1]:find("forbidden_realm:", 1, true))
+
+    local facade_edges = collect_module_require_edges({
+      { path = "server/alpha/probe.lua", src = '_G.require("server.beta.inner")', src_module = "server.alpha.inner" },
+    }, module_of, prefixes)
+    local facade_violations = check_module_boundaries(facade_edges, module_of)
+    assert.is_true(#facade_violations >= 1)
+    assert.is_truthy(facade_violations[1]:find("facade_bypass:", 1, true))
+
+    local cycle_edges = collect_module_require_edges({
+      { path = "server/alpha/api.lua", src = '_G.require("server.beta.api")', src_module = "server.alpha" },
+      { path = "server/beta/api.lua", src = '_G.require("server.alpha.api")', src_module = "server.beta" },
+    }, module_of, prefixes)
+    local cycle_violations = check_module_boundaries(cycle_edges, module_of)
+    local found_module_cycle = false
+    for _, message in ipairs(cycle_violations) do
+      if message:find("module_cycle:", 1, true) then
+        found_module_cycle = true
+      end
+    end
+    assert.is_true(found_module_cycle)
+
+    local unit_hits = find_unit_facade_violations(
+      "tests/unit/snake/probe_test.lua",
+      'local deep = _G.require("server.arena.state")'
+    )
+    assert.are.equal(1, #unit_hits)
+  end)
+
   it("竞技场门面不再暴露仅供测试的规则与状态后门", function()
     local arena = require("server.arena.api")
     local exports = {}
@@ -1236,6 +1243,66 @@ describe("repo mechanical contracts", function()
     end
     table.sort(client_exports)
     assert.are.same({ "Bootstrap", "Input" }, client_exports)
+
+    assert.is_nil(client_app.Bootstrap.StaticScope)
+    assert.is_nil(require("server.gate.api").Host.StaticScope)
+
+    local ui_exports = {}
+    for key in pairs(ui_kit) do
+      ui_exports[#ui_exports + 1] = key
+    end
+    table.sort(ui_exports)
+    assert.are.same({
+      "ColorPanel", "GmPanel", "HudPanel", "Layout",
+      "LayoutUtil", "LeaderboardPanel", "RevivePanel", "Tokens",
+    }, ui_exports)
+    assert.is_nil(ui_kit.HudModel)
+    assert.is_nil(ui_kit.ReviveModel)
+    assert.is_nil(ui_kit.GmConfig)
+
+    local layout_util_exports = {}
+    for key in pairs(ui_kit.LayoutUtil) do
+      layout_util_exports[#layout_util_exports + 1] = key
+    end
+    table.sort(layout_util_exports)
+    assert.are.same({ "round4", "scaled_font", "valid_resolution" }, layout_util_exports)
+    assert.is_nil(ui_kit.LayoutUtil.round)
+    assert.is_nil(ui_kit.LayoutUtil.floor4)
+
+    local forbidden_input_options = {
+      gate = true, client_id = true, tick_rate = true, deadzone = true, request_prefix = true,
+    }
+    local input_options = setmetatable({ send = function() return true end }, {
+      __index = function(_, key)
+        assert.is_nil(forbidden_input_options[key], "Input.new 不应再读取构造覆盖选项: " .. tostring(key))
+        return nil
+      end,
+    })
+    local input = client_app.Input.new(input_options)
+    assert.is_nil(input.tick)
+    assert.is_nil(input.pending_direction)
+  end)
+
+  it("服务端 gate 内部模块不回流已拆除的测试导出与构造参数", function()
+    local persistence_module = require("server.gate.persistence")
+    assert.is_nil(persistence_module.new_default_record)
+    assert.is_nil(persistence_module.to_account_context)
+    assert.is_nil(persistence_module.get_account)
+
+    local persistence_options = setmetatable({}, {
+      __index = function(_, key)
+        assert.are_not.equal("backoff", key, "Persistence.new 不应再读取 backoff 选项")
+        return nil
+      end,
+    })
+    local persistence = persistence_module.new(persistence_options)
+    assert.is_nil(rawget(persistence, "_backoff"))
+    persistence:dispose()
+
+    local purchase_module = require("server.gate.purchase")
+    assert.is_nil(purchase_module.PHASE)
+    assert.is_nil(purchase_module.get_pending)
+    assert.is_nil(require("server.gate.runtime").encode_message)
   end)
 
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()

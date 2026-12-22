@@ -7,6 +7,7 @@
 local UiKit = require("client.arena_panels.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeUiFactory = require("tests.support.fake_ui_factory")
+local LuaLiteral = require("tools.lua_literal")
 
 -- 七档画幅：六档横屏（含超宽与矮屏）+ 一档竖屏。
 local VIEWPORTS = {
@@ -46,67 +47,8 @@ local function file_exists(path)
   return true
 end
 
-local function decode_short_string(raw)
-  local simple = {
-    a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v",
-    ["\\"] = "\\", ['"'] = '"', ["'"] = "'",
-  }
-  local out = {}
-  local i = 1
-  while i <= #raw do
-    local ch = raw:sub(i, i)
-    if ch ~= "\\" then
-      out[#out + 1] = ch
-      i = i + 1
-    else
-      local escape = raw:sub(i + 1, i + 1)
-      local mapped = simple[escape]
-      if mapped ~= nil then
-        out[#out + 1] = mapped
-        i = i + 2
-      elseif escape == "z" then
-        i = i + 2
-        while i <= #raw and raw:sub(i, i):match("%s") do
-          i = i + 1
-        end
-      elseif escape == "x" then
-        local hex = raw:sub(i + 2, i + 3)
-        if hex:match("^%x%x$") then
-          out[#out + 1] = string.char(tonumber(hex, 16))
-          i = i + 4
-        else
-          return raw
-        end
-      elseif escape == "u" and raw:sub(i + 2, i + 2) == "{" then
-        local close = raw:find("}", i + 3, true)
-        local hex = close and raw:sub(i + 3, close - 1) or ""
-        local codepoint = hex:match("^%x+$") and tonumber(hex, 16) or nil
-        if codepoint == nil or codepoint > 0x10FFFF or (codepoint >= 0xD800 and codepoint <= 0xDFFF) then
-          return raw
-        end
-        out[#out + 1] = utf8.char(codepoint)
-        i = close + 1
-      elseif escape == "\n" then
-        out[#out + 1] = "\n"
-        i = i + 2
-      elseif escape == "\r" then
-        out[#out + 1] = "\n"
-        i = raw:sub(i + 2, i + 2) == "\n" and i + 3 or i + 2
-      elseif escape:match("^%d$") then
-        local digits = raw:sub(i + 1):match("^%d%d?%d?")
-        local value = digits and tonumber(digits, 10) or nil
-        if value == nil or value > 255 then
-          return raw
-        end
-        out[#out + 1] = string.char(value)
-        i = i + 1 + #digits
-      else
-        return raw
-      end
-    end
-  end
-  return table.concat(out)
-end
+-- 源码里的非法短字符串转义不吞成原文，交由后续 token 断言显式失败。
+local decode_short_string = LuaLiteral.decode_short_string
 
 ---轻量 Lua 词法 token 化：剔除注释，字符串字面量解码后与代码 token 分离，避免裸文本 grep 误报/漏报。
 ---@param src string

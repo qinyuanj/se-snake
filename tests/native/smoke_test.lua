@@ -14,7 +14,7 @@ end
 
 local function make_fake(state)
   state = state or {}
-  local calls = { argv = {}, exec = {}, sleeps = {}, logs = {}, ticks = 0, status = 0, trace_count = 0 }
+  local calls = { argv = {}, exec = {}, sleeps = {}, logs = {}, status = 0, trace_count = 0 }
   local ticks = state.ticks or { 10, 12 }
   local tick_reads = 0
   local view_node = setmetatable({}, {
@@ -29,11 +29,11 @@ local function make_fake(state)
   local input_node = {}
   local bootstrap = {
     view = function()
-      if state.view_missing or state.mount_ok == false then return nil end
+      if state.view_missing then return nil end
       return view_node
     end,
     input = function()
-      if state.input_missing or state.mount_ok == false then return nil end
+      if state.input_missing then return nil end
       return input_node
     end,
   }
