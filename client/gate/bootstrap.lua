@@ -37,6 +37,14 @@ local active_session = nil
 local PLACEHOLDER_METERS_TO_UNITS = 1
 local RESOLUTION_POLL_INTERVAL_FRAMES = 30
 local ENTER_ROOM_RETRY_INTERVAL_S = 0.6
+local UI_MOUNT_RETRY_INTERVAL_S = 1
+
+local function is_finite_number(value)
+  return type(value) == "number"
+    and value == value
+    and value ~= math.huge
+    and value ~= -math.huge
+end
 -- 开发期 GM 构建开关：生产构建恒为关闭，客户端既不创建 GM 节点也不建立 GM 传输通道。
 local DEV_GM_CHANNEL = Kernel.DevConfig.GM_CHANNEL
 
@@ -70,6 +78,38 @@ local function get_game_service(service_name)
     return nil
   end
   return service
+end
+
+---@param channel_name string
+---@return ClientBootstrapRemoteEvent?
+local function new_client_remote(channel_name)
+  local ok, remote = pcall(RemoteEvent.New, channel_name)
+  if not ok or (type(remote) ~= "table" and type(remote) ~= "userdata") then
+    return nil
+  end
+  ---@cast remote ClientBootstrapRemoteEvent
+  return remote
+end
+
+---@param signal any
+---@param callback fun(...: any)
+---@return ClientBootstrapConnection?
+local function safe_connect_client(signal, callback)
+  if signal == nil or signal.Connect == nil then
+    return nil
+  end
+  local ok, connection = pcall(signal.Connect, signal, callback)
+  if not ok or connection == nil then
+    return nil
+  end
+  return connection
+end
+
+---@param remote any
+local function destroy_remote(remote)
+  if remote ~= nil and remote.Destroy ~= nil then
+    pcall(remote.Destroy, remote)
+  end
 end
 
 ---@return any?
@@ -447,11 +487,7 @@ end
 ---@param callback fun()
 ---@return any?
 function EuiNodeAdapter:on_click(callback)
-  local on_clicked = self._node.OnClicked
-  if on_clicked ~= nil and on_clicked.Connect ~= nil then
-    return on_clicked:Connect(callback)
-  end
-  return nil
+  return safe_connect_client(self._node.OnClicked, callback)
 end
 
 EuiNodeAdapter.set_position = adapter_set_position
@@ -585,11 +621,7 @@ EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
 
 function EuiButtonAdapter:on_click(callback)
-  local on_clicked = self._node.OnClicked
-  if on_clicked ~= nil and on_clicked.Connect ~= nil then
-    return on_clicked:Connect(callback)
-  end
-  return nil
+  return safe_connect_client(self._node.OnClicked, callback)
 end
 
 ---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
@@ -909,6 +941,46 @@ local function apply_render_mesh(unit, descriptor)
   return applied
 end
 
+-- 探测缓存以 Vector3.New 引用为键：引擎全局不变时只探测一次，测试替换构造器时会重新探测。
+local probed_vector3_new = nil
+local vector3_component_writable = false
+
+---@param x number
+---@param y number
+---@param z number
+---@return any?
+local function new_vector3(x, y, z)
+  if Vector3 == nil or type(Vector3.New) ~= "function" then
+    return nil
+  end
+  local ok, vec = pcall(Vector3.New, x, y, z)
+  if not ok then
+    return nil
+  end
+  return vec
+end
+
+---@return boolean
+local function is_vector3_component_writable()
+  if Vector3 == nil or type(Vector3.New) ~= "function" then
+    return false
+  end
+  if probed_vector3_new == Vector3.New then
+    return vector3_component_writable
+  end
+  probed_vector3_new = Vector3.New
+  vector3_component_writable = false
+  local vec = new_vector3(0, 0, 0)
+  if type(vec) == "table" or type(vec) == "userdata" then
+    local ok, matched = pcall(function()
+      vec.x = 1
+      return vec.x == 1
+    end)
+    vector3_component_writable = ok and matched == true
+  end
+  return vector3_component_writable
+end
+
 local function apply_render_color(unit, color, alpha)
   if unit == nil then
     return
@@ -983,8 +1055,8 @@ function WorldRenderHandle.new(factory, descriptor)
   }, WorldRenderHandle)
   local count = sub_unit_count(descriptor)
   for _ = 1, count do
-    local position = Vector3.New(0, 0, 0)
-    local scale = Vector3.New(1, 1, 1)
+    local position = new_vector3(0, 0, 0)
+    local scale = new_vector3(1, 1, 1)
     local values = {
       Position = position,
       Scale = scale,
@@ -1008,7 +1080,11 @@ function WorldRenderHandle.new(factory, descriptor)
   if #handle._units == 0 then
     return nil
   end
-  handle:update(descriptor)
+  local ok = pcall(handle.update, handle, descriptor)
+  if not ok then
+    handle:destroy()
+    return nil
+  end
   return handle
 end
 
@@ -1054,24 +1130,46 @@ function WorldRenderHandle:_set_transform(index, unit, x_m, y_m, height_m, scale
   then
     return
   end
+  local unit_scale = self._factory._meters_to_units
+  local position_x_units = x_m * unit_scale
+  local position_y_units = height_m * unit_scale
+  local position_z_units = y_m * unit_scale
+  local scale_x_units = scale_x_m * unit_scale
+  local scale_y_units = scale_y_m * unit_scale
+  local scale_z_units = scale_z_m * unit_scale
+  local applied_in_place = false
+  if is_vector3_component_writable() then
+    -- 分量可写时复用预分配向量，稳态更新只写分量，不再逐帧构造 Vector3。
+    local position_vector = self._positions[index]
+    local scale_vector = self._scales[index]
+    if position_vector ~= nil and scale_vector ~= nil then
+      position_vector.x = position_x_units
+      position_vector.y = position_y_units
+      position_vector.z = position_z_units
+      scale_vector.x = scale_x_units
+      scale_vector.y = scale_y_units
+      scale_vector.z = scale_z_units
+      unit.Position = position_vector
+      unit.Scale = scale_vector
+      applied_in_place = true
+    end
+  end
+  if not applied_in_place then
+    -- Issue #47 只读回退：引擎只读值对象不可就地写分量，仅在变换缓存未命中时构造新 Vector3。
+    local position_vector = new_vector3(position_x_units, position_y_units, position_z_units)
+    local scale_vector = new_vector3(scale_x_units, scale_y_units, scale_z_units)
+    if position_vector == nil or scale_vector == nil then
+      error("vector3_construct_failed")
+    end
+    unit.Position = position_vector
+    unit.Scale = scale_vector
+  end
   cache.x_m = x_m
   cache.y_m = y_m
   cache.height_m = height_m
   cache.scale_x_m = scale_x_m
   cache.scale_y_m = scale_y_m
   cache.scale_z_m = scale_z_m
-  local unit_scale = self._factory._meters_to_units
-  -- 复用单位初始化时预分配的向量对象，稳态更新只写分量，不再逐帧构造 Vector3。
-  local position_vector = self._positions[index]
-  position_vector.x = x_m * unit_scale
-  position_vector.y = height_m * unit_scale
-  position_vector.z = y_m * unit_scale
-  unit.Position = position_vector
-  local scale_vector = self._scales[index]
-  scale_vector.x = scale_x_m * unit_scale
-  scale_vector.y = scale_y_m * unit_scale
-  scale_vector.z = scale_z_m * unit_scale
-  unit.Scale = scale_vector
 end
 
 function WorldRenderHandle:update(descriptor)
@@ -1108,7 +1206,7 @@ function WorldRenderHandle:destroy()
   for i = 1, #self._units do
     local unit = self._units[i]
     if unit ~= nil and unit.Destroy ~= nil then
-      unit:Destroy()
+      pcall(unit.Destroy, unit)
     end
   end
   self._units = {}
@@ -1222,22 +1320,36 @@ function EuiUiFactory:create_button(name, options)
 end
 
 ---@return any?
-local function resolve_eui_manager()
-  local players = get_game_service("Players")
-  if players == nil then
-    return nil
-  end
-  ---@type any
+local function read_local_eui_manager(players)
   local local_player = players.LocalPlayer
   if local_player == nil then
     return nil
   end
-  ---@type any
   local player_gui = local_player.PlayerGui
   if player_gui == nil then
     return nil
   end
   return player_gui.EuiManager
+end
+
+local function read_local_user_id(players)
+  local local_player = players.LocalPlayer
+  if local_player == nil then
+    return nil
+  end
+  return local_player.UserId
+end
+
+local function resolve_eui_manager()
+  local players = get_game_service("Players")
+  if players == nil then
+    return nil
+  end
+  local ok, manager = pcall(read_local_eui_manager, players)
+  if not ok then
+    return nil
+  end
+  return manager
 end
 
 ---@return string?
@@ -1246,11 +1358,11 @@ local function resolve_local_account_id()
   if players == nil then
     return nil
   end
-  local local_player = players.LocalPlayer
-  if local_player == nil or local_player.UserId == nil then
+  local ok, user_id = pcall(read_local_user_id, players)
+  if not ok or user_id == nil then
     return nil
   end
-  local account_id = tostring(local_player.UserId)
+  local account_id = tostring(user_id)
   if #account_id == 0 then
     return nil
   end
@@ -1310,31 +1422,62 @@ local function sync_camera(session)
   local pitch_rad = pitch_deg * math.pi / 180
   local horizontal = distance * math.cos(pitch_rad)
   local vertical = distance * math.sin(pitch_rad)
-  local vectors = session.camera_vectors
-  if vectors == nil then
-    vectors = {
-      focus = Vector3.New(0, 0, 0),
-      position = Vector3.New(0, 0, 0),
-      direction = Vector3.New(0, 0, 0),
-      up = Vector3.New(0, 1, 0),
-    }
-    session.camera_vectors = vectors
-  end
-  local focus = vectors.focus
-  focus.x = focus_x
-  focus.y = 0
-  focus.z = focus_z
   local position_x = focus_x
   local position_y = vertical
   local position_z = focus_z + horizontal
-  local position = vectors.position
-  position.x = position_x
-  position.y = position_y
-  position.z = position_z
-  local direction = vectors.direction
-  direction.x = focus_x - position_x
-  direction.y = -position_y
-  direction.z = focus_z - position_z
+  local vectors = session.camera_vectors
+  if vectors == nil then
+    vectors = {
+      focus = new_vector3(0, 0, 0),
+      position = new_vector3(0, 0, 0),
+      direction = new_vector3(0, 0, 0),
+      up = new_vector3(0, 1, 0),
+    }
+    session.camera_vectors = vectors
+  end
+  local focus, position, direction
+  if is_vector3_component_writable() and vectors.focus ~= nil and vectors.position ~= nil and vectors.direction ~= nil then
+    focus = vectors.focus
+    position = vectors.position
+    direction = vectors.direction
+    focus.x = focus_x
+    focus.y = 0
+    focus.z = focus_z
+    position.x = position_x
+    position.y = position_y
+    position.z = position_z
+    direction.x = focus_x - position_x
+    direction.y = -position_y
+    direction.z = focus_z - position_z
+  else
+    if vectors.last_focus_x == focus_x
+      and vectors.last_focus_z == focus_z
+      and vectors.last_pos_y == position_y
+      and vectors.last_pos_z == position_z
+      and vectors.focus ~= nil
+      and vectors.position ~= nil
+      and vectors.direction ~= nil
+    then
+      focus = vectors.focus
+      position = vectors.position
+      direction = vectors.direction
+    else
+      -- Issue #47 只读回退：相机值未变化时复用上次构造的只读向量，避免静止帧重复分配。
+      focus = new_vector3(focus_x, 0, focus_z)
+      position = new_vector3(position_x, position_y, position_z)
+      direction = new_vector3(focus_x - position_x, -position_y, focus_z - position_z)
+      if focus == nil or position == nil or direction == nil then
+        return false
+      end
+      vectors.focus = focus
+      vectors.position = position
+      vectors.direction = direction
+      vectors.last_focus_x = focus_x
+      vectors.last_focus_z = focus_z
+      vectors.last_pos_y = position_y
+      vectors.last_pos_z = position_z
+    end
+  end
   ---@type any
   local cframe = position
   if CFrame ~= nil and type(CFrame.LookAlong) == "function" then
@@ -1573,24 +1716,31 @@ local function create_joystick(session)
   if not ok or joystick == nil then
     return nil
   end
-  joystick.Enabled = true
-  joystick.TouchEnabled = true
-  joystick.SwallowTouchEnabled = true
-  if joystick.OnValueChanged ~= nil and joystick.OnValueChanged.Connect ~= nil then
-    local connection = joystick.OnValueChanged:Connect(function(angle, distance)
-      if active_session ~= session or session.input == nil then
-        return
-      end
-      if type(angle) ~= "number" or type(distance) ~= "number" then
-        return
-      end
-      local radians = angle * math.pi / 180
-      session.input:set_direction(math.sin(radians) * distance, math.cos(radians) * distance)
-    end)
-    if connection ~= nil then
-      session.connections[#session.connections + 1] = connection
-    end
+  local props_ok, signal = pcall(function()
+    joystick.Enabled = true
+    joystick.TouchEnabled = true
+    joystick.SwallowTouchEnabled = true
+    return joystick.OnValueChanged
+  end)
+  if not props_ok then
+    dispose_node(joystick)
+    return nil
   end
+  local connection = safe_connect_client(signal, function(angle, distance)
+    if active_session ~= session or session.input == nil then
+      return
+    end
+    if type(angle) ~= "number" or type(distance) ~= "number" then
+      return
+    end
+    local radians = angle * math.pi / 180
+    session.input:set_direction(math.sin(radians) * distance, math.cos(radians) * distance)
+  end)
+  if connection == nil then
+    dispose_node(joystick)
+    return nil
+  end
+  session.connections[#session.connections + 1] = connection
   session.joystick = joystick
   session.mobile_nodes[#session.mobile_nodes + 1] = joystick
   return joystick
@@ -1643,12 +1793,15 @@ local function create_skill_button(session)
   button:set_font_size(20)
   button:set_disabled(true)
   button:set_visible(true)
-  button:on_click(function()
+  local click_conn = button:on_click(function()
     if active_session ~= session or session.input == nil or session.held_skill == nil then
       return
     end
     session.input:cast_skill(session.held_skill)
   end)
+  if click_conn == nil then
+    return nil
+  end
   session.skill_button = button
   relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   return button
@@ -1681,13 +1834,16 @@ local function create_leaderboard_toggle(session)
   button:set_font_size(tokens.FONT_SIZE.BUTTON)
   button:set_disabled(false)
   button:set_visible(false)
-  button:on_click(function()
+  local click_conn = button:on_click(function()
     if active_session ~= session then
       return
     end
     session.leaderboard_visible = not session.leaderboard_visible
     sync_visible_panels(session)
   end)
+  if click_conn == nil then
+    return nil
+  end
   session.leaderboard_toggle = button
   relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   return button
@@ -1753,47 +1909,106 @@ local function create_gm_panel(session, parent)
   return panel
 end
 
+-- 单步挂载隔离：任一步失败时回收本步新增的工厂节点、面板监听与连接，避免重试累积半成品。
+---@param session ClientBootstrapSession
+---@param fn function
+---@param arg any
+---@return any?
+local function run_mount_step(session, fn, arg)
+  local factory_count = #session.ui_factories
+  local listener_count = #session.panel_listeners
+  local connection_count = #session.connections
+  local mobile_count = #session.mobile_nodes
+  local ok, result = pcall(fn, arg)
+  if ok and result ~= nil then
+    return result
+  end
+  for i = #session.ui_factories, factory_count + 1, -1 do
+    session.ui_factories[i]:dispose()
+    session.ui_factories[i] = nil
+  end
+  for i = #session.panel_listeners, listener_count + 1, -1 do
+    session.panel_listeners[i]:dispose()
+    session.panel_listeners[i] = nil
+  end
+  for i = #session.connections, connection_count + 1, -1 do
+    local connection = session.connections[i]
+    if connection ~= nil and connection.Disconnect ~= nil then
+      pcall(connection.Disconnect, connection)
+    end
+    session.connections[i] = nil
+  end
+  for i = #session.mobile_nodes, mobile_count + 1, -1 do
+    dispose_node(session.mobile_nodes[i])
+    session.mobile_nodes[i] = nil
+  end
+  return nil
+end
+
+---@param session ClientBootstrapSession
+local function is_auto_mount_complete(session)
+  return session.hud_panel ~= nil
+    and session.color_panel ~= nil
+    and session.revive_panel ~= nil
+    and session.leaderboard_panel ~= nil
+    and session.joystick ~= nil
+    and session.skill_button ~= nil
+    and session.leaderboard_toggle ~= nil
+    and session.entity_renderer ~= nil
+    and (not dev_gm_enabled() or session.gm_panel ~= nil)
+end
+
 ---@param session ClientBootstrapSession
 local function auto_mount_session(session)
-  disable_unused_core_gui()
-  local ok, panel = pcall(Bootstrap.create_leaderboard_panel)
-  if ok and panel ~= nil then
-    session.leaderboard_panel = panel
+  pcall(disable_unused_core_gui)
+  if session.leaderboard_panel == nil then
+    session.leaderboard_panel = run_mount_step(session, Bootstrap.create_leaderboard_panel, nil)
   end
-  ok, panel = pcall(Bootstrap.create_hud)
-  if ok and panel ~= nil then
-    session.hud_panel = panel
+  if session.hud_panel == nil then
+    session.hud_panel = run_mount_step(session, Bootstrap.create_hud, nil)
   end
-  ok, panel = pcall(Bootstrap.create_color_panel)
-  if ok and panel ~= nil then
-    session.color_panel = panel
+  if session.color_panel == nil then
+    session.color_panel = run_mount_step(session, Bootstrap.create_color_panel, nil)
   end
-  ok, panel = pcall(Bootstrap.create_revive_panel)
-  if ok and panel ~= nil then
-    session.revive_panel = panel
+  if session.revive_panel == nil then
+    session.revive_panel = run_mount_step(session, Bootstrap.create_revive_panel, nil)
   end
-  local renderer_ok, renderer = pcall(Bootstrap.create_visual_renderer)
-  if renderer_ok and renderer ~= nil then
-    session.visual_renderer = renderer
+  if session.visual_renderer == nil then
+    session.visual_renderer = run_mount_step(session, Bootstrap.create_visual_renderer, nil)
   end
-  local factory_ok, factory = pcall(Bootstrap.create_visual_factory)
-  if factory_ok and factory ~= nil then
-    session.entity_model = VisualFeedback.EntityModel.new({ config = session.visual_config })
-    session.entity_renderer = VisualFeedback.Renderer.new(factory)
+  if session.entity_renderer == nil then
+    local factory = run_mount_step(session, Bootstrap.create_visual_factory, nil)
+    if factory ~= nil then
+      local ok = pcall(function()
+        session.entity_model = VisualFeedback.EntityModel.new({ config = session.visual_config })
+        session.entity_renderer = VisualFeedback.Renderer.new(factory)
+      end)
+      if not ok then
+        session.entity_model = nil
+        session.entity_renderer = nil
+      end
+    end
   end
-  create_joystick(session)
-  create_skill_button(session)
-  create_leaderboard_toggle(session)
-  local gm_panel = create_gm_panel(session, nil)
-  if gm_panel ~= nil then
-    session.gm_panel = gm_panel
+  if session.joystick == nil then
+    run_mount_step(session, create_joystick, session)
+  end
+  if session.skill_button == nil then
+    session.skill_button = run_mount_step(session, create_skill_button, session)
+  end
+  if session.leaderboard_toggle == nil then
+    session.leaderboard_toggle = run_mount_step(session, create_leaderboard_toggle, session)
+  end
+  if session.gm_panel == nil then
+    session.gm_panel = run_mount_step(session, create_gm_panel, session)
   end
   -- 面板在 Bootstrap.init 的首次重排之后才创建，必须再跑一次全量重排，
   -- 否则 GM 抽屉等后建面板永远停在 0x0 几何上。
+  local relayout_ok = true
   if valid_resolution(session.ui_layout.width) and valid_resolution(session.ui_layout.height) then
-    relayout_session_panels(session, session.ui_layout.width, session.ui_layout.height)
+    relayout_ok = pcall(relayout_session_panels, session, session.ui_layout.width, session.ui_layout.height)
   end
-  sync_visible_panels(session)
+  local sync_ok = pcall(sync_visible_panels, session)
+  return relayout_ok and sync_ok and is_auto_mount_complete(session)
 end
 
 ---@class ClientBootstrapConnection
@@ -1837,6 +2052,9 @@ end
 ---@field held_skill string?
 ---@field leaderboard_visible boolean
 ---@field auto_enter_room boolean
+---@field auto_mount_ui boolean
+---@field auto_mount_done boolean
+---@field ui_mount_retry_cooldown_s number
 ---@field enter_room_elapsed_s number
 ---@field frame_counter integer
 ---@field camera_vectors table?
@@ -1857,11 +2075,79 @@ local function disconnect_all(session)
   local connections = session.connections
   for i = #connections, 1, -1 do
     local connection = connections[i]
-    if connection ~= nil then
-      connection:Disconnect()
+    if connection ~= nil and connection.Disconnect ~= nil then
+      pcall(connection.Disconnect, connection)
     end
   end
   session.connections = {}
+end
+
+---@param session ClientBootstrapSession
+local function cleanup_client_session(session)
+  if session.projection_listener ~= nil then
+    session.projection_listener:dispose()
+  end
+  local panel_listeners = session.panel_listeners
+  if panel_listeners ~= nil then
+    for i = #panel_listeners, 1, -1 do
+      panel_listeners[i]:dispose()
+    end
+    session.panel_listeners = {}
+  end
+  disconnect_all(session)
+  if session.visual_renderer ~= nil then
+    pcall(session.visual_renderer.dispose, session.visual_renderer)
+  end
+  if session.entity_renderer ~= nil then
+    pcall(session.entity_renderer.dispose, session.entity_renderer)
+  end
+  local ui_factories = session.ui_factories
+  if ui_factories ~= nil then
+    for i = #ui_factories, 1, -1 do
+      ui_factories[i]:dispose()
+    end
+    session.ui_factories = {}
+  end
+  local mobile_nodes = session.mobile_nodes
+  if mobile_nodes ~= nil then
+    for i = #mobile_nodes, 1, -1 do
+      dispose_node(mobile_nodes[i])
+    end
+    session.mobile_nodes = {}
+  end
+  destroy_remote(session.command_remote)
+  destroy_remote(session.gm_remote)
+  for i = 1, #session.inbound_remotes do
+    destroy_remote(session.inbound_remotes[i])
+  end
+  session.command_remote = nil
+  session.inbound_remotes = {}
+  session.projection = nil
+  session.input = nil
+  session.projection_listener = nil
+  session.visual_model = nil
+  session.visual_renderer = nil
+  session.entity_model = nil
+  session.entity_renderer = nil
+  session.visual_config = nil
+  session.hud_panel = nil
+  session.color_panel = nil
+  session.revive_panel = nil
+  session.leaderboard_panel = nil
+  session.gm_panel = nil
+  session.gm_remote = nil
+  session.gm_seq = 0
+  session.joystick = nil
+  session.skill_button = nil
+  session.leaderboard_toggle = nil
+  session.held_skill = nil
+  session.leaderboard_visible = false
+  session.auto_enter_room = false
+  session.auto_mount_ui = false
+  session.auto_mount_done = false
+  session.ui_mount_retry_cooldown_s = 0
+  session.enter_room_elapsed_s = 0
+  session.camera_vectors = nil
 end
 
 -- 客户端编排初始化入口：幂等建立全部服务端下行通道订阅。
@@ -1877,16 +2163,22 @@ function Bootstrap.init(options)
   if RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
     return false, "host_unavailable"
   end
+  local run_service = get_game_service("RunService")
+  if run_service == nil or run_service.FrameUpdate == nil or run_service.FrameUpdate.Connect == nil then
+    return false, "run_service_unavailable"
+  end
   ---@type ClientBootstrapRemoteEvent?
-  local command_remote = RemoteEvent.New(Protocol.CHANNELS.COMMAND)
-  if command_remote == nil then
+  local command_remote = new_client_remote(Protocol.CHANNELS.COMMAND)
+  if command_remote == nil or type(command_remote.FireServer) ~= "function" then
+    destroy_remote(command_remote)
     return false, "remote_event_unavailable"
   end
   -- 开发期 GM 传输通道：生产构建不创建，普通玩家无从伪造 GM 指令。
   local gm_remote = nil
   if dev_gm_enabled() then
-    gm_remote = RemoteEvent.New(DEV_GM_CHANNEL)
+    gm_remote = new_client_remote(DEV_GM_CHANNEL)
     if gm_remote == nil then
+      destroy_remote(command_remote)
       return false, "remote_event_unavailable"
     end
   end
@@ -1942,25 +2234,35 @@ function Bootstrap.init(options)
     held_skill = nil,
     leaderboard_visible = false,
     auto_enter_room = auto_mount,
+    auto_mount_ui = auto_mount,
+    auto_mount_done = false,
+    ui_mount_retry_cooldown_s = 0,
     enter_room_elapsed_s = 0,
     frame_counter = 0,
     camera_vectors = nil,
   }
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
-    ---@type ClientBootstrapRemoteEvent?
-    local remote = RemoteEvent.New(channel_name)
-    if remote == nil or remote.OnClientEvent == nil then
-      disconnect_all(session)
+    local remote = new_client_remote(channel_name)
+    if remote == nil then
+      cleanup_client_session(session)
       return false, "remote_event_unavailable"
     end
     session.inbound_remotes[#session.inbound_remotes + 1] = remote
-    local connection = remote.OnClientEvent:Connect(function(payload)
+    if remote.OnClientEvent == nil or remote.OnClientEvent.Connect == nil then
+      cleanup_client_session(session)
+      return false, "remote_event_unavailable"
+    end
+    local connection = safe_connect_client(remote.OnClientEvent, function(payload)
       if active_session ~= session then
         return
       end
       channel:receive_wire(payload, channel_name)
     end)
+    if connection == nil then
+      cleanup_client_session(session)
+      return false, "remote_event_unavailable"
+    end
     session.connections[#session.connections + 1] = connection
   end
 
@@ -1972,62 +2274,91 @@ function Bootstrap.init(options)
     if session.visual_model ~= nil then
       session.visual_model:receive_message(message)
       if session.visual_renderer ~= nil then
-        session.visual_renderer:sync(session.visual_model:descriptors())
+        pcall(session.visual_renderer.sync, session.visual_renderer, session.visual_model:descriptors())
       end
     end
-    sync_world_entities(session)
+    pcall(sync_world_entities, session)
     if accepted then
-      sync_visible_panels(session)
+      pcall(sync_visible_panels, session)
     end
   end)
   if projection_listener == nil then
-    disconnect_all(session)
+    cleanup_client_session(session)
     return false, listener_error
   end
   session.projection_listener = projection_listener
 
-  local run_service = get_game_service("RunService")
-  if run_service ~= nil
-    and run_service.FrameUpdate ~= nil
-    and run_service.FrameUpdate.Connect ~= nil
-  then
-    local frame_connection = run_service.FrameUpdate:Connect(function(delta_seconds)
-      if active_session ~= session then
-        return
-      end
-      if session.projection ~= nil then
-        session.projection:advance(delta_seconds)
-      end
-      if session.input ~= nil then
-        session.input:advance(delta_seconds)
-      end
-      if session.auto_enter_room
-        and session.projection ~= nil
-        and session.input ~= nil
-        and session.projection:view().local_player == nil
-      then
-        session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
-        if session.enter_room_elapsed_s >= ENTER_ROOM_RETRY_INTERVAL_S then
-          session.enter_room_elapsed_s = 0
-          session.input:enter_room()
+  local frame_connection = safe_connect_client(run_service.FrameUpdate, function(delta_seconds)
+    if active_session ~= session then
+      return
+    end
+    local valid_delta = is_finite_number(delta_seconds)
+    if session.ui_mount_retry_cooldown_s > 0 and valid_delta and delta_seconds > 0 then
+      session.ui_mount_retry_cooldown_s = math.max(0, session.ui_mount_retry_cooldown_s - delta_seconds)
+    end
+    if session.local_account_id == nil then
+      local resolved_account_id = resolve_local_account_id()
+      if resolved_account_id ~= nil then
+        session.local_account_id = resolved_account_id
+        if session.projection ~= nil then
+          session.projection:set_local_account_id(resolved_account_id)
         end
       end
-      sync_world_entities(session)
-      sync_camera(session)
-      session.frame_counter = session.frame_counter + 1
-      if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
-        session.frame_counter = 0
-        refresh_resolution(session, false)
+    end
+    if session.auto_mount_ui and not session.auto_mount_done and session.ui_mount_retry_cooldown_s <= 0 then
+      if resolve_eui_manager() ~= nil then
+        local mount_ok = auto_mount_session(session)
+        session.auto_mount_done = mount_ok
+        if mount_ok then
+          pcall(refresh_resolution, session, true)
+        else
+          session.ui_mount_retry_cooldown_s = UI_MOUNT_RETRY_INTERVAL_S
+        end
       end
-    end)
-    session.connections[#session.connections + 1] = frame_connection
+    end
+    if valid_delta and session.projection ~= nil then
+      session.projection:advance(delta_seconds)
+    end
+    if valid_delta and session.input ~= nil then
+      session.input:advance(delta_seconds)
+    end
+    if session.auto_enter_room
+      and session.projection ~= nil
+      and session.input ~= nil
+      and session.projection:view().local_player == nil
+    then
+      if valid_delta then
+        session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
+      end
+      if session.enter_room_elapsed_s >= ENTER_ROOM_RETRY_INTERVAL_S then
+        session.enter_room_elapsed_s = 0
+        pcall(session.input.enter_room, session.input)
+      end
+    end
+    pcall(sync_world_entities, session)
+    pcall(sync_camera, session)
+    session.frame_counter = session.frame_counter + 1
+    if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
+      session.frame_counter = 0
+      pcall(refresh_resolution, session, false)
+    end
+  end)
+  if frame_connection == nil then
+    cleanup_client_session(session)
+    return false, "frame_update_unavailable"
   end
+  session.connections[#session.connections + 1] = frame_connection
 
   active_session = session
-  refresh_resolution(session, true)
+  pcall(refresh_resolution, session, true)
   if auto_mount then
-    auto_mount_session(session)
-    input:enter_room()
+    local mount_ok = auto_mount_session(session)
+    session.auto_mount_done = mount_ok
+    local enter_ok, enter_err = input:enter_room()
+    if not enter_ok then
+      Bootstrap.dispose()
+      return false, enter_err or "enter_room_failed"
+    end
   end
   return true
 end
@@ -2038,62 +2369,7 @@ function Bootstrap.dispose()
   local session = active_session
   active_session = nil
   if session ~= nil then
-    if session.projection_listener ~= nil then
-      session.projection_listener:dispose()
-    end
-    local panel_listeners = session.panel_listeners
-    if panel_listeners ~= nil then
-      for i = #panel_listeners, 1, -1 do
-        panel_listeners[i]:dispose()
-      end
-      session.panel_listeners = {}
-    end
-    disconnect_all(session)
-    if session.visual_renderer ~= nil then
-      session.visual_renderer:dispose()
-    end
-    if session.entity_renderer ~= nil then
-      session.entity_renderer:dispose()
-    end
-    local ui_factories = session.ui_factories
-    if ui_factories ~= nil then
-      for i = #ui_factories, 1, -1 do
-        ui_factories[i]:dispose()
-      end
-      session.ui_factories = {}
-    end
-    local mobile_nodes = session.mobile_nodes
-    if mobile_nodes ~= nil then
-      for i = #mobile_nodes, 1, -1 do
-        dispose_node(mobile_nodes[i])
-      end
-      session.mobile_nodes = {}
-    end
-    session.command_remote = nil
-    session.inbound_remotes = {}
-    session.projection = nil
-    session.input = nil
-    session.projection_listener = nil
-    session.visual_model = nil
-    session.visual_renderer = nil
-    session.entity_model = nil
-    session.entity_renderer = nil
-    session.visual_config = nil
-    session.hud_panel = nil
-    session.color_panel = nil
-    session.revive_panel = nil
-    session.leaderboard_panel = nil
-    session.gm_panel = nil
-    session.gm_remote = nil
-    session.gm_seq = 0
-    session.joystick = nil
-    session.skill_button = nil
-    session.leaderboard_toggle = nil
-    session.held_skill = nil
-    session.leaderboard_visible = false
-    session.auto_enter_room = false
-    session.enter_room_elapsed_s = 0
-    session.camera_vectors = nil
+    cleanup_client_session(session)
   end
   channel:dispose()
   channel = Channel.new()
@@ -2134,10 +2410,12 @@ function Bootstrap.advance(delta_seconds)
   if session == nil or session.projection == nil or session.input == nil then
     return false
   end
-  session.projection:advance(delta_seconds)
-  session.input:advance(delta_seconds)
-  sync_world_entities(session)
-  sync_camera(session)
+  if is_finite_number(delta_seconds) then
+    session.projection:advance(delta_seconds)
+    session.input:advance(delta_seconds)
+  end
+  pcall(sync_world_entities, session)
+  pcall(sync_camera, session)
   return true
 end
 

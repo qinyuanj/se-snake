@@ -733,6 +733,8 @@ describe("server.gate Host 宿主适配", function()
     fake:remove_player(player1_rejoin)
     assert.are.equal(1, fake.heartbeat:listener_count())
     fake:remove_player(observer)
+    assert.are.equal(1, fake.heartbeat:listener_count())
+    assert.is_true(ServerApp.Host.dispose())
     assert.are.equal(0, fake.heartbeat:listener_count())
   end)
 

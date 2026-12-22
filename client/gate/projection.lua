@@ -362,6 +362,11 @@ function Projection:view()
   return self._view
 end
 
+---@param account_id string?
+function Projection:set_local_account_id(account_id)
+  self._interpolation:set_local_account_id(account_id)
+end
+
 function Projection:latest_tick()
   return self._latest_tick
 end
