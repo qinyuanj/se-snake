@@ -612,6 +612,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       { 2402, 1080 },
     }
     local measured = {}
+    local frame = UiKit.Layout.new_frame()
     for _, viewport in ipairs(viewports) do
       local sw, sh = viewport[1], viewport[2]
       local factory = FakeUiFactory.new()
@@ -620,7 +621,14 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       assert.is_true(panel:Relayout(sw, sh))
       panel:Update(waiting_snapshot())
 
-      local frame = assert(UiKit.Layout.compute(sw, sh))
+      assert.is_true(UiKit.Layout.compute_into(sw, sh, frame))
+      local expected_modal_tops = {
+        ["1920x1080"] = 204,
+        ["720x1280"] = 236,
+        ["2402x1080"] = 204,
+      }
+      assert.are.equal(expected_modal_tops[sw .. "x" .. sh], frame.modal_top)
+      assert.are.equal(sw == 720 and 0.55 or 1, frame.scale, "布局缩放偏离基准规格")
       local scale = frame.scale
       local expected = UiKit.Layout.modal_frame(
         frame,

@@ -334,18 +334,6 @@ function Layout.compute_into(sw, sh, frame)
   return true
 end
 
----按视口尺寸计算全部 UI 几何并返回新表（供离线测试与工具使用）。
----@param sw number
----@param sh number
----@return ClientUiLayoutFrame?
-function Layout.compute(sw, sh)
-  local frame = Layout.new_frame()
-  if not Layout.compute_into(sw, sh, frame) then
-    return nil
-  end
-  return frame
-end
-
 ---模态面板外框：按可用安全区居中并钳制尺寸，写入独立输出矩形 out（不覆写 frame 字段）。
 ---@param frame ClientUiLayoutFrame
 ---@param design_width number

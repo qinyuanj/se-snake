@@ -117,7 +117,15 @@ local function assert_visible_in_viewport(factory, sw, sh)
 end
 
 local function assert_fonts_controlled(factory, sw, sh)
-  local frame = assert(Layout.compute(sw, sh))
+  local frame = Layout.new_frame()
+  assert.is_true(Layout.compute_into(sw, sh, frame))
+  local expected_scales = {
+    ["1920x1080"] = 1,
+    ["1920x886"] = 886 / 1080,
+    ["1280x720"] = 2 / 3,
+    ["720x1280"] = 0.55,
+  }
+  assert.are.equal(expected_scales[sw .. "x" .. sh], frame.scale, "布局缩放系数偏离固定规格")
   local expected_caption = LayoutUtil.scaled_font(Tokens.FONT_SIZE.CAPTION, frame.scale, MIN_FONT_SIZE)
   local expected_value = LayoutUtil.scaled_font(Tokens.FONT_SIZE.BODY, frame.scale, MIN_FONT_SIZE)
   for _, item in ipairs(factory.order) do

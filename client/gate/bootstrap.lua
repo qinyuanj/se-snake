@@ -2522,21 +2522,6 @@ function Bootstrap.input()
   return session.input
 end
 
----@param delta_seconds number
----@return boolean
-function Bootstrap.advance(delta_seconds)
-  local session = active_session
-  if session == nil or session.arena_view == nil or session.input == nil then
-    return false
-  end
-  if is_finite_number(delta_seconds) then
-    session.arena_view:advance(delta_seconds)
-    session.input:advance(delta_seconds)
-  end
-  pcall(sync_camera, session)
-  return true
-end
-
 ---@param listener fun(message: table)
 ---@return ClientMessageListener?, string?
 function Bootstrap.on_message(listener)

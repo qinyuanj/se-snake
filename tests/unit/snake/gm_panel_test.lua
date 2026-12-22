@@ -316,14 +316,15 @@ describe("client.arena_panels GM 抽屉面板", function()
       "skill_button",
     }
 
+    local reusable_frame = UiKit.Layout.new_frame()
     for _, viewport in ipairs(VIEWPORTS) do
       local sw, sh = viewport[1], viewport[2]
       local label = tostring(sw) .. "x" .. tostring(sh)
       assert.is_true(panel:Relayout(sw, sh), label .. " 重排失败")
       assert.are.equal(created, factory.create_count, label .. " Relayout 新建了节点")
 
-      local frame = UiKit.Layout.compute(sw, sh)
-      assert.is_not_nil(frame, label .. " 布局帧为空")
+      assert.is_true(UiKit.Layout.compute_into(sw, sh, reusable_frame), label .. " 布局计算失败")
+      local frame = reusable_frame
       local drawer_rect = drawer:world_rect()
       local toggle_rect = toggle:world_rect()
       assert_rect_equal(drawer_rect, frame.gm_drawer, label .. " drawer")

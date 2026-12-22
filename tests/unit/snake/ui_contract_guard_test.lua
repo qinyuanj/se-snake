@@ -715,9 +715,40 @@ local b = "official" .. "://image/99998"
   end)
 
   it("布局计算覆盖七档视口，各热区零越界且互不重叠", function()
+    local frame = UiKit.Layout.new_frame()
+    local expected_key_geometry = {
+      ["1920x1080"] = {
+        scale = 1,
+        modal_top = 204,
+        hud_card = { x = 48, y = 204, w = 264, h = 196 },
+        joystick = { x = 48, y = 896, w = 160, h = 160 },
+      },
+      ["2402x1080"] = {
+        scale = 1,
+        modal_top = 204,
+        hud_card = { x = 108, y = 204, w = 264, h = 196 },
+        joystick = { x = 108, y = 884, w = 160, h = 160 },
+      },
+      ["720x1280"] = {
+        scale = 0.55,
+        modal_top = 236,
+        hud_card = { x = 20, y = 236, w = 144, h = 112 },
+        joystick = { x = 20, y = 1148, w = 120, h = 120 },
+      },
+    }
     for _, viewport in ipairs(VIEWPORTS) do
-      local frame = UiKit.Layout.compute(viewport[1], viewport[2])
-      assert.is_not_nil(frame)
+      assert.is_true(UiKit.Layout.compute_into(viewport[1], viewport[2], frame))
+      local expected = expected_key_geometry[viewport[1] .. "x" .. viewport[2]]
+      if expected ~= nil then
+        assert.are.equal(expected.scale, frame.scale)
+        assert.are.equal(expected.modal_top, frame.modal_top)
+        assert.are.same(expected.hud_card, {
+          x = frame.hud_card.x, y = frame.hud_card.y, w = frame.hud_card.w, h = frame.hud_card.h,
+        })
+        assert.are.same(expected.joystick, {
+          x = frame.joystick.x, y = frame.joystick.y, w = frame.joystick.w, h = frame.joystick.h,
+        })
+      end
       for _, key in ipairs({
         "hud_card", "hud_status", "hud_skill", "leaderboard_toggle",
         "joystick", "skill_button", "gm_drawer", "gm_toggle",
