@@ -58,6 +58,16 @@ local function make_snapshot(seq, tick, snakes, pickups, extra)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, fields)
 end
 
+local function make_shop()
+  return {
+    SNAKE_BODY = { level = 2, max_level = 20, price_gold_beans = 5, at_max_level = false },
+    SPEED = { level = 30, max_level = 30, price_gold_beans = 15, at_max_level = true },
+    SIZE = { level = 1, max_level = 30, price_gold_beans = 10, at_max_level = false },
+    MAGNET = { level = 0, max_level = 30, price_gold_beans = 20, at_max_level = false },
+    REVIVE_TIME_CARD = { level = 12, max_level = 12, price_gold_beans = 5, at_max_level = true },
+  }
+end
+
 describe("client ArenaView 快照投影与相机行为", function()
   it("接收权威快照后给出只读的蛇头、蛇身节与拾取物，且不回写权威消息", function()
     local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
@@ -159,7 +169,7 @@ describe("client ArenaView 快照投影与相机行为", function()
     malformed.snakes = "bad"
     ok, err = arena_view:receive_message(malformed)
     assert.is_false(ok)
-    assert.is_not_nil(err)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
 
     local bad_pickup = make_snapshot(2, 11, {
       make_snake({ entity_id = 7 }),
@@ -168,14 +178,14 @@ describe("client ArenaView 快照投影与相机行为", function()
     })
     ok, err = arena_view:receive_message(bad_pickup)
     assert.is_false(ok)
-    assert.is_not_nil(err)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
 
     local bad_kind = make_snapshot(2, 11, {
       make_snake({ entity_id = 7, kind = "dragon" }),
     })
     ok, err = arena_view:receive_message(bad_kind)
     assert.is_false(ok)
-    assert.is_not_nil(err)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
 
     local bad_player = make_snapshot(2, 11, {
       make_snake({ entity_id = 7 }),
@@ -192,7 +202,7 @@ describe("client ArenaView 快照投影与相机行为", function()
     })
     ok, err = arena_view:receive_message(bad_player)
     assert.is_false(ok)
-    assert.is_not_nil(err)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
 
     local view = arena_view:view()
     assert.are.equal(10, view.latest_tick)
@@ -204,7 +214,7 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(11, arena_view:view().latest_tick)
   end)
 
-  it("相邻快照间按渲染 tick 线性插值蛇头、蛇身节与拾取物，且端点钳制", function()
+  it("相邻快照间线性插值蛇体、拾取物与相机，朝向走最短弧且端点钳制", function()
     local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
@@ -217,6 +227,7 @@ describe("client ArenaView 快照投影与相机行为", function()
           { x_m = -2, y_m = 0 },
         },
       }),
+      make_snake({ entity_id = 8, account_id = "acc-2", x_m = 50, y_m = 50 }),
     }, {
       make_pickup({ entity_id = 100, pickup_kind = "Food1", x_m = 4, y_m = 0 }),
       make_pickup({ entity_id = 101, pickup_kind = "Food1", x_m = 9, y_m = 9 }),
@@ -233,6 +244,7 @@ describe("client ArenaView 快照投影与相机行为", function()
           { x_m = 2, y_m = 2 },
         },
       }),
+      make_snake({ entity_id = 8, account_id = "acc-2", x_m = 60, y_m = 60 }),
     }, {
       make_pickup({ entity_id = 100, pickup_kind = "Food1", x_m = 8, y_m = 0 }),
       make_pickup({ entity_id = 102, pickup_kind = "Food5", x_m = -2, y_m = 6 }),
@@ -251,6 +263,11 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(4, view.pickups[1].x_m)
     assert.are.equal(102, view.pickups[2].entity_id)
     assert.are.equal(-2, view.pickups[2].x_m)
+    assert.are.equal(55, view.camera.pitch_deg)
+    assert.is_true(view.camera.has_target)
+    assert.are.equal(7, view.camera.entity_id)
+    assert.are.equal(0, view.camera.x_m)
+    assert.are.equal(0, view.camera.y_m)
 
     arena_view:advance(TICK_S)
     view = arena_view:view()
@@ -258,6 +275,12 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(0.5, view.alpha)
     assert.are.equal(1, view.snakes[1].x_m)
     assert.are.equal(2, view.snakes[1].y_m)
+    assert.are.equal(1, view.camera.x_m)
+    assert.are.equal(2, view.camera.y_m)
+    assert.are.equal(Kernel.Config.CAMERA.PITCH_DEG, view.camera.pitch_deg)
+    assert.has_error(function()
+      view.camera.pitch_deg = 10
+    end)
     assert.is_near(math.pi / 4, view.snakes[1].heading_rad, 1e-9)
     assert.are.equal(3, #view.snakes[1].segments)
     assert.are.equal(-0.5, view.snakes[1].segments[1].x_m)
@@ -276,36 +299,49 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(4, view.snakes[1].y_m)
     assert.is_near(math.pi / 2, view.snakes[1].heading_rad, 1e-9)
     assert.are.equal(8, view.pickups[1].x_m)
+    assert.are.equal(2, view.camera.x_m)
+    assert.are.equal(4, view.camera.y_m)
 
     arena_view:advance(10 * TICK_S)
     assert.are.equal(12, arena_view:view().render_tick)
     assert.are.equal(2, arena_view:view().snakes[1].x_m)
-  end)
 
-  it("朝向插值走最短角弧而非绕远路", function()
-    local arena_view = ArenaViewApi.ArenaView.new()
+    local angle_view = ArenaViewApi.ArenaView.new()
     local degree = math.pi / 180
-    assert.is_true(arena_view:receive_message(make_snapshot(1, 1, {
+    assert.is_true(angle_view:receive_message(make_snapshot(1, 1, {
       make_snake({ entity_id = 1, kind = "npc", account_id = "npc-1", heading_rad = 170 * degree }),
     })))
-    assert.is_true(arena_view:receive_message(make_snapshot(2, 3, {
+    assert.is_true(angle_view:receive_message(make_snapshot(2, 3, {
       make_snake({ entity_id = 1, kind = "npc", account_id = "npc-1", heading_rad = -170 * degree }),
     })))
-    arena_view:advance(TICK_S)
-    local heading = arena_view:view().snakes[1].heading_rad
+    angle_view:advance(TICK_S)
+    local heading = angle_view:view().snakes[1].heading_rad
     local diff = (heading - math.pi + math.pi) % (2 * math.pi) - math.pi
     assert.is_near(0, math.abs(diff), 1e-9)
   end)
 
-  it("连续采样复用同一只读投影视图与实体缓冲", function()
-    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+  it("补设本地账号立即刷新相机，连续采样复用同一只读视图与实体缓冲", function()
+    local arena_view = ArenaViewApi.ArenaView.new()
+    local initial_view = arena_view:view()
     assert.is_true(arena_view:receive_message(make_snapshot(1, 1, {
-      make_snake({ entity_id = 7, x_m = 0, y_m = 0, segments = { { x_m = -1, y_m = 0 } } }),
+      make_snake({ entity_id = 7, x_m = 12, y_m = -8, segments = { { x_m = 11, y_m = -8 } } }),
     }, {
       make_pickup({ entity_id = 100, x_m = 5, y_m = 0 }),
     })))
+    assert.is_nil(arena_view:view().local_entity_id)
+    arena_view:set_local_account_id("acc-1")
+    local resolved_view = arena_view:view()
+    assert.are.equal(7, resolved_view.local_entity_id)
+    assert.is_true(resolved_view.camera.has_target)
+    assert.are.equal(12, resolved_view.camera.x_m)
+    assert.are.equal(-8, resolved_view.camera.y_m)
+    assert.are.equal(initial_view, resolved_view)
+    assert.has_error(function()
+      resolved_view.latest_tick = 99
+    end)
+
     assert.is_true(arena_view:receive_message(make_snapshot(2, 3, {
-      make_snake({ entity_id = 7, x_m = 1, y_m = 0, segments = { { x_m = 0, y_m = 0 } } }),
+      make_snake({ entity_id = 7, x_m = 13, y_m = -4, segments = { { x_m = 12, y_m = -4 } } }),
     }, {
       make_pickup({ entity_id = 100, x_m = 6, y_m = 0 }),
     })))
@@ -320,36 +356,10 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(snake, next_view.snakes[1])
     assert.are.equal(segment, next_view.snakes[1].segments[1])
     assert.are.equal(pickup, next_view.pickups[1])
-    assert.are.equal(0.5, next_view.snakes[1].x_m)
-  end)
-
-  it("相机以约 55° 俯视跟随本地蛇头的插值位置", function()
-    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
-    assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
-      make_snake({ entity_id = 8, account_id = "acc-2", x_m = 50, y_m = 50 }),
-      make_snake({ entity_id = 7, account_id = "acc-1", x_m = 1, y_m = 2 }),
-    })))
-    assert.is_true(arena_view:receive_message(make_snapshot(2, 12, {
-      make_snake({ entity_id = 8, account_id = "acc-2", x_m = 60, y_m = 60 }),
-      make_snake({ entity_id = 7, account_id = "acc-1", x_m = 3, y_m = 6 }),
-    })))
-
-    local camera = arena_view:view().camera
-    assert.are.equal(Kernel.Config.CAMERA.PITCH_DEG, camera.pitch_deg)
-    assert.are.equal(55, camera.pitch_deg)
-    assert.is_true(camera.has_target)
-    assert.are.equal(7, camera.entity_id)
-    assert.are.equal(1, camera.x_m)
-    assert.are.equal(2, camera.y_m)
-
-    arena_view:advance(TICK_S)
-    camera = arena_view:view().camera
-    assert.are.equal(2, camera.x_m)
-    assert.are.equal(4, camera.y_m)
-
-    assert.has_error(function()
-      camera.pitch_deg = 10
-    end)
+    assert.are.equal(12.5, next_view.snakes[1].x_m)
+    assert.are.equal(12.5, next_view.camera.x_m)
+    assert.are.equal(-6, next_view.camera.y_m)
+    assert.are.equal(initial_view, arena_view:advance(TICK_S))
   end)
 
   it("相机视距基准覆盖 20 m 投掷落点并随体型平滑拉远", function()
@@ -453,6 +463,28 @@ describe("client ArenaView 快照投影与相机行为", function()
 
   it("原样投影权威得分、复活与商城状态，不在本地结算结果", function()
     local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+    local shop = make_shop()
+    local local_player = {
+      entity_id = 7,
+      account_id = "acc-1",
+      gold_beans = 100,
+      paradise_coins = 50,
+      lifetime_revive_count = 2,
+      session_revive_count = 1,
+      upgrades = {
+        SNAKE_BODY = 1,
+        SPEED = 2,
+        SIZE = 3,
+        MAGNET = 4,
+        REVIVE_TIME_CARD = 5,
+      },
+      shop = shop,
+      revive = {
+        remaining_ticks = 120,
+        total_ticks = 240,
+        available_modes = { "free", "paradise_coin", "keep_revive" },
+      },
+    }
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
@@ -466,26 +498,7 @@ describe("client ArenaView 快照投影与相机行为", function()
         },
       }),
     }, {}, {
-      local_player = {
-        entity_id = 7,
-        account_id = "acc-1",
-        gold_beans = 100,
-        paradise_coins = 50,
-        lifetime_revive_count = 2,
-        session_revive_count = 1,
-        upgrades = {
-          SNAKE_BODY = 1,
-          SPEED = 2,
-          SIZE = 3,
-          MAGNET = 4,
-          REVIVE_TIME_CARD = 5,
-        },
-        revive = {
-          remaining_ticks = 120,
-          total_ticks = 240,
-          available_modes = { "free", "paradise_coin", "keep_revive" },
-        },
-      },
+      local_player = local_player,
       revive_waiting = {
         {
           entity_id = 9,
@@ -513,8 +526,17 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(240, view.local_player.revive.total_ticks)
     assert.are.equal(3, #view.local_player.revive.available_modes)
     assert.are.equal("keep_revive", view.local_player.revive.available_modes[3])
+    assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
+    assert.are.equal(20, view.local_player.shop.SNAKE_BODY.max_level)
+    assert.are.equal(5, view.local_player.shop.SNAKE_BODY.price_gold_beans)
+    assert.is_false(view.local_player.shop.SNAKE_BODY.at_max_level)
+    assert.is_true(view.local_player.shop.SPEED.at_max_level)
+    assert.is_true(view.local_player.shop.REVIVE_TIME_CARD.at_max_level)
     assert.are.equal(1, #view.revive_waiting)
     assert.are.equal(90, view.revive_waiting[1].remaining_ticks)
+
+    shop.SNAKE_BODY.level = 19
+    assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
 
     arena_view:advance(1)
     view = arena_view:view()
@@ -533,8 +555,25 @@ describe("client ArenaView 快照投影与相机行为", function()
       view.local_player.revive.remaining_ticks = 1
     end)
     assert.has_error(function()
+      view.local_player.shop.SNAKE_BODY.level = 9
+    end)
+    assert.has_error(function()
       view.revive_waiting[1].remaining_ticks = 1
     end)
+
+    local bad_shop_data = make_shop()
+    bad_shop_data.SNAKE_BODY.max_level = 0
+    local bad_local_player = {}
+    for key, value in pairs(local_player) do
+      bad_local_player[key] = value
+    end
+    bad_local_player.shop = bad_shop_data
+    local ok, err = arena_view:receive_message(make_snapshot(2, 11, {}, {}, {
+      local_player = bad_local_player,
+    }))
+    assert.is_false(ok)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    assert.are.equal(10, arena_view:view().latest_tick)
 
     assert.is_true(arena_view:receive_message(make_snapshot(2, 20, {
       make_snake({
@@ -565,96 +604,8 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(95, view.local_player.gold_beans)
     assert.are.equal(2, view.local_player.upgrades.SNAKE_BODY)
     assert.is_nil(view.local_player.revive)
+    assert.is_nil(view.local_player.shop)
     assert.are.equal(10, view.snakes[1].score)
     assert.are.equal(1, #view.snakes[1].segments)
-  end)
-
-  it("原样投影 local_player.shop 五种永久强化目录并拒绝非法 shop 字段", function()
-    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
-    local shop = {
-      SNAKE_BODY = { level = 2, max_level = 20, price_gold_beans = 5, at_max_level = false },
-      SPEED = { level = 30, max_level = 30, price_gold_beans = 15, at_max_level = true },
-      SIZE = { level = 1, max_level = 30, price_gold_beans = 10, at_max_level = false },
-      MAGNET = { level = 0, max_level = 30, price_gold_beans = 20, at_max_level = false },
-      REVIVE_TIME_CARD = { level = 12, max_level = 12, price_gold_beans = 5, at_max_level = true },
-    }
-    local message = make_snapshot(1, 10, {}, {}, {
-      local_player = {
-        entity_id = 7,
-        account_id = "acc-1",
-        gold_beans = 40,
-        paradise_coins = 120,
-        lifetime_revive_count = 3,
-        session_revive_count = 1,
-        upgrades = {
-          SNAKE_BODY = 2,
-          SPEED = 30,
-          SIZE = 1,
-          MAGNET = 0,
-          REVIVE_TIME_CARD = 12,
-        },
-        shop = shop,
-      },
-    })
-
-    assert.is_true(arena_view:receive_message(message))
-    local view = arena_view:view()
-    assert.is_not_nil(view.local_player.shop)
-    assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
-    assert.are.equal(20, view.local_player.shop.SNAKE_BODY.max_level)
-    assert.are.equal(5, view.local_player.shop.SNAKE_BODY.price_gold_beans)
-    assert.is_false(view.local_player.shop.SNAKE_BODY.at_max_level)
-    assert.is_true(view.local_player.shop.SPEED.at_max_level)
-    assert.is_true(view.local_player.shop.REVIVE_TIME_CARD.at_max_level)
-
-    shop.SNAKE_BODY.level = 19
-    assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
-    assert.has_error(function()
-      view.local_player.shop.SNAKE_BODY.level = 9
-    end)
-
-    local bad_shop = make_snapshot(2, 11, {}, {}, {
-      local_player = {
-        entity_id = 7,
-        account_id = "acc-1",
-        gold_beans = 40,
-        paradise_coins = 120,
-        lifetime_revive_count = 3,
-        session_revive_count = 1,
-        upgrades = {
-          SNAKE_BODY = 2,
-          SPEED = 30,
-          SIZE = 1,
-          MAGNET = 0,
-          REVIVE_TIME_CARD = 12,
-        },
-        shop = {
-          SNAKE_BODY = { level = 2, max_level = 0, price_gold_beans = 5, at_max_level = false },
-        },
-      },
-    })
-    local ok, err = arena_view:receive_message(bad_shop)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-
-    local no_shop = make_snapshot(2, 12, {}, {}, {
-      local_player = {
-        entity_id = 7,
-        account_id = "acc-1",
-        gold_beans = 35,
-        paradise_coins = 120,
-        lifetime_revive_count = 3,
-        session_revive_count = 1,
-        upgrades = {
-          SNAKE_BODY = 3,
-          SPEED = 30,
-          SIZE = 1,
-          MAGNET = 0,
-          REVIVE_TIME_CARD = 12,
-        },
-      },
-    })
-    assert.is_true(arena_view:receive_message(no_shop))
-    assert.is_nil(arena_view:view().local_player.shop)
   end)
 end)

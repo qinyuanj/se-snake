@@ -126,30 +126,7 @@ describe("client 视觉反馈配置与外观映射", function()
     end
   end)
 
-  it("DisguiseMine 与 Food5 解析为完全一致的占位外观", function()
-    local food_factory = FakeVisualFactory.new()
-    local food_view = new_visual_view(food_factory)
-    receive_visual(food_view, snapshot_message(1, 70, {
-      pickups = {
-        VisualSnapshots.food5_pickup(),
-      },
-    }))
-    local mine_factory = FakeVisualFactory.new()
-    local mine_view = new_visual_view(mine_factory)
-    receive_visual(mine_view, snapshot_message(1, 70, {
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    }))
-    local food5 = food_factory:find_active("Pickup").descriptor
-    local disguise = mine_factory:find_active("DisguiseMine").descriptor
-    assert_same_appearance(food5, disguise)
-    assert.are.equal("Food5", disguise.appearance_key)
-    assert.are.equal("sphere", disguise.shape)
-    assert.are.equal(1.8, disguise.diameter_m)
-  end)
-
-  it("可配置资产映射读取模型、特效、音效与图标资源 ID", function()
+  it("可配置资产映射读取模型、特效、音效与图标并在缺失时安全回退", function()
     local config = {
       models = { Food5 = "custom://model/food5" },
       effects = { Food5 = "custom://effect/food5" },
@@ -170,29 +147,27 @@ describe("client 视觉反馈配置与外观映射", function()
     assert.are.equal("custom://audio/food5", resolved.audio_id)
     assert.are.equal("custom://image/food5", resolved.icon_id)
     assert.is_false(resolved.using_fallback)
-  end)
 
-  it("缺失模型、特效、音效与图标时回退到安全几何占位与默认图标", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory, {
+    local fallback_factory = FakeVisualFactory.new()
+    local fallback_view = new_visual_view(fallback_factory, {
       models = { Food5 = "" },
       effects = {},
       audio = {},
       icons = {},
     })
-    receive_visual(arena_view, snapshot_message(1, 70, {
+    receive_visual(fallback_view, snapshot_message(1, 70, {
       pickups = {
         VisualSnapshots.food5_pickup(),
       },
     }))
-    local resolved = factory:find_active("Pickup").descriptor
-    assert.is_true(resolved.using_fallback)
-    assert.is_nil(resolved.model_id)
-    assert.is_nil(resolved.effect_id)
-    assert.is_nil(resolved.audio_id)
-    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, resolved.mesh_id)
-    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, resolved.fallback_mesh_id)
-    assert.are.equal(ArenaViewApi.Config.FALLBACK_ICON, resolved.icon_id)
+    local fallback = fallback_factory:find_active("Pickup").descriptor
+    assert.is_true(fallback.using_fallback)
+    assert.is_nil(fallback.model_id)
+    assert.is_nil(fallback.effect_id)
+    assert.is_nil(fallback.audio_id)
+    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, fallback.mesh_id)
+    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, fallback.fallback_mesh_id)
+    assert.are.equal(ArenaViewApi.Config.FALLBACK_ICON, fallback.icon_id)
   end)
 end)
 
@@ -294,7 +269,7 @@ describe("client 视觉反馈生命周期", function()
     assert.are.equal(99, projectile.descriptor.entity_id)
 
     assert.is_true(receive_visual(arena_view, snapshot_message(3, 12)))
-    assert.is_nil(factory.records[warning.id].active and true or nil)
+    assert.is_false(warning.active)
     assert.is_true(factory.records[warning.id].destroyed)
     assert.is_true(factory.records[projectile.id].destroyed)
     local explosion = factory:find_active("InkBombExplosion")
@@ -464,9 +439,9 @@ describe("client 视觉反馈生命周期", function()
         tick = 40,
         entity_id = 7,
         skill = Protocol.SKILLS.SCALPEL,
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
+        x_m = 1,
+        y_m = 2,
+        heading_rad = math.pi / 2,
         length_m = 10,
         width_m = 2,
         duration_ticks = 9,
@@ -474,11 +449,14 @@ describe("client 视觉反馈生命周期", function()
     })))
     local slash = factory:find_active("ScalpelSlash")
     assert.are.equal("trail", slash.descriptor.shape)
-    assert.are.equal(5, slash.descriptor.x_m)
-    assert.are.equal(0, slash.descriptor.y_m)
+    assert.is_near(1, slash.descriptor.x_m, 1e-9)
+    assert.is_near(7, slash.descriptor.y_m, 1e-9)
     assert.are.equal(10, slash.descriptor.length_m)
     assert.are.equal(2, slash.descriptor.width_m)
-    assert.are.equal(0, slash.descriptor.origin_x_m)
+    assert.are.equal(1, slash.descriptor.origin_x_m)
+    assert.are.equal(2, slash.descriptor.origin_y_m)
+    assert.is_near(1, slash.descriptor.target_x_m, 1e-9)
+    assert.is_near(12, slash.descriptor.target_y_m, 1e-9)
 
     assert.is_true(receive_visual(arena_view, snapshot_message(2, 40, {
       effects = {
@@ -486,9 +464,9 @@ describe("client 视觉反馈生命周期", function()
           entity_id = 80,
           kind = Protocol.EFFECT_KINDS.SCALPEL_SLASH,
           owner_id = 7,
-          x_m = 0,
-          y_m = 0,
-          heading_rad = 0,
+          x_m = 1,
+          y_m = 2,
+          heading_rad = math.pi / 2,
           length_m = 10,
           width_m = 2,
           remaining_ticks = 9,
@@ -497,7 +475,10 @@ describe("client 视觉反馈生命周期", function()
     })))
     slash = factory:find_active("ScalpelSlash")
     assert.are.equal(80, slash.descriptor.entity_id)
-    assert.are.equal(10, slash.descriptor.target_x_m)
+    assert.is_near(1, slash.descriptor.x_m, 1e-9)
+    assert.is_near(7, slash.descriptor.y_m, 1e-9)
+    assert.is_near(1, slash.descriptor.target_x_m, 1e-9)
+    assert.is_near(12, slash.descriptor.target_y_m, 1e-9)
 
     assert.is_true(receive_visual(arena_view, snapshot_message(3, 49)))
     assert.are.equal(0, factory.active_count)
@@ -689,6 +670,9 @@ describe("client 视觉反馈生命周期", function()
     local mine = factory:find_active("DisguiseMine")
     assert.are.equal("Food5", mine.descriptor.appearance_key)
     assert.are.equal("Food5", mine.descriptor.disguised_as)
+    assert_same_appearance(food5, mine.descriptor)
+    assert.are.equal("sphere", mine.descriptor.shape)
+    assert.are.equal(1.8, mine.descriptor.diameter_m)
     assert.are.equal(food5.shape, mine.descriptor.shape)
     assert.are.equal(food5.mesh_id, mine.descriptor.mesh_id)
     assert.are.equal(food5.fallback_mesh_id, mine.descriptor.fallback_mesh_id)
@@ -707,7 +691,7 @@ end)
 
 describe("client ArenaView 双渲染流描述符隔离与生命周期回收", function()
   it("实体流与技能表现流分配相同描述符 ID 时可共用工厂同时显示并分别回收", function()
-    local shared_factory = FakeVisualFactory.new()
+    local shared_factory = FakeVisualFactory.new({ assert_read_only = true })
     local arena_view = new_visual_view(shared_factory)
 
     local snake = snapshot_snake(7, 4, 5, 8, 300, 0)
@@ -720,9 +704,17 @@ describe("client ArenaView 双渲染流描述符隔离与生命周期回收", fu
     assert.are_not.equal(head, shield)
     assert.are.equal(head.id, shield.id)
 
+    local shield_updates = shield.update_count
+    local shield_read_only_updates = shield.read_only_update_count
+    local ticking_snake = snapshot_snake(7, 4, 5, 8, 299, 0)
+    ticking_snake.segments = {}
+    assert.is_true(arena_view:receive_message(snapshot_message(2, 61, { snakes = { ticking_snake } })))
+    assert.is_true(shield.update_count > shield_updates)
+    assert.is_true(shield.read_only_update_count > shield_read_only_updates)
+
     local moved_snake = snapshot_snake(7, 6, 5, 8, 0, 0)
     moved_snake.segments = {}
-    local snap2 = snapshot_message(2, 63, { snakes = { moved_snake } })
+    local snap2 = snapshot_message(3, 63, { snakes = { moved_snake } })
     assert.is_true(arena_view:receive_message(snap2))
     arena_view:advance(Protocol.SNAPSHOT.INTERVAL_TICKS / Kernel.Config.TICK_RATE)
     assert.are.equal(1, shared_factory.active_count)
@@ -730,6 +722,7 @@ describe("client ArenaView 双渲染流描述符隔离与生命周期回收", fu
     assert.is_false(head.destroyed)
     assert.is_true(head.active)
     assert.are.equal(6, head.descriptor.x_m)
+    assert.is_true(head.read_only_update_count > 0, "复用工厂更新也必须收到只读描述符")
 
     local factory2 = FakeVisualFactory.new()
     local arena_view2 = new_visual_view(factory2)
@@ -851,6 +844,13 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(4, 18))))
     assert.is_true(world.created[3].destroyed)
     assert.are.equal(3, world.destroy_count)
+
+    local previous_world = _G.World
+    _G.World = nil
+    local unavailable, unavailable_error = ClientApp.Bootstrap.create_visual_factory()
+    _G.World = previous_world
+    assert.is_nil(unavailable)
+    assert.are.equal("visual_unavailable", unavailable_error)
   end)
 
   it("缺失资源时宿主工厂回退到基础几何占位模型", function()
@@ -877,32 +877,6 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     local unit = world.created[1]
     assert.are.same({ "custom://missing-food5", "official://mesh/54402" }, unit.mesh_attempts)
     assert.are.equal("official://mesh/54402", unit.mesh_id)
-  end)
-
-  it("缺少 World 时安全返回视觉工厂不可用", function()
-    local previous_world = _G.World
-    _G.World = nil
-    local factory, err = ClientApp.Bootstrap.create_visual_factory()
-    _G.World = previous_world
-    assert.is_nil(factory)
-    assert.are.equal("visual_unavailable", err)
-  end)
-
-  it("Bootstrap.dispose 销毁全部活跃占位渲染单位", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    assert.is_true(ClientApp.Bootstrap.init())
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 60, {
-      snakes = { snapshot_snake(7, 4, 5, 8, 300, 90) },
-    }))))
-    assert.are.equal(4, #world.created)
-    assert.is_true(ClientApp.Bootstrap.dispose())
-    assert.are.equal(4, world.destroy_count)
-    for i = 1, #world.created do
-      assert.is_true(world.created[i].destroyed)
-    end
   end)
 
   it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
@@ -939,6 +913,10 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     )))
     assert.is_true(ClientApp.Bootstrap.advance(CLIENT_FRAME_DT_S))
     assert.is_not_nil(world.camera.CFrame)
+    local camera_focus = world.camera.Focus
+    assert.is_not_nil(camera_focus)
+    assert.is_near(4, camera_focus.x, 1e-9)
+    assert.is_near(5, camera_focus.z, 1e-9)
 
     assert.are.equal(3, #world.created)
     assert.are.equal(0, world.destroy_count)
@@ -980,7 +958,10 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(1, shield_unit.destroy_calls)
     assert.is_false(head_unit.destroyed)
     assert.is_false(mine_unit.destroyed)
-    assert.is_true(head_unit.Position.x > 4)
+    assert.is_near(6, head_unit.Position.x, 1e-9)
+    assert.are.equal(camera_focus, world.camera.Focus)
+    assert.is_near(6, world.camera.Focus.x, 1e-9)
+    assert.is_near(5, world.camera.Focus.z, 1e-9)
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
       snapshot_message(3, 66, {
@@ -1068,7 +1049,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(6, #world.created)
   end)
 
-  it("稳态帧复用预分配 Vector3，仅按 SE API 限制保留 CFrame.LookAlong 构造", function()
+  it("稳态帧复用预分配 Vector3 并原地更新坐标，仅保留 CFrame.LookAlong 构造", function()
     local world
     world, restore_world = FakeWorld.install(fake)
     local account_token = Kernel.AccountToken.encode("acc-7")
@@ -1103,6 +1084,21 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_true(vector_calls_before > 0)
     assert.are.equal(1, cframe_calls_before)
 
+    local head_unit = nil
+    for i = 1, #world.created do
+      local unit = world.created[i]
+      if unit.mesh_id == ArenaViewApi.Config.MODELS.SnakeHead and unit.Position.x == 4 then
+        head_unit = unit
+        break
+      end
+    end
+    assert.is_not_nil(head_unit)
+    local position_vector = head_unit.Position
+    local scale_vector = head_unit.Scale
+    assert.is_near(4, position_vector.x, 1e-9)
+    assert.is_near(0.5, position_vector.y, 1e-9)
+    assert.is_near(5, position_vector.z, 1e-9)
+
     snake.x_m = 6
     snake.y_m = 5
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
@@ -1129,11 +1125,13 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     end
     assert.are.equal(vector_calls_before, world.vector3_calls)
     assert.are.equal(cframe_calls_before + 10, world.cframe_lookalong_calls)
-
-    local file = assert(io.open("docs/evidence/final-review/README.md", "rb"))
-    local evidence = file:read("*a")
-    file:close()
-    assert.is_truthy(evidence:find("CFrame.LookAlong", 1, true))
-    assert.is_truthy(evidence:find("阻塞", 1, true))
+    assert.are.equal(position_vector, head_unit.Position)
+    assert.are.equal(scale_vector, head_unit.Scale)
+    assert.is_near(6, head_unit.Position.x, 1e-9)
+    assert.is_near(0.5, head_unit.Position.y, 1e-9)
+    assert.is_near(5, head_unit.Position.z, 1e-9)
+    assert.is_near(1, head_unit.Scale.x, 1e-9)
+    assert.is_near(1, head_unit.Scale.y, 1e-9)
+    assert.is_near(1, head_unit.Scale.z, 1e-9)
   end)
 end)
