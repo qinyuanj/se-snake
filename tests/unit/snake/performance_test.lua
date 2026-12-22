@@ -121,13 +121,18 @@ describe("满员性能与热路径契约", function()
     local before_kb = heap_kb()
     local total_bytes = 0
     local iterations = 20
+    local non_string_count = 0
     for i = 1, iterations do
       local wire = room:write_snapshot(10 + i, local_account_id, encoder)
-      assert.is_string(wire)
-      total_bytes = total_bytes + #wire
+      if type(wire) == "string" then
+        total_bytes = total_bytes + #wire
+      else
+        non_string_count = non_string_count + 1
+      end
     end
     local growth_kb = heap_kb() - before_kb
     collectgarbage("restart")
+    assert.are.equal(0, non_string_count, "快照编码每帧都必须返回线格式字符串")
     local wire_kb = total_bytes / KB
     local budget_kb = wire_kb * 1.25 + 8
     assert.is_true(
@@ -162,9 +167,10 @@ describe("满员性能与热路径契约", function()
     for _ = 1, CLIENT_MEASURED_FRAMES do
       arena_view:advance(1 / 60)
     end
-    assert.is_true(factory.update_count > updates_before, "计量帧必须实际执行实体描述同步")
+    local updates_after = factory.update_count
     local delta_kb = heap_kb() - before_kb
     collectgarbage("restart")
+    assert.is_true(updates_after > updates_before, "计量帧必须实际执行实体描述同步")
     assert.is_true(
       delta_kb <= 0.5,
       "客户端帧路径稳态堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
