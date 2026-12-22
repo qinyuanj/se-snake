@@ -39,7 +39,7 @@ se-snake 是蛋仔派对世界版百人贪吃蛇大战的地图 Lua 源码。仓
 ## 质量门禁分工：Luacheck、机械契约与 Judge 规约
 
 - 确定性约束全部交给机械门禁：`tests/native/lint_test.lua` 执行全仓 Lua 语法加载检查与 `luacheck` 零告警检查（含负例自测），`tests/native/repo_contracts_test.lua` 执行工程配置、`spoke` 供应链、目录深模块边界、SE 沙箱与文本格式、中文注释等仓库契约；CI 运行两者。
-- 语义判断交给 `CODING_STANDARD.md` 的 LLM-as-Judge 审查规约（`JUD-1`～`JUD-10`）。同一规则只有一个出处：机械可判定的写进 `tests/native/`，Judge 规约不重复机械门禁正文。
+- 语义判断交给 [代码标准](../../CODING_STANDARD.md) 的 `JUD-*` 审查规约。机械可判定的规则写进 `tests/native/`，Judge 规约不重复机械门禁正文。
 - 权威顺序固定为：`机械门禁（测试/lint） > docs/adr/（含 amended）与 GLOSSARY.md > CODING_STANDARD.md > .agents/skills/ 通用引擎指南 > /code-review 自带 Fowler 气味基线`。
 - Judge 发现分两级：硬违规（阻断合并）与判断项（不自动阻断，须给出本仓依据）。
 
