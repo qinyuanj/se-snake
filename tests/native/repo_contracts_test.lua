@@ -740,7 +740,7 @@ describe("repo mechanical contracts", function()
     assert.are.equal(1, #leakedGateSibling)
     assert.is_truthy(leakedGateSibling[1]:find("spoke.api", 1, true))
 
-    for _, clientSibling in ipairs({ "client/gate/input.lua", "client/gate/projection.lua" }) do
+    for _, clientSibling in ipairs({ "client/gate/input.lua", "client/arena_view/projection.lua" }) do
       local leakedClientSibling = find_spoke_reference_violations(clientSibling, allowed)
       assert.are.equal(1, #leakedClientSibling)
       assert.is_truthy(leakedClientSibling[1]:find("spoke.api", 1, true))

@@ -64,8 +64,8 @@ describe("client.gate Bootstrap 投影与输入集成", function()
 
   it("初始化后自动投影下行快照，advance 同步推进插值与相机", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
-    local projection = assert(ClientApp.Bootstrap.projection())
-    assert.is_table(projection)
+    local view = assert(ClientApp.Bootstrap.view())
+    assert.is_table(view)
 
     local wire_one = assert(Protocol.encode(make_snapshot(1, 10, {
       make_snake({ entity_id = 7, x_m = 0, y_m = 0 }),
@@ -80,29 +80,29 @@ describe("client.gate Bootstrap 投影与输入集成", function()
     })))
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire_one)
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire_two)
-    assert.are.equal(12, projection:view().latest_tick)
-    assert.are.equal(0, projection:view().snakes[1].x_m)
+    assert.are.equal(12, view.latest_tick)
+    assert.are.equal(0, view.snakes[1].x_m)
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire_one:gsub('"version":2', '"version":3', 1))
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients("not-json")
-    assert.are.equal(12, projection:view().latest_tick)
+    assert.are.equal(12, view.latest_tick)
 
     assert.is_true(ClientApp.Bootstrap.advance(TICK_S))
-    assert.are.equal(11, projection:view().render_tick)
-    assert.are.equal(1, projection:view().snakes[1].x_m)
-    assert.are.equal(2, projection:view().snakes[1].y_m)
-    assert.are.equal(1, projection:view().camera.x_m)
-    assert.are.equal(2, projection:view().camera.y_m)
+    assert.are.equal(11, view.render_tick)
+    assert.are.equal(1, view.snakes[1].x_m)
+    assert.are.equal(2, view.snakes[1].y_m)
+    assert.are.equal(1, view.camera.x_m)
+    assert.are.equal(2, view.camera.y_m)
 
     assert.is_true(ClientApp.Bootstrap.dispose())
-    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(ClientApp.Bootstrap.view())
     assert.is_nil(ClientApp.Bootstrap.input())
     assert.is_false(ClientApp.Bootstrap.advance(TICK_S))
   end)
 
   it("输入控制器经 Bootstrap 发送合法指令且不本地改写投影", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
-    local projection = assert(ClientApp.Bootstrap.projection())
+    local view = assert(ClientApp.Bootstrap.view())
     local input = assert(ClientApp.Bootstrap.input())
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(make_snapshot(
@@ -132,7 +132,7 @@ describe("client.gate Bootstrap 投影与输入集成", function()
         },
       }
     ))))
-    local before = projection:view()
+    local before = view
     assert.are.equal(120, before.local_player.revive.remaining_ticks)
     assert.are.equal(100, before.local_player.gold_beans)
     assert.are.equal(1, before.local_player.upgrades.SNAKE_BODY)
@@ -159,7 +159,7 @@ describe("client.gate Bootstrap 投影与输入集成", function()
     assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, purchase.type)
     assert.are.equal("SNAKE_BODY", purchase.product)
 
-    local after = projection:view()
+    local after = view
     assert.are.equal(120, after.local_player.revive.remaining_ticks)
     assert.are.equal(100, after.local_player.gold_beans)
     assert.are.equal(1, after.local_player.upgrades.SNAKE_BODY)

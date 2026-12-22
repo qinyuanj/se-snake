@@ -86,18 +86,6 @@ function ArenaView:set_local_account_id(account_id)
   self._projection:set_local_account_id(account_id)
 end
 
-function ArenaView:latest_tick()
-  return self._projection:latest_tick()
-end
-
-function ArenaView:render_tick()
-  return self._projection:render_tick()
-end
-
-function ArenaView:visual_model()
-  return self._visual_model
-end
-
 ---@param factory table
 ---@return boolean, string?
 function ArenaView:attach_factory(factory)

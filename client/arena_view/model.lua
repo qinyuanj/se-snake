@@ -91,12 +91,6 @@ function Model.new(options)
   }, Model)
 end
 
----@param key string
----@return table
-function Model:appearance(key)
-  return self._appearance:resolve(key)
-end
-
 ---@param kind string
 ---@param appearance_key string
 ---@param resource_key string?

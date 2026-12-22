@@ -209,7 +209,7 @@ describe("client ArenaView 宿主集成", function()
   it("手动挂接同一工厂同时驱动两流并公开宿主只读视图", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
     local factory = FakeVisualFactory.new()
-    assert.is_not_nil(ClientApp.Bootstrap.create_visual_renderer(factory))
+    assert.is_not_nil(ClientApp.Bootstrap.attach_visual_factory(factory))
     local snake = make_snake(Kernel.AccountToken.encode("acc-1"), 300)
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(

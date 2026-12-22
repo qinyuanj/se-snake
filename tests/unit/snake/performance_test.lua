@@ -141,20 +141,17 @@ describe("满员性能与热路径契约", function()
     local local_account_id = room.account_ids[1]
     local wire = room:write_snapshot(1, local_account_id, encoder)
     local message = assert(Protocol.decode(wire))
-    local projection = ClientApp.Projection.new({ local_account_id = local_account_id })
-    assert.is_true(projection:receive_message(message))
-    local entity_model = VisualFeedback.EntityModel.new()
+    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = local_account_id })
+    assert.is_true(arena_view:receive_message(message))
     for _ = 1, 8 do
-      projection:advance(1 / 60)
-      entity_model:sync(projection:view())
+      arena_view:advance(1 / 60)
     end
     collectgarbage("collect")
     collectgarbage("collect")
     collectgarbage("stop")
     local before_kb = heap_kb()
     for _ = 1, 120 do
-      projection:advance(1 / 60)
-      entity_model:sync(projection:view())
+      arena_view:advance(1 / 60)
     end
     local delta_kb = heap_kb() - before_kb
     collectgarbage("restart")

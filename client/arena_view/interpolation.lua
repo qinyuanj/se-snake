@@ -589,26 +589,6 @@ function Interpolation:set_local_account_id(account_id)
   end
 end
 
-function Interpolation:latest_seq()
-  local current = self._curr
-  if current == nil then
-    return nil
-  end
-  return current.seq
-end
-
-function Interpolation:latest_tick()
-  local current = self._curr
-  if current == nil then
-    return nil
-  end
-  return current.tick
-end
-
-function Interpolation:render_tick()
-  return self._render_tick
-end
-
 ---@return table
 function Interpolation:sample()
   local current = self._curr
