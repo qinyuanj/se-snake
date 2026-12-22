@@ -13,6 +13,7 @@ function AccountTransactions.new(options)
   return setmetatable({
     _persistence = options.persistence,
     _arena = options.arena,
+    _context_synced = {},
   }, AccountTransactions)
 end
 
@@ -24,12 +25,16 @@ end
 function AccountTransactions:sync_context(account_id)
   local context = self._persistence:get_account_context(account_id)
   if context == nil then
+    self._context_synced[account_id] = nil
     return false, "account_context_unavailable"
   end
-  return self._arena:sync_account_context(account_id, context)
+  local ok, err = self._arena:sync_account_context(account_id, context)
+  self._context_synced[account_id] = ok and true or nil
+  return ok, err
 end
 
 function AccountTransactions:reload(account_id)
+  self._context_synced[account_id] = nil
   local ok, _, err = self._persistence:load_account(account_id)
   if not ok then
     return false, err
@@ -42,7 +47,11 @@ function AccountTransactions:ensure_ready(account_id)
     return self:reload(account_id)
   end
   if self._persistence:get_status(account_id) ~= Persistence.STATUS.LOADED then
+    self._context_synced[account_id] = nil
     return false, "account_loading"
+  end
+  if not self._context_synced[account_id] then
+    return self:sync_context(account_id)
   end
   return true, nil
 end

@@ -1295,15 +1295,16 @@ function Model:apply_snapshot(snapshot)
   end
   local tick = snapshot.tick or math.max(self._tick, 0)
   self._tick = math.max(self._tick, tick)
+  local visual_tick = self._tick
   self._snapshot_gen = self._snapshot_gen + 1
   local generation = self._snapshot_gen
-  self:_advance_transients(tick)
+  self:_advance_transients(visual_tick)
   self:_reconcile_snakes(snapshot.snakes or EMPTY, generation)
-  self:_reconcile_ink_bombs(tick, snapshot.projectiles or EMPTY, generation)
-  self:_reconcile_mud_swamps(tick, snapshot.placed or EMPTY, generation)
-  self:_reconcile_effects(tick, snapshot.effects or EMPTY, generation)
-  self:_reconcile_turrets(tick, snapshot.placed or EMPTY, generation)
-  self:_reconcile_mines(tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_ink_bombs(visual_tick, snapshot.projectiles or EMPTY, generation)
+  self:_reconcile_mud_swamps(visual_tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_effects(visual_tick, snapshot.effects or EMPTY, generation)
+  self:_reconcile_turrets(visual_tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_mines(visual_tick, snapshot.placed or EMPTY, generation)
   self:_refresh_view()
   return true
 end

@@ -1202,16 +1202,23 @@ function WorldRenderHandle:update(descriptor)
 end
 
 function WorldRenderHandle:destroy()
+  local remaining_units = {}
   for i = 1, #self._units do
     local unit = self._units[i]
     if unit ~= nil and unit.Destroy ~= nil then
-      pcall(unit.Destroy, unit)
+      local ok, destroyed = pcall(unit.Destroy, unit)
+      if not ok or destroyed == false then
+        remaining_units[#remaining_units + 1] = unit
+      end
     end
   end
-  self._units = {}
-  self._positions = {}
-  self._scales = {}
-  self._last_transforms = {}
+  self._units = remaining_units
+  if #remaining_units == 0 then
+    self._positions = {}
+    self._scales = {}
+    self._last_transforms = {}
+  end
+  return #remaining_units == 0
 end
 
 ---@class ClientWorldRenderFactory
@@ -2039,6 +2046,8 @@ end
 table.sort(SERVER_TO_CLIENT_CHANNELS)
 
 local channel = Channel.new()
+---@type ClientBootstrapSession?
+local pending_dispose_session = nil
 
 ---@param session ClientBootstrapSession
 local function disconnect_all(session)
@@ -2065,8 +2074,17 @@ local function cleanup_client_session(session)
     session.panel_listeners = {}
   end
   disconnect_all(session)
+  local view_disposed = true
+  ---@type string?
+  local view_dispose_error = nil
   if session.arena_view ~= nil then
-    pcall(session.arena_view.dispose, session.arena_view)
+    local ok, disposed, dispose_error = pcall(session.arena_view.dispose, session.arena_view)
+    if ok and disposed then
+      session.arena_view = nil
+    else
+      view_disposed = false
+      view_dispose_error = dispose_error
+    end
   end
   local ui_factories = session.ui_factories
   if ui_factories ~= nil then
@@ -2089,7 +2107,6 @@ local function cleanup_client_session(session)
   end
   session.command_remote = nil
   session.inbound_remotes = {}
-  session.arena_view = nil
   session.input = nil
   session.projection_listener = nil
   session.visual_attached = false
@@ -2111,12 +2128,23 @@ local function cleanup_client_session(session)
   session.ui_mount_retry_cooldown_s = 0
   session.enter_room_elapsed_s = 0
   session.camera_vectors = nil
+  if not view_disposed then
+    return false, view_dispose_error or "render_dispose_failed"
+  end
+  return true
 end
 
 -- 客户端编排初始化入口：幂等建立全部服务端下行通道订阅。
 ---@param options table?
 ---@return boolean, string?
 function Bootstrap.init(options)
+  if pending_dispose_session ~= nil then
+    local cleaned, cleanup_error = cleanup_client_session(pending_dispose_session)
+    if not cleaned then
+      return false, cleanup_error
+    end
+    pending_dispose_session = nil
+  end
   if active_session ~= nil then
     return true
   end
@@ -2232,7 +2260,7 @@ function Bootstrap.init(options)
     if active_session ~= session then
       return
     end
-    local accepted = arena_view:receive_message(message)
+    local accepted = arena_view:receive_channel_message(message)
     if accepted then
       pcall(sync_visible_panels, session)
     end
@@ -2321,15 +2349,34 @@ function Bootstrap.init(options)
 end
 
 -- 客户端编排释放入口：幂等断开网络订阅并清空消息通道监听器。
----@return boolean
+---@return boolean, string?
 function Bootstrap.dispose()
   local session = active_session
   active_session = nil
+  local all_disposed = true
+  local dispose_error = nil
+  if pending_dispose_session ~= nil then
+    local cleaned, cleanup_error = cleanup_client_session(pending_dispose_session)
+    if cleaned then
+      pending_dispose_session = nil
+    else
+      all_disposed = false
+      dispose_error = cleanup_error
+    end
+  end
   if session ~= nil then
-    cleanup_client_session(session)
+    local cleaned, cleanup_error = cleanup_client_session(session)
+    if not cleaned then
+      all_disposed = false
+      dispose_error = dispose_error or cleanup_error
+      pending_dispose_session = session
+    end
   end
   channel:dispose()
   channel = Channel.new()
+  if not all_disposed then
+    return false, dispose_error or "render_dispose_failed"
+  end
   return true
 end
 

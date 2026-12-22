@@ -13,6 +13,7 @@ local GOLDEN_BELL_TICKS = assert(math.tointeger(
 local INK_BOMB_FLIGHT_TICKS = assert(math.tointeger(
   Kernel.Config.SKILLS.InkBomb.FLIGHT_S * Kernel.Config.TICK_RATE
 ))
+local TURRET_ATTACK_TICKS = ArenaViewApi.Config.TIMING.AutoTurretAttackTicks
 
 local function make_snake(account_id, golden_bell_ticks, entity_id)
   return {
@@ -120,6 +121,43 @@ describe("client ArenaView 无头会话", function()
     assert.are.equal(60, arena_view:view().latest_tick)
     assert.is_true(arena_view:receive_message(make_snapshot(2, 61)))
     assert.are.equal(61, arena_view:view().latest_tick)
+  end)
+
+  it("公开纯数据事件入口先完整校验再原子分派", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
+    local valid_cast = {
+      event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+      tick = 61,
+      entity_id = 7,
+      skill = Protocol.SKILLS.INK_BOMB,
+      x_m = 0,
+      y_m = 0,
+      heading_rad = 0,
+      target_x_m = 20,
+      target_y_m = 0,
+      radius_m = 5,
+      duration_ticks = INK_BOMB_FLIGHT_TICKS,
+    }
+    local invalid_cast = {
+      event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+      tick = "not-a-tick",
+      entity_id = 8,
+      skill = Protocol.SKILLS.INK_BOMB,
+      x_m = 0,
+      y_m = 0,
+      heading_rad = 0,
+      target_x_m = 20,
+      target_y_m = 0,
+      radius_m = 5,
+      duration_ticks = INK_BOMB_FLIGHT_TICKS,
+    }
+    local accepted, error_code = arena_view:receive_message(make_event(1, { valid_cast, invalid_cast }))
+    assert.is_false(accepted)
+    assert.are.equal("invalid_field", error_code)
+    assert.are.equal(0, #factory:active_records("InkBombWarning"))
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 60)))
+    assert.are.equal(60, arena_view:view().latest_tick)
   end)
 end)
 
@@ -242,6 +280,66 @@ describe("client ArenaView 双流生命周期", function()
     assert.are.equal(63, arena_view:view().latest_tick)
   end)
 
+  it("事件推进视觉时钟后接受较旧快照不倒退瞬态剩余时长与进度", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
+    local initial = make_snapshot(1, 50)
+    initial.placed = {
+      {
+        entity_id = 90,
+        kind = Protocol.PLACED_KINDS.AUTO_TURRET,
+        owner_id = 7,
+        color_index = 8,
+        x_m = 2,
+        y_m = 3,
+        radius_m = 10,
+        remaining_ticks = 900,
+        activation_ticks = 0,
+        cooldown_ticks = 8,
+      },
+    }
+    assert.is_true(arena_view:receive_message(initial))
+    assert.is_false(arena_view:receive_message(make_event(2, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_HIT,
+        tick = 51,
+        entity_id = 90,
+        victim_id = 3,
+        skill = Protocol.SKILLS.AUTO_TURRET,
+        x_m = 5,
+        y_m = 3,
+        score_delta = -10,
+      },
+    })))
+    assert.is_false(arena_view:receive_message(make_event(3, {
+      {
+        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
+        tick = 55,
+        entity_id = 7,
+        skill = Protocol.SKILLS.INK_BOMB,
+        x_m = 0,
+        y_m = 0,
+        heading_rad = 0,
+        target_x_m = 20,
+        target_y_m = 0,
+        radius_m = 5,
+        duration_ticks = INK_BOMB_FLIGHT_TICKS,
+      },
+    })))
+
+    local attack = factory:find_active("AutoTurretAttack")
+    local expected_remaining = TURRET_ATTACK_TICKS - (55 - 51)
+    assert.are.equal(2, expected_remaining)
+    assert.are.equal(expected_remaining, attack.descriptor.remaining_ticks)
+    local expected_progress = (TURRET_ATTACK_TICKS - expected_remaining + 1) / TURRET_ATTACK_TICKS
+    assert.are.equal(expected_progress, attack.descriptor.progress)
+
+    assert.is_true(arena_view:receive_message(make_snapshot(4, 53)))
+    assert.are.equal(expected_remaining, attack.descriptor.remaining_ticks)
+    assert.are.equal(expected_progress, attack.descriptor.progress)
+    assert.are.equal(53, arena_view:view().latest_tick)
+  end)
+
   it("两流渲染异常分别隔离且不阻断相机推进", function()
     local function new_failing_factory(fail_kind)
       local factory = FakeVisualFactory.new()
@@ -287,12 +385,20 @@ describe("client ArenaView 双流生命周期", function()
     assert.is_true(arena_view:receive_message(make_snapshot(1, 60, {
       make_snake("acc-1", GOLDEN_BELL_TICKS),
     })))
-    assert.is_not_nil(factory:find_active("SnakeHead"))
-    assert.is_not_nil(factory:find_active("GoldenBellShield"))
+    local head = factory:find_active("SnakeHead")
+    local shield = factory:find_active("GoldenBellShield")
+    local head_updates = head.update_count
+    local head_read_only_updates = head.read_only_update_count
     arena_view:advance(CLIENT_FRAME_DT_S)
+    assert.is_true(head.update_count > head_updates)
+    assert.is_true(head.read_only_update_count > head_read_only_updates)
+    local shield_updates = shield.update_count
+    local shield_read_only_updates = shield.read_only_update_count
     assert.is_true(arena_view:receive_message(make_snapshot(2, 61, {
       make_snake("acc-1", GOLDEN_BELL_TICKS - 1),
     })))
+    assert.is_true(shield.update_count > shield_updates)
+    assert.is_true(shield.read_only_update_count > shield_read_only_updates)
   end)
 
   it("巨大化蛇头蛇节与护盾共享同一直径投影", function()
@@ -351,6 +457,30 @@ describe("client ArenaView 宿主集成", function()
     end
     ClientApp.Bootstrap.dispose()
     fake:uninstall()
+  end)
+
+  it("宿主通道复用协议已归一化快照而纯数据入口保留默认校验", function()
+    local arena_view = ArenaViewApi.ArenaView.new()
+    local calls = 0
+    local original_validate = Protocol.validate_message
+    Protocol.validate_message = function(message)
+      calls = calls + 1
+      return original_validate(message)
+    end
+    local ok, err = pcall(function()
+      assert.is_true(arena_view:receive_message(make_snapshot(1, 60)))
+      assert.is_true(calls > 0, "纯数据入口必须调用协议完整校验")
+
+      calls = 0
+      assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+      fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+        make_snapshot(1, 61)
+      )))
+      assert.are.equal(0, calls, "Channel 已解码归一化的快照不应再次做 schema 归一化")
+      assert.are.equal(61, ClientApp.Bootstrap.view().latest_tick)
+    end)
+    Protocol.validate_message = original_validate
+    assert.is_true(ok, err)
   end)
 
   it("World 就绪而 UI 未就绪时自动补挂一次且不重复换厂", function()
@@ -419,5 +549,82 @@ describe("client ArenaView 宿主集成", function()
     assert.is_true(ClientApp.Bootstrap.dispose())
     assert.is_nil(ClientApp.Bootstrap.view())
     assert.are.equal(0, factory.active_count)
+  end)
+
+  it("注入工厂首次销毁失败时宿主返回失败并在重试时只补销毁失败句柄", function()
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    local factory = FakeVisualFactory.new()
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(make_snapshot(1, 60, {
+      make_snake("acc-1", 0, 7),
+      make_snake("acc-2", 0, 8),
+    }))))
+    local records = factory:active_records("SnakeHead")
+    assert.are.equal(2, #records)
+    local failed_record = records[1]
+    local succeeded_record = records[2]
+    failed_record.destroy_error = "simulated_host_destroy_failure"
+
+    local disposed, dispose_error = ClientApp.Bootstrap.dispose()
+    assert.is_false(disposed)
+    assert.are.equal("render_dispose_failed", dispose_error)
+    assert.is_false(failed_record.destroyed)
+    assert.is_true(succeeded_record.destroyed)
+    assert.is_nil(ClientApp.Bootstrap.view())
+
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.is_true(failed_record.destroyed)
+    assert.are.equal(2, failed_record.destroy_attempt_count)
+    assert.are.equal(1, succeeded_record.destroy_attempt_count)
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.equal(2, failed_record.destroy_attempt_count)
+  end)
+
+  it("默认 World 句柄首次销毁子单位失败时宿主保留重试状态", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory())
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      make_snapshot(1, 60, {
+        make_snake("acc-1", 0, 7),
+        make_snake("acc-2", 0, 8),
+      })
+    )))
+    assert.is_true(#world.created >= 2)
+
+    local failed_unit = world.created[1]
+    local original_destroy = failed_unit.Destroy
+    local attempts = 0
+    failed_unit.Destroy = function(self)
+      attempts = attempts + 1
+      if attempts == 1 then
+        error("simulated_world_destroy_failure")
+      end
+      return original_destroy(self)
+    end
+
+    local disposed, dispose_error = ClientApp.Bootstrap.dispose()
+    assert.is_false(disposed)
+    assert.are.equal("render_dispose_failed", dispose_error)
+    assert.is_false(failed_unit.destroyed)
+    assert.are.equal(1, attempts)
+
+    local other_units = {}
+    for i = 2, #world.created do
+      other_units[#other_units + 1] = world.created[i]
+      assert.is_true(world.created[i].destroyed)
+      assert.are.equal(1, world.created[i].destroy_calls)
+    end
+    assert.is_true(#other_units >= 1)
+
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.is_true(failed_unit.destroyed)
+    assert.are.equal(2, attempts)
+    for _, unit in ipairs(other_units) do
+      assert.are.equal(1, unit.destroy_calls)
+    end
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.equal(2, attempts)
   end)
 end)

@@ -154,6 +154,8 @@ local function skip_lua_space(src, position)
   return last + 1
 end
 
+local decode_short_string
+
 local function read_static_string_literal(src, position)
   local first = src:byte(position)
   if first == BYTE_DQUOTE or first == BYTE_SQUOTE then
@@ -163,7 +165,7 @@ local function read_static_string_literal(src, position)
       if current == BYTE_BACKSLASH then
         cursor = cursor + 2
       elseif current == first then
-        return src:sub(position + 1, cursor - 1), cursor + 1
+        return decode_short_string(src:sub(position + 1, cursor - 1)), cursor + 1
       else
         cursor = cursor + 1
       end
@@ -185,8 +187,75 @@ local function read_static_string_literal(src, position)
   return nil, position
 end
 
+decode_short_string = function(raw)
+  local simple = {
+    a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v",
+    ["\\"] = "\\", ['"'] = '"', ["'"] = "'",
+  }
+  local out = {}
+  local i = 1
+  while i <= #raw do
+    local current = raw:byte(i)
+    if current ~= BYTE_BACKSLASH then
+      out[#out + 1] = raw:sub(i, i)
+      i = i + 1
+    else
+      local escape = raw:sub(i + 1, i + 1)
+      local mapped = simple[escape]
+      if mapped ~= nil then
+        out[#out + 1] = mapped
+        i = i + 2
+      elseif escape == "z" then
+        i = i + 2
+        while i <= #raw and raw:sub(i, i):match("%s") do
+          i = i + 1
+        end
+      elseif escape == "x" then
+        local hex = raw:sub(i + 2, i + 3)
+        if not hex:match("^%x%x$") then
+          return nil
+        end
+        out[#out + 1] = string.char(tonumber(hex, 16))
+        i = i + 4
+      elseif escape == "u" and raw:sub(i + 2, i + 2) == "{" then
+        local close = raw:find("}", i + 3, true)
+        local hex = close and raw:sub(i + 3, close - 1) or ""
+        local codepoint = hex:match("^%x+$") and tonumber(hex, 16) or nil
+        if codepoint == nil or codepoint > 0x10FFFF or (codepoint >= 0xD800 and codepoint <= 0xDFFF) then
+          return nil
+        end
+        local ok, char = pcall(utf8.char, codepoint)
+        if not ok then
+          return nil
+        end
+        out[#out + 1] = char
+        i = close + 1
+      elseif escape == "\n" then
+        out[#out + 1] = "\n"
+        i = i + 2
+      elseif escape == "\r" then
+        out[#out + 1] = "\n"
+        i = raw:sub(i + 2, i + 2) == "\n" and i + 3 or i + 2
+      elseif escape:match("^%d$") then
+        local digits = raw:sub(i + 1):match("^%d%d?%d?")
+        local value = tonumber(digits, 10)
+        if value == nil or value > 255 then
+          return nil
+        end
+        out[#out + 1] = string.char(value)
+        i = i + 1 + #digits
+      else
+        return nil
+      end
+    end
+  end
+  return table.concat(out)
+end
+
 local function find_static_requires(src)
-  local code = scan_lua(src).code
+  local scanned = scan_lua(src)
+  local code = scanned.code
+  local no_comments = scanned.noComments
   local requires = {}
   local position = 1
   while true do
@@ -197,17 +266,17 @@ local function find_static_requires(src)
     local before = first > 1 and code:sub(first - 1, first - 1) or ""
     local after = code:sub(last + 1, last + 1)
     if before:match("[%w_%.]") == nil and after:match("[%w_]") == nil then
-      local literal_position = skip_lua_space(src, last + 1)
+      local literal_position = skip_lua_space(no_comments, last + 1)
       local parenthesized = code:sub(literal_position, literal_position) == "("
       if parenthesized then
-        literal_position = skip_lua_space(src, literal_position + 1)
+        literal_position = skip_lua_space(no_comments, literal_position + 1)
       end
       local module_name, next_position = read_static_string_literal(src, literal_position)
       if module_name ~= nil then
-        local trailing = skip_lua_space(code, next_position)
-        local static_call = code:sub(trailing, trailing) ~= "."
+        local trailing = skip_lua_space(no_comments, next_position)
+        local static_call = true
         if parenthesized then
-          static_call = static_call and code:sub(trailing, trailing) == ")"
+          static_call = no_comments:sub(trailing, trailing) == ")"
         end
         if static_call then
           requires[#requires + 1] = module_name
@@ -916,6 +985,25 @@ describe("repo mechanical contracts", function()
       'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
     assert.are.equal(1, #deepClient)
     assert.is_truthy(deepClient[1]:find("深层引用", 1, true))
+
+    local commented_spoke = "require -- 实参前注释\n (\n --[[ 括号内注释 ]] 'common.packages.spoke.api'\n)"
+    local escaped_spoke = [=[require("common\x2epackages\x2espoke.api")]=]
+    local field_spoke = "require 'common.packages.spoke.api'.epoch"
+    for _, source in ipairs({ commented_spoke, escaped_spoke, field_spoke }) do
+      assert.are.equal(1, #find_spoke_reference_violations("server/gate/runtime.lua", source))
+      assert.are.same({}, find_spoke_reference_violations("server/gate/host.lua", source))
+      assert.are.same({}, find_spoke_reference_violations("client/gate/bootstrap.lua", source))
+    end
+    local escaped_slash_deep = [=[require("common\x2fpackages\x2fspoke\x2fruntime\x2fepoch")]=]
+    local deep_hits = find_spoke_reference_violations("server/gate/host.lua", escaped_slash_deep)
+    assert.are.equal(1, #deep_hits)
+    assert.is_truthy(deep_hits[1]:find("深层引用", 1, true))
+    assert.are.same({}, find_spoke_reference_violations("server/gate/runtime.lua", [==[
+      local data = "require('common.packages.spoke.api')"
+      local block = [=[require("common.packages.spoke.api")]=]
+      -- require("common.packages.spoke.api")
+      return data, block
+    ]==]))
   end)
 
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()
@@ -958,6 +1046,27 @@ describe("repo mechanical contracts", function()
     assert.is_truthy(deep[2]:find("client.arena_panels.ui_layout", 1, true))
     assert.is_truthy(deep[3]:find("server.arena.state", 1, true))
     assert.is_truthy(deep[4]:find("server.arena.state", 1, true))
+
+    local syntax_hits = find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
+      [=[local A = require("server\x2earena.state")]=],
+      "local B = require 'server.arena.state'.new",
+      "local C = require -- 调用后注释\n (\n --[[ 实参前块注释 ]] 'server/arena/state'\n)",
+      [=[local D = require("server\u{2e}arena\046state")]=],
+    }, "\n"))
+    assert.are.equal(4, #syntax_hits)
+    for _, hit in ipairs(syntax_hits) do
+      assert.is_truthy(hit:find("server.arena.state", 1, true), hit)
+    end
+
+    assert.are.same({}, find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
+      [=[local A = require( -- 注释
+      "server\x2earena\x2eapi" )]=],
+      "local B = require [[server.arena.api]]",
+      [=[local C = [[require('server.arena.state')]]]=],
+      [=[local D = "require('server.arena.state')"]=],
+      "-- require('server.arena.state')",
+      "local E = require('server.arena.' .. module_name)",
+    }, "\n")))
 
     assert.are.same({}, find_unit_facade_violations(
       "tests/unit/snake/performance_test.lua",

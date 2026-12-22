@@ -45,8 +45,8 @@ function Renderer:sync(descriptors)
     local next_key = next(handles, key)
     local slot = handles[key]
     if slot.generation ~= generation then
-      local destroyed = pcall(slot.handle.destroy, slot.handle)
-      if destroyed then
+      local ok, destroyed = pcall(slot.handle.destroy, slot.handle)
+      if ok and destroyed ~= false then
         handles[key] = nil
       end
     end
@@ -58,8 +58,8 @@ function Renderer:dispose()
   local handles = self._handles
   local all_destroyed = true
   for key, slot in pairs(handles) do
-    local destroyed = pcall(slot.handle.destroy, slot.handle)
-    if destroyed then
+    local ok, destroyed = pcall(slot.handle.destroy, slot.handle)
+    if ok and destroyed ~= false then
       handles[key] = nil
     else
       all_destroyed = false
