@@ -580,6 +580,28 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
         break
       end
     end
+    local initial_naturals = pickups_in_pool(sim:snapshot(), Protocol.PICKUP_POOLS.NATURAL)
+    assert.are.equal(natural_cap, #initial_naturals)
+    local initial_natural_ids = {}
+    local initial_natural_set = {}
+    for _, natural in ipairs(initial_naturals) do
+      initial_natural_ids[#initial_natural_ids + 1] = natural.entity_id
+      initial_natural_set[natural.entity_id] = true
+    end
+    local function assert_original_naturals_preserved(snapshot, stage_label)
+      local current_naturals = pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.NATURAL)
+      assert.are.equal(natural_cap, #current_naturals, stage_label .. " 自然池总数应维持满额")
+      local current_set = {}
+      for _, natural in ipairs(current_naturals) do
+        current_set[natural.entity_id] = true
+      end
+      for _, natural_id in ipairs(initial_natural_ids) do
+        assert.is_true(
+          current_set[natural_id],
+          stage_label .. " 原有自然物 ID 不应被掉落软上限淘汰: " .. tostring(natural_id)
+        )
+      end
+    end
 
     local per_wave = 60
     local wave_count = 6
@@ -589,12 +611,21 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
 
     local spawned_drop_ids = {}
     local seen_drop_ids = {}
+    local overflow_check_count = 0
     local function record_snapshot_drops(snapshot)
+      local current_drop_count = 0
       for _, pickup in ipairs(snapshot.pickups) do
-        if pickup.pool == Protocol.PICKUP_POOLS.DROP and not seen_drop_ids[pickup.entity_id] then
-          seen_drop_ids[pickup.entity_id] = true
-          spawned_drop_ids[#spawned_drop_ids + 1] = pickup.entity_id
+        if pickup.pool == Protocol.PICKUP_POOLS.DROP then
+          current_drop_count = current_drop_count + 1
+          if not seen_drop_ids[pickup.entity_id] then
+            seen_drop_ids[pickup.entity_id] = true
+            spawned_drop_ids[#spawned_drop_ids + 1] = pickup.entity_id
+          end
         end
+      end
+      if current_drop_count == soft_cap and #spawned_drop_ids > soft_cap then
+        overflow_check_count = overflow_check_count + 1
+        assert_original_naturals_preserved(snapshot, "软上限溢出阶段")
       end
     end
     for w = 1, wave_count do
@@ -648,6 +679,8 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
 
     local final_snapshot = sim:snapshot()
     sim:drain_events()
+    assert.is_true(overflow_check_count >= 1, "多波死亡应覆盖掉落软上限溢出拍点")
+    assert_original_naturals_preserved(final_snapshot, "末次满池")
     local drops = pickups_in_pool(final_snapshot, Protocol.PICKUP_POOLS.DROP)
     local naturals = pickups_in_pool(final_snapshot, Protocol.PICKUP_POOLS.NATURAL)
     assert.are.equal(soft_cap, #drops)
@@ -664,6 +697,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     end
     for _, natural in ipairs(naturals) do
       assert.is_nil(surviving[natural.entity_id])
+      assert.is_true(initial_natural_set[natural.entity_id])
     end
     for i = 1, #spawned_drop_ids - soft_cap do
       assert.is_nil(surviving[spawned_drop_ids[i]], "最早溢出的掉落 ID 应被淘汰: " .. tostring(i))
@@ -896,5 +930,161 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     end
     assert.are.equal(1, matched)
     assert.is_not_nil(last_cooldown_distance_m)
+  end)
+
+  it("受击 Food10 在受害者冷却期内仍可被旁观蛇远程磁吸牵引并拾取", function()
+    local cast_tick = 104
+    local turret_spawn_index = assert(math.tointeger((cast_tick - 2) / TICKS_PER_NATURAL_SPAWN))
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+
+    local function back_project(target_x_m, target_y_m, heading_rad, moves)
+      local current_x_m = target_x_m
+      local current_y_m = target_y_m
+      for _ = 1, moves do
+        current_x_m = current_x_m - math.cos(heading_rad) * step_m
+        current_y_m = current_y_m - math.sin(heading_rad) * step_m
+      end
+      return current_x_m, current_y_m
+    end
+
+    local function build_exact_rng(float_values, int_values)
+      local float_index = 0
+      local int_index = 0
+      return {
+        range_float = function(_, min_value, max_value)
+          float_index = float_index + 1
+          local value = float_values[float_index]
+          if value == nil then
+            value = (min_value + max_value) / 2
+          end
+          assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
+          return value
+        end,
+        range_int = function(_, min_value, max_value)
+          int_index = int_index + 1
+          local value = (int_values and int_values[int_index]) or min_value
+          assert.is_true(value >= min_value and value <= max_value)
+          return value
+        end,
+      }
+    end
+
+    local function run_turret_drop(bystander_x_at_105, bystander_y_at_105, bystander_heading_rad)
+      local caster_x_m, caster_y_m = back_project(0.0, -20.0, 0.0, cast_tick - 1)
+      local victim_x_m, victim_y_m = back_project(6.0, -20.0, math.pi, cast_tick - 1)
+      local bystander_x_m, bystander_y_m = back_project(
+        bystander_x_at_105,
+        bystander_y_at_105,
+        bystander_heading_rad,
+        cast_tick
+      )
+      local turret_item_x_m, turret_item_y_m = back_project(0.0, -20.0, 0.0, 1)
+      local float_values = {
+        0.0,
+        caster_x_m,
+        caster_y_m,
+        math.pi,
+        victim_x_m,
+        victim_y_m,
+        bystander_heading_rad,
+        bystander_x_m,
+        bystander_y_m,
+      }
+      local int_values = {}
+      for index = 1, turret_spawn_index do
+        int_values[index] = (index == turret_spawn_index) and AUTO_TURRET_ROLL or 1
+        if index == turret_spawn_index then
+          float_values[#float_values + 1] = turret_item_x_m
+          float_values[#float_values + 1] = turret_item_y_m
+        else
+          float_values[#float_values + 1] = -60.0
+          float_values[#float_values + 1] = 60.0
+        end
+      end
+      local sim = Core.Simulation.new({
+        rng = build_exact_rng(float_values, int_values),
+        npc_enabled = false,
+      })
+      Helpers.submit_spawns(sim, {
+        { account_id = "acc-caster", color_index = 1 },
+        { account_id = "acc-victim", color_index = 2 },
+        { account_id = "acc-bystander", color_index = 3 },
+      }, {
+        ["acc-victim"] = { SNAKE_BODY = 3 },
+        ["acc-bystander"] = { MAGNET = 8 },
+      })
+      assert.are.equal(SPAWN_TICK, sim:step())
+      Helpers.step_to(sim, cast_tick - 1)
+      sim:drain_events()
+      assert.is_true(Helpers.submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.AUTO_TURRET, cast_tick))
+      assert.are.equal(cast_tick, sim:step())
+      return sim, Helpers.drops_in_snapshot(sim:snapshot())
+    end
+
+    -- 先用远离炮台的旁观者校准受击 Food10 的真实落点，再令旁观蛇在自身前半圆 >0.5 m 处实施远程磁吸。
+    local _, calibrated_drops = run_turret_drop(80.0, 60.0, math.pi / 2)
+    assert.are.equal(1, #calibrated_drops)
+    local drop_x_m = calibrated_drops[1].x_m
+    local drop_y_m = calibrated_drops[1].y_m
+    local bystander_heading_rad = -math.pi / 2
+    local pull_start_distance_m = 1.95
+    local bystander_target_x_m = drop_x_m - pull_start_distance_m * math.cos(bystander_heading_rad)
+    local bystander_target_y_m = drop_y_m - pull_start_distance_m * math.sin(bystander_heading_rad)
+
+    local sim, drops = run_turret_drop(bystander_target_x_m, bystander_target_y_m, bystander_heading_rad)
+    assert.are.equal(1, #drops)
+    local drop = drops[1]
+    local drop_id = drop.entity_id
+    local victim_at_hit = Helpers.find_snake(sim:snapshot(), "acc-victim")
+    local bystander_at_hit = Helpers.find_snake(sim:snapshot(), "acc-bystander")
+    assert.is_not_nil(victim_at_hit)
+    assert.is_not_nil(bystander_at_hit)
+    local victim_id = victim_at_hit.entity_id
+    local victim_score_before = victim_at_hit.score
+    local bystander_id = bystander_at_hit.entity_id
+    local bystander_score_before = bystander_at_hit.score
+    assert.are.equal(victim_id, drop.cooldown_entity_id)
+    assert.are.equal(VICTIM_COOLDOWN_TICKS, drop.cooldown_ticks)
+
+    assert.is_true(sim:leave("acc-caster"))
+    sim:drain_events()
+
+    -- 第 105 拍：冷却仍归属受害者且 >0，旁观蛇从 1.95 m（>0.5 m 直接碰撞半径）远程牵引 1.0 m。
+    assert.are.equal(cast_tick + 1, sim:step())
+    local snap_105 = sim:snapshot()
+    local bystander_105 = Helpers.find_snake(snap_105, "acc-bystander")
+    local victim_105 = Helpers.find_snake(snap_105, "acc-victim")
+    local tracked_drop = nil
+    for _, pickup in ipairs(snap_105.pickups) do
+      if pickup.entity_id == drop_id then
+        tracked_drop = pickup
+      end
+    end
+    assert.is_not_nil(tracked_drop)
+    assert.are.equal(victim_id, tracked_drop.cooldown_entity_id)
+    assert.is_true(tracked_drop.cooldown_ticks > 0)
+    local pulled_distance_m = math.sqrt((tracked_drop.x_m - drop_x_m) ^ 2 + (tracked_drop.y_m - drop_y_m) ^ 2)
+    assert.is_near(1.0, pulled_distance_m, EPSILON)
+    assert.is_near(pull_start_distance_m - 1.0, Helpers.distance_between(bystander_105, tracked_drop), EPSILON)
+    assert.are.equal(victim_score_before, victim_105.score)
+    assert.are.equal(0, #Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP))
+
+    -- 第 106 拍：旁观蛇继续远程牵引并完成拾取同一 ID，得分归属旁观蛇且受害者分数不变。
+    assert.are.equal(cast_tick + 2, sim:step())
+    local snap_106 = sim:snapshot()
+    local bystander_106 = Helpers.find_snake(snap_106, "acc-bystander")
+    local victim_106 = Helpers.find_snake(snap_106, "acc-victim")
+    assert.are.equal(0, #Helpers.drops_in_snapshot(snap_106))
+    assert.are.equal(bystander_score_before + Config.FOOD.Food10.SCORE, bystander_106.score)
+    assert.are.equal(victim_score_before, victim_106.score)
+    local matched_pickups = 0
+    for _, event in ipairs(Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)) do
+      if event.pickup_id == drop_id then
+        matched_pickups = matched_pickups + 1
+        assert.are.equal(bystander_id, event.entity_id)
+        assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, event.pickup_kind)
+      end
+    end
+    assert.are.equal(1, matched_pickups)
   end)
 end)

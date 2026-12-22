@@ -175,6 +175,127 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
     assert.is_nil(findPickup(final_pickups, second_eaten[2]))
   end)
 
+  it("满池期间保持全局刷新相位，单空位按相位回填，双并存空位按 98→99→100 逐拍回填且旧 ID 不复活", function()
+    local pool = Config.NATURAL_SPAWN_POOL
+    local Helpers = require("tests.support.arena_test_helpers")
+    local epsilon = 1e-9
+    local float_values = {}
+    local int_values = {}
+    for index = 1, pool.MAX_COUNT do
+      int_values[index] = 1
+      if index == 1 then
+        float_values[#float_values + 1] = 0.0
+        float_values[#float_values + 1] = 0.0
+      elseif index == 2 then
+        float_values[#float_values + 1] = 20.0
+        float_values[#float_values + 1] = 0.0
+      elseif index == 3 then
+        float_values[#float_values + 1] = 20.0
+        float_values[#float_values + 1] = 0.1
+      else
+        float_values[#float_values + 1] = -90.0
+        float_values[#float_values + 1] = -90.0
+      end
+    end
+    -- 依次提供：第 903 拍吃 1 号的蛇出生、第 906 拍回填坐标、第 909 拍同拍吃 2/3 号的蛇出生、第 912/918 拍回填坐标。
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = 20.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+
+    local float_index = 0
+    local int_index = 0
+    local exact_rng = {
+      range_float = function(_, min_value, max_value)
+        float_index = float_index + 1
+        local value = float_values[float_index]
+        if value == nil then
+          value = (min_value + max_value) / 2
+        end
+        assert.is_true(value >= min_value - epsilon and value <= max_value + epsilon)
+        return value
+      end,
+      range_int = function(_, min_value, max_value)
+        int_index = int_index + 1
+        local value = int_values[int_index] or min_value
+        assert.is_true(value >= min_value and value <= max_value)
+        return value
+      end,
+    }
+
+    local sim = Core.Simulation.new({ rng = exact_rng, npc_enabled = false })
+    stepFor(sim, TICKS_PER_SPAWN * pool.MAX_COUNT)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    stepFor(sim, 302)
+    assert.are.equal(902, sim:snapshot().tick)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    sim:drain_events()
+
+    -- 非 6 倍数拍（tick 903）吃掉 1 个自然物后离房，满池相位未冻结，因此 904/905 保持 99、906 精确补满 100。
+    Helpers.submit_spawns(sim, { { account_id = "acc-phase-1", color_index = 1 } }, nil, 903)
+    assert.are.equal(903, sim:step())
+    local single_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    assert.are.equal(1, #single_events)
+    local single_removed_id = single_events[1].pickup_id
+    assert.is_true(sim:leave("acc-phase-1"))
+    assert.are.equal(99, #sim:snapshot().pickups)
+    assert.is_nil(findPickup(sim:snapshot().pickups, single_removed_id))
+
+    for tick = 904, 905 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(99, #sim:snapshot().pickups)
+    end
+    assert.are.equal(906, sim:step())
+    local refilled_single = sim:snapshot().pickups
+    assert.are.equal(100, #refilled_single)
+    assert.is_nil(findPickup(refilled_single, single_removed_id))
+
+    -- 非 6 倍数拍（tick 909）同拍吃掉 2 个相邻自然物后离房，制造两个并存空位（98），随后 912 补至 99、918 补至 100。
+    stepFor(sim, 2)
+    assert.are.equal(908, sim:snapshot().tick)
+    sim:drain_events()
+    Helpers.submit_spawns(sim, { { account_id = "acc-phase-2", color_index = 2 } }, nil, 909)
+    assert.are.equal(909, sim:step())
+    local double_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    assert.are.equal(2, #double_events)
+    local removed_a = double_events[1].pickup_id
+    local removed_b = double_events[2].pickup_id
+    assert.are_not.equal(removed_a, removed_b)
+    assert.is_true(sim:leave("acc-phase-2"))
+    local at_98 = sim:snapshot().pickups
+    assert.are.equal(98, #at_98)
+    assert.is_nil(findPickup(at_98, removed_a))
+    assert.is_nil(findPickup(at_98, removed_b))
+
+    for tick = 910, 911 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(98, #sim:snapshot().pickups)
+    end
+    assert.are.equal(912, sim:step())
+    local at_99 = sim:snapshot().pickups
+    assert.are.equal(99, #at_99)
+    assert.is_nil(findPickup(at_99, removed_a))
+    assert.is_nil(findPickup(at_99, removed_b))
+
+    for tick = 913, 917 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(99, #sim:snapshot().pickups)
+    end
+    assert.are.equal(918, sim:step())
+    local at_100 = sim:snapshot().pickups
+    assert.are.equal(100, #at_100)
+    assert.is_nil(findPickup(at_100, removed_a))
+    assert.is_nil(findPickup(at_100, removed_b))
+  end)
+
   it("坐标按距边界 3 m 的区间均匀映射，快照可观察类型、位置与所属池", function()
     local pool = Config.NATURAL_SPAWN_POOL
     local half_width_m = Config.ARENA.WIDTH_M / 2

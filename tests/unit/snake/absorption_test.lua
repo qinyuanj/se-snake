@@ -2,6 +2,7 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -17,8 +18,65 @@ local MAX_X_M = HALF_WIDTH_M - SPAWN_MARGIN_M
 local MIN_Y_M = -HALF_HEIGHT_M + SPAWN_MARGIN_M
 local MAX_Y_M = HALF_HEIGHT_M - SPAWN_MARGIN_M
 local FOOD1_ROLL = 1
+local MUD_SWAMP_ROLL = 841
+local GOLDEN_BELL_ROLL = 901
+local SPEED_BOOTS_ROLL = 941
+local GIANTIZE_ROLL = 961
 local COLLISION_OFFSET_M = 0.3
 local CLEARANCE_OFFSET_M = 1.3
+local EPSILON = 1e-9
+
+local function build_exact_rng(float_values, int_values)
+  local float_index = 0
+  local int_index = 0
+  return {
+    range_float = function(_, min_value, max_value)
+      float_index = float_index + 1
+      local value = float_values[float_index]
+      if value == nil then
+        value = (min_value + max_value) / 2
+      end
+      assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
+      return value
+    end,
+    range_int = function(_, min_value, max_value)
+      int_index = int_index + 1
+      local value = (int_values and int_values[int_index]) or min_value
+      assert.is_true(value >= min_value and value <= max_value)
+      return value
+    end,
+  }
+end
+
+local function project_straight(start_x_m, start_y_m, heading_rad, step_m, moves)
+  local current_x_m = start_x_m
+  local current_y_m = start_y_m
+  for _ = 1, moves do
+    current_x_m = current_x_m + math.cos(heading_rad) * step_m
+    current_y_m = current_y_m + math.sin(heading_rad) * step_m
+  end
+  return current_x_m, current_y_m
+end
+
+local function project_by_speed(start_x_m, start_y_m, heading_rad, speed_fn, target_tick)
+  local current_x_m = start_x_m
+  local current_y_m = start_y_m
+  for tick = SPAWN_TICK + 1, target_tick do
+    local step_m = speed_fn(tick) / Config.TICK_RATE
+    current_x_m = current_x_m + math.cos(heading_rad) * step_m
+    current_y_m = current_y_m + math.sin(heading_rad) * step_m
+  end
+  return current_x_m, current_y_m
+end
+
+local function find_pickup_by_id(pickups, entity_id)
+  for i = 1, #pickups do
+    if pickups[i].entity_id == entity_id then
+      return pickups[i]
+    end
+  end
+  return nil
+end
 
 local function unit_for_x(x_m)
   return (x_m - MIN_X_M) / (MAX_X_M - MIN_X_M)
@@ -310,6 +368,283 @@ describe("server.arena 公开门面：吸附拾取与 Food 积分成长", functi
       end
     end
     assert.is_true(side_pulled, "前方侧边半径内的物品应被向蛇头牵引")
+  end)
+
+  it("常规磁吸遵循等半径与正负侧轴闭边界，旋转朝向后前半圆随朝向同步切换", function()
+    local magnet_radius_m = Formulas.effectiveMagnetRadiusM(2, 0, false)
+    assert.is_near(1.0, magnet_radius_m, EPSILON)
+    local direct_radius_m = Config.SNAKE.BASE_COLLISION_RADIUS_M
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    local start_x_m = -10.0
+    local start_y_m = -10.0
+    local cases = {
+      { heading_rad = 0.0, forward_m = 1.0, side_m = 0.0, expect_absorb = true, label = "+X 正前等半径" },
+      { heading_rad = 0.0, forward_m = 0.0, side_m = 1.0, expect_absorb = true, label = "+X +90度侧轴" },
+      { heading_rad = 0.0, forward_m = 0.0, side_m = -1.0, expect_absorb = true, label = "+X -90度侧轴" },
+      { heading_rad = 0.0, forward_m = 1.001, side_m = 0.0, expect_absorb = false, label = "+X 超出半径外侧" },
+      { heading_rad = 0.0, forward_m = -0.75, side_m = 0.0, expect_absorb = false, label = "+X 后半球排除" },
+      { heading_rad = math.pi / 2, forward_m = 1.0, side_m = 0.0, expect_absorb = true, label = "+Y 正前等半径" },
+      { heading_rad = math.pi / 2, forward_m = 0.0, side_m = 1.0, expect_absorb = true, label = "+Y 侧轴闭边界" },
+      { heading_rad = math.pi / 2, forward_m = -0.75, side_m = 0.0, expect_absorb = false, label = "+Y 后半球 -Y 排除" },
+    }
+
+    for _, case in ipairs(cases) do
+      local head_x_m, head_y_m = project_straight(
+        start_x_m,
+        start_y_m,
+        case.heading_rad,
+        step_m,
+        FIRST_NATURAL_SPAWN_TICK
+      )
+      local unit_x = math.cos(case.heading_rad)
+      local unit_y = math.sin(case.heading_rad)
+      local pickup_x_m = head_x_m + case.forward_m * unit_x - case.side_m * unit_y
+      local pickup_y_m = head_y_m + case.forward_m * unit_y + case.side_m * unit_x
+      local sim = Core.Simulation.new({
+        rng = build_exact_rng(
+          { case.heading_rad, start_x_m, start_y_m, pickup_x_m, pickup_y_m },
+          { FOOD1_ROLL }
+        ),
+      })
+      assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { MAGNET = 2 } }))
+      spawn_snake(sim)
+      step_to(sim, FIRST_NATURAL_SPAWN_TICK)
+      local at_spawn = sim:snapshot()
+      assert.are.equal(1, #at_spawn.pickups, case.label)
+      local item_id = at_spawn.pickups[1].entity_id
+      sim:drain_events()
+
+      assert.are.equal(FIRST_NATURAL_SPAWN_TICK + 1, sim:step())
+      local after = sim:snapshot()
+      local snake = after.snakes[1]
+      local initial_dist_m = math.sqrt((pickup_x_m - snake.x_m) ^ 2 + (pickup_y_m - snake.y_m) ^ 2)
+      assert.is_true(initial_dist_m > direct_radius_m, case.label .. " 样本须在直接碰撞半径外")
+      local tracked = find_pickup_by_id(after.pickups, item_id)
+      local pickup_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+      if case.expect_absorb then
+        assert.is_nil(tracked, case.label .. " 命中磁吸闭边界后应于当拍吸附拾取")
+        assert.are.equal(1, #pickup_events, case.label)
+        assert.are.equal(item_id, pickup_events[1].pickup_id, case.label)
+      else
+        assert.is_not_nil(tracked, case.label .. " 边界外或后半球不应被吸附")
+        assert.is_near(pickup_x_m, tracked.x_m, EPSILON, case.label)
+        assert.is_near(pickup_y_m, tracked.y_m, EPSILON, case.label)
+        assert.are.equal(0, #pickup_events, case.label)
+      end
+    end
+  end)
+
+  it("磁吸牵引速度随当前有效蛇速实时变化，覆盖速度档位、飞毛腿、敌泥坑与金钟罩免慢", function()
+    local observe_tick = 97
+    local target_spawn_tick = observe_tick - 1
+    local target_spawn_index = assert(math.tointeger(target_spawn_tick / FIRST_NATURAL_SPAWN_TICK))
+    local mud_cast_tick = observe_tick - 12
+    local mud_override_mps = Config.SPECIAL_OVERRIDES.ENEMY_MUD_SWAMP.SPEED_MPS
+    local start_x_m = -80.0
+    local start_y_m = -20.0
+    local pull_distance_m = 4.0
+    local cases = {
+      { label = "基础蛇速 30 m/s", speed_level = 0, expected_step_m = 30 / Config.TICK_RATE },
+      { label = "SPEED=20 对应 50 m/s", speed_level = 20, expected_step_m = 50 / Config.TICK_RATE },
+      { label = "SPEED=30 对应 60 m/s", speed_level = 30, expected_step_m = 60 / Config.TICK_RATE },
+      { label = "满速+飞毛腿 70 m/s", speed_level = 30, boots = true, expected_step_m = 70 / Config.TICK_RATE },
+      { label = "敌泥坑锁速回落 30 m/s", speed_level = 30, boots = true, mud = true, expected_step_m = 30 / Config.TICK_RATE },
+      {
+        label = "敌泥坑+金钟罩免慢保持 70 m/s",
+        speed_level = 30,
+        boots = true,
+        mud = true,
+        bell = true,
+        expected_step_m = 70 / Config.TICK_RATE,
+      },
+    }
+
+    for _, case in ipairs(cases) do
+      local base_mps = Formulas.effectiveSpeedMps(case.speed_level, 0, false, false, false)
+      local boots_mps = Formulas.effectiveSpeedMps(case.speed_level, 0, true, false, false)
+      local function speed_before_mud(tick)
+        if case.boots and tick >= 8 then
+          return boots_mps
+        end
+        return base_mps
+      end
+      local boots_x_m, boots_y_m = project_by_speed(start_x_m, start_y_m, 0.0, speed_before_mud, 7)
+      local bell_x_m, bell_y_m = project_by_speed(start_x_m, start_y_m, 0.0, speed_before_mud, 13)
+      local prev_x_m = project_by_speed(start_x_m, start_y_m, 0.0, speed_before_mud, observe_tick - 1)
+      local observe_mps = (case.mud and not case.bell) and mud_override_mps or speed_before_mud(observe_tick)
+      local head_x_m = prev_x_m + observe_mps / Config.TICK_RATE
+      local pickup_x_m = head_x_m + pull_distance_m
+      local pickup_y_m = start_y_m
+
+      local caster_heading_rad = math.pi / 2
+      local caster_cast_x_m = prev_x_m
+      local caster_cast_y_m = start_y_m - Config.SKILLS.MudSwamp.CAST_DISTANCE_M
+      local caster_step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+      local caster_spawn_x_m = caster_cast_x_m
+      local caster_spawn_y_m = caster_cast_y_m - (mud_cast_tick - 2) * caster_step_m
+      local mud_item_x_m, mud_item_y_m = project_straight(
+        caster_spawn_x_m,
+        caster_spawn_y_m,
+        caster_heading_rad,
+        caster_step_m,
+        18
+      )
+
+      local float_values = { 0.0, start_x_m, start_y_m }
+      if case.mud then
+        float_values[#float_values + 1] = caster_heading_rad
+        float_values[#float_values + 1] = caster_spawn_x_m
+        float_values[#float_values + 1] = caster_spawn_y_m
+      end
+      local scheduled = {
+        [1] = case.boots and { roll = SPEED_BOOTS_ROLL, x_m = boots_x_m, y_m = boots_y_m } or nil,
+        [2] = case.bell and { roll = GOLDEN_BELL_ROLL, x_m = bell_x_m, y_m = bell_y_m } or nil,
+        [3] = case.mud and { roll = MUD_SWAMP_ROLL, x_m = mud_item_x_m, y_m = mud_item_y_m } or nil,
+        [target_spawn_index] = { roll = FOOD1_ROLL, x_m = pickup_x_m, y_m = pickup_y_m },
+      }
+      local int_values = {}
+      for index = 1, target_spawn_index do
+        local entry = scheduled[index]
+        int_values[index] = entry and entry.roll or FOOD1_ROLL
+        float_values[#float_values + 1] = entry and entry.x_m or 70.0
+        float_values[#float_values + 1] = entry and entry.y_m or -80.0
+      end
+
+      local sim = Core.Simulation.new({ rng = build_exact_rng(float_values, int_values) })
+      local spawns = { { account_id = "acc-target", color_index = 1 } }
+      if case.mud then
+        spawns[#spawns + 1] = { account_id = "acc-caster", color_index = 2 }
+      end
+      Helpers.submit_spawns(sim, spawns, {
+        ["acc-target"] = { SPEED = case.speed_level, MAGNET = 20 },
+      })
+      assert.are.equal(SPAWN_TICK, sim:step())
+      sim:drain_events()
+
+      local target_id = nil
+      for tick = SPAWN_TICK + 1, observe_tick do
+        if case.boots and tick == 8 then
+          assert.are.equal(Protocol.SKILLS.SPEED_BOOTS, Helpers.find_snake(sim:snapshot(), "acc-target").held_skill)
+          assert.is_true(Helpers.submit_cast(sim, "acc-target", 10, Protocol.SKILLS.SPEED_BOOTS, tick))
+        end
+        if case.bell and tick == 14 then
+          assert.are.equal(Protocol.SKILLS.GOLDEN_BELL, Helpers.find_snake(sim:snapshot(), "acc-target").held_skill)
+          assert.is_true(Helpers.submit_cast(sim, "acc-target", 11, Protocol.SKILLS.GOLDEN_BELL, tick))
+        end
+        if case.mud and tick == mud_cast_tick then
+          assert.are.equal(Protocol.SKILLS.MUD_SWAMP, Helpers.find_snake(sim:snapshot(), "acc-caster").held_skill)
+          assert.is_true(Helpers.submit_cast(sim, "acc-caster", 12, Protocol.SKILLS.MUD_SWAMP, tick))
+        end
+        assert.are.equal(tick, sim:step())
+        if tick == target_spawn_tick then
+          for _, pickup in ipairs(sim:snapshot().pickups) do
+            if math.abs(pickup.x_m - pickup_x_m) < EPSILON and math.abs(pickup.y_m - pickup_y_m) < EPSILON then
+              target_id = pickup.entity_id
+            end
+          end
+          assert.is_not_nil(target_id, case.label .. " 应在第 96 拍生成目标 Food1")
+        end
+        if tick < observe_tick then
+          sim:drain_events()
+        end
+      end
+
+      local snap = sim:snapshot()
+      local target_snake = Helpers.find_snake(snap, "acc-target")
+      local tracked = find_pickup_by_id(snap.pickups, target_id)
+      local pickup_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+      assert.is_not_nil(tracked, case.label .. " 单拍牵引后不应提前拾取")
+      assert.are.equal(0, #pickup_events, case.label)
+      local moved_m = math.sqrt((tracked.x_m - pickup_x_m) ^ 2 + (tracked.y_m - pickup_y_m) ^ 2)
+      assert.is_near(case.expected_step_m, moved_m, EPSILON, case.label)
+      assert.is_near(pull_distance_m - case.expected_step_m, Helpers.distance_between(target_snake, tracked), EPSILON)
+      if case.mud then
+        assert.are.equal(not case.bell, target_snake.buffs.mud_slowed, case.label)
+      end
+    end
+  end)
+
+  it("磁吸牵引完成拾取阈值使用巨大化放大后的头半径，并对比未施放与外侧样本", function()
+    local start_x_m = -30.0
+    local start_y_m = -20.0
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    local giant_pickup_x_m, giant_pickup_y_m = project_straight(start_x_m, start_y_m, 0.0, step_m, 6)
+    local target_spawn_tick = 120
+    local target_spawn_index = assert(math.tointeger(target_spawn_tick / FIRST_NATURAL_SPAWN_TICK))
+    local observe_tick = target_spawn_tick + 1
+    local base_radius_m = Config.SNAKE.BASE_COLLISION_RADIUS_M
+    local giant_radius_m = Formulas.effectiveDiameterM(0, 0, true) / 2
+    assert.is_near(1.0, giant_radius_m, EPSILON)
+
+    local cases = {
+      { label = "巨大化 1.99 m 当拍吸到", cast_giant = true, dist_m = 1.99, expect_picked = true },
+      { label = "未施放对照 1.99 m 当拍不拾", cast_giant = false, dist_m = 1.99, expect_picked = false },
+      { label = "巨大化 2.01 m 外侧当拍不拾", cast_giant = true, dist_m = 2.01, expect_picked = false },
+    }
+
+    for _, case in ipairs(cases) do
+      local direct_radius_m = case.cast_giant and giant_radius_m or base_radius_m
+      assert.is_true(case.dist_m > direct_radius_m, case.label .. " 起始距离须大于直接拾取半径")
+      local head_x_m, head_y_m = project_straight(start_x_m, start_y_m, 0.0, step_m, observe_tick - 1)
+      local target_x_m = head_x_m + case.dist_m
+      local target_y_m = head_y_m
+      local float_values = { 0.0, start_x_m, start_y_m, giant_pickup_x_m, giant_pickup_y_m }
+      local int_values = { GIANTIZE_ROLL }
+      for index = 2, target_spawn_index do
+        int_values[index] = FOOD1_ROLL
+        if index == target_spawn_index then
+          float_values[#float_values + 1] = target_x_m
+          float_values[#float_values + 1] = target_y_m
+        else
+          float_values[#float_values + 1] = -50.0
+          float_values[#float_values + 1] = 60.0
+        end
+      end
+
+      local sim = Core.Simulation.new({ rng = build_exact_rng(float_values, int_values) })
+      assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { MAGNET = 10 } }))
+      spawn_snake(sim)
+      step_to(sim, 7)
+      assert.are.equal(Protocol.SKILLS.GIANTIZE, sim:snapshot().snakes[1].held_skill)
+      if case.cast_giant then
+        assert.is_true(Helpers.submit_cast(sim, "acc-1", 3, Protocol.SKILLS.GIANTIZE, 8))
+      end
+      step_to(sim, target_spawn_tick)
+      sim:drain_events()
+
+      local target_id = nil
+      for _, pickup in ipairs(sim:snapshot().pickups) do
+        if math.abs(pickup.x_m - target_x_m) < EPSILON and math.abs(pickup.y_m - target_y_m) < EPSILON then
+          target_id = pickup.entity_id
+        end
+      end
+      assert.is_not_nil(target_id, case.label .. " 应刷新目标 Food1")
+
+      assert.are.equal(observe_tick, sim:step())
+      local snap = sim:snapshot()
+      local snake = snap.snakes[1]
+      if case.cast_giant then
+        assert.is_true(snake.buffs.giantize_ticks > 0, case.label)
+      else
+        assert.are.equal(0, snake.buffs.giantize_ticks, case.label)
+      end
+      local tracked = find_pickup_by_id(snap.pickups, target_id)
+      local matched_events = {}
+      for _, event in ipairs(Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)) do
+        if event.pickup_id == target_id then
+          matched_events[#matched_events + 1] = event
+        end
+      end
+      if case.expect_picked then
+        assert.is_nil(tracked, case.label)
+        assert.are.equal(1, #matched_events, case.label)
+        assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, matched_events[1].pickup_kind)
+      else
+        assert.is_not_nil(tracked, case.label)
+        assert.are.equal(0, #matched_events, case.label)
+        assert.is_near(case.dist_m - 1.0, Helpers.distance_between(snake, tracked), EPSILON, case.label)
+      end
+    end
   end)
 
   it("固定 tick 下拾取序列、快照与事件完全可复现，拾取后自然刷新继续补充", function()
