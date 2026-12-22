@@ -55,15 +55,7 @@ function ArenaView:_sync_visual()
   pcall(self._visual_renderer.sync, self._visual_renderer, self._visual_model:descriptors())
 end
 
----@param message table
----@return boolean, string?
-function ArenaView:receive_message(message)
-  if type(message) == "table" and message.type == Protocol.MESSAGE_TYPES.EVENT then
-    self._visual_model:apply_events(message.events)
-    self:_sync_visual()
-    return false
-  end
-  local accepted, error_code, normalized = self._projection:receive_message(message)
+local function finish_snapshot(self, accepted, error_code, normalized)
   if not accepted then
     return false, error_code
   end
@@ -71,6 +63,35 @@ function ArenaView:receive_message(message)
   self:_sync_visual()
   self:_sync_entities()
   return true
+end
+
+local function finish_event(self, events)
+  self._visual_model:apply_events(events)
+  self:_sync_visual()
+  return false
+end
+
+---@param message table
+---@return boolean, string?
+function ArenaView:receive_message(message)
+  if type(message) == "table" and message.type == Protocol.MESSAGE_TYPES.EVENT then
+    local normalized, error_code = Protocol.validate_message(message)
+    if normalized == nil then
+      return false, error_code
+    end
+    return finish_event(self, normalized.events)
+  end
+  return finish_snapshot(self, self._projection:receive_message(message))
+end
+
+-- 内部调用约定：仅供 client.gate Channel:receive_wire 已解码归一化的消息复用；外部纯数据必须走 receive_message。
+---@param message table
+---@return boolean, string?
+function ArenaView:receive_channel_message(message)
+  if type(message) == "table" and message.type == Protocol.MESSAGE_TYPES.EVENT then
+    return finish_event(self, message.events)
+  end
+  return finish_snapshot(self, self._projection:receive_normalized_message(message))
 end
 
 ---@param delta_seconds number

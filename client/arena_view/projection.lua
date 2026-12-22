@@ -95,6 +95,20 @@ function Projection:receive_message(message)
   if not valid then
     return false, error_code
   end
+  return self:receive_normalized_message(normalized)
+end
+
+---@param normalized table 已归一化快照
+function Projection:receive_normalized_message(normalized)
+  if type(normalized) ~= "table" then
+    return false, ERRORS.INVALID_PAYLOAD
+  end
+  if normalized.channel ~= Protocol.CHANNELS.SNAPSHOT then
+    return false, ERRORS.CHANNEL_MISMATCH
+  end
+  if normalized.type ~= Protocol.MESSAGE_TYPES.SNAPSHOT then
+    return false, ERRORS.INVALID_PAYLOAD
+  end
   if (self._latest_seq ~= nil and normalized.seq <= self._latest_seq)
     or (self._latest_tick ~= nil and normalized.tick <= self._latest_tick)
   then

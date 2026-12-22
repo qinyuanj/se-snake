@@ -3,6 +3,7 @@ local HostTestHelpers = require("tests.support.host_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
+local GateHarness = require("tests.support.server_gate_harness")
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -931,5 +932,47 @@ describe("server.gate Host 持久化与商业化集成", function()
 
     assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
     assert.is_nil(revives_store.data["acc-1"])
+  end)
+end)
+
+describe("账号事务上下文同步就绪门控", function()
+  it("档案已 LOADED 但上下文同步失败时重复入站安全重试且成功后才就绪", function()
+    local persistence = GateHarness.Persistence.new({
+      account_store = {
+        get_async = function()
+          return true, nil, nil
+        end,
+      },
+    })
+    local sync_calls = 0
+    local sync_ok = false
+    local arena = {
+      sync_account_context = function(_, account_id, context)
+        assert.are.equal("acc-sync", account_id)
+        assert.is_table(context)
+        sync_calls = sync_calls + 1
+        return sync_ok, sync_ok and nil or "context_sync_failed"
+      end,
+    }
+    local transactions = GateHarness.Transactions.Account.new({
+      persistence = persistence,
+      arena = arena,
+    })
+
+    local ready, err = transactions:ensure_ready("acc-sync")
+    assert.is_false(ready)
+    assert.are.equal("context_sync_failed", err)
+    assert.are.equal("loaded", persistence:get_status("acc-sync"))
+
+    ready, err = transactions:ensure_ready("acc-sync")
+    assert.is_false(ready)
+    assert.are.equal("context_sync_failed", err)
+    assert.are.equal(2, sync_calls)
+
+    sync_ok = true
+    assert.is_true(transactions:ensure_ready("acc-sync"))
+    assert.are.equal(3, sync_calls)
+    assert.is_true(transactions:ensure_ready("acc-sync"))
+    assert.are.equal(3, sync_calls)
   end)
 end)

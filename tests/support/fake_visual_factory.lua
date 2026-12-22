@@ -18,6 +18,9 @@ function FakeHandle:update(descriptor)
     local ok = pcall(function()
       descriptor.read_only_probe = true
     end)
+    if not ok then
+      self.record.read_only_update_count = self.record.read_only_update_count + 1
+    end
     assert.is_false(ok, "注入工厂收到的渲染描述必须只读")
   end
   self.record.descriptor = copy_value(descriptor)
@@ -68,6 +71,7 @@ function FakeVisualFactory:create(descriptor)
     id = descriptor.id,
     descriptor = copy_value(descriptor),
     update_count = 0,
+    read_only_update_count = 0,
     destroy_attempt_count = 0,
     destroyed = false,
     active = true,

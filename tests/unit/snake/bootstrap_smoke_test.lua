@@ -1,4 +1,3 @@
--- 骨架烟雾：公开门面、两端入口与 Spoke 基本响应式原语可用。
 local spoke = require("common.packages.spoke.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api")
