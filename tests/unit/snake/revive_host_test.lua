@@ -312,7 +312,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
       sent_to_server[#sent_to_server + 1] = payload
     end)
     snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100))))
-    panel:Update(ClientApp.Bootstrap.projection():view())
+    panel:Update(ClientApp.Bootstrap.view())
     assert.is_true(panel:view().visible)
     assert.are.equal("6.0s", panel:view().countdown_text)
 
@@ -403,7 +403,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
       remaining_ticks = 180,
       gold_beans = 99,
     }))))
-    assert.are.equal(100, ClientApp.Bootstrap.projection():latest_tick())
+    assert.are.equal(100, ClientApp.Bootstrap.view().latest_tick)
     assert.is_false(revive_caption.Visible)
     assert.is_true(leaderboard_title.Visible)
 

@@ -64,3 +64,11 @@ status: accepted
 - 每次分阶段迁移均须通过 `lua tools/cli.lua test fast --no-cache` 与 `lua tools/cli.lua emmylua`；全部迁移合入前须通过 `lua tools/cli.lua test full --no-cache` 并复核满员性能契约。
 - 目录更名在宿主部署时会产生旧路径删除计划；向宿主应用前仍须按 [ADR-0001](0001-repository-foundation.md) 先执行 `lua tools/cli.lua deploy` 预演复核删除清单，再经显式 `--apply --allow-delete` 授权。
 - 后续若需进一步缩小接口（如将投影、插值与相机目标收入 `client/arena_view`，或为购买/档案独立设目录），须另立独立变更，在证明调用方负担确实降低后先迁消费者并补齐等价行为测试，再删除旧导出。
+
+## 后续说明：客户端视图接口收口（#57、#58）
+
+- 首批迁移时的 `client/gate/projection.lua`、`interpolation.lua`、`camera.lua` 与 `read_only.lua` 已完成职责迁移并删除；现行实现位于 `client/arena_view/`。这些视图内部文件继续遵守零引擎全局、零 Spoke 依赖，两个宿主入口的授权边界不变。
+- `client/arena_view/api.lua` 已收敛为会话型 `ArenaView` 与共享视觉 `Config`；外观、实体描述模型、技能表现模型和渲染同步器不再是公开零件。`client/gate/api.lua` 仅保留 `Bootstrap` 与 `Input`，宿主只读快照替代内部投影和视图模型探针。
+- 快照校验、单调门禁、插值、相机和两条独立渲染流由 `ArenaView` 统一编排。两条流仅共用宿主注入的渲染工厂，描述符 ID 空间与句柄生命周期保持独立；无工厂纯数据运行、延迟挂接、异常隔离与幂等释放均由公开行为测试固定。
+- 原投影、插值、相机与手工双流浅层测试已按“替换而非叠加”删除或改写为公开门面行为测试，宿主集成统一观察只读快照。Luacheck 与 Spoke 负例已改用 `client/arena_view/projection.lua`，守卫强度不变。
+- 本说明只记录 ADR-0003 预留演进路径的落地结果，不改写首批“只迁路径、不改行为”的历史，也不改变 ADR-0001、ADR-0002 的部署安全、协议与性能决策。购买与档案接口是否继续深化仍由后续独立变更决定。

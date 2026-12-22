@@ -318,7 +318,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(1, fake.heartbeat:listener_count())
     assert.are.equal(0, fake.run_service.FrameUpdate:listener_count())
     assert.is_true(require("client.main"))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
     assert.is_not_nil(ClientApp.Bootstrap.input())
     assert.are.equal(1, fake.run_service.FrameUpdate:listener_count())
 
@@ -347,14 +347,14 @@ describe("真实引擎宿主接入与入口启动", function()
     local decoded = assert(Protocol.decode(envelope))
     assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, decoded.type)
 
-    local projection = assert(ClientApp.Bootstrap.projection())
-    local before_tick = projection:latest_tick()
+    local view = assert(ClientApp.Bootstrap.view())
+    local before_tick = view.latest_tick
     local tampered = {
       version = Protocol.VERSION + 1,
       wire = envelope.wire,
     }
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(tampered)
-    assert.are.equal(before_tick, projection:latest_tick())
+    assert.are.equal(before_tick, view.latest_tick)
     assert.is_not_nil(engine.camera)
   end)
 
@@ -362,8 +362,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
     fake:add_player(fake.local_player)
     assert.is_true(ServerApp.Host.mount())
-    local projection = assert(ClientApp.Bootstrap.projection())
-    assert.is_nil(projection:view().local_player)
+    local view = assert(ClientApp.Bootstrap.view())
+    assert.is_nil(view.local_player)
 
     fake:advance_frame(0.7)
     local input = assert(ClientApp.Bootstrap.input())
@@ -371,7 +371,6 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(selected, select_err)
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
 
-    local view = projection:view()
     assert.is_not_nil(view.local_player)
     assert.are.equal("acc-1", view.local_player.account_id)
     assert.is_true(#view.snakes >= 1)
@@ -490,7 +489,7 @@ describe("真实引擎宿主接入与入口启动", function()
       end
     end
     assert.is_true(found_local_snake)
-    local view = assert(ClientApp.Bootstrap.projection()):view()
+    local view = assert(ClientApp.Bootstrap.view())
     assert.is_true(#view.snakes >= 1)
     assert.is_not_nil(view.local_player)
   end)
@@ -1317,7 +1316,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
     assert.is_true(ClientApp.Bootstrap.dispose())
     assert.is_true(ClientApp.Bootstrap.dispose())
-    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(ClientApp.Bootstrap.view())
     assert.are.equal(0, fake.run_service.FrameUpdate:listener_count())
     assert.are.equal(0, fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent:listener_count())
     local removed = 0
@@ -1332,7 +1331,7 @@ describe("真实引擎宿主接入与入口启动", function()
     restore_engine = nil
     fake.local_player.PlayerGui = nil
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
   end)
 
   it("Players:GetPlayers 返回字典表时全部在线玩家正常接入", function()
@@ -1741,12 +1740,12 @@ describe("真实引擎宿主接入与入口启动", function()
     local ok, err = ClientApp.Bootstrap.init({ local_account_id = "acc-1" })
     assert.is_false(ok)
     assert.is_string(err)
-    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(ClientApp.Bootstrap.view())
     assert_no_client_subscriptions(fake)
 
     fake.RemoteEvent.New = original_new
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
     ClientApp.Bootstrap.dispose()
 
     local event_remote = fake:remote(Protocol.CHANNELS.EVENT)
@@ -1758,7 +1757,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local ok2, err2 = ClientApp.Bootstrap.init({ local_account_id = "acc-1" })
     assert.is_false(ok2)
     assert.is_string(err2)
-    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(ClientApp.Bootstrap.view())
     assert_no_client_subscriptions(fake)
 
     fake.RemoteEvent.New = function(name)
@@ -1774,7 +1773,7 @@ describe("真实引擎宿主接入与入口启动", function()
     fake.RemoteEvent.New = original_new
     signal.Connect = original_connect
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
   end)
 
   it("Bootstrap.init 在 auto_mount 子步骤抛错时隔离失败且不留下僵尸会话", function()
@@ -1808,7 +1807,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local ok, mounted, mount_err = pcall(ClientApp.Bootstrap.init, { auto_mount = true })
     assert.is_true(ok, tostring(mounted))
     assert.is_true(mounted, tostring(mount_err))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
     assert.is_not_nil(find_node(engine, "color_title"))
     assert.is_not_nil(find_node(engine, "btn_cast_skill"))
     assert.is_not_nil(find_node(engine, "btn_toggle_leaderboard"))
@@ -1874,7 +1873,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local ok_frame, frame_err = ClientApp.Bootstrap.init({ auto_mount = true })
     assert.is_false(ok_frame)
     assert.is_string(frame_err)
-    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(ClientApp.Bootstrap.view())
     run_service.FrameUpdate = original_frame_update
     assert_no_client_subscriptions(fake)
 
@@ -1910,7 +1909,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local ok_enter, err_enter = ClientApp.Bootstrap.init({ auto_mount = true })
     assert.is_false(ok_enter)
     assert.is_string(err_enter)
-    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(ClientApp.Bootstrap.view())
     assert_no_client_subscriptions(fake)
     command_remote.FireServer = original_fire
 
@@ -1926,7 +1925,7 @@ describe("真实引擎宿主接入与入口启动", function()
     frame_signal.Connect = original_connect
 
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
   end)
 
   it("下行 RemoteEvent 缺 OnClientEvent 时回滚销毁该实例且重试成功", function()
@@ -2045,24 +2044,24 @@ describe("真实引擎宿主接入与入口启动", function()
 
     assert.is_true(ServerApp.Host.mount())
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
-    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(ClientApp.Bootstrap.view())
     assert.is_nil(find_node(engine, "color_title"))
     assert.are.equal(0, #engine.joysticks)
 
     fake:advance_frame(1 / 60)
     push_known_snake_snapshot(fake, 12, -8, true)
     fake:advance_frame(1 / 60)
-    local projection = assert(ClientApp.Bootstrap.projection())
-    assert.is_nil(projection:view().local_entity_id, "LocalPlayer 未就绪时本地账号未知")
+    local view = assert(ClientApp.Bootstrap.view())
+    assert.is_nil(view.local_entity_id, "LocalPlayer 未就绪时本地账号未知")
 
     -- 第一阶段：仅 LocalPlayer 就绪，PlayerGui 未就绪，既有快照样本也应立即重新归属且不应提前建面板。
     fake.players_service.LocalPlayer = local_player
     fake:advance_frame(1 / 60)
     assert.is_nil(find_node(engine, "color_title"))
-    assert.are.equal(7, projection:view().local_entity_id, "LocalPlayer 就绪后既有快照样本应立即补算 local_entity_id")
+    assert.are.equal(7, view.local_entity_id, "LocalPlayer 就绪后既有快照样本应立即补算 local_entity_id")
     push_known_snake_snapshot(fake, 12, -8, true, 2)
     fake:advance_frame(1 / 60)
-    assert.are.equal(7, projection:view().local_entity_id, "后续快照同样应沿用补解析的 local_account_id")
+    assert.are.equal(7, view.local_entity_id, "后续快照同样应沿用补解析的 local_account_id")
 
     -- 第二阶段：PlayerGui 就绪但 EuiManager 尚未挂载，继续等待。
     local_player.PlayerGui = { EuiManager = nil }

@@ -1961,7 +1961,7 @@ local function auto_mount_session(session)
     session.revive_panel = run_mount_step(session, Bootstrap.create_revive_panel, nil)
   end
   if not session.visual_attached then
-    local attached = run_mount_step(session, Bootstrap.create_visual_renderer, nil)
+    local attached = run_mount_step(session, Bootstrap.attach_visual_factory, nil)
     session.visual_attached = attached ~= nil
   end
   if session.joystick == nil then
@@ -2331,15 +2331,6 @@ function Bootstrap.dispose()
   return true
 end
 
----@return ClientArenaView?
-function Bootstrap.projection()
-  local session = active_session
-  if session == nil then
-    return nil
-  end
-  return session.arena_view
-end
-
 ---@return table?
 function Bootstrap.view()
   local session = active_session
@@ -2356,15 +2347,6 @@ function Bootstrap.input()
     return nil
   end
   return session.input
-end
-
----@return table?
-function Bootstrap.visual_model()
-  local session = active_session
-  if session == nil or session.arena_view == nil then
-    return nil
-  end
-  return session.arena_view:visual_model()
 end
 
 ---@param delta_seconds number
@@ -2635,10 +2617,10 @@ function Bootstrap.create_visual_factory(options)
   return WorldRenderFactory.new(options)
 end
 
--- 绑定视觉反馈渲染器：可注入离线假工厂，缺省由宿主适配工厂创建 RenderUnit。
+-- 挂接战场视图渲染工厂：可注入离线假工厂，缺省由宿主适配工厂创建 RenderUnit。
 ---@param options table?
 ---@return table?, string?
-function Bootstrap.create_visual_renderer(options)
+function Bootstrap.attach_visual_factory(options)
   local session = active_session
   if session == nil or session.arena_view == nil then
     return nil, "not_initialized"

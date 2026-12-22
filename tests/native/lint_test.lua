@@ -244,7 +244,7 @@ describe("repo Lua syntax & Luacheck static lint", function()
     local validClientHostSample = "return function() return game, Vector3, World end\n"
     assert.are.same({}, check_source_with_stack(stack, "client/gate/bootstrap.lua", validClientHostSample))
 
-    for _, siblingPath in ipairs({ "client/gate/input.lua", "client/gate/projection.lua" }) do
+    for _, siblingPath in ipairs({ "client/gate/input.lua", "client/arena_view/projection.lua" }) do
       local siblingIssues = check_source_with_stack(stack, siblingPath, validClientHostSample)
       local siblingCodes = {}
       for _, issue in ipairs(siblingIssues) do

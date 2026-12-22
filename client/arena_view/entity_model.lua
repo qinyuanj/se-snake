@@ -281,9 +281,4 @@ function EntityModel:sync(view)
   return self._descriptor_view
 end
 
----@return table
-function EntityModel:descriptors()
-  return self._descriptor_view
-end
-
 return EntityModel

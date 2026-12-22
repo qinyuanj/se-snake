@@ -68,9 +68,4 @@ function Renderer:dispose()
   return true
 end
 
----@return integer
-function Renderer:active_count()
-  return self._active_count
-end
-
 return Renderer

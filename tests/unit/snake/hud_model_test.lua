@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ClientApp = require("client.gate.api")
+local VisualFeedback = require("client.arena_view.api")
 local UiKit = require("client.arena_panels.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
@@ -127,8 +127,8 @@ describe("client.arena_panels HUD 视图模型", function()
   end)
 
   it("不本地推导积分、节数或属性档位，只复制服务端快照事实", function()
-    local projection = ClientApp.Projection.new({ local_account_id = "acc-1" })
-    assert.is_true(projection:receive_message(make_snapshot(1, 10, {
+    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
         account_id = "acc-1",
@@ -160,7 +160,7 @@ describe("client.arena_panels HUD 视图模型", function()
     })))
 
     local model = UiKit.HudModel.new()
-    local view = model:update(projection:view())
+    local view = model:update(arena_view:view())
     assert.are.equal(3, view.score)
     assert.are.equal(4, view.segment_count)
     assert.are.equal(9, view.attributes.speed_tier)
@@ -170,8 +170,8 @@ describe("client.arena_panels HUD 视图模型", function()
     assert.are.equal("4", view.attributes.size_tier_text)
     assert.are.equal("21", view.attributes.magnet_tier_text)
 
-    projection:advance(TICK_S)
-    view = model:update(projection:view())
+    arena_view:advance(TICK_S)
+    view = model:update(arena_view:view())
     assert.are.equal(3, view.score)
     assert.are.equal(4, view.segment_count)
     assert.are.equal("9", view.attributes.speed_tier_text)
@@ -270,8 +270,8 @@ describe("client.arena_panels HUD 视图模型", function()
   end)
 
   it("剩余时间只读快照 tick，不随客户端插值帧本地递减", function()
-    local projection = ClientApp.Projection.new({ local_account_id = "acc-1" })
-    assert.is_true(projection:receive_message(make_snapshot(1, 10, {
+    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
         buffs = {
@@ -285,7 +285,7 @@ describe("client.arena_panels HUD 视图模型", function()
       }),
     })))
     local model = UiKit.HudModel.new()
-    local view = model:update(projection:view())
+    local view = model:update(arena_view:view())
     assert.is_true(view.buffs.speed_boots.active)
     assert.are.equal(1, view.buffs.speed_boots.remaining_ticks)
     assert.are.equal("0.1s", view.buffs.speed_boots.text)
@@ -296,12 +296,12 @@ describe("client.arena_panels HUD 视图模型", function()
     assert.is_false(view.debuffs.mud_swamp.active)
     assert.are.equal("", view.debuffs.mud_swamp.text)
 
-    projection:advance(10 * TICK_S)
-    view = model:update(projection:view())
+    arena_view:advance(10 * TICK_S)
+    view = model:update(arena_view:view())
     assert.are.equal(1, view.buffs.speed_boots.remaining_ticks)
     assert.is_true(view.buffs.speed_boots.active)
 
-    assert.is_true(projection:receive_message(make_snapshot(2, 12, {
+    assert.is_true(arena_view:receive_message(make_snapshot(2, 12, {
       make_snake({
         entity_id = 7,
         buffs = {
@@ -314,7 +314,7 @@ describe("client.arena_panels HUD 视图模型", function()
         },
       }),
     })))
-    view = model:update(projection:view())
+    view = model:update(arena_view:view())
     assert.is_false(view.buffs.speed_boots.active)
     assert.are.equal(0, view.buffs.speed_boots.remaining_ticks)
     assert.are.equal("0.0s", view.buffs.speed_boots.text)

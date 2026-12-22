@@ -327,14 +327,6 @@ function Projection:_refresh(delta_seconds)
   self._camera:advance(delta_seconds)
 end
 
-function Projection:receive_wire(wire)
-  local message, decode_error = Protocol.decode(wire)
-  if message == nil then
-    return false, decode_error
-  end
-  return self:receive_message(message)
-end
-
 function Projection:receive_message(message)
   local valid, error_code = validate_snapshot(message)
   if not valid then
@@ -366,14 +358,6 @@ end
 function Projection:set_local_account_id(account_id)
   self._interpolation:set_local_account_id(account_id)
   self:_refresh(0)
-end
-
-function Projection:latest_tick()
-  return self._latest_tick
-end
-
-function Projection:render_tick()
-  return self._interpolation:render_tick()
 end
 
 return Projection
