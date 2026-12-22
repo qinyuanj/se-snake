@@ -54,42 +54,59 @@ local function assert_read_only_pairs(proxy)
       "pairs 的 state 不得允许写入生效或暴露可写底表"
     )
   end
-  local after_count = 0
-  for _ in pairs(proxy) do
-    after_count = after_count + 1
-  end
-  assert.are.equal(before_count, after_count, "state 写入尝试不得改变枚举结果")
-  assert.is_nil(proxy[probe_key], "state 写入尝试不得污染代理读取")
 
   local manual = {}
-  local manual_keys = {}
+  local manual_count = 0
   local key, value = iter(state, var)
   while key ~= nil do
     assert.is_nil(manual[key], "pairs 遍历不得重复返回键")
     manual[key] = value
-    manual_keys[#manual_keys + 1] = key
+    manual_count = manual_count + 1
     var = key
     key, value = iter(state, var)
   end
   assert.is_nil(iter(state, var), "pairs 迭代结束后不得重新从头遍历")
 
+  -- 对所有实际枚举出的已有键做普通赋值负控：报错或未生效均可，值与键集合必须保持不变。
+  for existing_key, original_value in pairs(manual) do
+    local proxy_value_before = proxy[existing_key]
+    local altered_value = { probe = existing_key }
+    pcall(function()
+      proxy[existing_key] = altered_value
+    end)
+    assert.are.equal(proxy_value_before, proxy[existing_key], "已有键不得经代理赋值改写")
+    assert.are_not.equal(altered_value, proxy[existing_key])
+    if type(state) == "table" then
+      local state_value_before = state[existing_key]
+      local state_raw_before = rawget(state, existing_key)
+      pcall(function()
+        state[existing_key] = altered_value
+      end)
+      assert.are.equal(state_value_before, state[existing_key], "已有键不得经 state 赋值改写")
+      assert.are.equal(state_raw_before, rawget(state, existing_key), "state 原始槽位不得被污染")
+    end
+    assert.are.equal(original_value, manual[existing_key])
+  end
+
   local iterated = {}
-  local iterated_keys = {}
+  local iterated_count = 0
   for iterated_key, iterated_value in pairs(proxy) do
     iterated[iterated_key] = iterated_value
-    iterated_keys[#iterated_keys + 1] = iterated_key
+    iterated_count = iterated_count + 1
   end
-  assert.are.equal(#manual_keys, #iterated_keys)
-  for index = 1, #manual_keys do
-    assert.are.equal(manual_keys[index], iterated_keys[index])
-  end
+  assert.are.equal(before_count, iterated_count, "写入尝试不得改变枚举键数量")
+  assert.are.equal(manual_count, iterated_count, "手工迭代与泛型迭代键数不一致")
   for key_name, item in pairs(manual) do
     assert.are.equal(item, iterated[key_name])
   end
+  for key_name, item in pairs(iterated) do
+    assert.are.equal(manual[key_name], item, "手工迭代与泛型迭代键集合或值不一致")
+  end
+  assert.is_nil(proxy[probe_key], "state 写入尝试不得污染代理读取")
   assert.is_nil(manual[probe_key], "手工迭代结果不得包含探针键")
   assert.is_nil(iterated[probe_key], "pairs 枚举结果不得包含探针键")
   assert.is_nil(next(proxy), "外部写入 pairs 返回值不得给代理添加原始键")
-  return manual, manual_keys
+  return manual, manual_count
 end
 
 local function distance_between(ax, ay, bx, by)
@@ -547,12 +564,16 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.is_false(ok)
     assert.are.equal("commands", Core.PHASES[1])
 
-    local phase_values, phase_keys = assert_read_only_pairs(Core.PHASES)
-    assert.are.equal(#expected, #phase_keys)
-    for index = 1, #expected do
-      assert.are.equal(index, phase_keys[index])
-      assert.are.equal(expected[index], phase_values[index])
+    local phase_values, phase_count = assert_read_only_pairs(Core.PHASES)
+    assert.are.equal(#expected, phase_count)
+    for key, value in pairs(phase_values) do
+      assert.are.equal(expected[key], value)
     end
+    local indexed_values = {}
+    for index, value in ipairs(Core.PHASES) do
+      indexed_values[index] = value
+    end
+    assert.are.same(expected, indexed_values)
     assert.are.same(expected, Core.PHASES)
   end)
 
@@ -685,8 +706,8 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(0, fresh.snakes[1].attributes.speed_tier)
     assert.are.equal(original_x, fresh.snakes[1].x_m)
 
-    local snapshot_fields, snapshot_keys = assert_read_only_pairs(snapshot)
-    assert.are.equal(7, #snapshot_keys)
+    local snapshot_fields, snapshot_count = assert_read_only_pairs(snapshot)
+    assert.are.equal(7, snapshot_count)
     for _, field in ipairs({
       "tick", "snakes", "pickups", "placed", "projectiles", "effects", "revive_waiting",
     }) do

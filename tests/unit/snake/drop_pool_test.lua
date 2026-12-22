@@ -947,27 +947,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
       return current_x_m, current_y_m
     end
 
-    local function build_exact_rng(float_values, int_values)
-      local float_index = 0
-      local int_index = 0
-      return {
-        range_float = function(_, min_value, max_value)
-          float_index = float_index + 1
-          local value = float_values[float_index]
-          if value == nil then
-            value = (min_value + max_value) / 2
-          end
-          assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
-          return value
-        end,
-        range_int = function(_, min_value, max_value)
-          int_index = int_index + 1
-          local value = (int_values and int_values[int_index]) or min_value
-          assert.is_true(value >= min_value and value <= max_value)
-          return value
-        end,
-      }
-    end
+    local build_exact_rng = FakeRng.exact
 
     local function run_turret_drop(bystander_x_at_105, bystander_y_at_105, bystander_heading_rad)
       local caster_x_m, caster_y_m = back_project(0.0, -20.0, 0.0, cast_tick - 1)
@@ -1069,7 +1049,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     assert.are.equal(victim_score_before, victim_105.score)
     assert.are.equal(0, #Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP))
 
-    -- 第 106 拍：旁观蛇继续远程牵引并完成拾取同一 ID，得分归属旁观蛇且受害者分数不变。
+    -- 第 106 拍：旁观蛇继续远程牵引并完成拾取同一 ID，得分归属旁观蛇且受害者积分不变。
     assert.are.equal(cast_tick + 2, sim:step())
     local snap_106 = sim:snapshot()
     local bystander_106 = Helpers.find_snake(snap_106, "acc-bystander")

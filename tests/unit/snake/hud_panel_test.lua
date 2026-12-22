@@ -3,7 +3,6 @@ local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
 local ArenaViewApi = require("client.arena_view.api")
 local Layout = UiKit.Layout
-local LayoutUtil = UiKit.LayoutUtil
 local Tokens = UiKit.Tokens
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
@@ -126,8 +125,15 @@ local function assert_fonts_controlled(factory, sw, sh)
     ["720x1280"] = 0.55,
   }
   assert.are.equal(expected_scales[sw .. "x" .. sh], frame.scale, "布局缩放系数偏离固定规格")
-  local expected_caption = LayoutUtil.scaled_font(Tokens.FONT_SIZE.CAPTION, frame.scale, MIN_FONT_SIZE)
-  local expected_value = LayoutUtil.scaled_font(Tokens.FONT_SIZE.BODY, frame.scale, MIN_FONT_SIZE)
+  local expected_fonts = ({
+    ["1920x1080"] = { caption = 16, value = 20 },
+    ["1920x886"] = { caption = 13, value = 16 },
+    ["1280x720"] = { caption = 12, value = 13 },
+    ["720x1280"] = { caption = 12, value = 12 },
+  })[sw .. "x" .. sh]
+  assert.is_not_nil(expected_fonts)
+  local expected_caption = expected_fonts.caption
+  local expected_value = expected_fonts.value
   for _, item in ipairs(factory.order) do
     if item:is_effectively_visible() and item.kind == "EUITextLabel" then
       local expected = item.name:match("_value$") and expected_value or expected_caption

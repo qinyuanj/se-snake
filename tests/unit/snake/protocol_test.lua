@@ -25,6 +25,36 @@ local function round_trip(message)
   return decode_ok(encode_ok(message))
 end
 
+-- 独立金样本真源：不从 Protocol 常量或被测编码器生成期望字符串。
+local function direction_golden_fields()
+  return { direction_x = 0.25, direction_y = -0.75 }
+end
+
+local function direction_golden_wire(seq)
+  return string.format(
+    '{"version":2,"channel":"snake:command","type":"direction_input","seq":%d,"direction_x":0.25,"direction_y":-0.75}',
+    seq
+  )
+end
+
+local function leaderboard_golden_fields()
+  return {
+    board = "revives",
+    data_version = 3,
+    entries = {
+      { rank = 1, account_id = "acc-1", value = 9 },
+      { rank = 2, account_id = "acc-2", value = 4 },
+    },
+  }
+end
+
+local function leaderboard_golden_wire(seq)
+  return string.format(
+    '{"version":2,"channel":"snake:leaderboard","type":"leaderboard","seq":%d,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
+    seq
+  )
+end
+
 describe("双端协议与安全编解码", function()
   it("协议版本与通道契约向双端公开", function()
     assert.are.equal(2, Protocol.VERSION)
@@ -63,8 +93,8 @@ describe("双端协议与安全编解码", function()
       },
       {
         key = "DIRECTION_INPUT", wire_type = "direction_input", seq = 3,
-        fields = { direction_x = 0.25, direction_y = -0.75 },
-        expected = '{"version":2,"channel":"snake:command","type":"direction_input","seq":3,"direction_x":0.25,"direction_y":-0.75}',
+        fields = direction_golden_fields(),
+        expected = direction_golden_wire(3),
       },
       {
         key = "CAST_SKILL", wire_type = "cast_skill", seq = 4,
@@ -126,14 +156,8 @@ describe("双端协议与安全编解码", function()
       },
       {
         key = "LEADERBOARD", wire_type = "leaderboard", seq = 13,
-        fields = {
-          board = "revives", data_version = 3,
-          entries = {
-            { rank = 1, account_id = "acc-1", value = 9 },
-            { rank = 2, account_id = "acc-2", value = 4 },
-          },
-        },
-        expected = '{"version":2,"channel":"snake:leaderboard","type":"leaderboard","seq":13,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
+        fields = leaderboard_golden_fields(),
+        expected = leaderboard_golden_wire(13),
       },
     }
     for _, entry in ipairs(cases) do
@@ -1297,22 +1321,20 @@ describe("双端协议与安全编解码", function()
         expected = '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"golden-enter-1"}',
       },
       {
-        message = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 8, {
-          direction_x = 0.25,
-          direction_y = -0.75,
-        }),
-        expected = '{"version":2,"channel":"snake:command","type":"direction_input","seq":8,"direction_x":0.25,"direction_y":-0.75}',
+        message = Protocol.new_message(
+          Protocol.MESSAGE_TYPES.DIRECTION_INPUT,
+          8,
+          direction_golden_fields()
+        ),
+        expected = direction_golden_wire(8),
       },
       {
-        message = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 9, {
-          board = "revives",
-          data_version = 3,
-          entries = {
-            { rank = 1, account_id = "acc-1", value = 9 },
-            { rank = 2, account_id = "acc-2", value = 4 },
-          },
-        }),
-        expected = '{"version":2,"channel":"snake:leaderboard","type":"leaderboard","seq":9,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
+        message = Protocol.new_message(
+          Protocol.MESSAGE_TYPES.LEADERBOARD,
+          9,
+          leaderboard_golden_fields()
+        ),
+        expected = leaderboard_golden_wire(9),
       },
       {
         message = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 2, {

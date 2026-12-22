@@ -26,27 +26,7 @@ local COLLISION_OFFSET_M = 0.3
 local CLEARANCE_OFFSET_M = 1.3
 local EPSILON = 1e-9
 
-local function build_exact_rng(float_values, int_values)
-  local float_index = 0
-  local int_index = 0
-  return {
-    range_float = function(_, min_value, max_value)
-      float_index = float_index + 1
-      local value = float_values[float_index]
-      if value == nil then
-        value = (min_value + max_value) / 2
-      end
-      assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
-      return value
-    end,
-    range_int = function(_, min_value, max_value)
-      int_index = int_index + 1
-      local value = (int_values and int_values[int_index]) or min_value
-      assert.is_true(value >= min_value and value <= max_value)
-      return value
-    end,
-  }
-end
+local build_exact_rng = FakeRng.exact
 
 local function project_straight(start_x_m, start_y_m, heading_rad, step_m, moves)
   local current_x_m = start_x_m

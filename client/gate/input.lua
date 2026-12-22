@@ -28,10 +28,6 @@ local UPGRADE_SET = build_value_set(Protocol.UPGRADES)
 ---@class ClientInput
 ---@field _send (fun(message: table): boolean, string?)?
 ---@field _gate table
----@field _client_id string
----@field _tick_rate number
----@field _deadzone number
----@field _request_prefix string
 ---@field _tick integer
 ---@field _elapsed_ticks number
 ---@field _seq integer
@@ -80,10 +76,6 @@ function Input.new(options)
   return setmetatable({
     _send = send,
     _gate = Protocol.CommandGate.new(),
-    _client_id = DEFAULT_CLIENT_ID,
-    _tick_rate = Config.TICK_RATE,
-    _deadzone = DEFAULT_DEADZONE,
-    _request_prefix = DEFAULT_REQUEST_PREFIX,
     _tick = 0,
     _elapsed_ticks = 0,
     _seq = 0,
@@ -171,14 +163,14 @@ function Input:_submit_command(message_type, fields, request_tag, request_id)
       end
       fields.request_id = request_id
     else
-      fields.request_id = self._request_prefix .. "-" .. request_tag .. "-" .. tostring(seq)
+      fields.request_id = DEFAULT_REQUEST_PREFIX .. "-" .. request_tag .. "-" .. tostring(seq)
     end
   end
   local message, message_error = Protocol.new_message(message_type, seq, fields)
   if message == nil then
     return false, message_error
   end
-  local verdict = self._gate:check(self._client_id, message, self._tick)
+  local verdict = self._gate:check(DEFAULT_CLIENT_ID, message, self._tick)
   if verdict ~= Protocol.VERDICTS.ACCEPT then
     return false, verdict
   end
@@ -241,7 +233,7 @@ function Input:set_direction(direction_x, direction_y)
   local x = clamp(direction_x, -1, 1)
   local y = clamp(direction_y, -1, 1)
   local magnitude = math.sqrt(x * x + y * y)
-  if magnitude < self._deadzone then
+  if magnitude < DEFAULT_DEADZONE then
     x = 0
     y = 0
   elseif magnitude > 1 then
@@ -260,7 +252,7 @@ end
 
 function Input:advance(delta_seconds)
   if is_finite_number(delta_seconds) and delta_seconds > 0 then
-    self._elapsed_ticks = self._elapsed_ticks + delta_seconds * self._tick_rate
+    self._elapsed_ticks = self._elapsed_ticks + delta_seconds * Config.TICK_RATE
     local whole_ticks = math.floor(self._elapsed_ticks + TICK_EPSILON)
     if whole_ticks > 0 then
       self._tick = self._tick + whole_ticks

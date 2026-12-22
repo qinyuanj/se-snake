@@ -10,7 +10,6 @@ local ClientApp = require("client.gate.api")
 local UiKit = require("client.arena_panels.api")
 local UiLayout = UiKit.Layout
 local UiTokens = UiKit.Tokens
-local LayoutUtil = UiKit.LayoutUtil
 
 local Config = Kernel.Config
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -934,7 +933,14 @@ describe("真实引擎宿主接入与入口启动", function()
       local scale = frame.scale
       assert.is_true(scale >= UiLayout.MIN_SCALE and scale <= UiLayout.MAX_SCALE)
       assert.are.equal(portrait, frame.is_portrait)
-      local caption_font = LayoutUtil.scaled_font(UiTokens.FONT_SIZE.CAPTION, scale, 12)
+      local expected_caption_fonts = {
+        ["1280x720"] = 12,
+        ["1920x1080"] = 16,
+        ["720x1280"] = 12,
+        ["960x540"] = 12,
+      }
+      local caption_font = expected_caption_fonts[sw .. "x" .. sh]
+      assert.is_not_nil(caption_font)
 
       -- 移动端控件与 HUD 外框必须逐像素等于布局真源。
       assert_engine_rect(find_node(engine, "joystick_move"), engine_rect_of(frame.joystick, sh), "摇杆")

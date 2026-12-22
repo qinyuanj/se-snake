@@ -29,8 +29,8 @@ local build_rng = Helpers.build_rng
 local find_snake = Helpers.find_snake
 local drops_in_snapshot = Helpers.drops_in_snapshot
 local events_of_type = Helpers.events_of_type
-local encode_events = Helpers.encode_events
-local encode_snapshot = Helpers.encode_snapshot
+local round_trip_events = Helpers.round_trip_events
+local round_trip_snapshot = Helpers.round_trip_snapshot
 local position_at_tick = Helpers.position_at_tick
 local spawn_for_pickup_position = Helpers.spawn_for_pickup_position
 local spawn_for_position_at = Helpers.spawn_for_position_at
@@ -130,9 +130,9 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.is_near(turret_y_m, cast_event.target_y_m, EPSILON)
     assert.are.equal(skill_config.ATTACK_RADIUS_M, cast_event.radius_m)
     assert.are.equal(DURATION_TICKS, cast_event.duration_ticks)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.placed)
     local encoded_turret = encoded_snapshot.placed[1]
     assert.are.equal(Protocol.PLACED_KINDS.AUTO_TURRET, encoded_turret.kind)
@@ -203,7 +203,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.equal(Protocol.SKILLS.AUTO_TURRET, expire_event.skill)
     assert.is_near(turret_x_m, expire_event.x_m, EPSILON)
     assert.is_near(turret_y_m, expire_event.y_m, EPSILON)
-    assert.are.same(expire_events, encode_events(expire_events))
+    assert.are.same(expire_events, round_trip_events(expire_events))
   end)
 
   it("优先锁定最近敌方 SnakeSegment 而非更近蛇头，命中扣 10 积分并生成带 30 tick 冷却的 Food10", function()
@@ -287,7 +287,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.equal(segment_enemy.entity_id, drop_event.source_entity_id)
     assert.is_near(0, drop_event.x_m, EPSILON)
     assert.is_near(7.5, drop_event.y_m, EPSILON)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
     step_to(sim, cast_tick + 1)
     local next_snapshot = sim:snapshot()
@@ -370,7 +370,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.is_near(-9.1, hit_event.x_m, EPSILON)
     assert.is_near(2.0, hit_event.y_m, EPSILON)
     assert.are.equal(-SCORE_DAMAGE, hit_event.score_delta)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
   end)
 
   it("炮台在自身释放者处于半径内时也不攻击自身", function()
@@ -774,7 +774,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.equal(1, events[6].delta)
     assert.are.equal(Protocol.EVENT_TYPES.DROP, events[7].event_type)
     assert.are.equal(death_drop.entity_id, events[7].pickup_id)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
   end)
 
   it("单人同时最多 3 座 AutoTurret，第 4 座替换最早一座且不产出到期事件", function()
@@ -917,7 +917,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[5].event_type)
     assert.are.equal("acc-caster", events[5].account_id)
     assert.are.equal(Protocol.EVENT_TYPES.DROP, events[6].event_type)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
     step_to(sim, cast_tick + 899)
     local last_tick = sim:snapshot()

@@ -26,8 +26,8 @@ local DISGUISE_MINE_ROLL = 981
 
 local build_rng = Helpers.build_rng
 local find_snake = Helpers.find_snake
-local encode_snapshot = Helpers.encode_snapshot
-local encode_events = Helpers.encode_events
+local round_trip_snapshot = Helpers.round_trip_snapshot
+local round_trip_events = Helpers.round_trip_events
 local direction_message = Helpers.direction_message
 
 local function submit_spawns(sim, accounts, permanent_levels)
@@ -148,9 +148,9 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
       radius_m = 0,
       duration_ticks = DURATION_TICKS,
     }, cast_event)
-    assert.are.same(events, encode_events(events, 1))
+    assert.are.same(events, round_trip_events(events, 1))
 
-    local decoded_snapshot = encode_snapshot(snapshot, 2)
+    local decoded_snapshot = round_trip_snapshot(snapshot, 2)
     assert.are.equal(Protocol.PLACED_KINDS.DISGUISE_MINE, decoded_snapshot.placed[1].kind)
     assert.are.equal("Food5", decoded_snapshot.placed[1].disguise_as)
     assert.are.equal(DURATION_TICKS, decoded_snapshot.placed[1].remaining_ticks)
@@ -173,7 +173,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
       x_m = mine.x_m,
       y_m = mine.y_m,
     }, expire_events[1])
-    assert.are.same(expire_events, encode_events(expire_events, 3))
+    assert.are.same(expire_events, round_trip_events(expire_events, 3))
   end)
 
   it("部署坐标随朝向取反并在边界处钳制至战场内", function()
@@ -312,7 +312,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     }, events[4])
     assert.are.equal(Protocol.EVENT_TYPES.DROP, events[5].event_type)
     assert.are.equal(drops[1].entity_id, events[5].pickup_id)
-    assert.are.same(events, encode_events(events, 1))
+    assert.are.same(events, round_trip_events(events, 1))
   end)
 
   it("己方蛇头穿过自身地雷无效果且地雷保留", function()
@@ -544,7 +544,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
       y_m = caster_mine_positions[1].y_m,
     }, events[1])
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[2].event_type)
-    assert.are.same(events, encode_events(events, 1))
+    assert.are.same(events, round_trip_events(events, 1))
   end)
 
   it("释放者阵亡后地雷留场并正确归属击杀，离房时清理其全部地雷", function()

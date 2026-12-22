@@ -54,4 +54,36 @@ function FakeRng:range_float(min_value, max_value)
   return min_value + (max_value - min_value) * unit
 end
 
+--- 绝对坐标脚本 RNG：浮点队列耗尽时回退区间中点，整数队列耗尽时回退下界。
+---@param float_values number[]?
+---@param int_values integer[]?
+---@return table
+function FakeRng.exact(float_values, int_values)
+  local epsilon = 1e-9
+  local float_index = 0
+  local int_index = 0
+  float_values = float_values or {}
+  return {
+    range_float = function(_, min_value, max_value)
+      float_index = float_index + 1
+      local value = float_values[float_index]
+      if value == nil then
+        value = (min_value + max_value) / 2
+      end
+      if value < min_value - epsilon or value > max_value + epsilon then
+        error("FakeRng.exact 浮点值越界: " .. tostring(value), 2)
+      end
+      return value
+    end,
+    range_int = function(_, min_value, max_value)
+      int_index = int_index + 1
+      local value = (int_values and int_values[int_index]) or min_value
+      if value < min_value or value > max_value then
+        error("FakeRng.exact 整数值越界: " .. tostring(value), 2)
+      end
+      return value
+    end,
+  }
+end
+
 return FakeRng

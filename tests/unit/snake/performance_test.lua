@@ -7,6 +7,7 @@ local ArenaViewApi = require("client.arena_view.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
 local NoAllocVisualFactory = require("tests.support.no_alloc_visual_factory")
+local FakeRng = require("tests.support.fake_rng")
 local SpatialGrid = require("server.arena.spatial_grid")
 local ServerApp = require("server.gate.api")
 
@@ -74,6 +75,110 @@ local function find_snake_by_account(snapshot, account_id)
   return nil
 end
 
+local function count_protected_snakes(snapshot)
+  local count = 0
+  for i = 1, #snapshot.snakes do
+    local protection = snapshot.snakes[i].buffs and snapshot.snakes[i].buffs.protection_ticks or 0
+    if protection > 0 then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function assert_full_room_load(snapshot, context)
+  assert.are.equal(100, #snapshot.snakes, context .. " 存活蛇数必须为 100")
+  assert.are.equal(0, count_protected_snakes(snapshot), context .. " 不应残留出生保护")
+  assert.are.equal(400, #snapshot.pickups, context .. " 拾取物数必须为 400")
+  assert.are.equal(60, #snapshot.placed, context .. " 放置物数必须为 60")
+end
+
+-- 真人攻击者绕中心切向巡航，真人受害者以更高永久速度追尾蛇身中后段，形成确定性 snake_body 致死拍。
+local function new_player_kill_sim()
+  local margin_m = Config.SPAWN.BOUNDARY_MARGIN_M
+  local min_x_m = -Config.ARENA.WIDTH_M / 2 + margin_m
+  local max_x_m = Config.ARENA.WIDTH_M / 2 - margin_m
+  local min_y_m = -Config.ARENA.HEIGHT_M / 2 + margin_m
+  local max_y_m = Config.ARENA.HEIGHT_M / 2 - margin_m
+  local function ux(x_m) return (x_m - min_x_m) / (max_x_m - min_x_m) end
+  local function uy(y_m) return (y_m - min_y_m) / (max_y_m - min_y_m) end
+  local function uh(h) return (h + math.pi) / (math.pi * 2) end
+  local rng = FakeRng.new({
+    unit_values = {
+      uh(math.pi / 2), ux(25), uy(0),
+      uh(math.pi / 2), ux(25), uy(-12),
+    },
+    unit_default = 0.37,
+    int_default = 1,
+  })
+  local sim = Core.Simulation.new({ seed = 20261221, rng = rng, npc_enabled = false })
+  assert(sim:set_account_context("atk-player", { permanent_levels = { SNAKE_BODY = 10 } }))
+  assert(sim:set_account_context("vic-player", { permanent_levels = { SNAKE_BODY = 6, SPEED = 4 } }))
+  for index, account_id in ipairs({ "atk-player", "vic-player" }) do
+    assert(sim:submit(account_id, enter_room_message(1, account_id .. "-enter"), 1))
+    assert(sim:submit(account_id, select_color_message(2, account_id .. "-color", index), 1))
+  end
+  assert(sim:step() == 1)
+  sim:drain_events()
+  local snapshot = sim:snapshot()
+  local attacker = assert(find_snake_by_account(snapshot, "atk-player"))
+  local victim = assert(find_snake_by_account(snapshot, "vic-player"))
+  assert.are.equal(Protocol.ENTITY_KINDS.PLAYER, attacker.kind)
+  assert.are.equal(Protocol.ENTITY_KINDS.PLAYER, victim.kind)
+  return sim, attacker.entity_id, victim.entity_id
+end
+
+local function steer_kill_pair(sim, tick, policy_state)
+  if tick <= SPAWN_PROTECTION_TICKS + 1 then
+    return
+  end
+  policy_state.seq = policy_state.seq + 1
+  local snapshot = sim:snapshot()
+  local attacker = assert(find_snake_by_account(snapshot, "atk-player"))
+  local victim = assert(find_snake_by_account(snapshot, "vic-player"))
+  local radius_m = math.sqrt(attacker.x_m * attacker.x_m + attacker.y_m * attacker.y_m)
+  sim:submit("atk-player", Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, policy_state.seq * 2, {
+    direction_x = -attacker.y_m / radius_m,
+    direction_y = attacker.x_m / radius_m,
+  }), tick)
+  local segments = attacker.segments
+  local target = segments[math.max(2, math.min(#segments, math.floor(#segments * 0.6)))]
+    or { x_m = attacker.x_m, y_m = attacker.y_m }
+  local dx, dy = target.x_m - victim.x_m, target.y_m - victim.y_m
+  local length_m = math.sqrt(dx * dx + dy * dy)
+  if length_m > 1e-6 then
+    sim:submit("vic-player", Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, policy_state.seq * 2 + 1, {
+      direction_x = dx / length_m,
+      direction_y = dy / length_m,
+    }), tick)
+  end
+end
+
+local function find_player_kill_tick(sim, victim_id)
+  local policy_state = { seq = 0 }
+  for tick = 2, 400 do
+    steer_kill_pair(sim, tick, policy_state)
+    assert(sim:step() == tick)
+    for _, event in ipairs(sim:drain_events()) do
+      if event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == victim_id then
+        return tick
+      end
+    end
+  end
+  error("未在 400 拍内观测到真人头撞身致死")
+end
+
+local function prepare_kill_boundary_tick(sim, kill_tick)
+  local policy_state = { seq = 0 }
+  for tick = 2, kill_tick - 1 do
+    steer_kill_pair(sim, tick, policy_state)
+    assert(sim:step() == tick)
+    sim:drain_events()
+  end
+  steer_kill_pair(sim, kill_tick, policy_state)
+  assert.are.same({}, sim:drain_events(), "致死计量拍之前不得残留未排空事件")
+end
+
 describe("满员性能与热路径契约", function()
   it("30 Hz 主循环在 100 蛇 + 400 拾取物 + 60 放置物下稳态零新增堆分配", function()
     local room = FullRoom.new()
@@ -82,10 +187,8 @@ describe("满员性能与热路径契约", function()
       room:step()
       room:drain_events()
     end
-    assert.are.equal(100, room:alive_snake_count())
-    assert.are.equal(0, room:protected_snake_count())
-    assert.are.equal(400, room:pickup_count())
-    assert.are.equal(60, room:placed_count())
+    -- 业务前置条件只经计量窗外的公开快照观察，snapshot 分配不进入计量窗。
+    assert_full_room_load(room.sim:snapshot(), "计量前")
     assert.are.same({}, room:drain_events())
 
     collectgarbage("collect")
@@ -98,9 +201,7 @@ describe("满员性能与热路径契约", function()
     end
     local delta_kb = heap_kb() - before_kb
     collectgarbage("restart")
-    assert.are.equal(100, room:alive_snake_count(), "计量窗内 100 蛇必须持续满员存活")
-    assert.are.equal(400, room:pickup_count(), "计量窗内 400 拾取物必须保持满载")
-    assert.are.equal(60, room:placed_count(), "计量窗内 60 放置物必须保持满载")
+    assert_full_room_load(room.sim:snapshot(), "计量后")
     assert.are.same({}, room:drain_events(), "稳态窗口结束后真实排空应无残留事件")
     assert.are.same({}, room:drain_events(), "重复排空必须返回空队列")
     assert.is_true(
@@ -115,8 +216,9 @@ describe("满员性能与热路径契约", function()
       room:step()
       room:drain_events()
     end
-    assert.are.equal(100, room:alive_snake_count())
-    assert.are.equal(0, room:protected_snake_count())
+    local pre_snapshot = room.sim:snapshot()
+    assert.are.equal(100, #pre_snapshot.snakes)
+    assert.are.equal(0, count_protected_snakes(pre_snapshot))
 
     -- 预热一拍炮台命中与掉落，排除首次事件/掉落槽扩容干扰。
     room:stage_turret_hits(10)
@@ -166,7 +268,7 @@ describe("满员性能与热路径契约", function()
       end
       assert.are.same({}, room:drain_events(), "真实排空后事件队列必须清空")
     end
-    assert.are.equal(100, room:alive_snake_count())
+    assert.are.equal(100, #room.sim:snapshot().snakes)
     assert.is_true(
       total_delta_kb <= 0.5,
       "满载炮台命中与掉落热分支累计堆增长应接近 0 KB，实际 " .. tostring(total_delta_kb) .. " KB"
@@ -179,7 +281,7 @@ describe("满员性能与热路径契约", function()
       room:step()
       room:drain_events()
     end
-    assert.are.equal(100, room:alive_snake_count())
+    assert.are.equal(100, #room.sim:snapshot().snakes)
 
     room:stage_head_pickups(10, Protocol.PICKUP_KINDS.FOOD10)
     room:step()
@@ -218,7 +320,7 @@ describe("满员性能与热路径契约", function()
       end
       assert.are.same({}, room:drain_events(), "真实排空后事件队列必须清空")
     end
-    assert.are.equal(100, room:alive_snake_count())
+    assert.are.equal(100, #room.sim:snapshot().snakes)
     assert.is_true(
       total_delta_kb <= 0.5,
       "满载贴脸拾取热分支累计堆增长应接近 0 KB，实际 " .. tostring(total_delta_kb) .. " KB"
@@ -273,6 +375,69 @@ describe("满员性能与热路径契约", function()
     assert.is_true(
       delta_kb <= 0.5,
       "致死撞墙边界拍堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
+    )
+  end)
+
+  it("真人有主头撞身致死、归属、击杀与榜单热分支在边界拍零新增堆分配", function()
+    local discovery_sim = new_player_kill_sim()
+    local discovery_victim = find_snake_by_account(discovery_sim:snapshot(), "vic-player")
+    local kill_tick = find_player_kill_tick(discovery_sim, discovery_victim.entity_id)
+    assert.is_true(kill_tick > SPAWN_PROTECTION_TICKS + 1, "致死拍必须位于出生保护期之外")
+
+    -- 先完整预热多条相同致死轨迹，排除首次字符串驻留/事件槽冷启动；所有快照与布场均在计量窗外。
+    for _ = 1, 3 do
+      local warmup_sim = new_player_kill_sim()
+      prepare_kill_boundary_tick(warmup_sim, kill_tick)
+      warmup_sim:step()
+      warmup_sim:drain_events()
+    end
+
+    local total_delta_kb = 0
+    for _ = 1, 4 do
+      local sim, attacker_id, victim_id = new_player_kill_sim()
+      assert(attacker_id > 0)
+      prepare_kill_boundary_tick(sim, kill_tick)
+      local before_snapshot = sim:snapshot()
+      assert.is_not_nil(find_snake_by_account(before_snapshot, "atk-player"))
+      assert.is_not_nil(find_snake_by_account(before_snapshot, "vic-player"))
+
+      collectgarbage("collect")
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before_kb = heap_kb()
+      assert(sim:step() == kill_tick)
+      local delta_kb = heap_kb() - before_kb
+      collectgarbage("restart")
+      total_delta_kb = total_delta_kb + delta_kb
+
+      local drained = sim:drain_events()
+      assert.are.equal(4, #drained, "真人致死边界拍应恰好产出 DEATH/DROP/KILL/LEADERBOARD_DELTA 各一条")
+      local by_type = {}
+      for i = 1, #drained do
+        by_type[drained[i].event_type] = drained[i]
+      end
+      local death = assert(by_type[Protocol.EVENT_TYPES.DEATH])
+      local drop = assert(by_type[Protocol.EVENT_TYPES.DROP])
+      local kill = assert(by_type[Protocol.EVENT_TYPES.KILL])
+      local leaderboard = assert(by_type[Protocol.EVENT_TYPES.LEADERBOARD_DELTA])
+      assert.are.equal(victim_id, death.entity_id)
+      assert.are.equal(attacker_id, death.killer_id)
+      assert.are.equal(Protocol.DEATH_CAUSES.SNAKE_BODY, death.cause)
+      assert.are.equal(attacker_id, kill.killer_id)
+      assert.are.equal(victim_id, kill.victim_id)
+      assert.are.equal(Protocol.DEATH_CAUSES.SNAKE_BODY, kill.cause)
+      assert.are.equal(Protocol.LEADERBOARD_BOARDS.KILLS, leaderboard.board)
+      assert.are.equal("atk-player", leaderboard.account_id)
+      assert.are.equal(1, leaderboard.delta)
+      assert.are.equal(victim_id, drop.source_entity_id)
+      assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop.pickup_kind)
+      assert.is_true(drop.pickup_id > 0)
+      assert.is_not_nil(find_snake_by_account(sim:snapshot(), "atk-player"), "击杀归属者应保持存活")
+      assert.are.same({}, sim:drain_events(), "真实排空后事件队列必须清空")
+    end
+    assert.is_true(
+      total_delta_kb <= 0.5,
+      "真人有主致死/击杀/榜单热分支累计堆增长应接近 0 KB，实际 " .. tostring(total_delta_kb) .. " KB"
     )
   end)
 

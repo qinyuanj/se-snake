@@ -21,6 +21,25 @@ describe("client.arena_panels 布局公共工具", function()
     end
   end)
 
+  it("scaled_font 的最小字号钳制、四舍五入与上下缩放输出符合独立字面期望", function()
+    local cases = {
+      { base = 16, scale = 0.55, min_size = 12, expected = 12 },
+      { base = 16, scale = 0.5, min_size = 12, expected = 12 },
+      { base = 16, scale = 1, min_size = 12, expected = 16 },
+      { base = 16, scale = 2 / 3, min_size = 12, expected = 12 },
+      { base = 20, scale = 2 / 3, min_size = 12, expected = 13 },
+      { base = 24, scale = 1.25, min_size = 12, expected = 30 },
+      { base = 24, scale = 1.35, min_size = 12, expected = 32 },
+      { base = 20, scale = 0.6, min_size = 14, expected = 14 },
+    }
+    for _, case in ipairs(cases) do
+      assert.are.equal(
+        case.expected,
+        LayoutUtil.scaled_font(case.base, case.scale, case.min_size)
+      )
+    end
+  end)
+
   it("四个面板与 bootstrap 均复用共享 LayoutUtil，不再复制本地 helper 定义", function()
     local consumers = {
       "client/arena_panels/color_panel.lua",

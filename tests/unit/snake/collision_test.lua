@@ -15,27 +15,7 @@ local TWO_PI = math.pi * 2
 local GIANTIZE_ROLL = 961
 local SIZE_PICKUP_ROLL = 701
 
-local function build_exact_rng(float_values, int_values)
-  local float_index = 0
-  local int_index = 0
-  return {
-    range_float = function(_, min_value, max_value)
-      float_index = float_index + 1
-      local value = float_values[float_index]
-      if value == nil then
-        value = (min_value + max_value) / 2
-      end
-      assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
-      return value
-    end,
-    range_int = function(_, min_value, max_value)
-      int_index = int_index + 1
-      local value = (int_values and int_values[int_index]) or min_value
-      assert.is_true(value >= min_value and value <= max_value)
-      return value
-    end,
-  }
-end
+local build_exact_rng = FakeRng.exact
 
 local function normalize_angle(rad)
   local normalized = rad % TWO_PI

@@ -509,10 +509,12 @@ end)
 
 describe("server.arena.collision：待退场 NPC 阵亡清理放置物", function()
   it("待退场 NPC 阵亡时清理其放置物，非待退场 NPC 阵亡不影响放置物", function()
-    local function placed_ids_by_owner(snapshot, min_remaining)
+    local function placed_ids_by_owner(snapshot, min_remaining, exclude_mines)
       local result = {}
       for _, placed in ipairs(snapshot.placed) do
-        if (placed.remaining_ticks or 0) > min_remaining then
+        if (placed.remaining_ticks or 0) > min_remaining
+          and (not exclude_mines or placed.kind ~= Protocol.PLACED_KINDS.DISGUISE_MINE)
+        then
           local owner_id = placed.owner_id
           result[owner_id] = result[owner_id] or {}
           result[owner_id][#result[owner_id] + 1] = placed.entity_id
@@ -542,14 +544,15 @@ describe("server.arena.collision：待退场 NPC 阵亡清理放置物", functio
     assert.are.equal(602, active_sim:step())
     active_sim:drain_events()
 
-    local kept_active = 0
+    -- 地雷可被触发提前自爆，属于合法消失原因，预先排除；非地雷放置物仅自然到期或清理 owner 时移除。
+    local qualified_active_cases = 0
     for tick = 603, 2000 do
       local before = active_sim:snapshot()
       local npc_by_id = {}
       for _, snake in ipairs(snakes_of_kind(before, Protocol.ENTITY_KINDS.NPC)) do
         npc_by_id[snake.entity_id] = snake
       end
-      local owned_by = placed_ids_by_owner(before, 2)
+      local owned_by = placed_ids_by_owner(before, 5, true)
       assert.are.equal(tick, active_sim:step())
       local after = active_sim:snapshot()
       local present = present_placed_ids(after)
@@ -558,23 +561,18 @@ describe("server.arena.collision：待退场 NPC 阵亡清理放置物", functio
           local npc = npc_by_id[event.entity_id]
           local owned = owned_by[event.entity_id]
           if npc ~= nil and not npc.leaving and owned ~= nil then
-            local all_kept = true
             for _, placed_id in ipairs(owned) do
-              if not present[placed_id] then
-                all_kept = false
-              end
+              assert.is_true(
+                present[placed_id],
+                "活跃非待退场 NPC 阵亡后其非自爆放置物必须保留: " .. tostring(placed_id)
+              )
             end
-            if all_kept then
-              kept_active = kept_active + 1
-            end
+            qualified_active_cases = qualified_active_cases + 1
           end
         end
       end
-      if kept_active >= 1 then
-        break
-      end
     end
-    assert.is_true(kept_active >= 1, "应观测到活跃 NPC 阵亡后其放置物保留的真实案例")
+    assert.is_true(qualified_active_cases >= 1, "应观测到活跃 NPC 阵亡后其放置物保留的真实案例")
 
     -- 2. 真人全部退房使幸存 NPC 全部进入待退场，待退场 NPC 真实阵亡后其放置物立即清理。
     local leave_sim = Core.Simulation.new({ seed = FIXED_SEED })

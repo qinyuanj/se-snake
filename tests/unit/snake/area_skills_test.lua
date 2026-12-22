@@ -22,8 +22,8 @@ local step_to = Helpers.step_to
 local submit_cast = Helpers.submit_cast
 local snake_position_after_moves = Helpers.snake_position_after_moves
 local find_snake = Helpers.find_snake
-local encode_events = Helpers.encode_events
-local encode_snapshot = Helpers.encode_snapshot
+local round_trip_events = Helpers.round_trip_events
+local round_trip_snapshot = Helpers.round_trip_snapshot
 local distance_between = Helpers.distance_between
 
 local function submit_spawns(sim, accounts, spawns)
@@ -86,9 +86,9 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.are.equal(HALF_HEIGHT_M, cast_event.target_y_m)
     assert.are.equal(Config.SKILLS.InkBomb.RADIUS_M, cast_event.radius_m)
     assert.are.equal(18, cast_event.duration_ticks)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.projectiles)
     assert.are.equal(Protocol.PROJECTILE_KINDS.INK_BOMB, encoded_snapshot.projectiles[1].kind)
     assert.are.equal(HALF_WIDTH_M, encoded_snapshot.projectiles[1].target_x_m)
@@ -233,7 +233,7 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
       x_m = events[4].x_m,
       y_m = events[4].y_m,
     }, events[4])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
     assert.is_near(target_y_m, death_y_m, EPSILON)
   end)
 
@@ -360,9 +360,9 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
       x_m = events[5].x_m,
       y_m = events[5].y_m,
     }, events[5])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.effects)
     assert.are.equal(Protocol.EFFECT_KINDS.FIRE_RING, encoded_snapshot.effects[1].kind)
     assert.are.equal(9, encoded_snapshot.effects[1].remaining_ticks)

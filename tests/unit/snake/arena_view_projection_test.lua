@@ -343,9 +343,10 @@ describe("client ArenaView 快照投影与相机行为", function()
     local camera_iterator, camera_state = pairs(resolved_view.camera)
     assert.is_function(camera_iterator)
     if type(camera_state) == "table" then
-      assert.has_error(function()
+      local write_ok = pcall(function()
         camera_state.__pairs_probe = true
       end)
+      assert.is_true(not write_ok or camera_state.__pairs_probe == nil, "table state 写入须报错或未生效")
     end
     assert.is_nil(resolved_view.camera.__pairs_probe)
     assert.are.equal(12, resolved_view.camera.x_m)

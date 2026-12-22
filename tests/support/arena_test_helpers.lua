@@ -227,7 +227,7 @@ function Helpers.events_of_type(events, event_type)
   return matched
 end
 
-function Helpers.encode_events(events, seq)
+function Helpers.round_trip_events(events, seq)
   local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, seq or 1, {
     events = events,
   })
@@ -238,7 +238,7 @@ function Helpers.encode_events(events, seq)
   return decoded.events
 end
 
-function Helpers.encode_snapshot(snapshot, seq)
+function Helpers.round_trip_snapshot(snapshot, seq)
   local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
     tick = snapshot.tick,
     snakes = snapshot.snakes,

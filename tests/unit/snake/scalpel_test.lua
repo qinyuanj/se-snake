@@ -23,8 +23,8 @@ local step_to = Helpers.step_to
 local find_snake = Helpers.find_snake
 local drop_pickups = Helpers.drops_in_snapshot
 local submit_cast = Helpers.submit_cast
-local encode_events = Helpers.encode_events
-local encode_snapshot = Helpers.encode_snapshot
+local round_trip_events = Helpers.round_trip_events
+local round_trip_snapshot = Helpers.round_trip_snapshot
 
 local function submit_spawns(sim, accounts, permanent_levels)
   Helpers.submit_spawns(sim, accounts, permanent_levels, SPAWN_TICK)
@@ -83,9 +83,9 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       width_m = Config.SKILLS.Scalpel.WIDTH_M,
       duration_ticks = SLASH_EFFECT_TICKS,
     }, events[1])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.effects)
     assert.are.equal(Protocol.EFFECT_KINDS.SCALPEL_SLASH, encoded_snapshot.effects[1].kind)
     assert.are.equal(SLASH_EFFECT_TICKS, encoded_snapshot.effects[1].remaining_ticks)
@@ -204,8 +204,8 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       x_m = drop.x_m,
       y_m = drop.y_m,
     }, events[5])
-    assert.are.same(events, encode_events(events))
-    assert.are.equal(1, #encode_snapshot(snapshot, 1).effects)
+    assert.are.same(events, round_trip_events(events))
+    assert.are.equal(1, #round_trip_snapshot(snapshot, 1).effects)
   end)
 
   it("矩形外（超宽、超长、背后）的敌方蛇头不被斩中", function()
@@ -330,8 +330,8 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       x_m = drops[2].x_m,
       y_m = drops[2].y_m,
     }, events[4])
-    assert.are.same(events, encode_events(events))
-    local encoded = encode_snapshot(snapshot, 1)
+    assert.are.same(events, round_trip_events(events))
+    local encoded = round_trip_snapshot(snapshot, 1)
     assert.are.equal(2, #drop_pickups(encoded))
   end)
 
@@ -456,7 +456,7 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       x_m = drops[5].x_m,
       y_m = drops[5].y_m,
     }, events[10])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
   end)
 
   it("GoldenBell 目标整次斩击无效：不击杀、不切段、不扣分、不掉落", function()
@@ -864,6 +864,6 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[6].event_type)
     assert.are.equal(Protocol.EVENT_TYPES.DROP, events[7].event_type)
     assert.are.equal(headshot_before.entity_id, events[7].source_entity_id)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
   end)
 end)

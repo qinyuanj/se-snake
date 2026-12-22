@@ -461,6 +461,43 @@ describe("client ArenaView 双流生命周期", function()
     assert.is_not_nil(entity_factory:find_active("GoldenBellShield"))
   end)
 
+  it("注入工厂 handle:destroy 直接抛错时逐句柄隔离且失败后保留待释放句柄供重试", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 60, {
+      make_snake("acc-1", 0, 7),
+      make_snake("acc-2", 0, 8),
+      make_snake("acc-3", 0, 9),
+    })))
+    local records = factory:active_records("SnakeHead")
+    assert.are.equal(3, #records)
+    local failed_record = records[1]
+    local failed_record_2 = records[2]
+    local kept_record = records[3]
+    failed_record.destroy_error = "simulated_handle_throw_failure"
+    failed_record_2.destroy_error = "simulated_handle_throw_failure_2"
+
+    local disposed, dispose_error = arena_view:dispose()
+    assert.is_false(disposed)
+    assert.are.equal("render_dispose_failed", dispose_error)
+    assert.is_false(failed_record.destroyed)
+    assert.is_false(failed_record_2.destroyed)
+    assert.is_true(kept_record.destroyed)
+    assert.are.equal(1, failed_record.destroy_attempt_count)
+    assert.are.equal(1, failed_record_2.destroy_attempt_count)
+    assert.are.equal(1, kept_record.destroy_attempt_count)
+
+    assert.is_true(arena_view:dispose())
+    assert.is_true(failed_record.destroyed)
+    assert.is_true(failed_record_2.destroyed)
+    assert.are.equal(2, failed_record.destroy_attempt_count)
+    assert.are.equal(2, failed_record_2.destroy_attempt_count)
+    assert.are.equal(1, kept_record.destroy_attempt_count)
+    assert.are.equal(0, factory.active_count)
+    assert.is_true(arena_view:dispose())
+    assert.are.equal(2, failed_record.destroy_attempt_count)
+  end)
+
   it("巨大化蛇头蛇节使用蛇体真实直径且护盾按同一蛇体直径放大", function()
     local factory = FakeVisualFactory.new()
     local arena_view = ArenaViewApi.ArenaView.new({ factory = factory })
@@ -667,6 +704,43 @@ describe("client ArenaView 宿主集成", function()
     assert.are.equal(0, factory.active_count)
     assert.is_true(head.destroyed)
     assert.is_true(shield.destroyed)
+  end)
+
+  it("注入工厂 handle:destroy 抛错时宿主 dispose 返回失败并在重试时只补销毁失败句柄", function()
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    local factory = FakeVisualFactory.new()
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(make_snapshot(1, 60, {
+      make_snake("acc-1", 0, 7),
+      make_snake("acc-2", 0, 8),
+      make_snake("acc-3", 0, 9),
+    }))))
+    local records = factory:active_records("SnakeHead")
+    assert.are.equal(3, #records)
+    local failed_record = records[1]
+    local failed_record_2 = records[2]
+    local kept_record = records[3]
+    failed_record.destroy_error = "simulated_host_handle_throw_failure"
+    failed_record_2.destroy_error = "simulated_host_handle_throw_failure_2"
+
+    local disposed, dispose_error = ClientApp.Bootstrap.dispose()
+    assert.is_false(disposed)
+    assert.are.equal("render_dispose_failed", dispose_error)
+    assert.is_false(failed_record.destroyed)
+    assert.is_false(failed_record_2.destroyed)
+    assert.is_true(kept_record.destroyed)
+    assert.is_nil(ClientApp.Bootstrap.view())
+    assert.are.equal(1, kept_record.destroy_attempt_count)
+    assert.are.equal(1, failed_record_2.destroy_attempt_count)
+
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.is_true(failed_record.destroyed)
+    assert.is_true(failed_record_2.destroyed)
+    assert.are.equal(2, failed_record.destroy_attempt_count)
+    assert.are.equal(2, failed_record_2.destroy_attempt_count)
+    assert.are.equal(1, kept_record.destroy_attempt_count)
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.equal(2, failed_record.destroy_attempt_count)
   end)
 
   it("复合句柄仅部分子单位销毁失败时保留存活子单位并幂等补销毁", function()
