@@ -4,6 +4,7 @@ local Protocol = require("common.arena_messages.api").Protocol
 local Runtime = require("server.gate.runtime")
 local Persistence = require("server.gate.persistence")
 local Purchase = require("server.gate.purchase")
+local Transactions = require("server.gate.transactions")
 
 -- 数据存储集合名须满足 SE DataStoreErrorCode：<= 50 字符，仅字母/数字/下划线。
 local ACCOUNT_STORE_NAME = "snake_accounts"
@@ -97,6 +98,7 @@ local Host = {
 ---@class ServerHostSession
 ---@field runtime SnakeRuntime
 ---@field persistence SnakePersistence
+---@field account_transactions table?
 ---@field purchase SnakePurchaseOrchestrator?
 ---@field task_service table?
 ---@field players_service table?
@@ -415,27 +417,6 @@ end
 
 ---@param session ServerHostSession
 ---@param account_id string
----@return boolean, string?
-local function load_session_account(session, account_id)
-  local ok, _, err = session.persistence:load_account(account_id)
-  if not ok then
-    return false, err
-  end
-  local context = session.persistence:get_account_context(account_id)
-  if context ~= nil then
-    session.runtime:set_account_context(account_id, context)
-  end
-  return true, nil
-end
-
----@param status string
----@return boolean
-local function should_load_account(status)
-  return status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED
-end
-
----@param session ServerHostSession
----@param account_id string
 local function detach_player_connections(session, account_id)
   local connections = session.player_connections[account_id]
   session.player_connections[account_id] = nil
@@ -507,6 +488,7 @@ local function dispose_server_session(session)
   end
   session.task_service = nil
   session.players_service = nil
+  session.account_transactions = nil
 end
 
 ---@param payload any
@@ -834,11 +816,16 @@ function Host.mount()
     kills_store = build_ordered_port(kills_store),
     revives_store = build_ordered_port(revives_store),
   })
+  local account_transactions = Transactions.Account.new({
+    persistence = persistence,
+    arena = runtime,
+  })
 
   ---@type ServerHostSession
   local session = {
     runtime = runtime,
     persistence = persistence,
+    account_transactions = account_transactions,
     purchase = nil,
     task_service = task_service,
     players_service = players_service,
@@ -855,15 +842,7 @@ function Host.mount()
     persistence = persistence,
     commerce = build_commerce_port(commodity_service),
     show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
-    validate_purchase = function(account_id, product)
-      return runtime:validate_purchase(account_id, product)
-    end,
-    apply_purchase = function(account_id, product, request_id)
-      return runtime:apply_purchase(account_id, product, request_id)
-    end,
-    sync_account_context = function(account_id, context)
-      runtime:set_account_context(account_id, context)
-    end,
+    arena = runtime,
     send_receipt = function(player, fields)
       local receipt, msg_err = Protocol.new_message(
         Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
@@ -931,54 +910,21 @@ function Host.mount()
     end
     return purchase:request_purchase(player, account_id, message)
   end)
+  local leaderboard_transactions = Transactions.Leaderboard.new({
+    persistence = persistence,
+    run_nonce = run_nonce,
+    spawn = function(fn)
+      return run_spawned(task_service, fn)
+    end,
+    is_session_active = function()
+      return active_session == session
+    end,
+    is_player_online = function(account_id)
+      return session.players[account_id] ~= nil
+    end,
+  })
   runtime:bind_event_observer(function(events)
-    local has_leaderboard_delta = false
-    for i = 1, #events do
-      if events[i].event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
-        has_leaderboard_delta = true
-        break
-      end
-    end
-    if not has_leaderboard_delta then
-      return
-    end
-    run_spawned(task_service, function()
-      if active_session ~= session then
-        return
-      end
-      local delta_ordinals = {}
-      for i = 1, #events do
-        local event = events[i]
-        if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
-          local account_id = event.account_id
-          local board = event.board
-          local delta = event.delta
-          if type(account_id) == "string"
-            and session.players[account_id] ~= nil
-            and persistence:get_status(account_id) == Persistence.STATUS.LOADED
-            and (board == Protocol.LEADERBOARD_BOARDS.KILLS
-              or board == Protocol.LEADERBOARD_BOARDS.REVIVES)
-            and math.type(delta) == "integer"
-            and delta >= 1
-          then
-            local ordinal_key = board .. "\0" .. tostring(event.tick) .. "\0" .. account_id
-            local ordinal = (delta_ordinals[ordinal_key] or 0) + 1
-            delta_ordinals[ordinal_key] = ordinal
-            local delta_id = "ld:"
-              .. run_nonce
-              .. ":"
-              .. board
-              .. ":"
-              .. tostring(event.tick)
-              .. ":"
-              .. account_id
-              .. ":"
-              .. tostring(ordinal)
-            persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
-          end
-        end
-      end
-    end)
+    leaderboard_transactions:observe(events)
   end)
 
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
@@ -1010,10 +956,9 @@ function Host.mount()
     if not attach_player_connections(session, player, account_id) then
       error("player_connect_failed")
     end
-    local status = persistence:get_status(account_id)
-    if should_load_account(status) then
+    if account_transactions:needs_load(account_id) then
       run_spawned(task_service, function()
-        return load_session_account(session, account_id)
+        return account_transactions:reload(account_id)
       end)
     end
   end
@@ -1048,16 +993,9 @@ function Host.mount()
           return
         end
         attach_player_connections(session, player, account_id)
-        local status = persistence:get_status(account_id)
-        if should_load_account(status) then
-          local load_ok, load_err = load_session_account(session, account_id)
-          if not load_ok then
-            return false, load_err
-          end
-          status = persistence:get_status(account_id)
-        end
-        if status ~= Persistence.STATUS.LOADED then
-          return false, "account_loading"
+        local ready, ready_err = account_transactions:ensure_ready(account_id)
+        if not ready then
+          return false, ready_err
         end
         return runtime:receive_wire(account_id, payload)
       end)
@@ -1150,13 +1088,17 @@ function Host.load_account(player)
   if session == nil then
     return false, "not_mounted"
   end
+  local account_transactions = session.account_transactions
+  if account_transactions == nil then
+    return false, "not_mounted"
+  end
   local account_id = resolve_account_id(player)
   if account_id == nil then
     return false, "invalid_player"
   end
   attach_player_connections(session, player, account_id)
   return run_spawned(session.task_service, function()
-    return load_session_account(session, account_id)
+    return account_transactions:reload(account_id)
   end)
 end
 

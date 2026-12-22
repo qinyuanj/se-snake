@@ -568,6 +568,25 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[2].reason)
   end)
 
+  it("无榜单事件的拍不调度榜单事务任务", function()
+    local tasks = install_deferred_task_queue(fake)
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "no-leaderboard-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "no-leaderboard-color",
+      color_index = 1,
+    }))
+
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(0, tasks.pending_count())
+    tasks.resume()
+  end)
+
   it("同账号同榜同拍两条不同增量 ID 经 Host 均被计入人屠榜与账号真源", function()
     local account_store = fake:account_store()
     local kills_store = fake:ordered_store("snake_kills")
