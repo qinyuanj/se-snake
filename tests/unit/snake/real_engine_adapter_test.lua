@@ -401,11 +401,15 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(1, #first.revive_waiting + 1)
 
     fake.local_player.LoseClient:Fire()
-    local snapshot_count_before_remove = #fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     fake:remove_player(fake.local_player)
 
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    assert.is_number(snapshot_count_before_remove)
+    local after_leave_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+    assert.is_true(#after_leave_out > 0)
+    local after_leave_snap = assert(Protocol.decode(after_leave_out[#after_leave_out].payload))
+    for i = 1, #after_leave_snap.snakes do
+      assert.are_not.equal("acc-1", after_leave_snap.snakes[i].account_id, "离场后空房快照不应再含已离场蛇")
+    end
     -- 空房策略：保留宿主会话与玩家接入监听，仅回收离场玩家的连接，后续玩家无需重挂即可入场。
     assert.are.equal(1, fake.heartbeat:listener_count())
     assert.are.equal(1, fake.players_service.PlayerAdded:listener_count())
@@ -1313,6 +1317,65 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ServerApp.Host.mount())
     assert.are.equal("loaded", ServerApp.Host.get_account_status(p1.UserId))
     assert.are.equal("loaded", ServerApp.Host.get_account_status(p2.UserId))
+    for _, player in ipairs({ p1, p2 }) do
+      local envelope = assert(Protocol.encode_envelope(Protocol.new_message(
+        Protocol.MESSAGE_TYPES.ENTER_ROOM,
+        1,
+        { request_id = "enter-" .. player.UserId }
+      )))
+      local select_env = assert(Protocol.encode_envelope(Protocol.new_message(
+        Protocol.MESSAGE_TYPES.SELECT_COLOR,
+        2,
+        { request_id = "color-" .. player.UserId, color_index = 4 }
+      )))
+      fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Fire(player, envelope)
+      fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Fire(player, select_env)
+    end
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
+    assert.are.equal(1, fake.players_service.PlayerAdded:listener_count())
+  end)
+
+  it("GetPlayers 数组超过 10 人时仍按数组原顺序接入", function()
+    local array_players = {}
+    for i = 1, 12 do
+      array_players[i] = fake:make_player("arr-user-" .. i)
+      fake.players_service:add_online(array_players[i])
+    end
+    local expected_order = {}
+    for i = 1, 12 do
+      expected_order[i] = array_players[i].UserId
+    end
+    fake.players_service.GetPlayers = function()
+      return array_players
+    end
+
+    assert.is_true(ServerApp.Host.mount())
+    local loaded_keys = {}
+    for i = 1, #fake:account_store().calls do
+      local call = fake:account_store().calls[i]
+      if call.op == "GetAsync" then
+        loaded_keys[#loaded_keys + 1] = call.key
+      end
+    end
+    assert.are.same(expected_order, loaded_keys)
+  end)
+
+  it("Host.mount 在初始在线玩家读档 Task:Spawn 抛错时回滚且可重试", function()
+    fake.players_service:add_online(fake.local_player)
+    local original_spawn = fake.task_service.Spawn
+    fake.task_service.Spawn = function()
+      error("simulated_task_spawn_failure")
+    end
+    local ok, err = ServerApp.Host.mount()
+    assert.is_false(ok)
+    assert.is_string(err)
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+
+    fake.task_service.Spawn = original_spawn
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal(1, fake.heartbeat:listener_count())
   end)
 
   it("Host.mount 在 GetPlayers 抛错时干净回滚且再次调用可恢复", function()
@@ -1398,7 +1461,7 @@ describe("真实引擎宿主接入与入口启动", function()
 
   local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq)
     local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
-      tick = (seq or 1) * 10,
+      tick = (seq or 1) * Protocol.SNAPSHOT.INTERVAL_TICKS,
       snakes = {
         {
           entity_id = 7,
@@ -1493,12 +1556,17 @@ describe("真实引擎宿主接入与入口启动", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     local raw_create = _G.World.CreateUnit
+    local destroyed_units = 0
     _G.World.CreateUnit = function(world, unit_type, values)
       local unit = raw_create(world, unit_type, values)
       if unit_type == "RenderUnit" then
         local backing = {}
         for k, v in pairs(unit) do
           backing[k] = v
+        end
+        backing.Destroy = function()
+          destroyed_units = destroyed_units + 1
+          unit.Destroy(unit)
         end
         return setmetatable({}, {
           __index = backing,
@@ -1519,11 +1587,67 @@ describe("真实引擎宿主接入与入口启动", function()
     push_known_snake_snapshot(fake, 12, -8)
 
     local ok, err = pcall(function()
-      fake:advance_frame(1 / 60)
+      for _ = 1, 10 do
+        fake:advance_frame(1 / 60)
+      end
     end)
     assert.is_true(ok, tostring(err))
     assert.is_not_nil(engine.camera.Focus)
     assert.is_true(math.abs(engine.camera.Focus.x - 12) < 5)
+    assert.is_true(destroyed_units > 0, "首次更新失败的 RenderUnit 必须立即销毁而非泄漏")
+    assert.is_true(destroyed_units <= #engine.render_units)
+  end)
+
+  it("渲染写入 Position 临时失败恢复后同坐标仍会重试写入", function()
+    restore_engine = select(2, install_fake_engine(fake))
+    local raw_create = _G.World.CreateUnit
+    local fail_position_writes = false
+    local unit_proxies = {}
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local unit = raw_create(world, unit_type, values)
+      if unit_type == "RenderUnit" then
+        local backing = {}
+        for k, v in pairs(unit) do
+          backing[k] = v
+        end
+        local proxy = setmetatable({}, {
+          __index = backing,
+          __newindex = function(_, key, value)
+            if key == "Position" and fail_position_writes then
+              error("transient position failure")
+            end
+            backing[key] = value
+          end,
+        })
+        unit_proxies[#unit_proxies + 1] = proxy
+        return proxy
+      end
+      return unit
+    end
+
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    push_known_snake_snapshot(fake, 3, 4)
+    for _ = 1, 30 do
+      fake:advance_frame(1 / 30)
+    end
+
+    push_known_snake_snapshot(fake, 20, -5, false, 2)
+    ClientApp.Bootstrap.advance(0)
+    fail_position_writes = true
+    ClientApp.Bootstrap.advance(1)
+    fail_position_writes = false
+    for _ = 1, 5 do
+      ClientApp.Bootstrap.advance(0)
+    end
+
+    local found_recovered = false
+    for i = 1, #unit_proxies do
+      local pos = unit_proxies[i].Position
+      if pos ~= nil and math.abs(pos.x - 20) < 1 and math.abs(pos.z + 5) < 1 then
+        found_recovered = true
+      end
+    end
+    assert.is_true(found_recovered, "临时 Position 写入失败不得提前推进缓存导致后续同坐标跳过重试")
   end)
 
   local function assert_no_client_subscriptions(fake_host)
@@ -1604,6 +1728,14 @@ describe("真实引擎宿主接入与入口启动", function()
       return node
     end
 
+    local direction_messages = {}
+    fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Connect(function(_, envelope)
+      local message = Protocol.decode(envelope)
+      if message ~= nil and message.type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
+        direction_messages[#direction_messages + 1] = message
+      end
+    end)
+
     local ok, mounted, mount_err = pcall(ClientApp.Bootstrap.init, { auto_mount = true })
     assert.is_true(ok, tostring(mounted))
     assert.is_true(mounted, tostring(mount_err))
@@ -1611,12 +1743,95 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(find_node(engine, "color_title"))
     assert.is_not_nil(find_node(engine, "btn_cast_skill"))
     assert.is_not_nil(find_node(engine, "btn_toggle_leaderboard"))
+    assert.is_true(engine.joysticks[1].removed_from_parent == true or engine.joysticks[1].destroyed == true)
 
-    assert.is_true(ClientApp.Bootstrap.dispose())
-    assert_no_client_subscriptions(fake)
+    -- 原会话内重试（无需手动 dispose/re-init）：恢复 Connect 后摇杆自动补挂且事件可用。
     _G.World.CreateUnit = raw_create
+    for _ = 1, 40 do
+      fake:advance_frame(1 / 30)
+    end
+    local active_joysticks = {}
+    for i = 1, #engine.joysticks do
+      if not engine.joysticks[i].removed_from_parent and not engine.joysticks[i].destroyed then
+        active_joysticks[#active_joysticks + 1] = engine.joysticks[i]
+      end
+    end
+    assert.are.equal(1, #active_joysticks, "失效摇杆清理后原会话应补挂且仅保留一个可用摇杆")
+    active_joysticks[1].OnValueChanged:Fire(90, 1)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.is_true(#direction_messages > 0, "补挂后的摇杆方向事件必须能驱动输入通道发出方向指令")
+  end)
+
+  it("UI 补挂持续失败时按间隔限频重试而不逐帧创建销毁节点", function()
+    restore_engine = select(2, install_fake_engine(fake))
+    local raw_create = _G.World.CreateUnit
+    local create_calls = 0
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local node = raw_create(world, unit_type, values)
+      if unit_type ~= "RenderUnit" then
+        create_calls = create_calls + 1
+      end
+      if type(node) == "table" and type(values) == "table"
+        and values.Name ~= nil and tostring(values.Name):match("^hud_") ~= nil
+      then
+        local backing = {}
+        for k, v in pairs(node) do
+          backing[k] = v
+        end
+        return setmetatable({}, {
+          __index = backing,
+          __newindex = function(_, key, value)
+            if key == "Size" then
+              error("persistent hud size rejection")
+            end
+            backing[key] = value
+          end,
+        })
+      end
+      return node
+    end
+
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
-    assert.is_not_nil(find_node(engine, "joystick_move"))
+    fake:advance_frame(1 / 30)
+    local calls_after_first_attempt = create_calls
+    for _ = 1, 15 do
+      fake:advance_frame(1 / 30)
+    end
+    assert.are.equal(calls_after_first_attempt, create_calls, "首次补挂失败后冷却期内不得每帧重建节点")
+  end)
+
+  it("缺少 FrameUpdate 订阅或 RemoteEvent 回滚时销毁已创建实例", function()
+    local run_service = fake.run_service
+    local original_frame_update = run_service.FrameUpdate
+    run_service.FrameUpdate = { Connect = nil }
+    local ok_frame, frame_err = ClientApp.Bootstrap.init({ auto_mount = true })
+    assert.is_false(ok_frame)
+    assert.is_string(frame_err)
+    assert.is_nil(ClientApp.Bootstrap.projection())
+    run_service.FrameUpdate = original_frame_update
+    assert_no_client_subscriptions(fake)
+
+    local original_new = fake.RemoteEvent.New
+    local created_remotes = {}
+    fake.RemoteEvent.New = function(name)
+      local remote = original_new(name)
+      remote.Destroy = function(self)
+        self.remote_destroyed = true
+      end
+      created_remotes[#created_remotes + 1] = remote
+      return remote
+    end
+    local event_signal = fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent
+    event_signal.Connect = function()
+      error("fail_after_remotes_created")
+    end
+    local ok_init = ClientApp.Bootstrap.init({ auto_mount = true })
+    assert.is_false(ok_init)
+    assert.is_true(#created_remotes > 0)
+    for i = 1, #created_remotes do
+      assert.is_true(created_remotes[i].remote_destroyed == true, "回滚必须销毁已创建的 RemoteEvent 实例")
+    end
+    assert_no_client_subscriptions(fake)
   end)
 
   it("FrameUpdate 收到 nil/NaN/inf delta_seconds 不抛错且不破坏入场重试计时", function()
@@ -1636,7 +1851,8 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:advance_frame(-math.huge)
     assert.are.equal(baseline, sent_count, "非法 delta_seconds 不得推进入场重试计时")
 
-    fake:advance_frame(0.7)
+    local RETRY_INTERVAL_CROSS_S = 0.7 -- 秒：略大于客户端 0.6s 入场重试间隔
+    fake:advance_frame(RETRY_INTERVAL_CROSS_S)
     assert.is_true(sent_count > baseline, "异常帧之后正常帧仍应继续触发入场重试")
   end)
 
@@ -1677,13 +1893,14 @@ describe("真实引擎宿主接入与入口启动", function()
     local projection = assert(ClientApp.Bootstrap.projection())
     assert.is_nil(projection:view().local_entity_id, "LocalPlayer 未就绪时本地账号未知")
 
-    -- 第一阶段：仅 LocalPlayer 就绪，PlayerGui 未就绪，不应报错也不应提前建出面板。
+    -- 第一阶段：仅 LocalPlayer 就绪，PlayerGui 未就绪，既有快照样本也应立即重新归属且不应提前建面板。
     fake.players_service.LocalPlayer = local_player
     fake:advance_frame(1 / 60)
     assert.is_nil(find_node(engine, "color_title"))
+    assert.are.equal(7, projection:view().local_entity_id, "LocalPlayer 就绪后既有快照样本应立即补算 local_entity_id")
     push_known_snake_snapshot(fake, 12, -8, true, 2)
     fake:advance_frame(1 / 60)
-    assert.are.equal(7, projection:view().local_entity_id, "LocalPlayer 就绪后应补解析 local_account_id 并驱动插值归属")
+    assert.are.equal(7, projection:view().local_entity_id, "后续快照同样应沿用补解析的 local_account_id")
 
     -- 第二阶段：PlayerGui 就绪但 EuiManager 尚未挂载，继续等待。
     local_player.PlayerGui = { EuiManager = nil }

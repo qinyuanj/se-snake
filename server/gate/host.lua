@@ -199,6 +199,13 @@ local function track_connect(session, signal, callback)
   return true
 end
 
+---@param remote any
+local function destroy_remote(remote)
+  if remote ~= nil and remote.Destroy ~= nil then
+    pcall(remote.Destroy, remote)
+  end
+end
+
 ---@param task_service table?
 ---@param fn fun(): any, any
 ---@return any, any
@@ -417,6 +424,12 @@ local function load_session_account(session, account_id)
   return true, nil
 end
 
+---@param status string
+---@return boolean
+local function should_load_account(status)
+  return status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED
+end
+
 ---@param session ServerHostSession
 ---@param account_id string
 local function detach_player_connections(session, account_id)
@@ -471,7 +484,12 @@ local function dispose_server_session(session)
   session.players = {}
   session.player_order = {}
   session.player_connections = {}
+  for _, remote in pairs(session.outbound) do
+    destroy_remote(remote)
+  end
   session.outbound = {}
+  destroy_remote(session.command_remote)
+  destroy_remote(session.gm_remote)
   session.command_remote = nil
   session.gm_remote = nil
   if session.purchase ~= nil then
@@ -688,7 +706,7 @@ local function new_remote_event(channel_name)
   return remote
 end
 
--- 兼容 GetPlayers 返回数组或字典：按键字符串排序后遍历，避免无序 pairs 决定入场顺序。
+-- 兼容 GetPlayers 返回数组或字典：数组部分保持索引顺序，字典余项按键字符串排序避免无序 pairs 决定入场顺序。
 ---@param online_players any
 ---@return any[]
 local function collect_online_players(online_players)
@@ -696,17 +714,24 @@ local function collect_online_players(online_players)
   if type(online_players) ~= "table" then
     return result
   end
-  local entries = {}
-  for key, player in pairs(online_players) do
-    if player ~= nil then
-      entries[#entries + 1] = { sort_key = tostring(key), player = player }
+  local array_count = #online_players
+  for i = 1, array_count do
+    if online_players[i] ~= nil then
+      result[#result + 1] = online_players[i]
     end
   end
-  table.sort(entries, function(left, right)
+  local extra_entries = {}
+  for key, player in pairs(online_players) do
+    local in_array = type(key) == "number" and math.floor(key) == key and key >= 1 and key <= array_count
+    if player ~= nil and not in_array then
+      extra_entries[#extra_entries + 1] = { sort_key = tostring(key), player = player }
+    end
+  end
+  table.sort(extra_entries, function(left, right)
     return left.sort_key < right.sort_key
   end)
-  for i = 1, #entries do
-    result[i] = entries[i].player
+  for i = 1, #extra_entries do
+    result[#result + 1] = extra_entries[i].player
   end
   return result
 end
@@ -760,6 +785,7 @@ function Host.mount()
     or command_remote.OnServerEvent == nil
     or command_remote.OnServerEvent.Connect == nil
   then
+    destroy_remote(command_remote)
     return false, "remote_event_unavailable"
   end
 
@@ -785,6 +811,7 @@ function Host.mount()
   if not account_ok or not kills_ok or not revives_ok
     or account_store == nil or kills_store == nil or revives_store == nil
   then
+    destroy_remote(command_remote)
     return false, "data_store_unavailable"
   end
 
@@ -969,7 +996,7 @@ function Host.mount()
     end
     attach_player_connections(session, player, account_id)
     local status = persistence:get_status(account_id)
-    if status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED then
+    if should_load_account(status) then
       run_spawned(task_service, function()
         return load_session_account(session, account_id)
       end)
@@ -1007,7 +1034,7 @@ function Host.mount()
         end
         attach_player_connections(session, player, account_id)
         local status = persistence:get_status(account_id)
-        if status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED then
+        if should_load_account(status) then
           local load_ok, load_err = load_session_account(session, account_id)
           if not load_ok then
             return false, load_err
@@ -1078,7 +1105,11 @@ function Host.mount()
   end
   local initial_players = collect_online_players(online_players)
   for i = 1, #initial_players do
-    pcall(join_player, initial_players[i])
+    local join_ok = pcall(join_player, initial_players[i])
+    if not join_ok then
+      dispose_server_session(session)
+      return false, "initial_player_join_failed"
+    end
   end
 
   active_session = session

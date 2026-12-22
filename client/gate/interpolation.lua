@@ -338,6 +338,27 @@ function Slot.new(local_account_id)
   }, Slot)
 end
 
+---@param slot ClientInterpolationSlot
+local function update_slot_local_entity_id(slot)
+  local local_entity_id = nil
+  if slot.local_player_present then
+    local_entity_id = slot.local_player.backing.entity_id
+  end
+  if local_entity_id == nil and slot.local_account_id ~= nil then
+    for i = 1, slot.snake_count do
+      local snake = slot.snakes[i]
+      if snake ~= nil then
+        local backing = snake.backing
+        if backing.account_id == slot.local_account_id then
+          local_entity_id = backing.entity_id
+          break
+        end
+      end
+    end
+  end
+  slot.local_entity_id = local_entity_id
+end
+
 ---@param message table
 function Slot:write_snapshot(message)
   self.tick = message.tick
@@ -398,23 +419,7 @@ function Slot:write_snapshot(message)
     write_local_player(self.local_player, local_player)
   end
 
-  local local_entity_id = nil
-  if local_player ~= nil then
-    local_entity_id = local_player.entity_id
-  end
-  if local_entity_id == nil and self.local_account_id ~= nil then
-    for i = 1, self.snake_count do
-      local snake = self.snakes[i]
-      if snake ~= nil then
-        local backing = snake.backing
-        if backing.account_id == self.local_account_id then
-          local_entity_id = backing.entity_id
-          break
-        end
-      end
-    end
-  end
-  self.local_entity_id = local_entity_id
+  update_slot_local_entity_id(self)
 end
 
 local function write_interpolated_snake(destination, current, previous, alpha)
@@ -575,9 +580,11 @@ function Interpolation:set_local_account_id(account_id)
   self._local_account_id = account_id
   if self._prev ~= nil then
     self._prev.local_account_id = account_id
+    update_slot_local_entity_id(self._prev)
   end
   if self._curr ~= nil then
     self._curr.local_account_id = account_id
+    update_slot_local_entity_id(self._curr)
   end
 end
 
