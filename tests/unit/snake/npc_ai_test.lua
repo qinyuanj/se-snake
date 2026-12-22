@@ -334,7 +334,7 @@ local function find_attack_spawn_point(snapshot, actor, skill)
 end
 
 describe("server.arena 公开门面：NPC AI 边界回场", function()
-  it("固定种子脚本化：接近边界小于 5 m 的 NPC 强制朝场内转向且不撞墙", function()
+  local function edge_lure(offset_m)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
     spawn_observer(sim, rng)
@@ -351,8 +351,10 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
     local lure_y_m = actor.y_m
     if out_x ~= 0 then
       lure_x_m = out_x * (HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M)
+      lure_y_m = lure_y_m + offset_m
     else
       lure_y_m = out_y * (HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M)
+      lure_x_m = lure_x_m + offset_m
     end
     rng:push_int(FOOD1_ROLL)
     rng:push_float(unit_for_natural_x(lure_x_m))
@@ -370,7 +372,11 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
     end
     assert.is_not_nil(lure_id)
     sim:drain_events()
+    return sim, chosen_id, out_x, out_y, lure_id
+  end
 
+  it("固定种子脚本化：接近边界小于 5 m 的 NPC 强制朝场内转向且不撞墙", function()
+    local sim, chosen_id, out_x, out_y, lure_id = edge_lure(0)
     local enter_tick = nil
     local enter_distance = nil
     for tick = 7, 130 do
@@ -422,6 +428,30 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
       boundary_distance(after) > enter_distance,
       "回场后应远离边界"
     )
+  end)
+
+  it("距墙恰好 5 m 时仍追逐诱饵，进入后下一拍才回场", function()
+    local low_m, high_m = 1.757541473, 1.757541474
+    for _ = 1, 30 do
+      local offset_m = (low_m + high_m) / 2
+      local sim, npc_id, out_x, out_y = edge_lure(offset_m)
+      step_to(sim, 24)
+      local edge = assert(find_snake(sim:snapshot(), npc_id))
+      local distance_m = boundary_distance(edge)
+      if distance_m == 5 then
+        assert.is_true(math.cos(edge.heading_rad) * out_x + math.sin(edge.heading_rad) * out_y > 0.9)
+        step_to(sim, 25)
+        local inside = assert(find_snake(sim:snapshot(), npc_id))
+        assert.is_near(0, angle_delta(edge.heading_rad, inside.heading_rad), 1e-9)
+        assert.is_true(boundary_distance(inside) < 5)
+        step_to(sim, 26)
+        local turning = assert(find_snake(sim:snapshot(), npc_id))
+        assert.is_near(math.rad(12), math.abs(angle_delta(inside.heading_rad, turning.heading_rad)), 1e-9)
+        return
+      end
+      if distance_m < 5 then low_m = offset_m else high_m = offset_m end
+    end
+    error("无法通过公开诱饵夹具到达 5 m 边界")
   end)
 end)
 
@@ -896,7 +926,7 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     replace_target_on_side(-1)
   end)
 
-  it("固定种子脚本化：持有技能时跳过更近的 SkillPickup，改选合法食物目标", function()
+  local function prefer_legal_pickup(roll, kind)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
     spawn_observer(sim, rng)
@@ -942,7 +972,7 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     local food_angle_rad = npc17.heading_rad + math.pi / 2
     local food_x_m = npc17.x_m + math.cos(food_angle_rad) * 10
     local food_y_m = npc17.y_m + math.sin(food_angle_rad) * 10
-    rng:push_int(FOOD1_ROLL)
+    rng:push_int(roll)
     rng:push_float(unit_for_natural_x(food_x_m))
     rng:push_float(unit_for_natural_y(food_y_m))
     step_to(sim, 18)
@@ -956,6 +986,7 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
       end
     end
     assert.is_not_nil(food_id)
+    assert.are.equal(kind, assert(find_pickup(sim:snapshot(), food_id)).pickup_kind)
     sim:drain_events()
 
     step_to(sim, 23)
@@ -987,11 +1018,24 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     assert.is_true(
       math.abs(angle_delta(npc25.heading_rad, to_food_25))
         < math.abs(angle_delta(npc24.heading_rad, to_food_24)),
-      "应改选并转向合法食物目标"
+      "应改选并转向合法目标：" .. kind
     )
     assert.is_not_nil(find_pickup(sim:snapshot(), gold_id))
     assert.is_not_nil(find_pickup(sim:snapshot(), food_id))
     assert.are.equal(Protocol.SKILLS.FIRE_RING, npc25.held_skill)
+  end
+
+  it("固定种子脚本化：持有技能时跳过更近的 SkillPickup，改选合法目标", function()
+    for _, row in ipairs({
+      { FOOD1_ROLL, Protocol.PICKUP_KINDS.FOOD1 },
+      { 550, Protocol.PICKUP_KINDS.FOOD3 },
+      { 650, Protocol.PICKUP_KINDS.FOOD5 },
+      { 700, Protocol.PICKUP_KINDS.SPEED_PICKUP },
+      { 750, Protocol.PICKUP_KINDS.SIZE_PICKUP },
+      { 800, Protocol.PICKUP_KINDS.MAGNET_PICKUP },
+    }) do
+      prefer_legal_pickup(row[1], row[2])
+    end
   end)
 
   it("固定种子脚本化：其他 NPC 将敌方 DisguiseMine 当作可追逐目标", function()
