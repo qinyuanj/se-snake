@@ -4,7 +4,7 @@ local M = {}
 
 local BACKSLASH = string.char(92)
 
-function M.normalize(path)
+local function normalize(path)
   if path == nil then return nil end
   return (tostring(path):gsub(BACKSLASH, "/"))
 end
@@ -20,7 +20,7 @@ end
 
 function M.repo_root()
   if M._root then return M._root end
-  local dir = M.normalize(lfs.currentdir())
+  local dir = normalize(lfs.currentdir())
   while dir and dir ~= "" do
     if M.exists(dir .. "/.busted") and M.exists(dir .. "/AGENTS.md") then
       M._root = dir
@@ -30,7 +30,7 @@ function M.repo_root()
     if not parent or parent == dir then break end
     dir = parent
   end
-  M._root = M.normalize(lfs.currentdir())
+  M._root = normalize(lfs.currentdir())
   return M._root
 end
 
@@ -43,7 +43,7 @@ function M.slurp(path)
 end
 
 function M.mkdirp(path)
-  path = M.normalize(path)
+  path = normalize(path)
   if path == "" or is_dir(path) then return end
   if path:match("^%a:/?$") then return end
   local parent = path:match("^(.*)/[^/]*$")
@@ -52,7 +52,7 @@ function M.mkdirp(path)
 end
 
 function M.write_file(path, body)
-  path = M.normalize(path)
+  path = normalize(path)
   local dir = path:match("^(.*)/[^/]*$")
   if dir then M.mkdirp(dir) end
   local f = assert(io.open(path, "wb"), path .. " 建不出来")
@@ -80,7 +80,7 @@ end
 
 function M.rmrf(path)
   if path == nil then return end
-  rmrf(M.normalize(path))
+  rmrf(normalize(path))
 end
 
 return M

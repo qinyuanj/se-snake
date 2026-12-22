@@ -1,9 +1,9 @@
 local M = {}
 
-M.REALMS = { "client", "common", "server" }
-M.DEV_CONFIG_REL = "common/arena_rules/dev_config.lua"
-M.GM_ENABLED_FALSE = "GM_ENABLED = false"
-M.GM_ENABLED_TRUE = "GM_ENABLED = true"
+local REALMS = { "client", "common", "server" }
+local DEV_CONFIG_REL = "common/arena_rules/dev_config.lua"
+local GM_ENABLED_FALSE = "GM_ENABLED = false"
+local GM_ENABLED_TRUE = "GM_ENABLED = true"
 
 local LOG_NAME = "log.txt"
 local LOG_MAX_BYTES = 512 * 1024
@@ -46,7 +46,7 @@ end
 
 local function collect(fs, root, ws)
   local targets, stale = {}, {}
-  for _, realm in ipairs(M.REALMS) do
+  for _, realm in ipairs(REALMS) do
     local names = {}
     for _, child in ipairs(fs.list_entries(root .. "/" .. realm)) do
       if owned(child) then
@@ -99,7 +99,7 @@ local function plan_ensure_dir(p, rel, dst)
 end
 
 local function expected_body(p, fs, rel, src)
-  if p.dev and rel == M.DEV_CONFIG_REL then
+  if p.dev and rel == DEV_CONFIG_REL then
     return p.dev_body, p.dev_body
   end
   return fs.read_file(src), nil
@@ -132,7 +132,7 @@ local function compare_dir_target(p, fs, t, dst_scheduled_for_delete)
     if #src_files == 0 then plan_ensure_dir(p, t.rel, t.dst) end
     for _, file in ipairs(src_files) do
       local rel = t.rel .. "/" .. file
-      local override_body = p.dev and rel == M.DEV_CONFIG_REL and p.dev_body or nil
+      local override_body = p.dev and rel == DEV_CONFIG_REL and p.dev_body or nil
       plan_write(p, "add", rel, t.src .. "/" .. file, t.dst .. "/" .. file, override_body)
     end
     return
@@ -146,7 +146,7 @@ local function compare_dir_target(p, fs, t, dst_scheduled_for_delete)
     if in_dst[file] then
       compare_file(p, fs, rel, src, dst)
     else
-      local override_body = p.dev and rel == M.DEV_CONFIG_REL and p.dev_body or nil
+      local override_body = p.dev and rel == DEV_CONFIG_REL and p.dev_body or nil
       plan_write(p, "add", rel, src, dst, override_body)
     end
   end
@@ -164,10 +164,10 @@ local function compare_file_target(p, fs, t, dst_scheduled_for_delete)
   local dst_exists = not dst_scheduled_for_delete and fs.exists(t.dst)
   if dst_exists and fs.is_dir(t.dst) then
     plan_delete(p, t.rel .. "/", t.dst, true)
-    local override_body = p.dev and t.rel == M.DEV_CONFIG_REL and p.dev_body or nil
+    local override_body = p.dev and t.rel == DEV_CONFIG_REL and p.dev_body or nil
     plan_write(p, "add", t.rel, t.src, t.dst, override_body)
   elseif not dst_exists then
-    local override_body = p.dev and t.rel == M.DEV_CONFIG_REL and p.dev_body or nil
+    local override_body = p.dev and t.rel == DEV_CONFIG_REL and p.dev_body or nil
     plan_write(p, "add", t.rel, t.src, t.dst, override_body)
   else
     compare_file(p, fs, t.rel, t.src, t.dst)
@@ -176,11 +176,11 @@ end
 
 -- 开发期部署：仅改写宿主副本中的构建开关，工作树保持生产态 false。
 local function dev_config_body(fs, root, dev)
-  local path = root .. "/" .. M.DEV_CONFIG_REL
+  local path = root .. "/" .. DEV_CONFIG_REL
   local body = fs.read_file(path)
-  if body == nil then fail("读不出开发期配置: " .. M.DEV_CONFIG_REL) end
+  if body == nil then fail("读不出开发期配置: " .. DEV_CONFIG_REL) end
   if dev then
-    local patched, count = body:gsub(M.GM_ENABLED_FALSE, M.GM_ENABLED_TRUE, 1)
+    local patched, count = body:gsub(GM_ENABLED_FALSE, GM_ENABLED_TRUE, 1)
     if count ~= 1 then fail("宿主配置缺少唯一的 GM_ENABLED = false 行") end
     return patched
   end
@@ -189,7 +189,7 @@ end
 
 local function build(ctx, clean, dev)
   local fs, root, ws = ctx.fs, ctx.root, ctx.ws
-  for _, realm in ipairs(M.REALMS) do
+  for _, realm in ipairs(REALMS) do
     local path = root .. "/" .. realm
     if not fs.is_dir(path) then fail("本仓库缺部署根 " .. realm .. "（缺 " .. path .. "）") end
   end
@@ -367,7 +367,7 @@ function M.apply(p, ctx, opts)
       .. " 项删除；请复核后同时提供 --allow-delete，当前未写入任何文件")
   end
 
-  local editor_opts = { allow_delete = allow_delete, realms = M.REALMS }
+  local editor_opts = { allow_delete = allow_delete, realms = REALMS }
   if not p.clean then
     local pre = ctx.finalize.preflight(p.ws, editor_opts)
     if type(pre) ~= "table" then return stop("failed", lines, "编辑器预检返回值无效，未写入任何文件") end
