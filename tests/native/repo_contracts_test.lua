@@ -1170,6 +1170,38 @@ describe("repo mechanical contracts", function()
     end
   end)
 
+  it("竞技场门面不再暴露仅供测试的规则与状态后门", function()
+    local arena = require("server.arena.api")
+    local exports = {}
+    for key in pairs(arena) do
+      exports[#exports + 1] = key
+    end
+    table.sort(exports)
+    assert.are.same({ "PHASES", "Simulation" }, exports)
+    for _, method in ipairs({ "set_permanent_levels", "remove_pickup" }) do
+      assert.is_nil(arena.Simulation[method], method)
+    end
+    local options = setmetatable({}, {
+      __index = function(_, key)
+        assert.are_not.equal("permanent_upgrades", key)
+      end,
+    })
+    assert.is_table(arena.Simulation.new(options))
+    assert.is_nil(require("server.arena.events").build)
+    assert.is_nil(require("server.arena.attributes").segment_collision_radius_m)
+    assert.is_nil(require("server.arena.collision").head_on_body_contact)
+    assert.is_nil(require("server.arena.drop_pool").lifetime_ticks)
+    local accounts = require("server.arena.accounts")
+    assert.is_nil(accounts.from_permanent_upgrades)
+    assert.is_nil(accounts.set_permanent_levels)
+    local ai_exports = {}
+    for key in pairs(require("server.arena.npc_ai")) do
+      ai_exports[#ai_exports + 1] = key
+    end
+    table.sort(ai_exports)
+    assert.are.same({ "initialize_pending", "step" }, ai_exports)
+  end)
+
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()
     local violations = collect_unit_facade_violations()
     assert.are.same({}, violations, table.concat(violations, "\n"))

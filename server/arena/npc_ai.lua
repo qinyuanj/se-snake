@@ -50,7 +50,7 @@ local NpcAi = {}
 
 ---@param step_index integer?
 ---@return integer
-function NpcAi.decision_interval_ticks(step_index)
+local function decision_interval_ticks(step_index)
   local index = math.tointeger(step_index) or 0
   if index % 2 == 0 then
     return DECISION_LONG_TICKS
@@ -61,7 +61,7 @@ end
 ---@param x_m number?
 ---@param y_m number?
 ---@return boolean
-function NpcAi.is_near_boundary(x_m, y_m)
+local function is_near_boundary(x_m, y_m)
   if x_m == nil or y_m == nil then
     return false
   end
@@ -75,7 +75,7 @@ end
 ---@param snake table?
 ---@param target table?
 ---@return string?
-function NpcAi.visible_pickup_kind(snake, target)
+local function visible_pickup_kind(snake, target)
   if snake == nil or target == nil then
     return nil
   end
@@ -138,7 +138,7 @@ end
 ---@param target_x_m number
 ---@param target_y_m number
 ---@return boolean
-function NpcAi.is_in_ink_bomb_range(
+local function is_in_ink_bomb_range(
   origin_x_m,
   origin_y_m,
   heading_rad,
@@ -163,7 +163,7 @@ end
 ---@param target_x_m number
 ---@param target_y_m number
 ---@return boolean
-function NpcAi.is_in_mud_swamp_range(
+local function is_in_mud_swamp_range(
   origin_x_m,
   origin_y_m,
   heading_rad,
@@ -188,7 +188,7 @@ end
 ---@param target_x_m number
 ---@param target_y_m number
 ---@return boolean
-function NpcAi.is_in_fire_ring_range(
+local function is_in_fire_ring_range(
   origin_x_m,
   origin_y_m,
   _heading_rad,
@@ -207,7 +207,7 @@ end
 ---@param target_x_m number
 ---@param target_y_m number
 ---@return boolean
-function NpcAi.is_in_scalpel_slash(
+local function is_in_scalpel_slash(
   origin_x_m,
   origin_y_m,
   heading_rad,
@@ -228,120 +228,29 @@ function NpcAi.is_in_scalpel_slash(
   return math.abs(lateral_m) <= SCALPEL_HALF_WIDTH_M + GEOMETRY_EPSILON_M
 end
 
--- 攻击类技能检测元数据唯一映射：纯规则判定与空间网格判定共用同一解析结果。
+-- 攻击技能的网格查询范围与几何检测策略。
 local SKILL_DETECTORS = {
   [Protocol.SKILLS.INK_BOMB] = {
-    detect = NpcAi.is_in_ink_bomb_range,
+    detect = is_in_ink_bomb_range,
     query_radius_m = INK_BOMB_MAX_RANGE_M,
     checks_segments = false,
   },
   [Protocol.SKILLS.MUD_SWAMP] = {
-    detect = NpcAi.is_in_mud_swamp_range,
+    detect = is_in_mud_swamp_range,
     query_radius_m = MUD_SWAMP_MAX_RANGE_M,
     checks_segments = false,
   },
   [Protocol.SKILLS.FIRE_RING] = {
-    detect = NpcAi.is_in_fire_ring_range,
+    detect = is_in_fire_ring_range,
     query_radius_m = FIRE_RING_RADIUS_M,
     checks_segments = false,
   },
   [Protocol.SKILLS.SCALPEL] = {
-    detect = NpcAi.is_in_scalpel_slash,
+    detect = is_in_scalpel_slash,
     query_radius_m = SCALPEL_QUERY_RADIUS_M,
     checks_segments = true,
   },
 }
-
----@param skill any
----@return table?
-function NpcAi.resolve_skill_detector(skill)
-  return SKILL_DETECTORS[skill]
-end
-
-local function has_enemy_segment_in_slash(enemy, origin_x_m, origin_y_m, heading_rad)
-  local segments = enemy.segments
-  if segments ~= nil then
-    for i = 1, #segments do
-      local segment = segments[i]
-      if segment ~= nil
-        and NpcAi.is_in_scalpel_slash(
-          origin_x_m,
-          origin_y_m,
-          heading_rad,
-          segment.x_m,
-          segment.y_m
-        )
-      then
-        return true
-      end
-    end
-    return false
-  end
-  local segment_count = math.tointeger(enemy.segment_count) or 0
-  local segment_x_m = enemy.segment_x_m
-  local segment_y_m = enemy.segment_y_m
-  if segment_x_m == nil or segment_y_m == nil then
-    return false
-  end
-  for i = 1, segment_count do
-    local x_m = segment_x_m[i]
-    local y_m = segment_y_m[i]
-    if x_m ~= nil
-      and y_m ~= nil
-      and NpcAi.is_in_scalpel_slash(origin_x_m, origin_y_m, heading_rad, x_m, y_m)
-    then
-      return true
-    end
-  end
-  return false
-end
-
--- 纯规则判定：Buff/放置类无条件立即释放，攻击类按对应几何检测敌方蛇头（Scalpel 含蛇身节）。
----@param snake table?
----@param skill string?
----@param enemies table?
----@param enemy_capacity integer?
----@return boolean
-function NpcAi.should_cast(snake, skill, enemies, enemy_capacity)
-  if snake == nil or skill == nil then
-    return false
-  end
-  if IMMEDIATE_SKILLS[skill] then
-    return true
-  end
-  local detector = SKILL_DETECTORS[skill]
-  if detector == nil then
-    return false
-  end
-  local detect = detector.detect
-  if enemies == nil then
-    return false
-  end
-  local origin_x_m = snake.x_m
-  local origin_y_m = snake.y_m
-  local heading_rad = snake.heading_rad
-  local self_id = snake.entity_id
-  local checks_segments = detector.checks_segments
-  local count = math.tointeger(enemy_capacity) or #enemies
-  for i = 1, count do
-    local enemy = enemies[i]
-    if enemy ~= nil
-      and enemy.in_use ~= false
-      and (self_id == nil or enemy.entity_id ~= self_id)
-      and enemy.pending_death_cause == nil
-    then
-      if detect(origin_x_m, origin_y_m, heading_rad, enemy.x_m, enemy.y_m) then
-        return true
-      end
-      if checks_segments
-        and has_enemy_segment_in_slash(enemy, origin_x_m, origin_y_m, heading_rad)
-      then
-        return true
-      end
-    end
-  end
-  return false
-end
 
 ---@param state SimulationState
 ---@param snake table
@@ -476,7 +385,7 @@ local function resolve_target(state, snake)
   else
     target = find_pickup_by_id(state, target_id)
   end
-  if target == nil or NpcAi.visible_pickup_kind(snake, target) == nil then
+  if target == nil or visible_pickup_kind(snake, target) == nil then
     return nil
   end
   return target
@@ -558,7 +467,7 @@ local function select_target(state, snake, grid)
           local pickup = pickup_slots[pickup_slot]
           if pickup ~= nil
             and pickup.in_use
-            and NpcAi.visible_pickup_kind(snake, pickup) ~= nil
+            and visible_pickup_kind(snake, pickup) ~= nil
           then
             local dx_m = pickup.x_m - snake_x_m
             local dy_m = pickup.y_m - snake_y_m
@@ -581,7 +490,7 @@ local function select_target(state, snake, grid)
           local entity = placed[placed_index]
           if entity ~= nil
             and entity.kind == DISGUISE_MINE_KIND
-            and NpcAi.visible_pickup_kind(snake, entity) ~= nil
+            and visible_pickup_kind(snake, entity) ~= nil
           then
             local dx_m = entity.x_m - snake_x_m
             local dy_m = entity.y_m - snake_y_m
@@ -627,7 +536,7 @@ local function step_snake(state, snake, events, tick, grid)
   local decision_due = next_decision_tick == 0 or tick >= next_decision_tick
   if decision_due then
     local phase = snake.ai_decision_phase or 0
-    snake.ai_next_decision_tick = tick + NpcAi.decision_interval_ticks(phase)
+    snake.ai_next_decision_tick = tick + decision_interval_ticks(phase)
     snake.ai_decision_phase = (phase + 1) % 2
     local attack_skill = snake.held_skill
     if attack_skill ~= nil
@@ -642,7 +551,7 @@ local function step_snake(state, snake, events, tick, grid)
   if decision_due or target_lost then
     target = select_target(state, snake, grid)
   end
-  if NpcAi.is_near_boundary(snake.x_m, snake.y_m) then
+  if is_near_boundary(snake.x_m, snake.y_m) then
     Movement.set_direction_input(snake, -snake.x_m, -snake.y_m)
   elseif target ~= nil then
     steer_toward(snake, target)

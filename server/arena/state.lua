@@ -4,7 +4,6 @@ local Rng = require("server.arena.rng")
 local Pickups = require("server.arena.pickups")
 local NaturalSpawn = require("server.arena.natural_spawn")
 local AreaSkills = require("server.arena.area_skills")
-local Accounts = require("server.arena.accounts")
 local SpatialGrid = require("server.arena.spatial_grid")
 
 local MAX_SNAKES = Protocol.LIMITS.MAX_SNAKES
@@ -146,7 +145,7 @@ local function reset_snake_runtime(snake)
   snake.ai_decision_phase = 0
 end
 
----@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }
+---@param options { seed: integer?, rng: SnakeRng?, npc_enabled: boolean? }
 ---@return SimulationState
 function State.new(options)
   local seed = options.seed
@@ -175,7 +174,7 @@ function State.new(options)
     npc_enabled = options.npc_enabled ~= false,
     sessions = {},
     session_order = {},
-    account_contexts = Accounts.from_permanent_upgrades(options.permanent_upgrades),
+    account_contexts = {},
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
     placed = {},

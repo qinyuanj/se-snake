@@ -9,11 +9,6 @@ local Events = {}
 local EventQueue = {}
 EventQueue.__index = EventQueue
 
-local VALID_EVENT_TYPES = {}
-for _, event_type in pairs(Protocol.EVENT_TYPES) do
-  VALID_EVENT_TYPES[event_type] = true
-end
-
 local EVENT_FIELDS = {
   "event_type",
   "tick",
@@ -61,36 +56,6 @@ local function clear_slot(slot)
   for i = 1, #EVENT_FIELDS do
     slot[EVENT_FIELDS[i]] = nil
   end
-end
-
--- 仅构建事件表；字段 schema 由 common.arena_messages 编码边界最终校验。
----@param event_type string
----@param tick integer
----@param fields table?
----@return table?, string?
-function Events.build(event_type, tick, fields)
-  if not VALID_EVENT_TYPES[event_type] then
-    return nil, Protocol.ERRORS.INVALID_FIELD
-  end
-  if math.type(tick) ~= "integer" or tick < 0 or tick > Protocol.LIMITS.MAX_TICK then
-    return nil, Protocol.ERRORS.INVALID_FIELD
-  end
-  if fields ~= nil and type(fields) ~= "table" then
-    return nil, Protocol.ERRORS.INVALID_FIELD
-  end
-  local event = {
-    event_type = event_type,
-    tick = tick,
-  }
-  if fields ~= nil then
-    for key, value in pairs(fields) do
-      if key == "event_type" or key == "tick" then
-        return nil, Protocol.ERRORS.INVALID_FIELD
-      end
-      event[key] = value
-    end
-  end
-  return event
 end
 
 ---@param capacity integer?
