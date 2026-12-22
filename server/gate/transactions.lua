@@ -1,4 +1,4 @@
--- 账号档案与榜单事务协作：统一状态门控、上下文同步和稳定增量身份，零引擎全局。
+-- 账号档案与榜单事务协作：统一状态门控、上下文同步和稳定增量身份。
 local Protocol = require("common.arena_messages.api").Protocol
 local Persistence = require("server.gate.persistence")
 
@@ -21,16 +21,20 @@ function AccountTransactions:needs_load(account_id)
   return status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED
 end
 
+function AccountTransactions:sync_context(account_id)
+  local context = self._persistence:get_account_context(account_id)
+  if context == nil then
+    return false, "account_context_unavailable"
+  end
+  return self._arena:sync_account_context(account_id, context)
+end
+
 function AccountTransactions:reload(account_id)
   local ok, _, err = self._persistence:load_account(account_id)
   if not ok then
     return false, err
   end
-  local context = self._persistence:get_account_context(account_id)
-  if context ~= nil then
-    self._arena:sync_account_context(account_id, context)
-  end
-  return true, nil
+  return self:sync_context(account_id)
 end
 
 function AccountTransactions:ensure_ready(account_id)

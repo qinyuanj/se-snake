@@ -1,10 +1,10 @@
--- 骨架烟雾：八个公开 api.lua 门面、两端入口与 Spoke 基本响应式原语可用。
+-- 骨架烟雾：公开门面、两端入口与 Spoke 基本响应式原语可用。
 local spoke = require("common.packages.spoke.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api")
 local ServerApp = require("server.gate.api")
 local ClientApp = require("client.gate.api")
-local VisualFeedback = require("client.arena_view.api")
+local ArenaViewApi = require("client.arena_view.api")
 
 local FACADE_MODULES = {
   "common.arena_rules.api",
@@ -41,6 +41,8 @@ describe("bootstrap smoke", function()
     assert.is_table(ServerApp.Host)
     assert.is_function(ServerApp.Host.mount)
     assert.is_function(ServerApp.Host.dispose)
+    assert.is_nil(ServerApp.Purchase)
+    assert.is_nil(ServerApp.Persistence)
     assert.is_table(ClientApp.Bootstrap)
     assert.is_function(ClientApp.Bootstrap.init)
     assert.is_function(ClientApp.Bootstrap.dispose)
@@ -54,13 +56,13 @@ describe("bootstrap smoke", function()
     assert.is_nil(ClientApp.Bootstrap.visual_model)
     assert.is_nil(ClientApp.Bootstrap.create_visual_renderer)
 
-    assert.is_table(VisualFeedback.ArenaView)
-    assert.is_function(VisualFeedback.ArenaView.new)
-    assert.is_table(VisualFeedback.Config)
-    assert.is_nil(VisualFeedback.Appearance)
-    assert.is_nil(VisualFeedback.EntityModel)
-    assert.is_nil(VisualFeedback.Model)
-    assert.is_nil(VisualFeedback.Renderer)
+    assert.is_table(ArenaViewApi.ArenaView)
+    assert.is_function(ArenaViewApi.ArenaView.new)
+    assert.is_table(ArenaViewApi.Config)
+    assert.is_nil(ArenaViewApi.Appearance)
+    assert.is_nil(ArenaViewApi.EntityModel)
+    assert.is_nil(ArenaViewApi.Model)
+    assert.is_nil(ArenaViewApi.Renderer)
   end)
 
   it("Spoke 基本 State：now/set/update/subscribe 工作正常", function()

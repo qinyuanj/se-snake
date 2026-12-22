@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local UiKit = require("client.arena_panels.api")
-local VisualFeedback = require("client.arena_view.api")
+local ArenaViewApi = require("client.arena_view.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local COLOR_COUNT = Kernel.Config.PALETTE.COLOR_COUNT
@@ -125,7 +125,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     panel:Update(nil)
     local view = panel:view()
     assert.are.equal(COLOR_COUNT, #view.colors)
-    local shared_palette = VisualFeedback.Config.PALETTE
+    local shared_palette = ArenaViewApi.Config.PALETTE
     assert.are.equal(COLOR_COUNT, #shared_palette)
     local seen_rgb = {}
     for i = 1, COLOR_COUNT do

@@ -3,6 +3,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Persistence = require("server.gate.persistence")
+local Transactions = require("server.gate.transactions")
 
 local Config = Kernel.Config
 local GOLD_BEANS = Protocol.CURRENCIES.GOLD_BEANS
@@ -96,6 +97,7 @@ end
 ---@field _persistence SnakePersistence
 ---@field _commerce table
 ---@field _arena SnakePurchaseArena
+---@field _account_transactions table
 ---@field _send_receipt (fun(player: any, fields: table): boolean, string?)?
 ---@field _show_time_s number
 ---@field _max_errors integer
@@ -142,6 +144,10 @@ function Purchase.new(options)
     _persistence = options.persistence,
     _commerce = options.commerce,
     _arena = options.arena,
+    _account_transactions = Transactions.Account.new({
+      persistence = options.persistence,
+      arena = options.arena,
+    }),
     _send_receipt = options.send_receipt,
     _show_time_s = show_time_s,
     _max_errors = max_errors,
@@ -260,9 +266,9 @@ function Purchase:_rollback_committed_purchase(pending)
   if not ok then
     return false, err or "rollback_failed"
   end
-  local context = self._persistence:get_account_context(pending.account_id)
-  if context ~= nil then
-    self._arena:sync_account_context(pending.account_id, context)
+  local synced, sync_err = self._account_transactions:sync_context(pending.account_id)
+  if not synced then
+    return false, sync_err
   end
   return true, rolled_back and nil or "rollback_not_applied"
 end
@@ -492,9 +498,12 @@ function Purchase:_persist_and_commit(pending)
   if applied.revive_remaining_ticks ~= nil then
     receipt.revive_remaining_ticks = applied.revive_remaining_ticks
   end
-  local context = self._persistence:get_account_context(pending.account_id)
-  if context ~= nil then
-    self._arena:sync_account_context(pending.account_id, context)
+  local synced, sync_err = self._account_transactions:sync_context(pending.account_id)
+  if not synced then
+    pending.phase = PHASE.MANUAL_REVIEW
+    pending.last_error = sync_err
+    self:_record_error("sync_context", pending.account_id, pending.request_id, sync_err)
+    return false, sync_err
   end
   self._pending[pending.account_id] = nil
   self:_emit_receipt(pending.player, pending.account_id, pending.request_id, receipt)

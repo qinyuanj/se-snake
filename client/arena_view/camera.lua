@@ -19,12 +19,6 @@ local SNAP_EPSILON_M = 1e-4
 local Camera = {}
 Camera.__index = Camera
 
-Camera.PITCH_DEG = PITCH_DEG
-Camera.BASE_DISTANCE_M = BASE_DISTANCE_M
-Camera.SIZE_DISTANCE_GAIN = SIZE_DISTANCE_GAIN
-Camera.DISTANCE_SMOOTHING_RATE_PER_S = DISTANCE_SMOOTHING_RATE_PER_S
-Camera.SNAP_EPSILON_M = SNAP_EPSILON_M
-
 function Camera.target_distance_m(size_scale)
   local scale = size_scale
   if type(scale) ~= "number"

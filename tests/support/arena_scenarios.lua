@@ -11,6 +11,8 @@ local MudSwamp = require("server.arena.mud_swamp")
 local Config = Kernel.Config
 local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
 local ArenaScenarios = {}
+ArenaScenarios.DIRECT_PICKUP_COOLDOWN_TICKS = 30
+ArenaScenarios.DROP_POOL_OVERFLOW_COUNT = 5
 
 function ArenaScenarios.protected_head_on_collision()
   local state = State.new({ seed = 7 })
@@ -47,12 +49,23 @@ end
 function ArenaScenarios.drop_pool_soft_cap()
   local state = State.new({ seed = 12345 })
   local natural_cap = Config.NATURAL_SPAWN_POOL.MAX_COUNT
-  while state.pickups.natural_count < natural_cap do
+  local max_natural_steps = math.ceil(
+    natural_cap * Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
+  )
+  for _ = 1, max_natural_steps do
+    if state.pickups.natural_count >= natural_cap then
+      break
+    end
     state.natural_spawn:step(state)
   end
+  assert.are.equal(
+    natural_cap,
+    state.pickups.natural_count,
+    "自然刷新夹具未在确定步数预算内达到软上限"
+  )
   local natural_snapshot = state.pickups:snapshot()
   local spawned_drop_ids = {}
-  for _ = 1, Config.DROP_POOL.SOFT_CAP + 5 do
+  for _ = 1, Config.DROP_POOL.SOFT_CAP + ArenaScenarios.DROP_POOL_OVERFLOW_COUNT do
     local id = assert(DropPool.spawn_food10(state, nil, 0, 0, 0, 0, 0))
     spawned_drop_ids[#spawned_drop_ids + 1] = id
   end
@@ -87,7 +100,8 @@ function ArenaScenarios.drop_pickup_cooldown()
   local queue = Events.new_queue()
   local state = State.new({ seed = 1 })
   local snake = new_direct_pickup_snake(state)
-  local pickup_id = assert(DropPool.spawn_food10(state, nil, 0, 0, 0, snake.entity_id, 30))
+  local cooldown_ticks = ArenaScenarios.DIRECT_PICKUP_COOLDOWN_TICKS
+  local pickup_id = assert(DropPool.spawn_food10(state, nil, 0, 0, 0, snake.entity_id, cooldown_ticks))
   local direct = {
     pickup_id = pickup_id,
     snake_entity_id = snake.entity_id,
@@ -96,7 +110,7 @@ function ArenaScenarios.drop_pickup_cooldown()
   Absorption.step(state, queue)
   direct.blocked_drop_count = state.pickups.drop_count
   direct.blocked_score = snake.score
-  for _ = 1, 29 do
+  for _ = 1, cooldown_ticks - 1 do
     DropPool.advance_timers(state)
   end
   direct.almost_ready_snapshot = state.pickups:snapshot()
@@ -113,10 +127,10 @@ function ArenaScenarios.drop_pickup_cooldown()
   local absorb_state = State.new({ seed = 2 })
   local magnet_snake = new_direct_pickup_snake(absorb_state)
   magnet_snake.magnet_pickup_count = 2
-  assert(DropPool.spawn_food10(absorb_state, nil, 0.75, 0, 0, magnet_snake.entity_id, 30))
+  assert(DropPool.spawn_food10(absorb_state, nil, 0.75, 0, 0, magnet_snake.entity_id, cooldown_ticks))
   Absorption.step(absorb_state, queue)
   local magnet = { blocked_snapshot = absorb_state.pickups:snapshot() }
-  for _ = 1, 30 do
+  for _ = 1, cooldown_ticks do
     DropPool.advance_timers(absorb_state)
   end
   Absorption.step(absorb_state, queue)
@@ -135,7 +149,9 @@ end
 
 function ArenaScenarios.same_account_revive_mud_swamp()
   local state = State.new({ seed = 1, npc_enabled = false })
-  state.tick = 10
+  local cast_tick = 10
+  local activation_ticks = assert(math.tointeger(Config.SKILLS.MudSwamp.LANDING_S * Config.TICK_RATE))
+  state.tick = cast_tick
   local old_snake = assert(state:allocate_snake())
   old_snake.kind = Protocol.ENTITY_KINDS.PLAYER
   old_snake.account_id = "acc-owner"
@@ -158,7 +174,7 @@ function ArenaScenarios.same_account_revive_mud_swamp()
   end
   assert(old_slot_index ~= nil)
   assert(state:release_snake_at(old_slot_index))
-  state.tick = placed.activation_tick
+  state.tick = cast_tick + activation_ticks
 
   local revived = assert(state:allocate_snake())
   revived.kind = Protocol.ENTITY_KINDS.PLAYER

@@ -1,8 +1,8 @@
 -- 纯 Lua 视觉反馈模型：只消费客户端快照与领域事件，不自行判定命中、伤害或击杀结果。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Appearance = require("client.arena_view.appearance")
 local ReadOnly = require("client.arena_view.read_only")
+local SnakeGeometry = require("client.arena_view.snake_geometry")
 local VisualConfig = require("client.arena_view.visual_config")
 
 local Config = Kernel.Config
@@ -66,7 +66,7 @@ function Model.new(options)
   options = options or {}
   local view_backing = {}
   return setmetatable({
-    _appearance = Appearance.new(options.config),
+    _appearance = options.appearance,
     _tick = -1,
     _snapshot_gen = 0,
     _next_id = 0,
@@ -942,16 +942,10 @@ end
 ---@param snakes table[]
 ---@param generation integer
 function Model:_reconcile_snakes(snakes, generation)
-  local formulas = Kernel.Formulas
   for i = 1, #snakes do
     local snake = snakes[i]
     local buffs = snake.buffs or EMPTY
-    local attributes = snake.attributes or EMPTY
-    local diameter_m = formulas.effectiveDiameterM(
-      attributes.size_tier or 0,
-      0,
-      (buffs.giantize_ticks or 0) > 0
-    )
+    local diameter_m = SnakeGeometry.diameter_m(snake)
     self:_upsert_shield(
       "GoldenBellShield",
       "GoldenBellShield",
@@ -1300,10 +1294,7 @@ function Model:apply_snapshot(snapshot)
     return false
   end
   local tick = snapshot.tick or math.max(self._tick, 0)
-  if self._tick >= 0 and tick < self._tick then
-    return false
-  end
-  self._tick = tick
+  self._tick = math.max(self._tick, tick)
   self._snapshot_gen = self._snapshot_gen + 1
   local generation = self._snapshot_gen
   self:_advance_transients(tick)
@@ -1315,20 +1306,6 @@ function Model:apply_snapshot(snapshot)
   self:_reconcile_mines(tick, snapshot.placed or EMPTY, generation)
   self:_refresh_view()
   return true
-end
-
----@param message table
----@return boolean
-function Model:receive_message(message)
-  if type(message) ~= "table" then
-    return false
-  end
-  if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
-    return self:apply_snapshot(message)
-  elseif message.type == Protocol.MESSAGE_TYPES.EVENT then
-    return self:apply_events(message.events or EMPTY)
-  end
-  return false
 end
 
 function Model:_refresh_view()

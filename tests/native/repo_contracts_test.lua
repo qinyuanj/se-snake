@@ -149,6 +149,76 @@ local function strip_comments_only(src)
   return scan_lua(src).noComments
 end
 
+local function skip_lua_space(src, position)
+  local _, last = src:find("^[ \t\r\n]*", position)
+  return last + 1
+end
+
+local function read_static_string_literal(src, position)
+  local first = src:byte(position)
+  if first == BYTE_DQUOTE or first == BYTE_SQUOTE then
+    local cursor = position + 1
+    while cursor <= #src do
+      local current = src:byte(cursor)
+      if current == BYTE_BACKSLASH then
+        cursor = cursor + 2
+      elseif current == first then
+        return src:sub(position + 1, cursor - 1), cursor + 1
+      else
+        cursor = cursor + 1
+      end
+    end
+    return nil, position
+  end
+  local equals = src:match("^%[(=*)%[", position)
+  if equals ~= nil then
+    local close = "]" .. equals .. "]"
+    local close_start, close_end = src:find(close, position + 2 + #equals, true)
+    if close_start ~= nil then
+      local value = src:sub(position + 2 + #equals, close_start - 1)
+      if value:sub(1, 1) == "\n" then
+        value = value:sub(2)
+      end
+      return value, close_end + 1
+    end
+  end
+  return nil, position
+end
+
+local function find_static_requires(src)
+  local code = scan_lua(src).code
+  local requires = {}
+  local position = 1
+  while true do
+    local first, last = code:find("require", position, true)
+    if first == nil then
+      break
+    end
+    local before = first > 1 and code:sub(first - 1, first - 1) or ""
+    local after = code:sub(last + 1, last + 1)
+    if before:match("[%w_%.]") == nil and after:match("[%w_]") == nil then
+      local literal_position = skip_lua_space(src, last + 1)
+      local parenthesized = code:sub(literal_position, literal_position) == "("
+      if parenthesized then
+        literal_position = skip_lua_space(src, literal_position + 1)
+      end
+      local module_name, next_position = read_static_string_literal(src, literal_position)
+      if module_name ~= nil then
+        local trailing = skip_lua_space(code, next_position)
+        local static_call = code:sub(trailing, trailing) ~= "."
+        if parenthesized then
+          static_call = static_call and code:sub(trailing, trailing) == ")"
+        end
+        if static_call then
+          requires[#requires + 1] = module_name
+        end
+      end
+    end
+    position = last + 1
+  end
+  return requires
+end
+
 local function walk_files_recursive(root, opts)
   opts = opts or {}
   local out = {}
@@ -475,8 +545,8 @@ end
 
 local function find_spoke_reference_violations(path, src)
   local violations = {}
-  local code = strip_comments_only(src)
-  for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
+  for _, raw_dst in ipairs(find_static_requires(src)) do
+    local dst = raw_dst:gsub("/", ".")
     if dst == SPOKE_API then
       if not is_spoke_importer(path) then
         violations[#violations + 1] = path .. ": 只有宿主适配入口与 tests/ 可引用 " .. SPOKE_API
@@ -505,10 +575,6 @@ local UNIT_FACADE_WHITELIST = {
   ["tests/unit/snake/tick_timers_test.lua"] = {
     invariant = "固定十阶段调度顺序必须直接替换各阶段处理器并精确断言调用次序。",
     modules = {
-      ["server.arena.state"] = true,
-      ["server.arena.commands"] = true,
-      ["server.arena.events"] = true,
-      ["server.arena.tick"] = true,
       ["server.arena.movement"] = true,
       ["server.arena.absorption"] = true,
       ["server.arena.auto_turret"] = true,
@@ -522,8 +588,6 @@ local UNIT_FACADE_WHITELIST = {
       ["server.arena.mud_swamp"] = true,
       ["server.arena.area_skills"] = true,
       ["server.arena.snapshot"] = true,
-      ["server.arena.session"] = true,
-      ["server.arena.revive"] = true,
     },
   },
   ["tests/unit/snake/performance_test.lua"] = {
@@ -574,8 +638,8 @@ local function find_unit_facade_violations(path, src, whitelist)
   end
   local allowed = (whitelist or UNIT_FACADE_WHITELIST)[path]
   local allowed_modules = allowed and allowed.modules or nil
-  local code = strip_comments_only(src)
-  for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
+  for _, raw_dst in ipairs(find_static_requires(src)) do
+    local dst = raw_dst:gsub("/", ".")
     for _, prefix in ipairs(UNIT_FACADE_MODULE_PREFIXES) do
       if dst:sub(1, #prefix) == prefix and dst ~= prefix .. "api"
         and not (allowed_modules and allowed_modules[dst])
@@ -877,14 +941,23 @@ describe("repo mechanical contracts", function()
       "tests/unit/snake/probe_test.lua",
       '-- require("server.arena.state")\nreturn require("server.main") and require("client.main")'
     ))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/unit/snake/probe_test.lua",
+      'local note = [[require("server.arena.state")]]\n'
+        .. 'local dynamic = require("server.arena." .. module_name)'
+    ))
 
     local deep = find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
       'local State = require("server.arena.state")',
       'local Layout = require("client.arena_panels.ui_layout")',
+      'local LongState = require [[server.arena.state]]',
+      'local SlashState = require("server/arena/state")',
     }, "\n"))
-    assert.are.equal(2, #deep)
+    assert.are.equal(4, #deep)
     assert.is_truthy(deep[1]:find("server.arena.state", 1, true))
     assert.is_truthy(deep[2]:find("client.arena_panels.ui_layout", 1, true))
+    assert.is_truthy(deep[3]:find("server.arena.state", 1, true))
+    assert.is_truthy(deep[4]:find("server.arena.state", 1, true))
 
     assert.are.same({}, find_unit_facade_violations(
       "tests/unit/snake/performance_test.lua",

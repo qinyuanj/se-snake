@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ServerApp = require("server.gate.api")
+local ServerApp = require("tests.support.server_gate_harness")
 local Core = require("server.arena.api")
 local FakeServices = require("tests.support.fake_services")
 

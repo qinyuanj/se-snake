@@ -121,11 +121,12 @@ end
 
 function FullRoom:begin_revive_waiting(account_id)
   local snake = assert(self.state:find_snake_by_account(account_id))
+  local entity_id = snake.entity_id
   assert(Revive.begin_waiting(self.state, snake))
   for i = 1, self.state.snake_capacity do
     if self.state.snakes[i] == snake then
       assert(self.state:release_snake_at(i))
-      return snake.entity_id
+      return entity_id
     end
   end
   error("复活等待蛇必须占用蛇槽")

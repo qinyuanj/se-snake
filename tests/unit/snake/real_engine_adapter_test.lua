@@ -4,6 +4,7 @@ local FakeServices = require("tests.support.fake_services")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
+local ServerGateHarness = require("tests.support.server_gate_harness")
 local ClientApp = require("client.gate.api")
 local UiKit = require("client.arena_panels.api")
 local UiLayout = UiKit.Layout
@@ -380,7 +381,7 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:add_player(fake.local_player)
     local account_store = fake:account_store()
     account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
       gold_beans = 20,
       paradise_coins = 100,
       lifetime_kill_count = 0,
@@ -515,7 +516,7 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:add_player(fake.local_player)
     assert.is_true(reentrant_sent, "账号加载 GetAsync 期间应已触发重入指令")
     assert.are.equal(
-      ServerApp.Persistence.STATUS.LOADED,
+      ServerGateHarness.Persistence.STATUS.LOADED,
       ServerApp.Host.get_account_status("acc-1")
     )
     account_store.on_call = nil
@@ -535,7 +536,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local account_store = fake:account_store()
     local revives_store = fake:ordered_store("snake_revives")
     account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
       gold_beans = 0,
       paradise_coins = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
       lifetime_kill_count = 0,
@@ -650,7 +651,7 @@ describe("真实引擎宿主接入与入口启动", function()
   it("每玩家快照携带 local_player 并在复活成功后回传 REVIVE_RESULT 回执", function()
     local account_store = fake:account_store()
     account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
       gold_beans = 20,
       paradise_coins = 100,
       lifetime_kill_count = 0,
@@ -996,7 +997,7 @@ describe("真实引擎宿主接入与入口启动", function()
     engine, restore_engine = install_fake_engine(fake)
     local account_store = fake:account_store()
     account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
       gold_beans = 50,
       paradise_coins = 100,
       lifetime_kill_count = 0,
@@ -1275,7 +1276,7 @@ describe("真实引擎宿主接入与入口启动", function()
     engine, restore_engine = install_fake_engine(fake)
     local account_store = fake:account_store()
     account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      schema_version = ServerGateHarness.Persistence.SCHEMA_VERSION,
       gold_beans = 50,
       paradise_coins = 100,
       lifetime_kill_count = 0,

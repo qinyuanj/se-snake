@@ -4,7 +4,6 @@ local Protocol = require("common.arena_messages.api").Protocol
 local Accounts = require("server.arena.accounts")
 local Movement = require("server.arena.movement")
 local Attributes = require("server.arena.attributes")
-local Collision = require("server.arena.collision")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -303,12 +302,6 @@ function Spawn.advance_protection(state, tick)
       end
     end
   end
-end
-
----@param snake table?
----@return boolean
-function Spawn.is_invulnerable(snake)
-  return Collision.is_invulnerable(snake)
 end
 
 return Spawn
