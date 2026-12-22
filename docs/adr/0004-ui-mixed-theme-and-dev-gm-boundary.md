@@ -42,7 +42,9 @@ status: accepted
 - **因此按钮统一走「`EUIImage` 色块 + 子 `EUITextLabel`」**：色块用 `official://image/11017`（纯白块）染色承载 `TouchEnabled` + `OnClicked`（官方 `eui-fact-check.md` fact-2/fact-3 的推荐模式），文案挂在底板下的子 `EUITextLabel`（`<name>_text`，`Anchor=(0,0)`、`Size` 铺满底板、水平垂直居中、`TouchEnabled=false`），实测文字稳定落在按钮内且随重排跟随。
 - **按钮禁用态表现为 `TouchEnabled=false` + 染色**：色块按钮没有 `EUIButton.Disabled` 字段，任何断言都必须读 `TouchEnabled` 与颜色，不得依赖 `Disabled`。
 - **按下反馈用 `OnTouchBegan` / `OnTouchEnded` 切染色**：`EUIImage` 没有 `OnPressed`/`OnReleased`，只有 `EUISlider` 才有。
-- **`EUIJoystick` 接受输入要求 `Enabled` + `TouchEnabled` + `Visible` 三者同时成立**：只设 `Enabled` 时摇杆不接受方向输入；补齐 `TouchEnabled`（并置 `SwallowTouchEnabled`）后摇杆可用。
+- **`EUIJoystick` 当前版本不可用于本玩法**：2026-12-22 复核发现，即使 `Enabled`、`TouchEnabled`、`Visible` 同时成立并提高 `LocalZOrder`，`EUIJoystick` 仍不显示、不接收触摸；此前“补齐 `TouchEnabled` 后可用”的结论仅适用于早期试玩版本，已被当前版本推翻。
+- **摇杆改为 `EUIImage` 触摸盘 + `OnTouchBegan/Moved/Ended`**：底圆必须是 `EUIImage` 且 `TouchEnabled`、`SwallowTouchEnabled` 同时成立；子圆点用 `EUIImage` 承载视觉反馈。底盘层级高于画布/HUD、低于模态遮罩。`EUITouchInfo` 使用根节点左下原点：`BeganPosition` 在 began 事件可靠，`MovedPosition` 在 began 瞬间可能是旧值；方向计算必须以 began 记录的锚点为基准，右拖映射世界 +x、上拖映射世界 -z，松手归零。
+- **RenderUnit 单模式染色必须直写 `ModelColor1~4`**：当前 `UseSkinList=false` 的 `RenderUnit` 上 `SetSlotModelColor(ALL, ...)` 不抛错但也不改 `ModelColor1`，只有 `UseSkinList=true` 时才走槽位染色；选色与蛇体颜色一律由宿主适配层写 `ModelColor1~4`，避免开场选色“协议成功但外观不变”。
 - **遮罩 `14588` 是半透渐变背景图**（不是纯色暗幕）：`Opacity=0.56` 时战场仍清晰可见，弹窗底板与战场之间靠 `31003` 明亮底板本身拉开层级，不额外叠暗色块。
 
 ## 开发期 GM 边界
