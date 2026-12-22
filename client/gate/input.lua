@@ -77,33 +77,13 @@ function Input.new(options)
   if send ~= nil and type(send) ~= "function" then
     error("Input.new 的 send 必须是函数", 2)
   end
-  local tick_rate = options.tick_rate
-  if not is_finite_number(tick_rate) or tick_rate <= 0 then
-    tick_rate = Config.TICK_RATE
-  end
-  local deadzone = options.deadzone
-  if not is_finite_number(deadzone) or deadzone < 0 or deadzone >= 1 then
-    deadzone = DEFAULT_DEADZONE
-  end
-  local request_prefix = options.request_prefix
-  if type(request_prefix) ~= "string"
-    or #request_prefix < 1
-    or #request_prefix > 32
-    or not request_prefix:match(REQUEST_ID_PATTERN)
-  then
-    request_prefix = DEFAULT_REQUEST_PREFIX
-  end
-  local client_id = options.client_id
-  if not ((type(client_id) == "string" and #client_id > 0) or math.type(client_id) == "integer") then
-    client_id = DEFAULT_CLIENT_ID
-  end
   return setmetatable({
     _send = send,
-    _gate = options.gate or Protocol.CommandGate.new(),
-    _client_id = client_id,
-    _tick_rate = tick_rate,
-    _deadzone = deadzone,
-    _request_prefix = request_prefix,
+    _gate = Protocol.CommandGate.new(),
+    _client_id = DEFAULT_CLIENT_ID,
+    _tick_rate = Config.TICK_RATE,
+    _deadzone = DEFAULT_DEADZONE,
+    _request_prefix = DEFAULT_REQUEST_PREFIX,
     _tick = 0,
     _elapsed_ticks = 0,
     _seq = 0,
@@ -142,14 +122,6 @@ local function valid_request_id(request_id)
     and #request_id >= 1
     and #request_id <= MAX_REQUEST_ID_BYTES
     and request_id:match(REQUEST_ID_PATTERN) ~= nil
-end
-
-function Input:tick()
-  return self._tick
-end
-
-function Input:pending_direction()
-  return self._pending_direction
 end
 
 function Input:flush_direction()

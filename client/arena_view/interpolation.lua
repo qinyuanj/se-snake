@@ -504,7 +504,7 @@ function Interpolation.new(options)
   sample_backing.pickups = ReadOnly.wrap(pickups_backing)
   sample_backing.revive_waiting = ReadOnly.wrap(revive_backing)
   return setmetatable({
-    _tick_rate = options.tick_rate or TICK_RATE,
+    _tick_rate = TICK_RATE,
     _local_account_id = options.local_account_id,
     _prev = nil,
     _curr = nil,
