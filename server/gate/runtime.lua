@@ -68,7 +68,7 @@ end
 ---@param account_id string
 ---@param context table
 ---@return boolean, string?
-function Runtime:set_account_context(account_id, context)
+function Runtime:sync_account_context(account_id, context)
   local simulation = self._simulation
   if simulation == nil then
     return false, "not_mounted"
