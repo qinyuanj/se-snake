@@ -1489,6 +1489,34 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(1, fake.heartbeat:listener_count())
   end)
 
+  it("双端宿主接受 SE 引擎 type 返回 RemoteEvent 的实例", function()
+    local engine_remotes = setmetatable({}, { __mode = "k" })
+    local original_new = fake.RemoteEvent.New
+    local original_type = _G.type
+    fake.RemoteEvent.New = function(name)
+      local remote = original_new(name)
+      engine_remotes[remote] = true
+      return remote
+    end
+    _G.type = function(value)
+      if original_type(value) == "table" and engine_remotes[value] then
+        return "RemoteEvent"
+      end
+      return original_type(value)
+    end
+
+    local server_ok, server_err = ServerApp.Host.mount()
+    local client_ok, client_err = ClientApp.Bootstrap.init({ local_account_id = "acc-1" })
+
+    _G.type = original_type
+    fake.RemoteEvent.New = original_new
+    ClientApp.Bootstrap.dispose()
+    ServerApp.Host.dispose()
+
+    assert.is_true(server_ok, tostring(server_err))
+    assert.is_true(client_ok, tostring(client_err))
+  end)
+
   it("Host.mount 在 GetDataStore 或信号 Connect 抛错时回滚已建连接且可重试", function()
     local ds_service = fake.data_store_service
     local original_get_store = ds_service.GetDataStore

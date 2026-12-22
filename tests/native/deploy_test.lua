@@ -465,6 +465,7 @@ describe("deploy CLI 薄壳", function()
     assert.are.equal(1, #ctx.finalize.calls)
     assert.is_false(ctx.finalize.calls[1].opts.allow_delete)
     assert.same(core.REALMS, ctx.finalize.calls[1].opts.realms)
+    assert.same({}, ctx.finalize.calls[1].opts.expected_owned)
 
     fs, ctx = seeded({ preflight = { status = "failed", reason = "code-diff", message = "code diff 输出无法解析" } })
     code, out = run_cli(ctx, { apply = true, allow_delete = true })
@@ -472,6 +473,49 @@ describe("deploy CLI 薄壳", function()
     assert.matches("code diff 输出无法解析", out.err, 1, true)
     assert.are.equal(0, fs.mutations())
     assert.is_true(ctx.finalize.calls[1].opts.allow_delete)
+  end)
+
+  it("apply 把计划删除传给 preflight；地图残留无授权时写宿主前即拒绝", function()
+    local finalize = require("tools.editor_finalize")
+    local function wire_preflight(ctx, map_only)
+      local seen = {}
+      ctx.finalize.preflight = function(ws, o)
+        seen[#seen + 1] = o
+        return finalize.preflight(ws, o, {
+          locate = function() return "editor-cli.exe" end,
+          has_project = function() return true end,
+          diff = function()
+            return {
+              exit = 0, ok = true,
+              data = { channel = "editor", changelist = {
+                ["only-local"] = {}, differs = {}, ["only-on-map"] = map_only, unchanged = 3,
+              } },
+            }
+          end,
+        })
+      end
+      return seen
+    end
+
+    local fs, ctx = seeded()
+    local seen = wire_preflight(ctx, { "client/gate/old.lua" })
+    local p = assert(core.plan(ctx))
+    assert.same({}, p.changes.delete)
+    local res = core.apply(p, ctx, {})
+    assert.are.equal("refused", res.status)
+    assert.are.equal(2, res.exit_code)
+    assert.are.equal(0, fs.mutations())
+    assert.are.same({}, seen[1].expected_owned)
+
+    fs.file(WS .. "/client/stale.lua", "s")
+    local ok_ctx = new_ctx(fs)
+    local ok_seen = wire_preflight(ok_ctx, {})
+    local ok_p = assert(core.plan(ok_ctx))
+    assert.same({ "client/stale.lua" }, ok_p.changes.delete)
+    local ok_res = core.apply(ok_p, ok_ctx, { allow_delete = true })
+    assert.are.equal("ok", ok_res.status, ok_res.error)
+    assert.same({ "client/stale.lua" }, ok_seen[1].expected_owned)
+    assert.is_false(fs.exists(WS .. "/client/stale.lua"))
   end)
 
   it("编辑器收尾跳过时输出原因，拒绝退出 2，失败退出 1", function()

@@ -342,6 +342,44 @@ local function find_sandbox_library_violations(path, src)
   return violations
 end
 
+-- 宿主适配层禁止用 type(...) 与 "userdata" 比较做引擎对象白名单（SE 重写 type 后返回类名）。
+-- 通过 code（注释与字符串均已等长遮蔽）定位 type() 调用与比较符，避免注释或字符串文本误报。
+local function find_engine_type_userdata_violations(path, src)
+  local scanned = scan_lua(src)
+  local code = scanned.code
+  local no_comments = scanned.noComments
+  local violations = {}
+  for start_pos, end_pos in code:gmatch("()type%s*%b()%s*[~=]=?()") do
+    local before = start_pos > 1 and code:sub(start_pos - 1, start_pos - 1) or ""
+    local lit_pos = skip_lua_space(no_comments, end_pos + 1)
+    local literal = read_static_string_literal(no_comments, lit_pos)
+    if before:match("[%w_%.:]") == nil and literal == "userdata" then
+      violations[#violations + 1] = path .. ": 禁止以 type(...) 与 \"userdata\" 比较过滤引擎对象"
+    end
+  end
+  for op_pos, type_pos in code:gmatch("()[~=]=?%s*()type%s*%b()") do
+    local before_type = type_pos > 1 and code:sub(type_pos - 1, type_pos - 1) or ""
+    local head = no_comments:sub(1, op_pos - 1)
+    if before_type:match("[%w_%.:]") == nil and head:match("(['\"])userdata%1%s*$") ~= nil then
+      violations[#violations + 1] = path .. ": 禁止以 \"userdata\" 与 type(...) 比较过滤引擎对象"
+    end
+  end
+  return violations
+end
+
+local function collect_host_adapter_lua_files()
+  local files = {}
+  for _, root in ipairs({ "client/gate", "server/gate" }) do
+    for _, path in ipairs(list_lua_files_recursive(root)) do
+      if not path:match("/packages/") and not path:match("/_trigger/") then
+        files[#files + 1] = path
+      end
+    end
+  end
+  table.sort(files)
+  return files
+end
+
 local function find_text_format_violations(path, content)
   local violations = {}
   if content:sub(1, 3) == UTF8_BOM then
@@ -1268,6 +1306,38 @@ describe("repo mechanical contracts", function()
     end
     table.sort(violations)
     assert.are.same({}, violations)
+  end)
+
+  it("宿主适配类型契约：client/gate 与 server/gate 禁止 userdata 的 type() 白名单比较", function()
+    local files = collect_host_adapter_lua_files()
+    assert.is_true(#files > 0, "宿主适配目录下未找到任何 Lua 文件")
+    local violations = {}
+    for _, path in ipairs(files) do
+      for _, message in ipairs(find_engine_type_userdata_violations(path, read_text(path))) do
+        violations[#violations + 1] = message
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("宿主适配类型契约负例自测：拦截正向反向比较，豁免注释、普通文本与 Lua 参数校验", function()
+    local badLua = table.concat({
+      [[if type(vec) == "userdata" then return vec end]],
+      [[if type(remote) ~= 'userdata' and type(f(x)) == "userdata" then return nil end]],
+      [[if "userdata" == type(vec) or 'userdata' ~= type(remote) then return nil end]],
+    }, string.char(10))
+    assert.are.equal(5, #find_engine_type_userdata_violations("client/gate/fixture.lua", badLua))
+
+    local cleanLua = table.concat({
+      [[-- type(x) == "userdata" 注释中的写法不应误报]],
+      [[local note = "type(x) == 'userdata'"]],
+      [[local tag = "userdata"]],
+      [[if tag == "userdata" then return true end]],
+      [[if type(options) ~= "table" or type(count) ~= "number" then return false end]],
+      "local longText = [=[ type(x) == \"userdata\" ]=]",
+      "return note, tag, longText",
+    }, string.char(10))
+    assert.are.same({}, find_engine_type_userdata_violations("client/gate/fixture.lua", cleanLua))
   end)
 
   it("文本格式契约：一方 Lua、Markdown 与 JSON 使用 LF 且不含 UTF-8 BOM", function()
