@@ -274,7 +274,7 @@ describe("server.gate Persistence 持久化端口与重试", function()
       gold_beans = 555,
     }
     local transform_called = false
-    local ok, _, err = persistence:update_account("acc-race", function(record)
+    local ok, _, err, aborted = persistence:update_account("acc-race", function(record)
       transform_called = true
       record.gold_beans = 1
       return record
@@ -284,6 +284,7 @@ describe("server.gate Persistence 持久化端口与重试", function()
     assert.is_false(transform_called)
     assert.are.equal(555, account_store.data["acc-race"].gold_beans)
     assert.are.equal(ServerApp.Persistence.SCHEMA_VERSION + 5, account_store.data["acc-race"].schema_version)
+    assert.is_true(aborted)
   end)
 
   it("榜单增量以账号 DataStore 为真源并写入 OrderedDataStore，投影失败时诚实报错", function()
@@ -662,14 +663,23 @@ describe("server.gate Persistence 持久化端口与重试", function()
       1,
       "ld:run1:revives:42:acc-1:1"
     ))
-    assert.are.equal(1, multi_env.account_store.data["acc-1"].lifetime_revive_count)
-    assert.are.equal(1, multi_env.revives_store.data["acc-1"])
+    assert.is_true(multi_p:record_leaderboard_delta(
+      Protocol.LEADERBOARD_BOARDS.REVIVES,
+      "acc-1",
+      1,
+      "ld:run1:revives:42:acc-1:2"
+    ))
+    assert.are.equal(2, multi_env.account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(2, multi_env.revives_store.data["acc-1"])
     assert.are.equal(2, multi_env.account_store.data["acc-1"].lifetime_kill_count)
     local revives_snap_ok, revives_snap = multi_p:read_leaderboard(
       Protocol.LEADERBOARD_BOARDS.REVIVES
     )
     assert.is_true(revives_snap_ok)
-    assert.are.equal(1, revives_snap.data_version)
+    assert.are.equal(2, revives_snap.data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-1", value = 2 },
+    }, revives_snap.entries)
     local kills_after_revive_ok, kills_after_revive = multi_p:read_leaderboard(
       Protocol.LEADERBOARD_BOARDS.KILLS
     )

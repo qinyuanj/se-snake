@@ -40,7 +40,7 @@ local function seed()
   write_host("server/packages/fixture/api.lua", "-- 不回灌\r\n")
 
   write_repo("eggy.json", "old-binding\n")
-  write_repo("EggyAPI.lua", "-- 运行时 API\n")
+  write_repo("EggyAPI.lua", "-- 仓库旧运行时 API\n")
   write_repo("data/Prefab.lua", "-- 旧预制\n")
   write_repo("data/Stale.lua", "-- 待删除\n")
   write_repo("data/.gitkeep", "")
@@ -95,6 +95,7 @@ describe("sync CLI transport", function()
   it("文本与二进制字节保真、stale 排序删除且嵌套 gitkeep 回灌", function()
     local binary = "PNG\r\n\0\r\n\0\r"
     write_host("data/eol.txt", "a\r\nb\rc\n")
+    write_host("data/no_trailing_eol.txt", "a\r\nb\rc")
     write_host("data/blob.bin", binary)
     write_host("data/sub/.gitkeep", "nested gitkeep\n")
     write_repo("data/ZzzStale.lua", "-- 后删除\n")
@@ -103,6 +104,7 @@ describe("sync CLI transport", function()
     local out, code = run_sync({ "--apply", "--allow-delete" })
     assert.are.equal(0, code, out)
     assert.are.equal("a\nb\nc\n", fs.slurp(FAKE_REPO .. "/data/eol.txt"))
+    assert.are.equal("a\nb\nc", fs.slurp(FAKE_REPO .. "/data/no_trailing_eol.txt"))
     assert.are.equal(binary, fs.slurp(FAKE_REPO .. "/data/blob.bin"))
     assert.are.equal("nested gitkeep\n", fs.slurp(FAKE_REPO .. "/data/sub/.gitkeep"))
     assert.are.equal("", fs.slurp(FAKE_REPO .. "/data/.gitkeep"))
@@ -153,15 +155,29 @@ describe("sync CLI transport", function()
     assert.are.equal("-- 预制\n", fs.slurp(FAKE_REPO .. "/data/Prefab.lua"))
   end)
 
-  it("缺任一必选来源时整体不写", function()
-    fs.rmrf(HOST .. "/EggyAPI.lua")
-    local out, code = run_sync({ "--apply", "--allow-delete" })
-    assert.are.equal(1, code, out)
-    assert.matches("EggyAPI.lua", out, 1, true)
-    assert.is_false(fs.exists(FAKE_REPO .. "/data/FontData.lua"))
-    assert.is_true(fs.exists(FAKE_REPO .. "/data/Stale.lua"))
-    assert.are.equal("-- 旧预制\n", fs.slurp(FAKE_REPO .. "/data/Prefab.lua"))
-  end)
+  for _, missing_case in ipairs({
+    { source = "EggyAPI.lua" },
+    { source = "data/" },
+  }) do
+    it("缺宿主必选来源 " .. missing_case.source .. " 时整体不写且保留仓库哨兵", function()
+      fs.rmrf(HOST .. "/" .. missing_case.source)
+      write_repo("EggyAPI.lua", "-- 仓库旧运行时哨兵\n")
+      local out, code = run_sync({ "--apply", "--allow-delete" })
+      assert.are.equal(1, code, out)
+      assert.is_truthy(out:find("宿主目录缺回同步源", 1, true), out)
+      assert.is_truthy(out:find("（缺 " .. missing_case.source .. "）", 1, true), out)
+      assert.is_false(fs.exists(FAKE_REPO .. "/data/FontData.lua"))
+      assert.are.equal("-- 待删除\n", fs.slurp(FAKE_REPO .. "/data/Stale.lua"))
+      assert.are.equal("-- 旧预制\n", fs.slurp(FAKE_REPO .. "/data/Prefab.lua"))
+      assert.are.equal("-- 仓库旧运行时哨兵\n", fs.slurp(FAKE_REPO .. "/EggyAPI.lua"))
+      assert.is_true(fs.exists(HOST .. "/unit_scripts/keep.lua"))
+      if missing_case.source == "data/" then
+        assert.is_true(fs.exists(HOST .. "/EggyAPI.lua"))
+      else
+        assert.is_true(fs.exists(HOST .. "/data/FontData.lua"))
+      end
+    end)
+  end
 
   it("不回灌 eggy json packages 或宿主其他目录", function()
     local out, code = run_sync({ "--apply", "--allow-delete" })

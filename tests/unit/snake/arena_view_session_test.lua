@@ -111,6 +111,31 @@ describe("client ArenaView 无头会话", function()
     assert.is_true(arena_view:receive_message(make_snapshot(1, 60)))
     assert.are.equal(60, arena_view:view().latest_tick)
   end)
+
+  it("单会话只初始化一次共享外观配置并供两流复用", function()
+    local color_reads = 0
+    local rgb_values = { r = 10, g = 20, b = 30 }
+    local rgb = setmetatable({}, {
+      __index = function(_, key)
+        color_reads = color_reads + 1
+        return rgb_values[key]
+      end,
+    })
+    local arena_view = assert(ArenaViewApi.ArenaView.new({
+      config = {
+        palette = {
+          { index = 1, rgb = rgb },
+        },
+      },
+    }))
+    assert.are.equal(3, color_reads, "RGB 三通道各拷贝一次，单会话不得重复初始化外观")
+
+    local snake = make_snake("acc-1", 0, 7)
+    snake.color_index = 1
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 60, { snake })))
+    assert.is_true(arena_view:attach_factory(FakeVisualFactory.new()))
+    assert.are.equal(3, color_reads, "两流消费同一外观配置时不得再次读取原始 RGB")
+  end)
 end)
 
 describe("client ArenaView 双流生命周期", function()
@@ -531,10 +556,57 @@ describe("client ArenaView 宿主集成", function()
     restore_world = nil
   end)
 
+  it("宿主通道复用协议已归一化快照而纯数据入口保留默认校验", function()
+    local arena_view = ArenaViewApi.ArenaView.new()
+    local snapshot_validations = 0
+    local original_validate = Protocol.validate_message
+    Protocol.validate_message = function(message)
+      if type(message) == "table" and message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
+        snapshot_validations = snapshot_validations + 1
+      end
+      return original_validate(message)
+    end
+    local ok, err = pcall(function()
+      assert.is_true(arena_view:receive_message(make_snapshot(1, 60)))
+      assert.is_true(snapshot_validations > 0, "纯数据入口必须调用公开协议校验")
+
+      assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+      snapshot_validations = 0
+      fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+        make_snapshot(2, 61)
+      )))
+      assert.are.equal(0, snapshot_validations, "Channel 已解码归一化的快照不应再次做 schema 归一化")
+      assert.are.equal(61, ClientApp.Bootstrap.view().latest_tick)
+    end)
+    Protocol.validate_message = original_validate
+    assert.is_true(ok, err)
+  end)
+
   it("延迟挂接同一工厂同时驱动两流并公开只读视图与指令通道", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
     local snake = make_snake(Kernel.AccountToken.encode("acc-1"), GOLDEN_BELL_TICKS)
-    local wire = assert(Protocol.encode(make_snapshot(1, 60, { snake })))
+    local initial_snapshot = make_snapshot(1, 60, { snake })
+    initial_snapshot.local_player = {
+      entity_id = 7,
+      account_id = Kernel.AccountToken.encode("acc-1"),
+      gold_beans = 100,
+      paradise_coins = 50,
+      lifetime_revive_count = 0,
+      session_revive_count = 1,
+      upgrades = {
+        SNAKE_BODY = 1,
+        SPEED = 0,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+      revive = {
+        remaining_ticks = 120,
+        total_ticks = 240,
+        available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
+      },
+    }
+    local wire = assert(Protocol.encode(initial_snapshot))
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire)
     assert.are.equal(60, ClientApp.Bootstrap.view().latest_tick)
 
@@ -579,6 +651,11 @@ describe("client ArenaView 宿主集成", function()
     assert.are.equal("SNAKE_BODY", outbound[3].product)
     assert.are.equal(60, view.latest_tick)
     assert.are.equal(10, view.snakes[1].score)
+    -- 指令发出后未收到新快照或回执前，权威倒计时、余额与永久等级不得被本地乐观改写。
+    assert.are.equal(120, view.local_player.revive.remaining_ticks)
+    assert.are.equal(100, view.local_player.gold_beans)
+    assert.are.equal(50, view.local_player.paradise_coins)
+    assert.are.equal(1, view.local_player.upgrades.SNAKE_BODY)
 
     assert.is_true(ClientApp.Bootstrap.dispose())
     assert.is_nil(ClientApp.Bootstrap.view())

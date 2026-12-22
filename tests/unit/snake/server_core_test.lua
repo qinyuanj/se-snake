@@ -38,6 +38,44 @@ local function fields_of(event)
   return fields
 end
 
+local function assert_read_only_pairs(proxy)
+  local iter, state, var = pairs(proxy)
+  assert.is_function(iter)
+  assert.are_not.equal("table", type(state), "pairs 的 state 不得暴露可变表")
+  if type(var) == "table" then
+    pcall(rawset, var, "__pairs_probe", true)
+  end
+
+  local manual = {}
+  local manual_keys = {}
+  local key, value = iter(state, var)
+  while key ~= nil do
+    assert.is_nil(manual[key], "pairs 遍历不得重复返回键")
+    manual[key] = value
+    manual_keys[#manual_keys + 1] = key
+    var = key
+    key, value = iter(state, var)
+  end
+  assert.is_nil(iter(state, var), "pairs 迭代结束后不得重新从头遍历")
+
+  local iterated = {}
+  local iterated_keys = {}
+  for iterated_key, iterated_value in pairs(proxy) do
+    iterated[iterated_key] = iterated_value
+    iterated_keys[#iterated_keys + 1] = iterated_key
+  end
+  assert.are.equal(#manual_keys, #iterated_keys)
+  for index = 1, #manual_keys do
+    assert.are.equal(manual_keys[index], iterated_keys[index])
+  end
+  for key_name, item in pairs(manual) do
+    assert.are.equal(item, iterated[key_name])
+  end
+  assert.is_nil(manual.__pairs_probe, "var 写入不得污染 pairs 遍历结果")
+  assert.is_nil(next(proxy), "外部写入 pairs 返回值不得给代理添加原始键")
+  return manual, manual_keys
+end
+
 local function constant_rng(unit)
   return {
     range_float = function(_, min_value, max_value)
@@ -532,6 +570,14 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     end)
     assert.is_false(ok)
     assert.are.equal("commands", Core.PHASES[1])
+
+    local phase_values, phase_keys = assert_read_only_pairs(Core.PHASES)
+    assert.are.equal(#expected, #phase_keys)
+    for index = 1, #expected do
+      assert.are.equal(index, phase_keys[index])
+      assert.are.equal(expected[index], phase_values[index])
+    end
+    assert.are.same(expected, Core.PHASES)
   end)
 
   it("相同输入与种子产生完全一致的快照和事件序列，且整数 tick 不依赖浮点累加", function()
@@ -662,6 +708,26 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(Config.SCORE.INITIAL, fresh.snakes[1].score)
     assert.are.equal(0, fresh.snakes[1].attributes.speed_tier)
     assert.are.equal(original_x, fresh.snakes[1].x_m)
+
+    local snapshot_fields, snapshot_keys = assert_read_only_pairs(snapshot)
+    assert.are.equal(7, #snapshot_keys)
+    for _, field in ipairs({
+      "tick", "snakes", "pickups", "placed", "projectiles", "effects", "revive_waiting",
+    }) do
+      assert.is_not_nil(snapshot_fields[field], "pairs 缺少快照字段: " .. field)
+      assert.are.equal(snapshot[field], snapshot_fields[field])
+    end
+    local snake_fields = assert_read_only_pairs(snapshot.snakes[1])
+    assert.are.equal(original_x, snake_fields.x_m)
+    assert_read_only_pairs(snapshot.snakes[1].segments[1])
+    local attribute_fields = assert_read_only_pairs(snapshot.snakes[1].attributes)
+    assert.are.equal(0, attribute_fields.speed_tier)
+    assert.are.equal(1, snapshot.tick)
+    assert.are.equal(Config.SCORE.INITIAL, snapshot.snakes[1].score)
+    assert.are.same(
+      { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+      snapshot.snakes[1].attributes
+    )
 
     local events = sim:drain_events()
     assert.are.equal(1, #events)
