@@ -13,6 +13,29 @@ local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 local TWO_PI = math.pi * 2
 local GIANTIZE_ROLL = 961
+local SIZE_PICKUP_ROLL = 701
+
+local function build_exact_rng(float_values, int_values)
+  local float_index = 0
+  local int_index = 0
+  return {
+    range_float = function(_, min_value, max_value)
+      float_index = float_index + 1
+      local value = float_values[float_index]
+      if value == nil then
+        value = (min_value + max_value) / 2
+      end
+      assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
+      return value
+    end,
+    range_int = function(_, min_value, max_value)
+      int_index = int_index + 1
+      local value = (int_values and int_values[int_index]) or min_value
+      assert.is_true(value >= min_value and value <= max_value)
+      return value
+    end,
+  }
+end
 
 local function normalize_angle(rad)
   local normalized = rad % TWO_PI
@@ -532,6 +555,299 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     local scaled_deaths, scaled_alive = run_parallel_pass(10)
     assert.are.equal(2, scaled_deaths)
     assert.are.equal(0, scaled_alive)
+  end)
+
+  it("头身接触计入被撞蛇身所属方的永久与拾取体型并遵循闭边界，且排除头头相交", function()
+    local target_tick = 96
+    local owner_start_x_m = 0.0
+    local cases = {
+      { label = "基础 1.00 m 闭边界命中", owner_size = 0, pickup_size = false, offset_y_m = 1.0, expect_hit = true, exact_eq = true },
+      { label = "基础 1.01 m 略外安全穿过", owner_size = 0, pickup_size = false, offset_y_m = 1.01, expect_hit = false },
+      { label = "被撞方 SIZE=5+1 拾取 1.30 m 闭边界命中", owner_size = 5, pickup_size = true, offset_y_m = 1.3, expect_hit = true, exact_eq = true },
+      { label = "被撞方 SIZE=5+1 拾取 1.25 m 内侧命中", owner_size = 5, pickup_size = true, offset_y_m = 1.25, expect_hit = true },
+      { label = "被撞方 SIZE=5+1 拾取 1.35 m 外侧安全穿过", owner_size = 5, pickup_size = true, offset_y_m = 1.35, expect_hit = false },
+    }
+
+    local function calibrate_owner_tail_x(owner_size, pickup_size)
+      local float_values = { 0.0, owner_start_x_m, 0.0 }
+      local int_values = { pickup_size and SIZE_PICKUP_ROLL or 1 }
+      if pickup_size then
+        float_values[#float_values + 1] = owner_start_x_m + 6 * 0.5
+        float_values[#float_values + 1] = 0.0
+      else
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = -80.0
+      end
+      for _ = 2, 25 do
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = -80.0
+      end
+      local ref_sim = Core.Simulation.new({ rng = build_exact_rng(float_values, int_values) })
+      Helpers.submit_spawns(ref_sim, { { account_id = "acc-owner", color_index = 2 } }, {
+        ["acc-owner"] = { SPEED = 5, SIZE = owner_size, SNAKE_BODY = 5 },
+      })
+      assert.are.equal(SPAWN_TICK, ref_sim:step())
+      Helpers.step_to(ref_sim, target_tick)
+      local ref_owner = Helpers.find_snake(ref_sim:snapshot(), "acc-owner")
+      assert.is_not_nil(ref_owner)
+      return ref_owner.segments[#ref_owner.segments].x_m
+    end
+
+    for _, case in ipairs(cases) do
+      local tail_x_m = calibrate_owner_tail_x(case.owner_size, case.pickup_size)
+      local attacker_start_x_m = tail_x_m - (target_tick - 1) * 1.0
+      local float_values = { 0.0, owner_start_x_m, 0.0, 0.0, attacker_start_x_m, case.offset_y_m }
+      local int_values = { case.pickup_size and SIZE_PICKUP_ROLL or 1 }
+      if case.pickup_size then
+        float_values[#float_values + 1] = owner_start_x_m + 6 * 0.5
+        float_values[#float_values + 1] = 0.0
+      else
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = -80.0
+      end
+      for _ = 2, 30 do
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = -80.0
+      end
+
+      local sim = Core.Simulation.new({ rng = build_exact_rng(float_values, int_values) })
+      Helpers.submit_spawns(sim, {
+        { account_id = "acc-owner", color_index = 2 },
+        { account_id = "acc-attacker", color_index = 6 },
+      }, {
+        ["acc-owner"] = { SPEED = 5, SIZE = case.owner_size, SNAKE_BODY = 5 },
+        ["acc-attacker"] = { SPEED = 20 },
+      })
+      assert.are.equal(SPAWN_TICK, sim:step())
+      Helpers.step_to(sim, target_tick - 1)
+      sim:drain_events()
+
+      local before = sim:snapshot()
+      local owner_before = Helpers.find_snake(before, "acc-owner")
+      local attacker_before = Helpers.find_snake(before, "acc-attacker")
+      assert.is_not_nil(owner_before, case.label)
+      assert.is_not_nil(attacker_before, case.label)
+      assert.are.equal(0, owner_before.buffs.protection_ticks, case.label)
+      assert.are.equal(0, attacker_before.buffs.protection_ticks, case.label)
+      local expected_tier = case.owner_size + (case.pickup_size and 1 or 0)
+      assert.are.equal(expected_tier, owner_before.attributes.size_tier, case.label)
+      local owner_id = owner_before.entity_id
+      local attacker_id = attacker_before.entity_id
+      local threshold_m = Config.SNAKE.BASE_COLLISION_RADIUS_M
+        + Formulas.effectiveDiameterM(case.owner_size, case.pickup_size and 1 or 0, false) / 2
+
+      assert.are.equal(target_tick, sim:step())
+      local death_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+      if case.expect_hit then
+        local after = sim:snapshot()
+        local owner_after = Helpers.find_snake(after, "acc-owner")
+        local attacker_after = Helpers.find_snake(after, "acc-attacker")
+        assert.is_not_nil(owner_after, case.label)
+        assert.is_nil(attacker_after, case.label)
+        assert.are.equal(1, #death_events, case.label)
+        assert.are.equal(Protocol.DEATH_CAUSES.SNAKE_BODY, death_events[1].cause, case.label)
+        assert.are.equal(attacker_id, death_events[1].entity_id, case.label)
+        assert.are.equal(owner_id, death_events[1].killer_id, case.label)
+        local hit_tail = owner_after.segments[#owner_after.segments]
+        local seg_dist_m = Helpers.distance_between(death_events[1], hit_tail)
+        local head_dist_m = Helpers.distance_between(death_events[1], owner_after)
+        assert.is_true(head_dist_m > threshold_m + 1.0, case.label .. " 应排除双头相交")
+        assert.is_near(case.offset_y_m, seg_dist_m, EPSILON, case.label)
+        if case.exact_eq then
+          local dx_m = hit_tail.x_m - death_events[1].x_m
+          local dy_m = hit_tail.y_m - death_events[1].y_m
+          assert.are.equal(threshold_m * threshold_m, dx_m * dx_m + dy_m * dy_m, case.label)
+        end
+      else
+        assert.are.equal(0, #death_events, case.label)
+        local overtook = false
+        for tick = target_tick + 1, 130 do
+          assert.are.equal(tick, sim:step())
+          assert.are.equal(0, #Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH), case.label)
+          local snap = sim:snapshot()
+          local owner_now = Helpers.find_snake(snap, "acc-owner")
+          local attacker_now = Helpers.find_snake(snap, "acc-attacker")
+          if attacker_now.x_m > owner_now.x_m + 3.0 then
+            overtook = true
+            break
+          end
+        end
+        assert.is_true(overtook, case.label .. " 攻击蛇应完整超车穿过且零死亡")
+      end
+    end
+  end)
+
+  it("双头缩放接触遵循精确等号闭边界与外侧负控，命中时仅触发 HEAD_ON_HEAD 并相互归因", function()
+    local target_tick = 96
+    local first_start_x_m = -47.5
+    local cases = {
+      {
+        label = "SIZE=10 对基础 1.50 m 精确接触",
+        first_size = 10,
+        pickup_size = false,
+        sep_x_m = 1.5,
+        offset_y_m = 0.0,
+        expect_hit = true,
+        exact_eq = true,
+      },
+      {
+        label = "SIZE=10 对基础 1.51 m 外侧安全交错",
+        first_size = 10,
+        pickup_size = false,
+        sep_x_m = 0.0,
+        offset_y_m = 1.51,
+        expect_hit = false,
+      },
+      {
+        label = "SIZE=5+1 拾取对基础 1.25 m 内侧接触",
+        first_size = 5,
+        pickup_size = true,
+        sep_x_m = 0.0,
+        offset_y_m = 1.25,
+        expect_hit = true,
+      },
+      {
+        label = "SIZE=5+1 拾取对基础 1.35 m 外侧安全交错",
+        first_size = 5,
+        pickup_size = true,
+        sep_x_m = 0.0,
+        offset_y_m = 1.35,
+        expect_hit = false,
+      },
+    }
+
+    for _, case in ipairs(cases) do
+      local second_start_x_m = 47.5 + case.sep_x_m
+      local float_values = { 0.0, first_start_x_m, 0.0, math.pi, second_start_x_m, case.offset_y_m }
+      local int_values = { case.pickup_size and SIZE_PICKUP_ROLL or 1 }
+      if case.pickup_size then
+        float_values[#float_values + 1] = first_start_x_m + 6 * 0.5
+        float_values[#float_values + 1] = 0.0
+      else
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = -80.0
+      end
+      for _ = 2, 30 do
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = -80.0
+      end
+
+      local sim = Core.Simulation.new({ rng = build_exact_rng(float_values, int_values) })
+      Helpers.submit_spawns(sim, {
+        { account_id = "acc-first", color_index = 1 },
+        { account_id = "acc-second", color_index = 2 },
+      }, {
+        ["acc-first"] = { SPEED = 5, SIZE = case.first_size },
+        ["acc-second"] = { SPEED = 5 },
+      })
+      assert.are.equal(SPAWN_TICK, sim:step())
+      Helpers.step_to(sim, target_tick - 1)
+      sim:drain_events()
+
+      local before = sim:snapshot()
+      local first_before = Helpers.find_snake(before, "acc-first")
+      local second_before = Helpers.find_snake(before, "acc-second")
+      assert.is_not_nil(first_before, case.label)
+      assert.is_not_nil(second_before, case.label)
+      assert.are.equal(0, first_before.buffs.protection_ticks, case.label)
+      assert.are.equal(0, second_before.buffs.protection_ticks, case.label)
+      local expected_tier = case.first_size + (case.pickup_size and 1 or 0)
+      assert.are.equal(expected_tier, first_before.attributes.size_tier, case.label)
+      local first_id = first_before.entity_id
+      local second_id = second_before.entity_id
+      local threshold_m = Formulas.effectiveDiameterM(case.first_size, case.pickup_size and 1 or 0, false) / 2
+        + Config.SNAKE.BASE_COLLISION_RADIUS_M
+
+      assert.are.equal(target_tick, sim:step())
+      local death_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+      if case.expect_hit then
+        assert.are.equal(0, #sim:snapshot().snakes, case.label)
+        assert.are.equal(2, #death_events, case.label)
+        local by_entity = {}
+        for _, event in ipairs(death_events) do
+          assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, event.cause, case.label)
+          by_entity[event.entity_id] = event
+        end
+        assert.are.equal(second_id, by_entity[first_id].killer_id, case.label)
+        assert.are.equal(first_id, by_entity[second_id].killer_id, case.label)
+        if case.exact_eq then
+          local dx_m = by_entity[first_id].x_m - by_entity[second_id].x_m
+          local dy_m = by_entity[first_id].y_m - by_entity[second_id].y_m
+          assert.are.equal(threshold_m * threshold_m, dx_m * dx_m + dy_m * dy_m, case.label)
+        end
+      else
+        assert.are.equal(0, #death_events, case.label)
+        local crossed = false
+        for tick = target_tick + 1, 120 do
+          assert.are.equal(tick, sim:step())
+          assert.are.equal(0, #Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH), case.label)
+          local snap = sim:snapshot()
+          local first_now = Helpers.find_snake(snap, "acc-first")
+          local second_now = Helpers.find_snake(snap, "acc-second")
+          if first_now.x_m > second_now.x_m + 3.0 then
+            crossed = true
+            break
+          end
+        end
+        assert.is_true(crossed, case.label .. " 双方应真实交错且零死亡")
+      end
+    end
+  end)
+
+  it("无保护判墙遵循等边界致死与近内缘存活，并覆盖正 X 与负 Y 轴体型缩放", function()
+    local observe_tick = 95
+    local travel_m = (observe_tick - 1) * 0.5
+    local cases = {
+      { label = "基础东墙 99.50 等边界致死", axis = "+X", size = 0, target = 99.5, expect_die = true },
+      { label = "基础东墙 99.49 内侧存活", axis = "+X", size = 0, target = 99.49, expect_die = false },
+      { label = "SIZE=10 东墙 99.00 等边界致死", axis = "+X", size = 10, target = 99.0, expect_die = true },
+      { label = "SIZE=10 东墙 98.99 内侧存活", axis = "+X", size = 10, target = 98.99, expect_die = false },
+      { label = "SIZE=10 南墙 -99.00 等边界致死", axis = "-Y", size = 10, target = -99.0, expect_die = true },
+      { label = "SIZE=10 南墙 -98.99 内侧存活", axis = "-Y", size = 10, target = -98.99, expect_die = false },
+    }
+
+    for _, case in ipairs(cases) do
+      local heading_rad = case.axis == "+X" and 0.0 or (-math.pi / 2)
+      local start_x_m = case.axis == "+X" and (case.target - travel_m) or 0.0
+      local start_y_m = case.axis == "-Y" and (case.target + travel_m) or 0.0
+      local float_values = { heading_rad, start_x_m, start_y_m }
+      for _ = 1, 25 do
+        float_values[#float_values + 1] = -80.0
+        float_values[#float_values + 1] = 80.0
+      end
+      local sim = Core.Simulation.new({ rng = build_exact_rng(float_values, {}) })
+      Helpers.submit_spawns(sim, { { account_id = "acc-wall", color_index = 1 } }, {
+        ["acc-wall"] = { SPEED = 5, SIZE = case.size },
+      })
+      assert.are.equal(SPAWN_TICK, sim:step())
+      Helpers.step_to(sim, observe_tick - 1)
+      sim:drain_events()
+
+      local prev_snake = Helpers.find_snake(sim:snapshot(), "acc-wall")
+      assert.is_not_nil(prev_snake, case.label .. " 前一拍应存活")
+      assert.are.equal(0, prev_snake.buffs.protection_ticks, case.label .. " 应处于无保护状态")
+
+      assert.are.equal(observe_tick, sim:step())
+      local death_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+      local snake_at_observe = Helpers.find_snake(sim:snapshot(), "acc-wall")
+      if case.expect_die then
+        assert.is_nil(snake_at_observe, case.label)
+        assert.are.equal(1, #death_events, case.label)
+        assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_events[1].cause, case.label)
+        assert.is_nil(death_events[1].killer_id, case.label)
+        local coord = case.axis == "+X" and death_events[1].x_m or death_events[1].y_m
+        assert.are.equal(case.target, coord, case.label)
+      else
+        assert.is_not_nil(snake_at_observe, case.label .. " 近内缘当拍应存活")
+        assert.are.equal(0, #death_events, case.label)
+        local coord = case.axis == "+X" and snake_at_observe.x_m or snake_at_observe.y_m
+        assert.is_near(case.target, coord, EPSILON, case.label)
+        assert.are.equal(observe_tick + 1, sim:step())
+        local next_deaths = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+        assert.are.equal(1, #next_deaths, case.label .. " 下一拍越界应以 WALL 死亡")
+        assert.are.equal(Protocol.DEATH_CAUSES.WALL, next_deaths[1].cause, case.label)
+      end
+    end
   end)
 
   it("蛇头绕圈穿过自身蛇身不死亡", function()
