@@ -60,6 +60,8 @@ describe("common.arena_rules 公开门面：Formulas 共享纯公式", function(
   end)
 
   it("移动速度按永久与局内共用 30 档上限换算，并支持 SpeedBoots 突破", function()
+    assert.are.equal(100, Formulas.effectiveSpeedPercent(-3, 0, false))
+    assert.are.equal(10, Formulas.effectiveSpeedMps(-3, 0, false, false, false))
     assert.are.equal(100, Formulas.effectiveSpeedPercent(0, 0, false))
     assert.are.equal(10, Formulas.effectiveSpeedMps(0, 0, false, false, false))
     assert.are.equal(170, Formulas.effectiveSpeedPercent(3, 4, false))
@@ -78,11 +80,6 @@ describe("common.arena_rules 公开门面：Formulas 共享纯公式", function(
     assert.are.equal(5, Formulas.effectiveSpeedMps(30, 0, true, true, false))
     assert.are.equal(50, Formulas.effectiveSpeedMps(30, 0, true, true, true))
     assert.are.equal(50, Formulas.effectiveSpeedMps(30, 0, true, false, false))
-  end)
-
-  it("速度负档位按 0 档下限处理", function()
-    assert.are.equal(100, Formulas.effectiveSpeedPercent(-3, 0, false))
-    assert.are.equal(10, Formulas.effectiveSpeedMps(-3, 0, false, false, false))
   end)
 
   it("体型与跟随间距按永久与局内共用上限换算，并支持 Giantize 突破", function()

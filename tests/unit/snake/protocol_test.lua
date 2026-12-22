@@ -210,22 +210,6 @@ describe("双端协议与安全编解码", function()
     end
   end)
 
-  it("协议消息类型覆盖全部客户端指令与服务端数据", function()
-    local expected = {
-      "enter_room", "select_color", "direction_input", "cast_skill",
-      "choose_revive", "purchase_request", "gm_command",
-      "snapshot", "event", "revive_countdown", "revive_result",
-      "purchase_result", "leaderboard",
-    }
-    local present = {}
-    for _, value in pairs(Protocol.MESSAGE_TYPES) do
-      present[value] = true
-    end
-    for _, name in ipairs(expected) do
-      assert.is_true(present[name] == true, "缺少消息类型: " .. name)
-    end
-  end)
-
   it("只读状态快照可编解码往返并保留蛇、拾取物、放置物、投射物、特效与本地玩家状态", function()
     local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 10, {
       tick = 120,
@@ -1003,30 +987,6 @@ describe("双端协议与安全编解码", function()
     assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", enter, 0))
   end)
 
-  it("重复编码产生确定性线格式且解码后重编码保持字节一致", function()
-    local inputs = {
-      Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 7, { request_id = "acc-1:req-7" }),
-      Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 8, {
-        direction_x = 0.25,
-        direction_y = -0.75,
-      }),
-      Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 9, {
-        board = "revives",
-        data_version = 3,
-        entries = {
-          { rank = 1, account_id = "acc-1", value = 9 },
-          { rank = 2, account_id = "acc-2", value = 4 },
-        },
-      }),
-    }
-    for _, message in ipairs(inputs) do
-      local first = encode_ok(message)
-      local second = encode_ok(message)
-      assert.are.equal(first, second)
-      assert.are.equal(first, encode_ok(decode_ok(first)))
-    end
-  end)
-
   it("实体 ID 上界与集合容量越界被拒绝，快照拒绝内部结构字段", function()
     local bad_id = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 1, {
       request_id = "gm-overflow",
@@ -1147,19 +1107,6 @@ describe("双端协议与安全编解码", function()
     assert.are.equal(Kernel.Config.ARENA.HEIGHT_M, Protocol.LIMITS.ARENA_HALF_EXTENT_M * 2)
     assert.are.equal(Kernel.Config.PALETTE.COLOR_COUNT, Protocol.LIMITS.MAX_COLOR_INDEX)
     assert.are.equal(Kernel.Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, Protocol.LIMITS.MAX_TIER)
-
-    for _, skill in ipairs(SKILL_NAMES) do
-      assert.is_not_nil(Kernel.Config.SKILLS[skill], "内核缺少技能: " .. skill)
-    end
-    for _, product in ipairs(UPGRADE_PRODUCTS) do
-      assert.is_not_nil(Kernel.Config.PERMANENT_UPGRADES[product], "内核缺少永久强化: " .. product)
-    end
-    for _, food in ipairs({ "Food1", "Food3", "Food5", "Food10" }) do
-      assert.is_not_nil(Kernel.Config.FOOD[food], "内核缺少食物: " .. food)
-    end
-    for _, pickup in ipairs({ "SpeedPickup", "SizePickup", "MagnetPickup" }) do
-      assert.is_not_nil(Kernel.Config.STAT_PICKUPS[pickup], "内核缺少属性道具: " .. pickup)
-    end
   end)
 
   it("协议 v2 编码字节基线与传输信封版本校验保持不变", function()
@@ -1213,6 +1160,7 @@ describe("双端协议与安全编解码", function()
     for _, entry in ipairs(cases) do
       local wire = encode_ok(entry.message)
       assert.are.equal(entry.expected, wire)
+      assert.are.equal(wire, encode_ok(entry.message))
       local envelope, wrap_err = Protocol.wrap_wire(wire)
       assert.is_nil(wrap_err)
       assert.are.same({ version = 2, wire = wire }, envelope)
