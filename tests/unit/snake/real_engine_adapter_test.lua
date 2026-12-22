@@ -869,7 +869,11 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(0, first.Anchor.x)
     assert.are.equal(0, first.Anchor.y)
     -- HUD 冷暗玻璃底板必须与 ui_layout 单一真源给出的 hud_card 完全一致。
-    local frame = assert(UiLayout.compute(1280, 720))
+    local frame = UiLayout.new_frame()
+    assert.is_true(UiLayout.compute_into(1280, 720, frame))
+    assert.are.same({ x = 32, y = 136, w = 176, h = 132 }, {
+      x = frame.hud_card.x, y = frame.hud_card.y, w = frame.hud_card.w, h = frame.hud_card.h,
+    })
     assert.are.equal("EUIImage", first.unit_type)
     assert_engine_rect(first, engine_rect_of(frame.hud_card, 720), "HUD 冷暗底板")
 
@@ -923,9 +927,13 @@ describe("真实引擎宿主接入与入口启动", function()
     ---@param sw number
     ---@param sh number
     ---@param portrait boolean
+    local viewport_frame = UiLayout.new_frame()
     local function assert_viewport(sw, sh, portrait)
-      local frame = assert(UiLayout.compute(sw, sh))
+      assert.is_true(UiLayout.compute_into(sw, sh, viewport_frame))
+      local frame = viewport_frame
       local scale = frame.scale
+      assert.is_true(scale >= UiLayout.MIN_SCALE and scale <= UiLayout.MAX_SCALE)
+      assert.are.equal(portrait, frame.is_portrait)
       local caption_font = LayoutUtil.scaled_font(UiTokens.FONT_SIZE.CAPTION, scale, 12)
 
       -- 移动端控件与 HUD 外框必须逐像素等于布局真源。
@@ -1682,7 +1690,7 @@ describe("真实引擎宿主接入与入口启动", function()
       for _ = 1, 60 do
         fake:advance_frame(1 / 60)
       end
-      assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+      fake.run_service.FrameUpdate:Fire(1 / 60)
     end)
     assert.is_true(ok, tostring(err))
 
@@ -1784,13 +1792,13 @@ describe("真实引擎宿主接入与入口启动", function()
     end
 
     push_known_snake_snapshot(fake, 20, -5, false, 2)
-    ClientApp.Bootstrap.advance(0)
+    fake.run_service.FrameUpdate:Fire(0)
     fail_position_writes = true
-    ClientApp.Bootstrap.advance(1)
+    fake.run_service.FrameUpdate:Fire(1)
     fail_position_writes = false
     in_recovery = true
     for _ = 1, 5 do
-      ClientApp.Bootstrap.advance(0)
+      fake.run_service.FrameUpdate:Fire(0)
     end
     in_recovery = false
     assert.is_true(recovered_position_writes > 0, "临时 Position 写入失败恢复后必须重新触发 Position 宿主写入")

@@ -22,6 +22,15 @@
 
 `server/gate/api.lua` 只公开 `Host`。损坏档案、存储冲突与购买补偿的底层异常测试经 `tests/support/server_gate_harness.lua` 注入存储替身，覆盖不减少，但测试专用构造器不进入生产门面。
 
+`Host` 的以下公开方法属于正式运维 API（与 open issue #61 User Story 9 对齐），不是纯测试观察接口：
+
+- `Host.load_account(player)`：校验并解析玩家账号、重挂该玩家连接并经宿主任务服务重载档案；未挂载、非法玩家或重载失败返回明确失败与错误码。
+- `Host.retry_pending_purchase(account_id)` 与 `Host.retry_pending_leaderboards()`：按既有幂等规则补完单账号待决购买（不重启支付）和待写榜单增量；未挂载或补写失败返回失败原因。
+- `Host.refresh_leaderboard(board, limit)`：读取榜单快照并构造协议榜单消息向客户端广播，保留同步/异步任务完成与错误返回语义。
+- `Host.get_account_status(account_id)` 与 `Host.get_account_errors()`：排障查询入口，分别返回账号档案状态字符串（`unloaded`/`loading`/`loaded`/`load_failed`，未挂载时返回 `unloaded`）以及持久化与购买错误的深拷贝列表（未挂载时返回空列表），不交出内部可变状态。
+
+测试同样可以通过这些公开运维边界验证运维契约，但不得另加只为测试观察内部状态的方法或读取内部可变表。
+
 不为消除一条单向引用把 RGB、布局工具或只读代理搬到双端规则模块。配色表现留在客户端；色号范围、校验与线格式在首批不变。面板工厂保留实际尺寸和坐标转换，各面板继续决定自己的缩放基准。不为归档和榜单造一个叫 `datacenter` 的模块，也不把时钟与帧回调统一叫 `watchdog`。
 
 ## 迁移必须保留的行为
@@ -41,7 +50,11 @@
 
 - `client.arena_view.api` 只公开 `ArenaView` 与共享 `Config`。`ArenaView` 统一接收下行消息：快照通过协议校验和单调序号/拍号门禁后才同时驱动实体与技能表现，事件不被快照门禁拦截；无渲染工厂时可纯数据运行。投影、插值、相机、外观、描述模型与渲染同步器均为模块内部实现，不再经 `client.gate.api` 或视图门面导出。
 - 保留两条独立渲染流。实体与相机消费接受后的快照和每帧时间差，技能表现消费快照与事件。两条流各自分配描述符 ID、持有 `Renderer` 和句柄表，仅共用由宿主注入的单一工厂与同一份已解析外观；描述符 ID 相同也不互相回收。渲染异常在视图内部隔离，会话销毁逐句柄释放两边句柄，失败句柄保留供幂等重试。见[深视图](../../client/arena_view/arena_view.lua)和[渲染器](../../client/arena_view/renderer.lua)。
-- `client.gate.api` 只保留 `Bootstrap` 与 `Input`。宿主通过 `Bootstrap.attach_visual_factory` 幂等挂接单一工厂，该动作只返回成功布尔值，不交出活动会话；通过 `Bootstrap.view()` 返回的复用只读快照观察实体、面板输入和相机目标。World 就绪可独立于 UI 触发冷启动补挂。不再暴露 `projection()`、`visual_model()` 或手工拼装渲染流的入口。米到引擎单位、左下角坐标和相机副作用仍留在宿主适配层。
+- `client.gate.api` 只保留 `Bootstrap` 与 `Input`。`Input` 是纯输入模块的公开门面（构造器、`REASONS` 与输入节流/意图接口），测试与外部调用方经它使用纯输入能力，不得绕过门面深引 `client.gate.input`。
+- 宿主通过 `Bootstrap.attach_visual_factory` 幂等挂接单一工厂，该动作只返回成功布尔值，不交出活动会话；通过 `Bootstrap.view()` 返回的复用只读快照观察实体、面板输入和相机目标。`Bootstrap.view()` 与 `Bootstrap.input()` 同时是实机冒烟工具的公开观察/挂载检查扩展点：`tools/smoke.lua` 的 `MOUNT_CODE` 与 `TICK_CODE` 字符串探针在编辑器内通过二者确认挂载并读取 `latest_tick`。因此即使仓库静态 Lua 直调看似只在测试中出现，也不得把它们当 test-only 导出删除。
+- `Bootstrap.init(options)` 的 `options` 是公开的宿主初始化配置边界，不是私有字段后门：`auto_mount` 决定是否立即挂载 UI 并发起入场；`local_account_id` 是可选显式本地账号种子，传入时经 `AccountToken.encode` 编码后用于 `ArenaView` 本地账号归属，缺省时走 `resolve_local_account_id()` 从宿主 `Players.LocalPlayer` 解析，并在后续 `FrameUpdate` 中补解析延迟就绪的账号，保留它可让宿主集成与隔离多账号宿主夹具在不改引擎玩家身份的前提下指定明确账号；`visual_config` 是可选外观/资源配置覆盖，原样传给 `ArenaView.new({ config = visual_config })`，用于自定义模型/资产映射与资源缺失回退验证，缺省使用视图共享默认配置。
+- 客户端帧推进唯一生产路径是 `RunService.FrameUpdate` 回调（含时间差合法性检查、视图与输入推进、相机同步、入场重试、冷启动补挂与视口轮询）。测试通过假宿主 `run_service.FrameUpdate` 信号驱动同一路径；不在 `Bootstrap` 门面暴露手工步进方法。`Bootstrap.advance` 已移除。World 就绪可独立于 UI 触发冷启动补挂。不再暴露 `projection()`、`visual_model()` 或手工拼装渲染流的入口。米到引擎单位、左下角坐标和相机副作用仍留在宿主适配层。
+- 布局计算的唯一公开入口是 `client.arena_panels.api` 的 `Layout.new_frame()` 预分配缓冲与 `Layout.compute_into(sw, sh, frame)` 原地写入（返回是否成功）。返回新表的 `Layout.compute` 包装已移除，面板、宿主适配与测试统一复用调用方提供的 frame，布局关键几何仍以 `ui_layout.lua` 为单一真源。
 - 所有已挂载且消费快照的面板都接收接受后的快照，包括隐藏的复活面板。面板模型根据最新快照决定显隐，接入只协调遮挡。榜单消息和购买、复活回执仍走各自入口。面板发出意图，不本地结算；保留 `Init` 创建节点与 `Update`、`Relayout` 原地更新。选色失败后如何退出等待态是单独的行为变更，不并入目录迁移。见[当前面板更新](../../client/gate/bootstrap.lua#L1521)。
 
 ## 落地顺序与验收

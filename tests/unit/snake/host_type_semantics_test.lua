@@ -160,7 +160,7 @@ describe("宿主引擎 type() 语义回归", function()
         fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(
           Protocol.encode_envelope(make_snapshot(1, 12, -8))
         )
-        ClientApp.Bootstrap.advance(1 / 60)
+        fake.run_service.FrameUpdate:Fire(1 / 60)
         outcome.has_target = ClientApp.Bootstrap.view().camera.has_target
         outcome.first_focus = world.camera.Focus
         outcome.focus_x_before = world.camera.Focus and world.camera.Focus.x
@@ -170,7 +170,7 @@ describe("宿主引擎 type() 语义回归", function()
           fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(
             Protocol.encode_envelope(make_snapshot(seq, 12 + seq * 2, -8 + seq))
           )
-          ClientApp.Bootstrap.advance(1 / 60)
+          fake.run_service.FrameUpdate:Fire(1 / 60)
         end
 
         outcome.after_calls = world.vector3_calls

@@ -1219,6 +1219,25 @@ describe("repo mechanical contracts", function()
     assert.are.same({ "initialize_pending", "step" }, ai_exports)
   end)
 
+  it("客户端与布局公开模块不暴露已拆除的手工步进和分配包装", function()
+    local client_app = require("client.gate.api")
+    local ui_kit = require("client.arena_panels.api")
+    assert.is_nil(client_app.Bootstrap.advance)
+    assert.is_nil(ui_kit.Layout.compute)
+    assert.is_function(client_app.Bootstrap.view)
+    assert.is_function(client_app.Bootstrap.input)
+    assert.is_function(ui_kit.Layout.compute_into)
+    assert.is_function(ui_kit.Layout.new_frame)
+    assert.is_table(client_app.Input)
+
+    local client_exports = {}
+    for key in pairs(client_app) do
+      client_exports[#client_exports + 1] = key
+    end
+    table.sort(client_exports)
+    assert.are.same({ "Bootstrap", "Input" }, client_exports)
+  end)
+
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()
     local violations = collect_unit_facade_violations()
     assert.are.same({}, violations, table.concat(violations, "\n"))

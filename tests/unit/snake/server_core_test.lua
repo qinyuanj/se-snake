@@ -31,10 +31,35 @@ end
 local function assert_read_only_pairs(proxy)
   local iter, state, var = pairs(proxy)
   assert.is_function(iter)
-  assert.are_not.equal("table", type(state), "pairs 的 state 不得暴露可变表")
-  if type(var) == "table" then
-    pcall(rawset, var, "__pairs_probe", true)
+  local probe_key = "__pairs_probe_key"
+  local probe_value = {}
+  assert.is_nil(proxy[probe_key], "代理不得预先存在测试探针键")
+
+  local before_count = 0
+  for _ in pairs(proxy) do
+    before_count = before_count + 1
   end
+  if type(state) == "table" then
+    local write_ok = pcall(function()
+      state[probe_key] = probe_value
+    end)
+    local wrote_state = state[probe_key] ~= nil or rawget(state, probe_key) ~= nil
+    if wrote_state then
+      pcall(function()
+        state[probe_key] = nil
+      end)
+    end
+    assert.is_true(
+      not write_ok or not wrote_state,
+      "pairs 的 state 不得允许写入生效或暴露可写底表"
+    )
+  end
+  local after_count = 0
+  for _ in pairs(proxy) do
+    after_count = after_count + 1
+  end
+  assert.are.equal(before_count, after_count, "state 写入尝试不得改变枚举结果")
+  assert.is_nil(proxy[probe_key], "state 写入尝试不得污染代理读取")
 
   local manual = {}
   local manual_keys = {}
@@ -61,7 +86,8 @@ local function assert_read_only_pairs(proxy)
   for key_name, item in pairs(manual) do
     assert.are.equal(item, iterated[key_name])
   end
-  assert.is_nil(manual.__pairs_probe, "var 写入不得污染 pairs 遍历结果")
+  assert.is_nil(manual[probe_key], "手工迭代结果不得包含探针键")
+  assert.is_nil(iterated[probe_key], "pairs 枚举结果不得包含探针键")
   assert.is_nil(next(proxy), "外部写入 pairs 返回值不得给代理添加原始键")
   return manual, manual_keys
 end

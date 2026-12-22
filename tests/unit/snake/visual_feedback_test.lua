@@ -909,7 +909,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
         placed = { mine_placed },
       })
     )))
-    assert.is_true(ClientApp.Bootstrap.advance(CLIENT_FRAME_DT_S))
+    fake.run_service.FrameUpdate:Fire(CLIENT_FRAME_DT_S)
     assert.is_not_nil(world.camera.CFrame)
     local camera_focus = world.camera.Focus
     assert.is_not_nil(camera_focus)
@@ -950,7 +950,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
       })
     )))
     for _ = 1, INTERP_SETTLE_FRAMES do
-      assert.is_true(ClientApp.Bootstrap.advance(CLIENT_FRAME_DT_S))
+      fake.run_service.FrameUpdate:Fire(CLIENT_FRAME_DT_S)
     end
     assert.is_true(shield_unit.destroyed)
     assert.are.equal(1, shield_unit.destroy_calls)
@@ -995,7 +995,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(0, view.snakes[1].x_m)
     assert.are.equal(0, view.snakes[1].y_m)
 
-    assert.is_true(ClientApp.Bootstrap.advance(1 / 30))
+    fake.run_service.FrameUpdate:Fire(1 / 30)
     view = assert(ClientApp.Bootstrap.view())
     assert.are.equal(11, view.render_tick)
     assert.is_near(1, view.snakes[1].x_m, 1e-9)
@@ -1043,7 +1043,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
         },
       })
     )))
-    assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    fake.run_service.FrameUpdate:Fire(1 / 60)
     assert.is_not_nil(world.camera.CFrame)
     assert.are.equal(6, #world.created)
     assert.are.equal(0, world.destroy_count)
@@ -1109,7 +1109,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
         },
       })
     )))
-    assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    fake.run_service.FrameUpdate:Fire(1 / 60)
     assert.is_not_nil(world.camera.CFrame)
     local vector_calls_before = world.vector3_calls
     local cframe_calls_before = world.cframe_lookalong_calls
@@ -1153,7 +1153,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     )))
     assert.are.equal(vector_calls_before, world.vector3_calls)
     for _ = 1, 10 do
-      assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+      fake.run_service.FrameUpdate:Fire(1 / 60)
     end
     assert.are.equal(vector_calls_before, world.vector3_calls)
     assert.are.equal(cframe_calls_before + 10, world.cframe_lookalong_calls)
