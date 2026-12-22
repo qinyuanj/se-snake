@@ -1,6 +1,6 @@
 -- 宿主集成测试共享辅助函数：复用指令发送、账号存档构造与快照查询。
 local Protocol = require("common.arena_messages.api").Protocol
-local ServerApp = require("server.gate.api")
+local ServerApp = require("tests.support.server_gate_harness")
 
 local HostTestHelpers = {}
 

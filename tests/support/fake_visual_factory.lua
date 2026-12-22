@@ -14,12 +14,24 @@ local FakeHandle = {}
 FakeHandle.__index = FakeHandle
 
 function FakeHandle:update(descriptor)
+  if self.owner.assert_read_only then
+    local ok = pcall(function()
+      descriptor.read_only_probe = true
+    end)
+    assert.is_false(ok, "注入工厂收到的渲染描述必须只读")
+  end
   self.record.descriptor = copy_value(descriptor)
   self.record.update_count = self.record.update_count + 1
   self.owner.update_count = self.owner.update_count + 1
 end
 
 function FakeHandle:destroy()
+  self.record.destroy_attempt_count = self.record.destroy_attempt_count + 1
+  if self.record.destroy_error ~= nil then
+    local destroy_error = self.record.destroy_error
+    self.record.destroy_error = nil
+    error(destroy_error)
+  end
   if self.record.destroyed then
     return
   end
@@ -32,8 +44,10 @@ end
 local FakeVisualFactory = {}
 FakeVisualFactory.__index = FakeVisualFactory
 
-function FakeVisualFactory.new()
+function FakeVisualFactory.new(options)
+  options = options or {}
   return setmetatable({
+    assert_read_only = options.assert_read_only == true,
     records = {},
     order = {},
     create_count = 0,
@@ -44,10 +58,17 @@ function FakeVisualFactory.new()
 end
 
 function FakeVisualFactory:create(descriptor)
+  if self.assert_read_only then
+    local ok = pcall(function()
+      descriptor.read_only_probe = true
+    end)
+    assert.is_false(ok, "注入工厂收到的渲染描述必须只读")
+  end
   local record = {
     id = descriptor.id,
     descriptor = copy_value(descriptor),
     update_count = 0,
+    destroy_attempt_count = 0,
     destroyed = false,
     active = true,
   }

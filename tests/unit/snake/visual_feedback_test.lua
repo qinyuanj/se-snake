@@ -1,9 +1,11 @@
-local VisualFeedback = require("client.arena_view.api")
+local ArenaViewApi = require("client.arena_view.api")
 local ClientApp = require("client.gate.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
 local FakeVisualFactory = require("tests.support.fake_visual_factory")
+local VisualSnapshots = require("tests.support.visual_snapshots")
+local FakeWorld = require("tests.support.fake_world")
 
 local function copy_table(source)
   if type(source) ~= "table" then
@@ -67,7 +69,7 @@ local function snapshot_snake(entity_id, x_m, y_m, color_index, golden_bell_tick
 end
 
 local function new_visual_view(factory, config)
-  return VisualFeedback.ArenaView.new({ config = config, factory = factory })
+  return ArenaViewApi.ArenaView.new({ config = config, factory = factory })
 end
 
 local function receive_visual(arena_view, message)
@@ -76,8 +78,9 @@ local function receive_visual(arena_view, message)
     assert.is_true(accepted, error_code)
   else
     assert.is_false(accepted, error_code)
+    assert.is_nil(error_code)
   end
-  return true
+  return accepted, error_code
 end
 
 local APPEARANCE_FIELDS = {
@@ -107,7 +110,7 @@ end
 
 describe("client 视觉反馈配置与外观映射", function()
   it("12 种配色全部存在且 RGB 两两可区分", function()
-    local palette = VisualFeedback.Config.PALETTE
+    local palette = ArenaViewApi.Config.PALETTE
     assert.are.equal(12, #palette)
     local seen = {}
     for index = 1, 12 do
@@ -128,31 +131,14 @@ describe("client 视觉反馈配置与外观映射", function()
     local food_view = new_visual_view(food_factory)
     receive_visual(food_view, snapshot_message(1, 70, {
       pickups = {
-        {
-          entity_id = 94,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD5,
-          x_m = 6,
-          y_m = 7,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
+        VisualSnapshots.food5_pickup(),
       },
     }))
     local mine_factory = FakeVisualFactory.new()
     local mine_view = new_visual_view(mine_factory)
     receive_visual(mine_view, snapshot_message(1, 70, {
       placed = {
-        {
-          entity_id = 95,
-          kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-          owner_id = 7,
-          color_index = 8,
-          x_m = 6,
-          y_m = 7,
-          radius_m = 0,
-          remaining_ticks = 1800,
-          activation_ticks = 0,
-          disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-        },
+        VisualSnapshots.disguise_mine(),
       },
     }))
     local food5 = food_factory:find_active("Pickup").descriptor
@@ -174,18 +160,7 @@ describe("client 视觉反馈配置与外观映射", function()
     local arena_view = new_visual_view(factory, config)
     receive_visual(arena_view, snapshot_message(1, 70, {
       placed = {
-        {
-          entity_id = 95,
-          kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-          owner_id = 7,
-          color_index = 8,
-          x_m = 6,
-          y_m = 7,
-          radius_m = 0,
-          remaining_ticks = 1800,
-          activation_ticks = 0,
-          disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-        },
+        VisualSnapshots.disguise_mine(),
       },
     }))
     local resolved = factory:find_active("DisguiseMine").descriptor
@@ -207,13 +182,7 @@ describe("client 视觉反馈配置与外观映射", function()
     })
     receive_visual(arena_view, snapshot_message(1, 70, {
       pickups = {
-        {
-          entity_id = 94,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD5,
-          x_m = 6,
-          y_m = 7,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
+        VisualSnapshots.food5_pickup(),
       },
     }))
     local resolved = factory:find_active("Pickup").descriptor
@@ -221,9 +190,9 @@ describe("client 视觉反馈配置与外观映射", function()
     assert.is_nil(resolved.model_id)
     assert.is_nil(resolved.effect_id)
     assert.is_nil(resolved.audio_id)
-    assert.are.equal(VisualFeedback.Config.SHAPES.sphere.mesh, resolved.mesh_id)
-    assert.are.equal(VisualFeedback.Config.SHAPES.sphere.mesh, resolved.fallback_mesh_id)
-    assert.are.equal(VisualFeedback.Config.FALLBACK_ICON, resolved.icon_id)
+    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, resolved.mesh_id)
+    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, resolved.fallback_mesh_id)
+    assert.are.equal(ArenaViewApi.Config.FALLBACK_ICON, resolved.icon_id)
   end)
 end)
 
@@ -280,7 +249,7 @@ describe("client 视觉反馈生命周期", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
 
-    assert.is_true(receive_visual(arena_view, event_message(1, {
+    assert.is_false(receive_visual(arena_view, event_message(1, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_CAST,
         tick = 10,
@@ -333,7 +302,7 @@ describe("client 视觉反馈生命周期", function()
     assert.are.equal(20, explosion.descriptor.x_m)
     assert.are.equal(5, explosion.descriptor.radius_m)
     assert.are.equal(
-      VisualFeedback.Config.TIMING.InkBombExplosionTicks,
+      ArenaViewApi.Config.TIMING.InkBombExplosionTicks,
       explosion.descriptor.remaining_ticks
     )
 
@@ -350,7 +319,7 @@ describe("client 视觉反馈生命周期", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
 
-    assert.is_true(receive_visual(arena_view, event_message(1, {
+    assert.is_false(receive_visual(arena_view, event_message(1, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_CAST,
         tick = 20,
@@ -411,7 +380,7 @@ describe("client 视觉反馈生命周期", function()
     assert.are.equal(50, pool.descriptor.entity_id)
     assert.are.equal(888, pool.descriptor.remaining_ticks)
 
-    assert.is_true(receive_visual(arena_view, event_message(4, {
+    assert.is_false(receive_visual(arena_view, event_message(4, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_EXPIRE,
         tick = 34,
@@ -429,7 +398,7 @@ describe("client 视觉反馈生命周期", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
 
-    assert.is_true(receive_visual(arena_view, event_message(1, {
+    assert.is_false(receive_visual(arena_view, event_message(1, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_CAST,
         tick = 30,
@@ -489,7 +458,7 @@ describe("client 视觉反馈生命周期", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
 
-    assert.is_true(receive_visual(arena_view, event_message(1, {
+    assert.is_false(receive_visual(arena_view, event_message(1, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_CAST,
         tick = 40,
@@ -539,7 +508,7 @@ describe("client 视觉反馈生命周期", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
 
-    assert.is_true(receive_visual(arena_view, event_message(1, {
+    assert.is_false(receive_visual(arena_view, event_message(1, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_CAST,
         tick = 50,
@@ -585,7 +554,7 @@ describe("client 视觉反馈生命周期", function()
     local turret = factory:find_active("AutoTurret")
     assert.are.equal(90, turret.descriptor.entity_id)
     assert.are.equal(8, turret.descriptor.color_index)
-    assert.are.same(VisualFeedback.Config.PALETTE[8].rgb, copy_table(turret.descriptor.color))
+    assert.are.same(ArenaViewApi.Config.PALETTE[8].rgb, copy_table(turret.descriptor.color))
     local attack = factory:find_active("AutoTurretAttack")
     assert.are.equal("attacking", attack.descriptor.phase)
     assert.are.equal(2, attack.descriptor.origin_x_m)
@@ -612,7 +581,7 @@ describe("client 视觉反馈生命周期", function()
     assert.is_true(factory.records[attack.id].active)
     assert.are.equal(1, factory.records[attack.id].descriptor.remaining_ticks)
     turret = factory:find_active("AutoTurret")
-    assert.are.same(VisualFeedback.Config.PALETTE[12].rgb, copy_table(turret.descriptor.color))
+    assert.are.same(ArenaViewApi.Config.PALETTE[12].rgb, copy_table(turret.descriptor.color))
 
     assert.is_true(receive_visual(arena_view, snapshot_message(4, 56, {
       placed = {
@@ -633,7 +602,7 @@ describe("client 视觉反馈生命周期", function()
     assert.is_true(factory.records[attack.id].destroyed)
     assert.are.equal(1, factory.active_count)
 
-    assert.is_true(receive_visual(arena_view, event_message(5, {
+    assert.is_false(receive_visual(arena_view, event_message(5, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_EXPIRE,
         tick = 57,
@@ -651,7 +620,7 @@ describe("client 视觉反馈生命周期", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
 
-    assert.is_true(receive_visual(arena_view, event_message(1, {
+    assert.is_false(receive_visual(arena_view, event_message(1, {
       {
         event_type = Protocol.EVENT_TYPES.SKILL_CAST,
         tick = 59,
@@ -707,31 +676,14 @@ describe("client 视觉反馈生命周期", function()
     local food_view = new_visual_view(food_factory)
     receive_visual(food_view, snapshot_message(1, 70, {
       pickups = {
-        {
-          entity_id = 94,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD5,
-          x_m = 6,
-          y_m = 7,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
+        VisualSnapshots.food5_pickup(),
       },
     }))
     local food5 = food_factory:find_active("Pickup").descriptor
 
     assert.is_true(receive_visual(arena_view, snapshot_message(1, 70, {
       placed = {
-        {
-          entity_id = 95,
-          kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-          owner_id = 7,
-          color_index = 8,
-          x_m = 6,
-          y_m = 7,
-          radius_m = 0,
-          remaining_ticks = 1800,
-          activation_ticks = 0,
-          disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-        },
+        VisualSnapshots.disguise_mine(),
       },
     })))
     local mine = factory:find_active("DisguiseMine")
@@ -820,97 +772,6 @@ describe("client ArenaView 双渲染流描述符隔离与生命周期回收", fu
   end)
 end)
 
-local function install_fake_world(fake)
-  fake.enums.SkinSlotIndex = { ALL = 0, SLOT_1 = 1 }
-  fake.enums.ModelColorIndex = { MODEL_COLOR_1 = 1 }
-  local world = {
-    created = {},
-    destroy_count = 0,
-    vector3_calls = 0,
-    color3_calls = 0,
-    cframe_lookalong_calls = 0,
-    fail_meshes = {},
-    camera = {
-      Mode = nil,
-      Pitch = 0,
-      Distance = 0,
-      Focus = nil,
-      Position = nil,
-      CFrame = nil,
-    },
-  }
-  local previous_world = _G.World
-  local previous_vector3 = _G.Vector3
-  local previous_color3 = _G.Color3
-  local previous_cframe = _G.CFrame
-  _G.Vector3 = {
-    New = function(x, y, z)
-      world.vector3_calls = world.vector3_calls + 1
-      return { x = x, y = y, z = z }
-    end,
-  }
-  _G.Color3 = {
-    FromRGB = function(r, g, b)
-      world.color3_calls = world.color3_calls + 1
-      return { r = r, g = g, b = b }
-    end,
-  }
-  _G.CFrame = {
-    LookAlong = function(position, direction, up)
-      world.cframe_lookalong_calls = world.cframe_lookalong_calls + 1
-      return { position = position, direction = direction, up = up }
-    end,
-  }
-  _G.World = {
-    CurrentCamera = world.camera,
-    CreateUnit = function(_, unit_type, values)
-      local unit = {
-        unit_type = unit_type,
-        values = values,
-        mesh_attempts = {},
-        mesh_id = nil,
-        color_calls = {},
-        destroyed = false,
-        destroy_calls = 0,
-        Position = values.Position,
-        Scale = values.Scale,
-        ModelVisible = values.ModelVisible,
-        ModelAlpha = 1,
-      }
-      function unit:SetRenderMeshWithDefaultSkin(mesh_id)
-        self.mesh_attempts[#self.mesh_attempts + 1] = mesh_id
-        if world.fail_meshes[mesh_id] then
-          error("missing mesh: " .. tostring(mesh_id))
-        end
-        self.mesh_id = mesh_id
-      end
-      function unit:SetSlotModelColor(slot, color_index, color)
-        self.color_calls[#self.color_calls + 1] = {
-          slot = slot,
-          color_index = color_index,
-          color = color,
-        }
-      end
-      function unit:Destroy()
-        self.destroy_calls = self.destroy_calls + 1
-        if not self.destroyed then
-          self.destroyed = true
-          world.destroy_count = world.destroy_count + 1
-        end
-      end
-      world.created[#world.created + 1] = unit
-      return unit
-    end,
-  }
-  local function restore()
-    _G.World = previous_world
-    _G.Vector3 = previous_vector3
-    _G.Color3 = previous_color3
-    _G.CFrame = previous_cframe
-  end
-  return world, restore
-end
-
 describe("client.gate Bootstrap 视觉反馈宿主适配", function()
   local fake
   local restore_world
@@ -932,10 +793,10 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
 
   it("快照与领域事件经 Bootstrap 驱动 World:CreateUnit 占位并在结束时销毁", function()
     local world
-    world, restore_world = install_fake_world(fake)
+    world, restore_world = FakeWorld.install(fake)
     assert.is_true(ClientApp.Bootstrap.init())
     local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 2 }))
-    assert.is_not_nil(ClientApp.Bootstrap.attach_visual_factory(factory))
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
 
     fake:remote(Protocol.CHANNELS.EVENT):FireAllClients(assert(Protocol.encode(event_message(1, {
       {
@@ -994,7 +855,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
 
   it("缺失资源时宿主工厂回退到基础几何占位模型", function()
     local world
-    world, restore_world = install_fake_world(fake)
+    world, restore_world = FakeWorld.install(fake)
     world.fail_meshes["custom://missing-food5"] = true
     assert.is_true(ClientApp.Bootstrap.init({
       visual_config = {
@@ -1005,22 +866,11 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
       },
     }))
     local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_not_nil(ClientApp.Bootstrap.attach_visual_factory(factory))
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
       placed = {
-        {
-          entity_id = 95,
-          kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-          owner_id = 7,
-          color_index = 8,
-          x_m = 6,
-          y_m = 7,
-          radius_m = 0,
-          remaining_ticks = 1800,
-          activation_ticks = 0,
-          disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-        },
+        VisualSnapshots.disguise_mine(),
       },
     }))))
     assert.are.equal(1, #world.created)
@@ -1040,10 +890,10 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
 
   it("Bootstrap.dispose 销毁全部活跃占位渲染单位", function()
     local world
-    world, restore_world = install_fake_world(fake)
+    world, restore_world = FakeWorld.install(fake)
     assert.is_true(ClientApp.Bootstrap.init())
     local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_not_nil(ClientApp.Bootstrap.attach_visual_factory(factory))
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 60, {
       snakes = { snapshot_snake(7, 4, 5, 8, 300, 90) },
     }))))
@@ -1057,7 +907,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
 
   it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
     local world
-    world, restore_world = install_fake_world(fake)
+    world, restore_world = FakeWorld.install(fake)
     local CLIENT_FRAME_HZ = 60
     local CLIENT_FRAME_DT_S = 1 / CLIENT_FRAME_HZ
     local INTERP_SETTLE_FRAMES = math.ceil(
@@ -1093,7 +943,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(3, #world.created)
     assert.are.equal(0, world.destroy_count)
 
-    local shield_mesh_id = VisualFeedback.Config.MODELS.GoldenBellShield
+    local shield_mesh_id = ArenaViewApi.Config.MODELS.GoldenBellShield
     local head_unit = nil
     local shield_unit = nil
     local mine_unit = nil
@@ -1111,8 +961,8 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_not_nil(head_unit)
     assert.is_not_nil(shield_unit)
     assert.is_not_nil(mine_unit)
-    assert.are.same(VisualFeedback.Config.PALETTE[snake.color_index].rgb, head_unit.color_calls[1].color)
-    assert.are.same(VisualFeedback.Config.APPEARANCE.GoldenBellShield.color, shield_unit.color_calls[1].color)
+    assert.are.same(ArenaViewApi.Config.PALETTE[snake.color_index].rgb, head_unit.color_calls[1].color)
+    assert.are.same(ArenaViewApi.Config.APPEARANCE.GoldenBellShield.color, shield_unit.color_calls[1].color)
 
     snake.x_m = 6
     snake.y_m = 5
@@ -1146,7 +996,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
 
   it("Bootstrap.dispose 释放实体流与技能表现流全部句柄且互不干扰", function()
     local world
-    world, restore_world = install_fake_world(fake)
+    world, restore_world = FakeWorld.install(fake)
     local account_token = Kernel.AccountToken.encode("acc-7")
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7", auto_mount = true }))
 
@@ -1220,11 +1070,11 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
 
   it("稳态帧复用预分配 Vector3，仅按 SE API 限制保留 CFrame.LookAlong 构造", function()
     local world
-    world, restore_world = install_fake_world(fake)
+    world, restore_world = FakeWorld.install(fake)
     local account_token = Kernel.AccountToken.encode("acc-7")
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7" }))
     local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_not_nil(ClientApp.Bootstrap.attach_visual_factory(factory))
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
 
     local snake = snapshot_snake(7, 4, 5, 8, 300, 90)
     snake.account_id = account_token

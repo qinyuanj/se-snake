@@ -890,4 +890,46 @@ describe("server.gate Host 持久化与商业化集成", function()
       { rank = 1, account_id = "acc-2", value = 1 },
     }, message.entries)
   end)
+
+  it("离场后的延迟普通指令不得恢复在线资格并放行后续榜单写回", function()
+    local tasks = install_deferred_task_queue(fake)
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "offline-command-enter-1",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "offline-command-color-1",
+      color_index = 1,
+    }))
+    wait_until_revive_waiting(fake, player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "offline-command-revive-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+
+    tasks.pause()
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
+      direction_x = 1,
+      direction_y = 0,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(2, tasks.pending_count())
+    fake:remove_player(player)
+    assert.are.equal(2, tasks.flush())
+
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+  end)
 end)

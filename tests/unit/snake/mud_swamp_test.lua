@@ -811,7 +811,11 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     local result = ArenaScenarios.same_account_revive_mud_swamp()
     assert.are.equal("acc-owner", result.placed_owner_account_id)
     assert.is_true(result.revived_entity_id ~= result.old_entity_id)
-    assert.is_true(result.update_tick >= result.activation_tick)
+    local expected_activation_tick = 10 + assert(math.tointeger(
+      Config.SKILLS.MudSwamp.LANDING_S * TICK_RATE
+    ))
+    assert.are.equal(expected_activation_tick, result.activation_tick)
+    assert.are.equal(expected_activation_tick, result.update_tick)
     assert.is_true(result.update_tick < result.expires_tick)
     assert.is_false(result.revived_mud_slowed)
     assert.is_true(result.enemy_mud_slowed)

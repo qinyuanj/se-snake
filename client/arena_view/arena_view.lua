@@ -1,5 +1,6 @@
 -- 会话型战场深视图：统一投影、相机与两条渲染流，宿主仅注入渲染工厂。
 local Protocol = require("common.arena_messages.api").Protocol
+local Appearance = require("client.arena_view.appearance")
 local Projection = require("client.arena_view.projection")
 local EntityModel = require("client.arena_view.entity_model")
 local Model = require("client.arena_view.model")
@@ -17,20 +18,24 @@ local ArenaView = {}
 ArenaView.__index = ArenaView
 
 ---@param options table?
----@return ClientArenaView
+---@return ClientArenaView?, string?
 function ArenaView.new(options)
   options = options or {}
+  local appearance = Appearance.new(options.config)
   local self = setmetatable({
     _projection = Projection.new(options),
-    _entity_model = EntityModel.new({ config = options.config }),
-    _visual_model = Model.new({ config = options.config }),
+    _entity_model = EntityModel.new({ appearance = appearance }),
+    _visual_model = Model.new({ appearance = appearance }),
     _entity_renderer = nil,
     _visual_renderer = nil,
     _factory = nil,
     _disposed = false,
   }, ArenaView)
   if options.factory ~= nil then
-    self:attach_factory(options.factory)
+    local attached, attach_error = self:attach_factory(options.factory)
+    if not attached then
+      return nil, attach_error
+    end
   end
   return self
 end
@@ -54,15 +59,15 @@ end
 ---@return boolean, string?
 function ArenaView:receive_message(message)
   if type(message) == "table" and message.type == Protocol.MESSAGE_TYPES.EVENT then
-    self._visual_model:receive_message(message)
+    self._visual_model:apply_events(message.events)
     self:_sync_visual()
     return false
   end
-  local accepted, error_code = self._projection:receive_message(message)
+  local accepted, error_code, normalized = self._projection:receive_message(message)
   if not accepted then
     return false, error_code
   end
-  self._visual_model:receive_message(message)
+  self._visual_model:apply_snapshot(normalized)
   self:_sync_visual()
   self:_sync_entities()
   return true
@@ -89,19 +94,16 @@ end
 ---@param factory table
 ---@return boolean, string?
 function ArenaView:attach_factory(factory)
-  if self._disposed then
-    return false, "disposed"
-  end
   if type(factory) ~= "table" or type(factory.create) ~= "function" then
     return false, "invalid_visual_factory"
   end
-  if self._factory ~= factory then
-    if self._entity_renderer ~= nil then
-      pcall(self._entity_renderer.dispose, self._entity_renderer)
-    end
-    if self._visual_renderer ~= nil then
-      pcall(self._visual_renderer.dispose, self._visual_renderer)
-    end
+  if self._disposed then
+    return false, "disposed"
+  end
+  if self._factory ~= nil and self._factory ~= factory then
+    return false, "factory_already_attached"
+  end
+  if self._factory == nil then
     self._entity_renderer = Renderer.new(factory)
     self._visual_renderer = Renderer.new(factory)
     self._factory = factory
@@ -111,20 +113,32 @@ function ArenaView:attach_factory(factory)
   return true
 end
 
----@return boolean
+---@return boolean, string?
 function ArenaView:dispose()
-  if self._disposed then
+  if self._disposed and self._entity_renderer == nil and self._visual_renderer == nil then
     return true
   end
   self._disposed = true
+  local all_disposed = true
   if self._entity_renderer ~= nil then
-    pcall(self._entity_renderer.dispose, self._entity_renderer)
+    local ok, disposed = pcall(self._entity_renderer.dispose, self._entity_renderer)
+    if ok and disposed then
+      self._entity_renderer = nil
+    else
+      all_disposed = false
+    end
   end
   if self._visual_renderer ~= nil then
-    pcall(self._visual_renderer.dispose, self._visual_renderer)
+    local ok, disposed = pcall(self._visual_renderer.dispose, self._visual_renderer)
+    if ok and disposed then
+      self._visual_renderer = nil
+    else
+      all_disposed = false
+    end
   end
-  self._entity_renderer = nil
-  self._visual_renderer = nil
+  if not all_disposed then
+    return false, "render_dispose_failed"
+  end
   self._factory = nil
   return true
 end

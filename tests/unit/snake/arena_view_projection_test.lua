@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local VisualFeedback = require("client.arena_view.api")
+local ArenaViewApi = require("client.arena_view.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
 
@@ -60,7 +60,7 @@ end
 
 describe("client ArenaView 快照投影与相机行为", function()
   it("接收权威快照后给出只读的蛇头、蛇身节与拾取物，且不回写权威消息", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     local message = make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
@@ -117,7 +117,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("非法、版本不匹配、通道错配与过期消息被安全忽略且不破坏当前投影", function()
-    local arena_view = VisualFeedback.ArenaView.new()
+    local arena_view = ArenaViewApi.ArenaView.new()
     local first = make_snapshot(1, 10, {
       make_snake({ entity_id = 7, x_m = 12.5, y_m = -3 }),
     })
@@ -205,7 +205,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("相邻快照间按渲染 tick 线性插值蛇头、蛇身节与拾取物，且端点钳制", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
@@ -283,7 +283,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("朝向插值走最短角弧而非绕远路", function()
-    local arena_view = VisualFeedback.ArenaView.new()
+    local arena_view = ArenaViewApi.ArenaView.new()
     local degree = math.pi / 180
     assert.is_true(arena_view:receive_message(make_snapshot(1, 1, {
       make_snake({ entity_id = 1, kind = "npc", account_id = "npc-1", heading_rad = 170 * degree }),
@@ -298,7 +298,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("连续采样复用同一只读投影视图与实体缓冲", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 1, {
       make_snake({ entity_id = 7, x_m = 0, y_m = 0, segments = { { x_m = -1, y_m = 0 } } }),
     }, {
@@ -324,7 +324,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("相机以约 55° 俯视跟随本地蛇头的插值位置", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({ entity_id = 8, account_id = "acc-2", x_m = 50, y_m = 50 }),
       make_snake({ entity_id = 7, account_id = "acc-1", x_m = 1, y_m = 2 }),
@@ -353,7 +353,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("相机视距基准覆盖 20 m 投掷落点并随体型平滑拉远", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({ entity_id = 7, x_m = 0, y_m = 0 }),
     })))
@@ -406,7 +406,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("本地蛇缺席时相机保留最后位置并标记无目标", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({ entity_id = 7, account_id = "acc-1", x_m = 4, y_m = 5 }),
     })))
@@ -424,7 +424,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("快照携带 local_player 时优先按其实体 ID 识别并跟随本地蛇", function()
-    local arena_view = VisualFeedback.ArenaView.new()
+    local arena_view = ArenaViewApi.ArenaView.new()
     assert.is_true(arena_view:receive_message(make_snapshot(1, 5, {
       make_snake({ entity_id = 7, account_id = "acc-1", x_m = 1, y_m = 1 }),
       make_snake({ entity_id = 8, account_id = "acc-2", x_m = 10, y_m = 20 }),
@@ -452,7 +452,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("原样投影权威得分、复活与商城状态，不在本地结算结果", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
@@ -570,7 +570,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   end)
 
   it("原样投影 local_player.shop 五种永久强化目录并拒绝非法 shop 字段", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     local shop = {
       SNAKE_BODY = { level = 2, max_level = 20, price_gold_beans = 5, at_max_level = false },
       SPEED = { level = 30, max_level = 30, price_gold_beans = 15, at_max_level = true },

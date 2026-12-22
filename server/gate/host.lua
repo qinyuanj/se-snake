@@ -103,6 +103,7 @@ local Host = {
 ---@field task_service table?
 ---@field players_service table?
 ---@field players table<string, any>
+---@field offline_players table<any, boolean>
 ---@field player_order string[]
 ---@field player_connections table<string, ServerHostConnection[]>
 ---@field command_remote ServerHostRemoteEvent?
@@ -645,6 +646,7 @@ local function attach_player_connections(session, player, account_id)
         return
       end
       if session.players[account_id] == player then
+        session.offline_players[player] = true
         cleanup_session_player(session, account_id)
       end
     end)
@@ -830,6 +832,7 @@ function Host.mount()
     task_service = task_service,
     players_service = players_service,
     players = {},
+    offline_players = setmetatable({}, { __mode = "k" }),
     player_order = {},
     player_connections = {},
     command_remote = command_remote,
@@ -953,6 +956,7 @@ function Host.mount()
     if account_id == nil then
       return
     end
+    session.offline_players[player] = nil
     if not attach_player_connections(session, player, account_id) then
       error("player_connect_failed")
     end
@@ -976,8 +980,11 @@ function Host.mount()
         return
       end
       local account_id = resolve_account_id(player)
-      if account_id ~= nil and session.players[account_id] == player then
-        cleanup_session_player(session, account_id)
+      if account_id ~= nil then
+        session.offline_players[player] = true
+        if session.players[account_id] == player then
+          cleanup_session_player(session, account_id)
+        end
       end
     end)
     and track_connect(session, command_remote.OnServerEvent, function(player, payload)
@@ -991,6 +998,9 @@ function Host.mount()
       run_spawned(task_service, function()
         if active_session ~= session then
           return
+        end
+        if session.offline_players[player] then
+          return false, "player_offline"
         end
         attach_player_connections(session, player, account_id)
         local ready, ready_err = account_transactions:ensure_ready(account_id)

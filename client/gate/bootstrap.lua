@@ -4,7 +4,7 @@ local Kernel = require("common.arena_rules.api")
 local UiKit = require("client.arena_panels.api")
 local Channel = require("client.gate.channel")
 local Input = require("client.gate.input")
-local VisualFeedback = require("client.arena_view.api")
+local ArenaViewApi = require("client.arena_view.api")
 
 -- 静态作用域只执行一次初始化块，随后立即释放闭包引用。
 local StaticScope = spoke.Epoch.extend("StaticScope", {
@@ -1961,8 +1961,7 @@ local function auto_mount_session(session)
     session.revive_panel = run_mount_step(session, Bootstrap.create_revive_panel, nil)
   end
   if not session.visual_attached then
-    local attached = run_mount_step(session, Bootstrap.attach_visual_factory, nil)
-    session.visual_attached = attached ~= nil
+    run_mount_step(session, Bootstrap.attach_visual_factory, nil)
   end
   if session.joystick == nil then
     run_mount_step(session, create_joystick, session)
@@ -2160,10 +2159,10 @@ function Bootstrap.init(options)
   else
     local_account_id = Kernel.AccountToken.encode(local_account_id)
   end
-  local arena_view = VisualFeedback.ArenaView.new({
+  local arena_view = assert(ArenaViewApi.ArenaView.new({
     local_account_id = local_account_id,
     config = visual_config,
-  })
+  }))
   local input = Input.new({
     send = function(message)
       return Bootstrap.send(message)
@@ -2262,6 +2261,9 @@ function Bootstrap.init(options)
       end
     end
     if session.auto_mount_ui and not session.auto_mount_done and session.ui_mount_retry_cooldown_s <= 0 then
+      if not session.visual_attached then
+        run_mount_step(session, Bootstrap.attach_visual_factory, nil)
+      end
       if resolve_eui_manager() ~= nil then
         local mount_ok = auto_mount_session(session)
         session.auto_mount_done = mount_ok
@@ -2619,11 +2621,14 @@ end
 
 -- 挂接战场视图渲染工厂：可注入离线假工厂，缺省由宿主适配工厂创建 RenderUnit。
 ---@param options table?
----@return table?, string?
+---@return boolean?, string?
 function Bootstrap.attach_visual_factory(options)
   local session = active_session
   if session == nil or session.arena_view == nil then
     return nil, "not_initialized"
+  end
+  if session.visual_attached and options == nil then
+    return true
   end
   local factory, err
   if type(options) == "table" and type(options.create) == "function" then
@@ -2636,7 +2641,7 @@ function Bootstrap.attach_visual_factory(options)
   if factory == nil then
     return nil, err or "visual_unavailable"
   end
-  if type(factory.create) ~= "function" then
+  if type(factory) ~= "table" or type(factory.create) ~= "function" then
     return nil, "invalid_visual_factory"
   end
   local attached, attach_error = session.arena_view:attach_factory(factory)
@@ -2644,7 +2649,7 @@ function Bootstrap.attach_visual_factory(options)
     return nil, attach_error
   end
   session.visual_attached = true
-  return session.arena_view
+  return true
 end
 
 return Bootstrap

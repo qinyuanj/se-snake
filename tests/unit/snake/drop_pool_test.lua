@@ -19,6 +19,8 @@ local NATURAL_MAX_Y_M = HALF_HEIGHT_M - NATURAL_MARGIN_M
 local FOOD5_ROLL = 600
 local TICKS_PER_NATURAL_SPAWN = Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
 local EPSILON = 1e-9
+local DIRECT_PICKUP_COOLDOWN_TICKS = ArenaScenarios.DIRECT_PICKUP_COOLDOWN_TICKS
+local DROP_POOL_OVERFLOW_COUNT = ArenaScenarios.DROP_POOL_OVERFLOW_COUNT
 
 local function enter_message(seq, request_id)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
@@ -586,7 +588,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     assert.are.equal(natural_cap, #result.natural_snapshot)
 
     local spawned_drop_ids = result.spawned_drop_ids
-    assert.are.equal(Config.DROP_POOL.SOFT_CAP + 5, #spawned_drop_ids)
+    assert.are.equal(Config.DROP_POOL.SOFT_CAP + DROP_POOL_OVERFLOW_COUNT, #spawned_drop_ids)
     assert.are.equal(Config.DROP_POOL.SOFT_CAP, result.initial_drop_count)
     assert.are.equal(natural_cap, result.initial_natural_count)
 
@@ -607,10 +609,10 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     for id in pairs(natural_ids) do
       assert.is_not_nil(present[id])
     end
-    for i = 1, 5 do
+    for i = 1, DROP_POOL_OVERFLOW_COUNT do
       assert.is_nil(present[spawned_drop_ids[i]])
     end
-    for i = 6, #spawned_drop_ids do
+    for i = DROP_POOL_OVERFLOW_COUNT + 1, #spawned_drop_ids do
       assert.is_not_nil(present[spawned_drop_ids[i]])
     end
 
@@ -618,7 +620,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     for _, pickup in ipairs(result.after_snapshot) do
       after[pickup.entity_id] = pickup
     end
-    assert.is_nil(after[spawned_drop_ids[6]])
+    assert.is_nil(after[spawned_drop_ids[DROP_POOL_OVERFLOW_COUNT + 1]])
     assert.is_not_nil(after[result.next_drop_id])
     assert.are.equal(natural_cap, result.after_natural_count)
     assert.are.equal(Config.DROP_POOL.SOFT_CAP, result.after_drop_count)
@@ -632,13 +634,13 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     assert.are.equal(direct.pickup_id, snap[1].entity_id)
     assert.are.equal(DROP_LIFETIME_TICKS, snap[1].expires_in_ticks)
     assert.are.equal(direct.snake_entity_id, snap[1].cooldown_entity_id)
-    assert.are.equal(30, snap[1].cooldown_ticks)
+    assert.are.equal(DIRECT_PICKUP_COOLDOWN_TICKS, snap[1].cooldown_ticks)
 
     assert.are.equal(1, direct.blocked_drop_count)
     assert.are.equal(Config.SCORE.INITIAL, direct.blocked_score)
     snap = direct.almost_ready_snapshot
     assert.are.equal(1, snap[1].cooldown_ticks)
-    assert.are.equal(DROP_LIFETIME_TICKS - 29, snap[1].expires_in_ticks)
+    assert.are.equal(DROP_LIFETIME_TICKS - (DIRECT_PICKUP_COOLDOWN_TICKS - 1), snap[1].expires_in_ticks)
     assert.are.equal(1, direct.almost_ready_drop_count)
 
     snap = direct.ready_snapshot

@@ -100,6 +100,7 @@ function Protocol.new_message(message_type, seq, fields)
 end
 
 Protocol.encode = codec.encode
+Protocol.validate_message = codec.validate_message
 Protocol.encode_envelope = codec.encode_envelope
 Protocol.wrap_wire = codec.wrap_wire
 Protocol.unwrap_payload = codec.unwrap_payload

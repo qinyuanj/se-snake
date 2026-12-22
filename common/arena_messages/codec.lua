@@ -134,27 +134,11 @@ function M.encode(message)
   return result
 end
 
-local function run_decode(encoded)
-  if type(encoded) ~= "string" or #encoded == 0 then
-    abort(ERRORS.MALFORMED_WIRE)
-  end
-  if #encoded > LIMITS.MAX_WIRE_BYTES then
-    abort(ERRORS.MESSAGE_TOO_LARGE)
-  end
-  local raw, parse_err = wire.parse(encoded, {
-    max_depth = LIMITS.MAX_JSON_DEPTH,
-    max_items = LIMITS.MAX_JSON_ITEMS,
-  })
-  if not raw then
-    abort(parse_err or ERRORS.MALFORMED_WIRE)
-  end
-  if getmetatable(raw) ~= wire.object_mt then
-    abort(ERRORS.INVALID_PAYLOAD)
-  end
+local function normalize_message(raw, from_wire)
   local envelope = read_envelope(raw)
   local spec = envelope.def.schema
   local payload, payload_err = schema.validate_payload(
-    spec, raw, true, LIMITS.MAX_JSON_DEPTH, RESERVED_KEYS
+    spec, raw, from_wire, LIMITS.MAX_JSON_DEPTH, RESERVED_KEYS
   )
   if not payload then
     abort(payload_err or ERRORS.INVALID_FIELD)
@@ -174,6 +158,26 @@ local function run_decode(encoded)
   return message
 end
 
+local function run_decode(encoded)
+  if type(encoded) ~= "string" or #encoded == 0 then
+    abort(ERRORS.MALFORMED_WIRE)
+  end
+  if #encoded > LIMITS.MAX_WIRE_BYTES then
+    abort(ERRORS.MESSAGE_TOO_LARGE)
+  end
+  local raw, parse_err = wire.parse(encoded, {
+    max_depth = LIMITS.MAX_JSON_DEPTH,
+    max_items = LIMITS.MAX_JSON_ITEMS,
+  })
+  if not raw then
+    abort(parse_err or ERRORS.MALFORMED_WIRE)
+  end
+  if getmetatable(raw) ~= wire.object_mt then
+    abort(ERRORS.INVALID_PAYLOAD)
+  end
+  return normalize_message(raw, true)
+end
+
 function M.decode(encoded)
   local ok, result = pcall(run_decode, encoded)
   if not ok then
@@ -184,6 +188,17 @@ function M.decode(encoded)
   end
   if type(result) ~= "table" then
     return nil, ERRORS.MALFORMED_WIRE
+  end
+  return result
+end
+
+function M.validate_message(message)
+  local ok, result = pcall(normalize_message, message, false)
+  if not ok then
+    if type(result) == "string" and KNOWN_ERRORS[result] then
+      return nil, result
+    end
+    return nil, ERRORS.INVALID_PAYLOAD
   end
   return result
 end

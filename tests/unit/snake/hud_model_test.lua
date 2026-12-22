@@ -1,6 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local VisualFeedback = require("client.arena_view.api")
+local ArenaViewApi = require("client.arena_view.api")
 local UiKit = require("client.arena_panels.api")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
@@ -127,7 +127,7 @@ describe("client.arena_panels HUD 视图模型", function()
   end)
 
   it("不本地推导积分、节数或属性档位，只复制服务端快照事实", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,
@@ -270,7 +270,7 @@ describe("client.arena_panels HUD 视图模型", function()
   end)
 
   it("剩余时间只读快照 tick，不随客户端插值帧本地递减", function()
-    local arena_view = VisualFeedback.ArenaView.new({ local_account_id = "acc-1" })
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
       make_snake({
         entity_id = 7,

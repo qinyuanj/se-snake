@@ -1,7 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Core = require("server.arena.api")
-local ServerApp = require("server.gate.api")
+local ServerApp = require("tests.support.server_gate_harness")
 local FakeRng = require("tests.support.fake_rng")
 local FakeServices = require("tests.support.fake_services")
 
@@ -39,6 +39,27 @@ local function purchase_message(seq, request_id, product)
     request_id = request_id,
     product = product,
   })
+end
+
+local function prepare_pending_body_purchase(h, request_id, balance)
+  h.account_store.data["acc-1"] = {
+    schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+    gold_beans = balance,
+    paradise_coins = 0,
+    lifetime_kill_count = 0,
+    lifetime_revive_count = 0,
+    permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
+  }
+  assert.is_true(h.persistence:load_account("acc-1"))
+  assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
+  enter_and_die(h.sim, "acc-1")
+  local player = { UserId = "acc-1" }
+  assert.is_true(h.purchase:request_purchase(
+    player,
+    "acc-1",
+    purchase_message(3, request_id, Protocol.UPGRADES.SNAKE_BODY)
+  ))
+  return player
 end
 
 local function new_harness(opts)
@@ -128,7 +149,10 @@ local function new_harness(opts)
         return sim:apply_purchase(account_id, product, request_id)
       end,
       sync_account_context = function(_, account_id, context)
-        sim:set_account_context(account_id, context)
+        if opts.sync_account_context ~= nil then
+          return opts.sync_account_context(account_id, context)
+        end
+        return sim:set_account_context(account_id, context)
       end,
     },
     send_receipt = function(player, fields)
@@ -420,22 +444,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
   it("异常商品数量完成通知不持久化不发货，合法数量仍可完成原购买", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    h.account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = body_price,
-      paradise_coins = 0,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
-    }
-    assert.is_true(h.persistence:load_account("acc-1"))
-    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
-    enter_and_die(h.sim, "acc-1")
-    assert.is_true(h.purchase:request_purchase(
-      { UserId = "acc-1" },
-      "acc-1",
-      purchase_message(3, "req-goods-num", Protocol.UPGRADES.SNAKE_BODY)
-    ))
+    prepare_pending_body_purchase(h, "req-goods-num", body_price)
 
     local invalid_goods_nums = { 0, 2, 1.5 }
     for i = 1, #invalid_goods_nums do
@@ -462,22 +471,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
   it("付后复核失败不持久化不发货不发成功回执，并保留人工复核", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    h.account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = body_price,
-      paradise_coins = 0,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
-    }
-    assert.is_true(h.persistence:load_account("acc-1"))
-    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
-    enter_and_die(h.sim, "acc-1")
-    assert.is_true(h.purchase:request_purchase(
-      { UserId = "acc-1" },
-      "acc-1",
-      purchase_message(3, "req-post-charge-invalid", Protocol.UPGRADES.SNAKE_BODY)
-    ))
+    prepare_pending_body_purchase(h, "req-post-charge-invalid", body_price)
 
     local waiting_snap = h.sim:snapshot("acc-1")
     for _ = 1, waiting_snap.local_player.revive.remaining_ticks do
@@ -508,6 +502,24 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.is_true(saw_post_charge_invalid)
   end)
 
+  it("落盘并应用后上下文同步失败时不发成功回执且保留人工复核", function()
+    local h = new_harness({
+      sync_account_context = function()
+        return false, "not_mounted"
+      end,
+    })
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    prepare_pending_body_purchase(h, "req-sync-context-failed", body_price)
+
+    local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
+    assert.is_false(ok)
+    assert.are.equal("not_mounted", err)
+    assert.are.equal(0, #h.receipts)
+    local pending = h.purchase:get_pending("acc-1")
+    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
+    assert.are.equal("not_mounted", pending.last_error)
+  end)
+
   it("核心应用失败时回滚本地扣费与等级，发送失败回执且保留人工复核 pending", function()
     local h = new_harness({
       apply_purchase = function()
@@ -519,31 +531,8 @@ describe("server.gate Purchase 购买编排与幂等", function()
     })
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local initial_balance = body_price * 2
-    h.account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = initial_balance,
-      paradise_coins = 0,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
-    assert.is_true(h.persistence:load_account("acc-1"))
-    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
-    enter_and_die(h.sim, "acc-1")
-
-    local player = { UserId = "acc-1" }
     local request_id = "req-apply-failed"
-    assert.is_true(h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(3, request_id, Protocol.UPGRADES.SNAKE_BODY)
-    ))
+    local player = prepare_pending_body_purchase(h, request_id, initial_balance)
     local done_ok, done_reason = h.purchase:on_purchase_completed(
       "acc-1",
       h.goods_map.SNAKE_BODY,
