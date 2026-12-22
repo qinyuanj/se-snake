@@ -7,7 +7,12 @@ local LeaderboardModel = require("client.arena_panels.leaderboard_model")
 local LeaderboardPanel = require("client.arena_panels.leaderboard_panel")
 local ReviveModel = require("client.arena_panels.revive_model")
 local RevivePanel = require("client.arena_panels.revive_panel")
+local GmConfig = require("client.arena_panels.gm_config")
+local GmModel = require("client.arena_panels.gm_model")
+local GmPanel = require("client.arena_panels.gm_panel")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local Tokens = require("client.arena_panels.ui_tokens")
+local Layout = require("client.arena_panels.ui_layout")
 
 return {
   HudModel = HudModel,
@@ -18,5 +23,10 @@ return {
   LeaderboardPanel = LeaderboardPanel,
   ReviveModel = ReviveModel,
   RevivePanel = RevivePanel,
+  GmConfig = GmConfig,
+  GmModel = GmModel,
+  GmPanel = GmPanel,
   LayoutUtil = LayoutUtil,
+  Tokens = Tokens,
+  Layout = Layout,
 }

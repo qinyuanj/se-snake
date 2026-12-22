@@ -1,0 +1,904 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>se-snake · EggyUI 绿地重审视觉预览（冷暗玻璃 vs 明亮蛋仔）</title>
+<style>
+/* =====================================================================
+   ⚠️ approximation
+   本文件是单文件 HTML 视觉预览稿，不是 SE 引擎实机截图。
+   官方 EggyUI 不支持 clip-path / CSS 渐变 / box-shadow / :hover。
+   实机已验证可精确落地的 EUI 材质映射如下：
+     - 冷暗面板底：EUIImage(official://image/11081) + Color + StretchArea(24) + Opacity
+     - 明亮官方弹窗底：EUIImage(official://image/31003) + StretchArea(60)
+     - 浅底子卡片：EUIImage(official://image/11081) + Color(#FFF4DC) + StretchArea(16)
+     - 圆角染色按钮：EUIImage(official://image/11081) + Color + StretchArea(16) + 子 EUITextLabel 居中
+     - 官方渐变胶囊按钮：EUIButton(official://image/10049 / 10047) + StretchArea(16,16,24,24)
+     - GM 密集色块按钮：EUIImage(official://image/11017) + Color + StretchArea(6) + 子 EUITextLabel 居中
+     - 全屏遮罩：EUIImage(official://image/14588) + Opacity(0.56)
+     - 12 色色块：EUIImage(official://image/11018) + 12 色 Color
+     - 圆形技能键：EUIButton(official://image/10059) / 摇杆：单 EUIJoystick（已隐藏原生 CoreGui 动作键）
+   HTML 中模拟的圆角数值、3D 网格背景、hover 反馈与舞台等比缩放仅用于浏览器预览。
+   =====================================================================
+   :root 是唯一设计真源；全部颜色、字阶（严格 4px 栅格）与间距均从此处读取。
+   ===================================================================== */
+:root {
+  --grid: 4px;
+  --font-title: 32px;
+  --font-subtitle: 24px;
+  --font-body: 20px;
+  --font-caption: 16px;
+  --font-micro: 12px;
+  --stage-w: 1920px;
+  --stage-h: 1080px;
+
+  --page-bg: #0f1724;
+  --page-panel: #172235;
+  --page-edge: #2c3e5a;
+  --page-text: #eaf1fb;
+  --page-muted: #9eb0cb;
+
+  --dark-surface: rgba(20, 30, 48, 0.92);
+  --dark-surface-deep: rgba(12, 18, 32, 0.94);
+  --dark-card: rgba(30, 44, 68, 0.94);
+  --dark-btn-bg: #243048;
+  --dark-btn-gold: #ffc850;
+  --dark-btn-blue: #3e8aeb;
+  --dark-btn-disabled: #344056;
+  --dark-border: #3a4f74;
+  --dark-text-primary: #f0f5ff;
+  --dark-text-secondary: #a8b8d4;
+  --dark-text-accent: #ffd656;
+  --dark-text-on-gold: #3a2a00;
+  --dark-text-disabled: #77859e;
+
+  --light-surface: #eef6ff;
+  --light-surface-border: #cde2fa;
+  --light-card: #fff4dc;
+  --light-card-soft: #ffffff;
+  --light-btn-gold: #ffc850;
+  --light-btn-blue: #3e8aeb;
+  --light-btn-capsule-gold: #ffda55;
+  --light-btn-capsule-cyan: #4de0e8;
+  --light-btn-disabled: #d8d3c8;
+  --light-text-primary: #2d323e;
+  --light-text-secondary: #5a6070;
+  --light-text-accent: #c47800;
+  --light-text-on-gold: #3a2a00;
+  --light-text-on-blue: #ffffff;
+  --light-text-on-cyan: #163a47;
+  --light-text-disabled: #8b8780;
+
+  --mask-14588: rgba(10, 18, 32, 0.56);
+  --gm-panel: rgba(18, 24, 38, 0.95);
+  --gm-tab-deep: #0e1422;
+  --gm-tab-rise: #222c42;
+  --gm-btn: #1c2436;
+  --gm-border: #344464;
+  --gm-text: #eaf1ff;
+  --gm-muted: #98a8c4;
+  --gm-pos: #6ef0a0;
+  --gm-neg: #ff8c8c;
+  --gm-toggle: #78beff;
+  --gm-accent: #ffd656;
+
+  --sw-1: #e84848;
+  --sw-2: #ff8c32;
+  --sw-3: #ffc850;
+  --sw-4: #8ed444;
+  --sw-5: #50c878;
+  --sw-6: #27c7e8;
+  --sw-7: #50a0ff;
+  --sw-8: #315ea8;
+  --sw-9: #9a62d6;
+  --sw-10: #d04aa0;
+  --sw-11: #ff88b0;
+  --sw-12: #b8793e;
+
+  --scene-floor: #21405d;
+  --scene-grid: rgba(120, 190, 230, 0.22);
+  --scene-ring: #25bce0;
+  --scene-egg: #ffd23f;
+  --pill-bg: rgba(255, 255, 255, 0.86);
+  --safe-zone-border: rgba(255, 214, 86, 0.45);
+  --safe-zone-text: rgba(255, 214, 86, 0.85);
+  --joy-ring: rgba(255, 255, 255, 0.35);
+  --joy-bg: rgba(255, 255, 255, 0.14);
+  --joy-knob: rgba(255, 255, 255, 0.58);
+  --skill-ring: rgba(255, 255, 255, 0.65);
+  --light-hud-bg: rgba(238, 246, 255, 0.90);
+
+  --ui-modal-bg: var(--light-surface);
+  --ui-modal-border: var(--light-surface-border);
+  --ui-card-bg: var(--light-card);
+  --ui-card-soft: var(--light-card-soft);
+  --ui-hud-bg: var(--dark-surface);
+  --ui-hud-text: var(--dark-text-primary);
+  --ui-hud-sub: var(--dark-text-secondary);
+  --ui-hud-accent: var(--dark-text-accent);
+  --ui-text-primary: var(--light-text-primary);
+  --ui-text-secondary: var(--light-text-secondary);
+  --ui-text-accent: var(--light-text-accent);
+  --ui-btn-primary-bg: var(--light-btn-gold);
+  --ui-btn-primary-fg: var(--light-text-on-gold);
+  --ui-btn-secondary-bg: var(--light-btn-blue);
+  --ui-btn-secondary-fg: var(--light-text-on-blue);
+  --ui-btn-disabled-bg: var(--light-btn-disabled);
+  --ui-btn-disabled-fg: var(--light-text-disabled);
+}
+
+body[data-theme="dark"] {
+  --ui-modal-bg: var(--dark-surface);
+  --ui-modal-border: var(--dark-border);
+  --ui-card-bg: var(--dark-card);
+  --ui-card-soft: var(--dark-btn-bg);
+  --ui-text-primary: var(--dark-text-primary);
+  --ui-text-secondary: var(--dark-text-secondary);
+  --ui-text-accent: var(--dark-text-accent);
+  --ui-btn-primary-bg: var(--dark-btn-gold);
+  --ui-btn-primary-fg: var(--dark-text-on-gold);
+  --ui-btn-secondary-bg: var(--dark-btn-blue);
+  --ui-btn-secondary-fg: var(--dark-text-primary);
+  --ui-btn-disabled-bg: var(--dark-btn-disabled);
+  --ui-btn-disabled-fg: var(--dark-text-disabled);
+}
+
+body[data-theme="light-all"] {
+  --ui-hud-bg: var(--light-hud-bg);
+  --ui-hud-text: var(--light-text-primary);
+  --ui-hud-sub: var(--light-text-secondary);
+  --ui-hud-accent: var(--light-text-accent);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  padding: 16px;
+  background: var(--page-bg);
+  color: var(--page-text);
+  font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+button { font: inherit; cursor: pointer; }
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  max-width: 1720px;
+  margin: 0 auto 12px;
+  padding: 12px 16px;
+  background: var(--page-panel);
+  border: 1px solid var(--page-edge);
+  border-radius: 8px;
+}
+.group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.group-label { color: var(--page-muted); font-size: 13px; margin-right: 4px; }
+.toolbar button {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--page-edge);
+  background: var(--page-bg);
+  color: var(--page-text);
+  font-size: 13px;
+}
+.toolbar button.active {
+  background: var(--dark-btn-gold);
+  color: var(--dark-text-on-gold);
+  border-color: var(--dark-btn-gold);
+  font-weight: 700;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 16px;
+  max-width: 1720px;
+  margin: 0 auto;
+  align-items: start;
+}
+.stage-shell {
+  background: var(--page-panel);
+  border: 1px solid var(--page-edge);
+  border-radius: 8px;
+  padding: 12px;
+  overflow: hidden;
+}
+.stage-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--page-muted);
+  margin-bottom: 8px;
+}
+.stage-viewport {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  background: var(--scene-floor);
+  border-radius: 6px;
+}
+.stage {
+  position: relative;
+  width: var(--stage-w);
+  height: var(--stage-h);
+  transform-origin: top left;
+  overflow: hidden;
+  background: var(--scene-floor);
+}
+
+.scene-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(var(--scene-grid) 2px, transparent 2px),
+    linear-gradient(90deg, var(--scene-grid) 2px, transparent 2px);
+  background-size: 112px 112px;
+}
+.scene-ring {
+  position: absolute;
+  left: 24%;
+  top: 34%;
+  width: 52%;
+  height: 44%;
+  border: 22px solid var(--scene-ring);
+  border-radius: 50%;
+}
+.scene-egg {
+  position: absolute;
+  left: 47%;
+  top: 52%;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  background: var(--scene-egg);
+}
+.coregui-tl { position: absolute; left: 24px; top: 24px; display: flex; gap: 16px; opacity: 0.85; }
+.coregui-tr { position: absolute; right: 24px; top: 20px; display: flex; gap: 12px; align-items: center; opacity: 0.85; }
+.core-pill {
+  height: 52px;
+  padding: 0 18px;
+  border-radius: 26px;
+  background: var(--pill-bg);
+  color: var(--light-text-primary);
+  display: flex;
+  align-items: center;
+  font-size: 18px;
+  font-weight: 700;
+}
+.core-safe-zone {
+  position: absolute;
+  border: 2px dashed var(--safe-zone-border);
+  color: var(--safe-zone-text);
+  font-size: 14px;
+  padding: 4px 8px;
+  pointer-events: none;
+}
+
+.hud-card {
+  position: absolute;
+  left: 48px;
+  top: 204px;
+  width: 288px;
+  padding: 16px;
+  border-radius: 20px;
+  background: var(--ui-hud-bg);
+  color: var(--ui-hud-text);
+}
+.hud-row { display: flex; justify-content: space-between; align-items: center; height: 32px; font-size: var(--font-body); }
+.hud-row .k { color: var(--ui-hud-sub); font-size: var(--font-caption); }
+.hud-row .v { font-weight: 700; }
+.hud-row .v.accent { color: var(--ui-hud-accent); }
+.hud-status {
+  position: absolute;
+  left: 48px;
+  top: 364px;
+  width: 288px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--ui-hud-bg);
+  color: var(--ui-hud-text);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.status-item { display: flex; justify-content: space-between; align-items: center; font-size: var(--font-caption); }
+.status-badge { display: inline-flex; align-items: center; gap: 8px; }
+.status-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--gm-pos); }
+.status-dot.debuff { background: var(--gm-neg); }
+.status-dot.shield { background: var(--gm-accent); }
+.hud-skill-card {
+  position: absolute;
+  right: 48px;
+  top: 160px;
+  width: 176px;
+  padding: 16px;
+  border-radius: 20px;
+  background: var(--ui-hud-bg);
+  color: var(--ui-hud-text);
+  text-align: center;
+}
+.skill-slot {
+  width: 64px;
+  height: 64px;
+  margin: 10px auto 8px;
+  border-radius: 50%;
+  background: var(--dark-btn-gold);
+  color: var(--dark-text-on-gold);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: var(--font-body);
+}
+.btn-lb-toggle {
+  position: absolute;
+  right: 48px;
+  top: 332px;
+  width: 140px;
+  height: 48px;
+  border-radius: 24px;
+  border: none;
+  background: var(--ui-btn-secondary-bg);
+  color: var(--ui-btn-secondary-fg);
+  font-size: var(--font-body);
+  font-weight: 700;
+}
+
+.joystick-sim {
+  position: absolute;
+  left: 56px;
+  bottom: 56px;
+  width: 168px;
+  height: 168px;
+  border-radius: 50%;
+  border: 4px solid var(--joy-ring);
+  background: var(--joy-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.joystick-knob { width: 68px; height: 68px; border-radius: 50%; background: var(--joy-knob); }
+.skill-btn-sim {
+  position: absolute;
+  right: 56px;
+  bottom: 56px;
+  width: 124px;
+  height: 124px;
+  border-radius: 50%;
+  border: 4px solid var(--skill-ring);
+  background: var(--dark-btn-gold);
+  color: var(--dark-text-on-gold);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: var(--font-body);
+}
+
+.gm-chip {
+  position: absolute;
+  left: 348px;
+  top: 204px;
+  width: 112px;
+  height: 44px;
+  border-radius: 8px;
+  background: var(--gm-panel);
+  border: 2px solid var(--gm-border);
+  color: var(--gm-accent);
+  font-size: var(--font-body);
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.gm-drawer {
+  position: absolute;
+  left: 348px;
+  top: 204px;
+  width: 420px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--gm-panel);
+  border: 2px solid var(--gm-border);
+  color: var(--gm-text);
+}
+.gm-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.gm-title { font-size: var(--font-subtitle); font-weight: 700; color: var(--gm-accent); }
+.gm-status { padding: 6px 10px; background: var(--gm-tab-deep); color: var(--gm-muted); font-size: var(--font-caption); margin-bottom: 10px; }
+.gm-tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; }
+.gm-tab {
+  height: 36px;
+  background: var(--gm-tab-deep);
+  color: var(--gm-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--font-caption);
+  font-weight: 700;
+}
+.gm-tab.active { background: var(--gm-tab-rise); color: var(--gm-text); border-top: 3px solid var(--gm-toggle); }
+.gm-row { display: grid; grid-template-columns: 64px 56px 1fr 1fr; gap: 8px; align-items: center; margin-bottom: 8px; }
+.gm-btn {
+  height: 36px;
+  border: none;
+  background: var(--gm-btn);
+  color: var(--gm-text);
+  font-size: var(--font-caption);
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.gm-btn.pos { color: var(--gm-pos); }
+.gm-btn.neg { color: var(--gm-neg); }
+.gm-btn.acc { color: var(--gm-accent); }
+
+.modal-mask {
+  position: absolute;
+  inset: 0;
+  background: var(--mask-14588);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 80px;
+}
+.modal-box {
+  background: var(--ui-modal-bg);
+  border: 4px solid var(--ui-modal-border);
+  border-radius: 28px;
+  color: var(--ui-text-primary);
+  padding: 36px 40px;
+}
+.modal-title { font-size: var(--font-title); font-weight: 700; margin: 0 0 8px; }
+.modal-sub { font-size: var(--font-caption); color: var(--ui-text-secondary); margin: 0 0 24px; }
+
+.color-modal { width: 1080px; }
+.color-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+.color-cell { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 18px; background: var(--ui-card-bg); }
+.color-cell.selected { outline: 4px solid var(--dark-btn-gold); }
+.swatch { width: 44px; height: 44px; border-radius: 50%; flex: none; }
+.color-btn {
+  flex: 1;
+  height: 44px;
+  border: none;
+  border-radius: 22px;
+  background: var(--ui-btn-secondary-bg);
+  color: var(--ui-btn-secondary-fg);
+  font-size: var(--font-body);
+  font-weight: 700;
+}
+.modal-foot { margin-top: 24px; display: flex; justify-content: space-between; align-items: center; }
+.cta-primary {
+  height: 52px;
+  padding: 0 32px;
+  border: none;
+  border-radius: 26px;
+  background: var(--ui-btn-primary-bg);
+  color: var(--ui-btn-primary-fg);
+  font-size: var(--font-body);
+  font-weight: 700;
+}
+.cta-secondary {
+  height: 48px;
+  padding: 0 24px;
+  border: none;
+  border-radius: 24px;
+  background: var(--ui-btn-secondary-bg);
+  color: var(--ui-btn-secondary-fg);
+  font-size: var(--font-body);
+  font-weight: 700;
+}
+.cta-disabled {
+  height: 48px;
+  padding: 0 24px;
+  border: none;
+  border-radius: 24px;
+  background: var(--ui-btn-disabled-bg);
+  color: var(--ui-btn-disabled-fg);
+  font-size: var(--font-body);
+  font-weight: 700;
+}
+
+.lb-modal { width: 1320px; }
+.lb-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-bottom: 20px; }
+.lb-card { background: var(--ui-card-bg); border-radius: 20px; padding: 20px 24px; }
+.lb-card h3 { margin: 0 0 12px; font-size: var(--font-subtitle); }
+.lb-line { display: grid; grid-template-columns: 60px 1fr 100px; height: 36px; align-items: center; font-size: var(--font-body); }
+.lb-line.head { font-size: var(--font-caption); color: var(--ui-text-secondary); }
+.lb-platforms { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.lb-plat-card {
+  background: var(--ui-card-soft);
+  border-radius: 16px;
+  padding: 14px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: var(--font-body);
+}
+
+.revive-modal { width: 1120px; }
+.revive-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+.wallet { display: flex; gap: 20px; font-size: var(--font-body); font-weight: 700; }
+.penalty-box {
+  background: var(--ui-card-bg);
+  border-radius: 16px;
+  padding: 14px 20px;
+  font-size: var(--font-caption);
+  color: var(--ui-text-secondary);
+  margin-bottom: 20px;
+}
+.revive-modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
+.mode-card { background: var(--ui-card-bg); border-radius: 20px; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
+.shop-list { display: flex; flex-direction: column; gap: 10px; }
+.shop-row {
+  display: grid;
+  grid-template-columns: 160px 140px 120px 1fr 180px;
+  gap: 12px;
+  align-items: center;
+  background: var(--ui-card-soft);
+  border-radius: 16px;
+  padding: 10px 18px;
+  font-size: var(--font-body);
+}
+
+.view-layer { display: none; position: absolute; inset: 0; }
+body[data-view="color"] #view-color,
+body[data-view="hud"] #view-hud,
+body[data-view="gm"] #view-gm,
+body[data-view="leaderboard"] #view-leaderboard,
+body[data-view="revive"] #view-revive { display: block; }
+
+.candidates {
+  background: var(--page-panel);
+  border: 1px solid var(--page-edge);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.candidates h2 { margin: 0; font-size: 18px; color: var(--dark-text-accent); }
+.cand-section { border-top: 1px solid var(--page-edge); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.cand-section h3 { margin: 0; font-size: 15px; }
+.cand-card { background: var(--page-bg); border: 1px solid var(--page-edge); border-radius: 8px; padding: 10px 12px; }
+.cand-head { display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+.tag-rec { color: var(--gm-pos); }
+.tag-warn { color: var(--gm-neg); }
+.cand-note { font-size: 12px; color: var(--page-muted); line-height: 1.5; }
+.swatch-row { display: flex; gap: 8px; margin: 8px 0; }
+.mini-btn {
+  flex: 1;
+  height: 36px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+}
+.mini-btn.rect { border-radius: 4px; }
+</style>
+</head>
+<body data-theme="light" data-view="color">
+
+<div class="toolbar">
+  <div class="group">
+    <span class="group-label">界面态</span>
+    <button class="active" data-set-view="color">1. 进房选色</button>
+    <button data-set-view="hud">2. 战斗 HUD + 操控</button>
+    <button data-set-view="gm">3. 开发 GM 抽屉</button>
+    <button data-set-view="leaderboard">4. 排行榜</button>
+    <button data-set-view="revive">5. 复活与商城</button>
+  </div>
+  <div class="group">
+    <span class="group-label">视觉主调</span>
+    <button class="active" data-set-theme="light">A. 混合推荐（弹窗明亮蛋仔 + HUD 冷暗）</button>
+    <button data-set-theme="dark">B. 全局冷暗玻璃（11081 深蓝）</button>
+    <button data-set-theme="light-all">C. 全局明亮蛋仔</button>
+  </div>
+  <div class="group">
+    <span class="group-label">画幅预览</span>
+    <button class="active" data-vp="1920,1080">16:9 (1920×1080)</button>
+    <button data-vp="1920,1440">4:3 (1920×1440)</button>
+    <button data-vp="2402,1080">超宽 (2402×1080)</button>
+    <button data-vp="720,1280">竖屏 (720×1280)</button>
+  </div>
+</div>
+
+<div class="workspace">
+  <div class="stage-shell">
+    <div class="stage-meta">
+      <span id="stageInfo">当前画幅：1920×1080</span>
+      <span>⚠️ approximation：浏览器等比缩放预览，虚线框为实机 CoreGui 顶部禁区</span>
+    </div>
+    <div class="stage-viewport" id="stageViewport">
+      <div class="stage" id="stage">
+        <div class="scene-grid"></div>
+        <div class="scene-ring"></div>
+        <div class="scene-egg"></div>
+
+        <div class="coregui-tl">
+          <div class="core-pill">返回</div>
+          <div class="core-pill">日志</div>
+        </div>
+        <div class="coregui-tr">
+          <div class="core-pill">FPS 60 · 设置</div>
+        </div>
+        <div class="core-safe-zone" style="left:0;top:0;width:416px;height:196px;">CoreGui 左上禁区 (196px)</div>
+        <div class="core-safe-zone" style="right:0;top:0;width:280px;height:148px;">CoreGui 右上禁区 (148px)</div>
+
+        <div class="view-layer" id="view-hud">
+          <div class="hud-card">
+            <div class="hud-row"><span class="k">积分</span><span class="v">1,280</span></div>
+            <div class="hud-row"><span class="k">蛇身节</span><span class="v">128</span></div>
+            <div class="hud-row"><span class="k">属性</span><span class="v accent">速12 体8 磁6</span></div>
+          </div>
+          <div class="hud-status">
+            <div class="status-item"><span class="status-badge"><span class="status-dot shield"></span>金钟罩</span><strong>7.4s</strong></div>
+            <div class="status-item"><span class="status-badge"><span class="status-dot"></span>飞毛腿</span><strong>18.2s</strong></div>
+            <div class="status-item"><span class="status-badge"><span class="status-dot debuff"></span>泥巴沼泽</span><strong>减速 5m/s</strong></div>
+          </div>
+          <div class="hud-skill-card">
+            <div style="font-size:16px;color:var(--ui-hud-accent);font-weight:700;">头顶技能</div>
+            <div class="skill-slot">罩</div>
+            <div style="font-size:16px;">金钟罩</div>
+          </div>
+          <button class="btn-lb-toggle">榜单</button>
+          <div class="gm-chip">GM</div>
+          <div class="joystick-sim"><div class="joystick-knob"></div></div>
+          <div class="skill-btn-sim"><span>释放</span><span style="font-size:16px;">金钟罩</span></div>
+        </div>
+
+        <div class="view-layer" id="view-gm">
+          <div class="hud-card">
+            <div class="hud-row"><span class="k">积分</span><span class="v">555</span></div>
+            <div class="hud-row"><span class="k">蛇身节</span><span class="v">55</span></div>
+            <div class="hud-row"><span class="k">属性</span><span class="v accent">速10 体10 磁5</span></div>
+          </div>
+          <div class="gm-drawer">
+            <div class="gm-head">
+              <span class="gm-title">开发 GM（仅 --dev）</span>
+              <button class="gm-btn" style="width:76px;">收起</button>
+            </div>
+            <div class="gm-status">已回显：速度局内档位 → 10（不改永久等级）</div>
+            <div class="gm-tabs">
+              <div class="gm-tab active">属性</div>
+              <div class="gm-tab">蛇体</div>
+              <div class="gm-tab">技能</div>
+              <div class="gm-tab">无敌</div>
+              <div class="gm-tab">快捷</div>
+            </div>
+            <div class="gm-row"><span>速度</span><strong style="color:var(--gm-accent);">10</strong><div class="gm-btn neg">-1</div><div class="gm-btn pos">+1</div></div>
+            <div class="gm-row"><span>体型</span><strong style="color:var(--gm-accent);">10</strong><div class="gm-btn neg">-1</div><div class="gm-btn pos">+1</div></div>
+            <div class="gm-row"><span>吸收</span><strong style="color:var(--gm-accent);">5</strong><div class="gm-btn neg">-1</div><div class="gm-btn pos">+1</div></div>
+            <div class="gm-btn acc" style="margin-top:8px;">本局三属性拉满</div>
+          </div>
+          <div class="joystick-sim"><div class="joystick-knob"></div></div>
+          <div class="skill-btn-sim"><span>释放</span><span style="font-size:16px;">墨汁炸弹</span></div>
+        </div>
+
+        <div class="view-layer" id="view-color">
+          <div class="modal-mask">
+            <div class="modal-box color-modal">
+              <div class="modal-title">选择蛇体配色</div>
+              <div class="modal-sub">选好配色后由服务端确认入场，同一会话后续复活沿用所选配色</div>
+              <div class="color-grid">
+                <div class="color-cell selected"><div class="swatch" style="background:var(--sw-1);"></div><button class="color-btn">草莓红</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-2);"></div><button class="color-btn">橘子橙</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-3);"></div><button class="color-btn">柠檬黄</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-4);"></div><button class="color-btn">青柠绿</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-5);"></div><button class="color-btn">薄荷绿</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-6);"></div><button class="color-btn">湖水青</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-7);"></div><button class="color-btn">海盐蓝</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-8);"></div><button class="color-btn">宝石蓝</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-9);"></div><button class="color-btn">葡萄紫</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-10);"></div><button class="color-btn">莓果紫红</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-11);"></div><button class="color-btn">樱花粉</button></div>
+                <div class="color-cell"><div class="swatch" style="background:var(--sw-12);"></div><button class="color-btn">焦糖棕</button></div>
+              </div>
+              <div class="modal-foot">
+                <span style="font-size:var(--font-caption);color:var(--ui-text-secondary);">当前状态：已选草莓红（可选择单击即入场，或点击右侧确认入场）</span>
+                <button class="cta-primary">确认入场</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="view-layer" id="view-leaderboard">
+          <div class="modal-mask">
+            <div class="modal-box lb-modal">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div>
+                  <div class="modal-title">排行榜</div>
+                  <div class="modal-sub">NPC 不上榜 · 数据按账号跨局持久化</div>
+                </div>
+                <button class="cta-secondary">关闭榜单</button>
+              </div>
+              <div class="lb-cols">
+                <div class="lb-card">
+                  <h3>人屠榜（累计击杀）</h3>
+                  <div class="lb-line head"><span>排名</span><span>玩家</span><span>击杀</span></div>
+                  <div class="lb-line"><strong>1</strong><span>一只小飘飘</span><strong>128</strong></div>
+                  <div class="lb-line"><strong>2</strong><span>草莓蛋</span><strong>94</strong></div>
+                  <div class="lb-line"><strong>3</strong><span>青柠蛇王</span><strong>71</strong></div>
+                </div>
+                <div class="lb-card">
+                  <h3>复活榜（累计复活）</h3>
+                  <div class="lb-line head"><span>排名</span><span>玩家</span><span>复活</span></div>
+                  <div class="lb-line"><strong>1</strong><span>海盐蛋</span><strong>62</strong></div>
+                  <div class="lb-line"><strong>2</strong><span>一只小飘飘</span><strong>48</strong></div>
+                  <div class="lb-line"><strong>3</strong><span>橘子选手</span><strong>39</strong></div>
+                </div>
+              </div>
+              <div class="lb-platforms">
+                <div class="lb-plat-card"><strong>贡献榜</strong><span style="color:var(--ui-text-secondary);">平台默认规则展示</span></div>
+                <div class="lb-plat-card"><strong>投币榜</strong><span style="color:var(--ui-text-secondary);">平台默认规则展示</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="view-layer" id="view-revive">
+          <div class="modal-mask">
+            <div class="modal-box revive-modal">
+              <div class="revive-top">
+                <div class="modal-title" style="margin:0;">复活倒计时 · <span style="color:var(--ui-text-accent);">5.2s</span></div>
+                <div class="wallet">
+                  <span>金豆：<span style="color:var(--ui-text-accent);">45</span></span>
+                  <span>乐园币：<span>300</span></span>
+                </div>
+              </div>
+              <div class="penalty-box">免费复活或乐园币复活将重置本局成长属性，仅保留商城永久强化；保级复活可保留阵亡前全部状态。</div>
+              <div class="revive-modes">
+                <div class="mode-card">
+                  <strong>免费复活</strong>
+                  <span style="font-size:16px;color:var(--ui-text-secondary);">免费 · 等待 5.2s</span>
+                  <button class="cta-disabled">倒计时中</button>
+                </div>
+                <div class="mode-card">
+                  <strong>乐园币复活</strong>
+                  <span style="font-size:16px;color:var(--ui-text-secondary);">100 乐园币 · 立即复活</span>
+                  <button class="cta-secondary">立即复活</button>
+                </div>
+                <div class="mode-card">
+                  <strong>保级复活</strong>
+                  <span style="font-size:16px;color:var(--ui-text-secondary);">5 金豆 · 保留本局全部状态</span>
+                  <button class="cta-primary">保级复活</button>
+                </div>
+              </div>
+              <div style="font-size:var(--font-subtitle);font-weight:700;margin-bottom:10px;">复活商城（账号永久强化）</div>
+              <div class="shop-list">
+                <div class="shop-row"><strong>永久蛇身</strong><span>5 金豆</span><span>3 / 20</span><span style="color:var(--ui-text-secondary);">出生 +1 节</span><button class="cta-primary" style="height:40px;">购买</button></div>
+                <div class="shop-row"><strong>永久加速</strong><span>15 金豆</span><span>5 / 30</span><span style="color:var(--ui-text-secondary);">出生移速 +10%</span><button class="cta-primary" style="height:40px;">购买</button></div>
+                <div class="shop-row"><strong>永久变大</strong><span>10 金豆</span><span>30 / 30</span><span style="color:var(--ui-text-secondary);">已达满级</span><button class="cta-disabled" style="height:40px;">已满级</button></div>
+                <div class="shop-row"><strong>永久吸力</strong><span>20 金豆</span><span>2 / 30</span><span style="color:var(--ui-text-secondary);">吸收半径 +0.5m</span><button class="cta-primary" style="height:40px;">购买</button></div>
+                <div class="shop-row"><strong>减时卡</strong><span>5 金豆</span><span>1 / 12</span><span style="color:var(--ui-text-secondary);">复活等待 -5s</span><button class="cta-primary" style="height:40px;">购买</button></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <aside class="candidates">
+    <h2>并排候选对比（基于 SE 实机渲染实测）</h2>
+
+    <div class="cand-section">
+      <h3>1. 视觉主调（弹窗 + HUD）</h3>
+      <div class="cand-card">
+        <div class="cand-head"><span>方案 A · 混合（弹窗明亮蛋仔 + HUD 冷暗）</span><span class="tag-rec">推荐</span></div>
+        <div class="cand-note">选色/榜单/复活走官方 31003 浅白弹窗 + 11081 奶白子卡 + 深灰字，贴合蛋仔产品气质；战斗 HUD 走半透冷暗玻璃 11081，避免亮白块遮挡 3D 战场视线。</div>
+      </div>
+      <div class="cand-card">
+        <div class="cand-head"><span>方案 B · 全局冷暗玻璃（11081 深蓝）</span></div>
+        <div class="cand-note">5 个界面全部统一冷暗深蓝玻璃 + 白字/金字，和 3D 深蓝网格战场一体，工程最简；但蛋仔卡通感偏弱。</div>
+      </div>
+      <div class="cand-card">
+        <div class="cand-head"><span>方案 C · 全局明亮蛋仔</span></div>
+        <div class="cand-note">连战斗 HUD 也改用浅蓝白底板 + 深字；视觉最统一，但在战场边缘存在感略强。</div>
+      </div>
+    </div>
+
+    <div class="cand-section">
+      <h3>2. 玩家按钮材质（实测已淘汰 10066/10067 紧凑态）</h3>
+      <div class="cand-card">
+        <div class="cand-head"><span>材质 1 · 11081 圆角染色块 + 子居中文字</span><span class="tag-rec">实测推荐</span></div>
+        <div class="swatch-row">
+          <div class="mini-btn" style="background:var(--light-btn-gold);color:var(--light-text-on-gold);">金色主操作</div>
+          <div class="mini-btn" style="background:var(--light-btn-blue);color:var(--light-text-on-blue);">蓝色次操作</div>
+          <div class="mini-btn" style="background:var(--light-btn-disabled);color:var(--light-text-disabled);">禁用态</div>
+        </div>
+        <div class="cand-note">任意比例不失真、无透明边距塌陷、颜色与文字对比度精确可控。</div>
+      </div>
+      <div class="cand-card">
+        <div class="cand-head"><span>材质 2 · 10049/10047 官方渐变胶囊</span></div>
+        <div class="swatch-row">
+          <div class="mini-btn" style="background:var(--light-btn-capsule-gold);color:var(--light-text-on-gold);border:2px solid var(--light-card-soft);">立即入场</div>
+          <div class="mini-btn" style="background:var(--light-btn-capsule-cyan);color:var(--light-text-on-cyan);border:2px solid var(--light-card-soft);">关闭面板</div>
+        </div>
+        <div class="cand-note">卡通光泽强；10047 浅青底必须配深字，适合少量高大主 CTA 按钮。</div>
+      </div>
+      <div class="cand-card">
+        <div class="cand-head"><span>材质 3 · 11017 直角色块（仅 GM 调试面板）</span><span class="tag-rec">GM 专用</span></div>
+        <div class="swatch-row">
+          <div class="mini-btn rect" style="background:var(--gm-btn);color:var(--gm-pos);">+100</div>
+          <div class="mini-btn rect" style="background:var(--gm-btn);color:var(--gm-neg);">-100</div>
+          <div class="mini-btn rect" style="background:var(--gm-btn);color:var(--gm-toggle);">切换</div>
+        </div>
+        <div class="cand-note">高密度工具按钮清晰锐利，靠文字色区隔语义。</div>
+      </div>
+      <div class="cand-card">
+        <div class="cand-head"><span>10066/10067（实测淘汰用于紧凑按钮）</span><span class="tag-warn">实测失真</span></div>
+        <div class="cand-note">实机 240×56 拉伸已拍到透明边距塌陷成扁菱形，不采用。</div>
+      </div>
+    </div>
+
+    <div class="cand-section">
+      <h3>3. 待你拍板的产品偏好</h3>
+      <div class="cand-note">
+        1) 视觉主调选 A（混合）/ B（全局冷暗）/ C（全局明亮）<br>
+        2) HUD 信息密度：精简 3 行（积分/蛇身节/属性一行）还是展开 5 行（速/体/磁分列）<br>
+        3) 未持有头顶技能时：右上技能卡完全隐藏，还是保留空槽占位<br>
+        4) 进房选色交互：单击配色直接入场，还是单击选中后再点“确认入场”<br>
+        5) GM 面板定位与边界：锚在 HUD 右侧还是右上角，是否另提供永久强化测试入口
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script>
+(function () {
+  const stage = document.getElementById('stage');
+  const viewport = document.getElementById('stageViewport');
+  const stageInfo = document.getElementById('stageInfo');
+  let curW = 1920;
+  let curH = 1080;
+
+  function rescale() {
+    const availW = viewport.clientWidth || 1000;
+    const scale = Math.min(availW / curW, 760 / curH);
+    stage.style.width = curW + 'px';
+    stage.style.height = curH + 'px';
+    stage.style.transform = 'scale(' + scale.toFixed(4) + ')';
+    viewport.style.height = Math.round(curH * scale) + 'px';
+    stageInfo.textContent = '当前画幅：' + curW + '×' + curH + ' · 缩放 ' + Math.round(scale * 100) + '%';
+  }
+
+  document.querySelectorAll('[data-set-view]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('[data-set-view]').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      document.body.setAttribute('data-view', btn.getAttribute('data-set-view'));
+    });
+  });
+
+  document.querySelectorAll('[data-set-theme]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('[data-set-theme]').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      document.body.setAttribute('data-theme', btn.getAttribute('data-set-theme'));
+    });
+  });
+
+  document.querySelectorAll('[data-vp]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('[data-vp]').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      const parts = btn.getAttribute('data-vp').split(',');
+      curW = Number(parts[0]);
+      curH = Number(parts[1]);
+      rescale();
+    });
+  });
+
+  window.addEventListener('resize', rescale);
+  rescale();
+})();
+</script>
+</body>
+</html>

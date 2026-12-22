@@ -1,12 +1,19 @@
 -- 带 tick 的指令队列：按绝对 tick 与提交顺序确定性结算，并复用协议指令网关。
 local Protocol = require("common.arena_messages.api").Protocol
+local Kernel = require("common.arena_rules.api")
 local Events = require("server.arena.events")
 local Accounts = require("server.arena.accounts")
 local Session = require("server.arena.session")
 local Movement = require("server.arena.movement")
 local Skills = require("server.arena.skills")
 local Shop = require("server.arena.shop")
+local Gm = require("server.arena.gm")
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
+
+-- 开发期 GM 构建开关：按运行期真源读取，生产构建恒为关闭。
+local function dev_gm_enabled()
+  return Kernel.DevConfig.GM_ENABLED == true
+end
 
 ---@class SnakeCommands
 ---@field _pending table[]
@@ -31,13 +38,22 @@ local function copy_message(message)
   return copy
 end
 
+local DEV_GM_GATE_OPTIONS = {
+  limits = {
+    [Protocol.MESSAGE_TYPES.GM_COMMAND] = {
+      capacity = 60,
+      refill_ticks = 1,
+    },
+  },
+}
+
 ---@return SnakeCommands
 function Commands.new()
   return setmetatable({
     _pending = {},
     _count = 0,
     _gate = Protocol.CommandGate.new(),
-    _gm_gate = Protocol.CommandGate.new(),
+    _gm_gate = Protocol.CommandGate.new(DEV_GM_GATE_OPTIONS),
     _results = {},
   }, Commands)
 end
@@ -182,23 +198,6 @@ local function push_revive_event(events, state, snake, session, mode, tick)
   end
 end
 
----@param events SnakeEventQueue
----@param entry table
----@param tick integer
-local function gm_inject(events, entry, tick)
-  local message = entry.message
-  local event = Events.push(events, Protocol.EVENT_TYPES.GM_INJECT, tick)
-  if not event then
-    return
-  end
-  event.action = message.action
-  event.entity_id = message.target_id
-  event.x_m = message.x_m
-  event.y_m = message.y_m
-  event.value = message.value
-  event.text = message.text
-end
-
 ---@param state SimulationState
 ---@param events SnakeEventQueue
 ---@param entry table
@@ -265,7 +264,11 @@ function Commands:_apply(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.CAST_SKILL then
     cast_skill(state, events, entry)
   elseif message_type == Protocol.MESSAGE_TYPES.GM_COMMAND then
-    gm_inject(events, entry, tick)
+    -- 生产构建的 GM 开关恒为关闭：即便有指令绕过传输层进入队列，也一律忽略且不改写权威状态。
+    if not dev_gm_enabled() then
+      return
+    end
+    Gm.execute(state, events, entry, tick)
   end
 end
 

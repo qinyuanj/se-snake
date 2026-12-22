@@ -68,8 +68,13 @@ local function install_fake_ui(fake, resolution)
         end,
       }
       ui.created[#ui.created + 1] = node
-      if unit_type == "EUIButton" then
-        ui.buttons[#ui.buttons + 1] = node
+      -- 按钮是「EUIImage 色块 + 子 EUITextLabel」，文案标签出现即登记其色块为按钮。
+      if unit_type == "EUITextLabel"
+        and type(values.Name) == "string"
+        and values.Name:sub(-5) == "_text"
+        and values.Parent ~= nil
+      then
+        ui.buttons[#ui.buttons + 1] = values.Parent
       end
       return node
     end,

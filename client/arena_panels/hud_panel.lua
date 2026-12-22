@@ -1,40 +1,27 @@
 -- EggyUI HUD 面板：Init 经注入工厂创建并缓存节点句柄，运行期只原地更新文本与布局字段。
+--
+-- 信息密度：左侧冷暗主卡展开 5 行（积分、蛇身节、速度、体型、吸收）+ 下方 6 行状态卡（无激活时整卡隐藏）；
+-- 右上头顶技能卡在未持有技能时整卡隐藏，持有技能时显示圆形底槽与图标。
 local HudConfig = require("client.arena_panels.hud_config")
 local HudModel = require("client.arena_panels.hud_model")
+local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local Tokens = require("client.arena_panels.ui_tokens")
 
-local REFERENCE_WIDTH = 1920
-local REFERENCE_HEIGHT = 1080
-local MARGIN = 24
-local TOP_SAFE_INSET = 160
-local LINE_HEIGHT = 32
-local CAPTION_WIDTH = 96
-local VALUE_WIDTH = 128
-local GAP = 12
-local STAT_FONT_SIZE = 24
-local SECTION_GAP = 16
-local SKILL_CAPTION_WIDTH = 160
-local SKILL_CAPTION_HEIGHT = 32
-local SKILL_ICON_SIZE = 64
-local SKILL_ICON_GAP = 8
-local SKILL_NAME_WIDTH = 160
-local SKILL_NAME_HEIGHT = 32
-local SKILL_FONT_SIZE = 20
+local round4 = LayoutUtil.round4
+local valid_resolution = LayoutUtil.valid_resolution
+local scaled_font = LayoutUtil.scaled_font
+
+local MIN_FONT_SIZE = 12
+local CAPTION_WIDTH = 72
+local CAPTION_MIN_WIDTH = 48
+local VALUE_GAP = 8
 local STATUS_ICON_SIZE = 24
-local STATUS_NAME_WIDTH = 96
-local STATUS_TIME_WIDTH = 96
-local STATUS_HEIGHT = 28
-local STATUS_GAP = 4
-local STATUS_FONT_SIZE = 20
-local MIN_FONT_SIZE = 10
-
-local STAT_KEYS = HudConfig.STAT_ROWS
-local STATUS_KEYS = HudConfig.STATUS_ROWS
-local STAT_SCORE = 1
-local STAT_SEGMENTS = 2
-local STAT_SPEED = 3
-local STAT_SIZE = 4
-local STAT_MAGNET = 5
+local STATUS_NAME_WIDTH = 88
+local SKILL_CAPTION_HEIGHT = 24
+local SKILL_SLOT_SIZE = 68
+local SKILL_ICON_GAP = 8
+local SKILL_NAME_HEIGHT = 24
 local BUFF_KIND = "buff"
 local DEBUFF_KIND = "debuff"
 local PROTECTION_KIND = "protection"
@@ -49,11 +36,12 @@ local EMPTY_TEXT = ""
 ---@field set_font_size fun(self: ClientHudNodeAdapter, size: integer)
 
 ---@class ClientHudUiFactory
----@field create_label fun(self: ClientHudUiFactory, name: string): ClientHudNodeAdapter?
----@field create_image fun(self: ClientHudUiFactory, name: string): ClientHudNodeAdapter?
+---@field create_label fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
+---@field create_image fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientHudStatRow
+---@field id string
 ---@field caption ClientHudNodeAdapter
 ---@field value ClientHudNodeAdapter
 
@@ -69,31 +57,22 @@ local EMPTY_TEXT = ""
 ---@field active boolean
 ---@field text string
 
----@class ClientHudView
----@field score_text string
----@field segment_count_text string
----@field attributes table
----@field held_skill string?
----@field held_skill_name string?
----@field held_skill_icon string?
----@field buffs table
----@field debuffs table
----@field protection ClientHudStatusView
-
 ---@class ClientHudPanel
 ---@field _factory ClientHudUiFactory
 ---@field _model table
 ---@field _initialized boolean
+---@field _frame ClientUiLayoutFrame
+---@field _card_bg ClientHudNodeAdapter
+---@field _status_bg ClientHudNodeAdapter
+---@field _skill_bg ClientHudNodeAdapter
 ---@field _stat_rows ClientHudStatRow[]
 ---@field _status_rows ClientHudStatusRow[]
 ---@field _skill_caption ClientHudNodeAdapter
+---@field _skill_slot_bg ClientHudNodeAdapter
 ---@field _skill_icon ClientHudNodeAdapter
 ---@field _skill_name ClientHudNodeAdapter
 local HudPanel = {}
 HudPanel.__index = HudPanel
-
-local round = LayoutUtil.round
-local valid_resolution = LayoutUtil.valid_resolution
 
 ---@param node ClientHudNodeAdapter?
 ---@param name string
@@ -105,7 +84,7 @@ local function require_node(node, name)
   return node
 end
 
----@param view ClientHudView
+---@param view table
 ---@param row ClientHudStatusRow
 ---@return ClientHudStatusView?
 local function status_of(view, row)
@@ -135,8 +114,13 @@ function HudPanel.new(factory)
     _factory = factory,
     _model = HudModel.new(),
     _initialized = false,
+    _frame = Layout.new_frame(),
     _stat_rows = {},
     _status_rows = {},
+    _shell_visible = true,
+    _has_skill = false,
+    _any_active = false,
+    _skill_icon_visible = false,
   }, HudPanel)
 end
 
@@ -146,38 +130,134 @@ function HudPanel:Init()
     return self
   end
   local factory = self._factory
+  local card_bg = require_node(factory:create_image("hud_card_bg", {
+    color = Tokens.COLOR.HUD_SURFACE,
+    image = Tokens.ASSET.ROUND_RECT,
+    opacity = Tokens.OPACITY.HUD_SURFACE,
+    stretch = Tokens.STRETCH.HUD_CARD,
+    z_order = Tokens.Z.HUD_BG,
+  }), "hud_card_bg")
+  local status_bg = require_node(factory:create_image("hud_status_bg", {
+    color = Tokens.COLOR.HUD_SURFACE,
+    image = Tokens.ASSET.ROUND_RECT,
+    opacity = Tokens.OPACITY.HUD_SURFACE,
+    stretch = Tokens.STRETCH.HUD_CARD,
+    z_order = Tokens.Z.HUD_BG,
+  }), "hud_status_bg")
+  local skill_bg = require_node(factory:create_image("hud_skill_bg", {
+    color = Tokens.COLOR.HUD_SURFACE,
+    image = Tokens.ASSET.ROUND_RECT,
+    opacity = Tokens.OPACITY.HUD_SURFACE,
+    stretch = Tokens.STRETCH.HUD_CARD,
+    z_order = Tokens.Z.HUD_BG,
+  }), "hud_skill_bg")
+  card_bg:set_visible(false)
+  status_bg:set_visible(false)
+  skill_bg:set_visible(false)
+  self._card_bg = card_bg
+  self._status_bg = status_bg
+  self._skill_bg = skill_bg
+
   local stat_rows = self._stat_rows
-  for i = 1, #STAT_KEYS do
-    local key = STAT_KEYS[i]
-    local caption = require_node(factory:create_label("stat_" .. key.id .. "_caption"), "stat_caption_" .. key.id)
-    local value = require_node(factory:create_label("stat_" .. key.id .. "_value"), "stat_value_" .. key.id)
+  for i = 1, #HudConfig.STAT_ROWS do
+    local key = HudConfig.STAT_ROWS[i]
+    local caption = require_node(
+      factory:create_label("stat_" .. key.id .. "_caption", {
+        parent = card_bg,
+        color = Tokens.COLOR.HUD_LABEL,
+        font_size = Tokens.FONT_SIZE.CAPTION,
+        align_h = "left",
+        align_v = "center",
+        z_order = Tokens.Z.HUD_CONTENT,
+      }),
+      "stat_caption_" .. key.id
+    )
+    local value = require_node(
+      factory:create_label("stat_" .. key.id .. "_value", {
+        parent = card_bg,
+        color = key.accent and Tokens.COLOR.HUD_ACCENT or Tokens.COLOR.HUD_TEXT,
+        bold = true,
+        font_size = Tokens.FONT_SIZE.BODY,
+        align_h = "right",
+        align_v = "center",
+        z_order = Tokens.Z.HUD_CONTENT,
+      }),
+      "stat_value_" .. key.id
+    )
     caption:set_text(key.label)
     caption:set_visible(false)
     value:set_text(EMPTY_TEXT)
     value:set_visible(false)
-    stat_rows[i] = { caption = caption, value = value }
+    stat_rows[i] = { id = key.id, caption = caption, value = value }
   end
 
-  local skill_caption = require_node(factory:create_label("skill_caption"), "skill_caption")
-  skill_caption:set_text("头顶技能")
+  local skill_caption = require_node(factory:create_label("skill_caption", {
+    parent = skill_bg,
+    color = Tokens.COLOR.HUD_ACCENT,
+    bold = true,
+    font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center",
+    align_v = "center",
+    z_order = Tokens.Z.HUD_CONTENT,
+  }), "skill_caption")
+  skill_caption:set_text(HudConfig.SKILL_CAPTION)
   skill_caption:set_visible(false)
-  local skill_icon = require_node(factory:create_image("skill_icon"), "skill_icon")
+  local skill_slot_bg = require_node(factory:create_image("skill_slot_bg", {
+    parent = skill_bg,
+    image = Tokens.ASSET.SKILL_SLOT,
+    color = Tokens.COLOR.HUD_SLOT,
+    z_order = Tokens.Z.HUD_CONTENT,
+  }), "skill_slot_bg")
+  skill_slot_bg:set_visible(false)
+  local skill_icon = require_node(factory:create_image("skill_icon", {
+    parent = skill_bg,
+    image = EMPTY_TEXT,
+    z_order = Tokens.Z.HUD_ACCENT,
+  }), "skill_icon")
   skill_icon:set_image(EMPTY_TEXT)
   skill_icon:set_visible(false)
-  local skill_name = require_node(factory:create_label("skill_name"), "skill_name")
+  local skill_name = require_node(factory:create_label("skill_name", {
+    parent = skill_bg,
+    color = Tokens.COLOR.HUD_TEXT,
+    bold = true,
+    font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center",
+    align_v = "center",
+    z_order = Tokens.Z.HUD_CONTENT,
+  }), "skill_name")
   skill_name:set_text(EMPTY_TEXT)
   skill_name:set_visible(false)
   self._skill_caption = skill_caption
+  self._skill_slot_bg = skill_slot_bg
   self._skill_icon = skill_icon
   self._skill_name = skill_name
 
   local status_rows = self._status_rows
-  for i = 1, #STATUS_KEYS do
-    local key = STATUS_KEYS[i]
-    local icon = require_node(factory:create_image("status_" .. key.id .. "_icon"), "status_icon_" .. key.id)
-    local name = require_node(factory:create_label("status_" .. key.id .. "_name"), "status_name_" .. key.id)
-    local time = require_node(factory:create_label("status_" .. key.id .. "_time"), "status_time_" .. key.id)
+  for i = 1, #HudConfig.STATUS_ROWS do
+    local key = HudConfig.STATUS_ROWS[i]
     local icon_image = key.icon or EMPTY_TEXT
+    local icon = require_node(factory:create_image("status_" .. key.id .. "_icon", {
+      parent = status_bg,
+      image = icon_image,
+      z_order = Tokens.Z.HUD_CONTENT,
+    }), "status_icon_" .. key.id)
+    local name = require_node(factory:create_label("status_" .. key.id .. "_name", {
+      parent = status_bg,
+      color = Tokens.COLOR.HUD_LABEL,
+      font_size = Tokens.FONT_SIZE.CAPTION,
+      align_h = "left",
+      align_v = "center",
+      z_order = Tokens.Z.HUD_CONTENT,
+    }), "status_name_" .. key.id)
+    local time = require_node(factory:create_label("status_" .. key.id .. "_time", {
+      parent = status_bg,
+      color = Tokens.COLOR.HUD_TEXT,
+      bold = true,
+      font_size = Tokens.FONT_SIZE.CAPTION,
+      align_h = "right",
+      align_v = "center",
+      z_order = Tokens.Z.HUD_CONTENT,
+    }), "status_time_" .. key.id)
     icon:set_image(icon_image)
     icon:set_visible(false)
     name:set_text(key.label)
@@ -204,62 +284,70 @@ function HudPanel:Update(source)
     error("HudPanel 需先调用 Init", 2)
   end
   local view = self._model:update(source)
+  local shell_visible = self._shell_visible
   local stat_rows = self._stat_rows
   for i = 1, #stat_rows do
     local row = stat_rows[i]
-    row.caption:set_visible(true)
-    row.value:set_visible(true)
+    row.caption:set_visible(shell_visible)
+    row.value:set_visible(shell_visible)
   end
-  local score_row = stat_rows[STAT_SCORE]
-  ---@cast score_row ClientHudStatRow
+  local score_row = stat_rows[1]
+  local segment_row = stat_rows[2]
+  local speed_row = stat_rows[3]
+  local size_row = stat_rows[4]
+  local magnet_row = stat_rows[5]
+  if score_row == nil or segment_row == nil or speed_row == nil
+    or size_row == nil or magnet_row == nil then
+    error("HUD 统计行未初始化", 2)
+  end
   score_row.value:set_text(view.score_text)
-  local segment_row = stat_rows[STAT_SEGMENTS]
-  ---@cast segment_row ClientHudStatRow
   segment_row.value:set_text(view.segment_count_text)
-  local speed_row = stat_rows[STAT_SPEED]
-  ---@cast speed_row ClientHudStatRow
-  speed_row.value:set_text(view.attributes.speed_tier_text)
-  local size_row = stat_rows[STAT_SIZE]
-  ---@cast size_row ClientHudStatRow
-  size_row.value:set_text(view.attributes.size_tier_text)
-  local magnet_row = stat_rows[STAT_MAGNET]
-  ---@cast magnet_row ClientHudStatRow
-  magnet_row.value:set_text(view.attributes.magnet_tier_text)
+  local attributes = view.attributes
+  speed_row.value:set_text(attributes.speed_tier_text)
+  size_row.value:set_text(attributes.size_tier_text)
+  magnet_row.value:set_text(attributes.magnet_tier_text)
 
   local skill_caption = self._skill_caption
+  local skill_slot_bg = self._skill_slot_bg
   local skill_icon = self._skill_icon
   local skill_name = self._skill_name
-  skill_caption:set_visible(true)
-  if view.held_skill ~= nil then
+  local has_skill = view.held_skill ~= nil
+  self._has_skill = has_skill
+  skill_caption:set_visible(shell_visible and has_skill)
+  skill_slot_bg:set_visible(shell_visible and has_skill)
+  if has_skill then
     skill_name:set_text(view.held_skill_name or EMPTY_TEXT)
-    skill_name:set_visible(true)
+    skill_name:set_visible(shell_visible)
     local icon = view.held_skill_icon
     if icon ~= nil and icon ~= EMPTY_TEXT then
       skill_icon:set_image(icon)
-      skill_icon:set_visible(true)
+      skill_icon:set_visible(shell_visible)
+      self._skill_icon_visible = true
     else
       skill_icon:set_visible(false)
+      self._skill_icon_visible = false
     end
   else
     skill_icon:set_visible(false)
+    self._skill_icon_visible = false
+    skill_name:set_text(EMPTY_TEXT)
     skill_name:set_visible(false)
   end
 
   local status_rows = self._status_rows
+  local any_active = false
   for i = 1, #status_rows do
     local row = status_rows[i]
     local status = status_of(view, row)
     if status ~= nil and status.active then
-      row.name:set_visible(true)
+      any_active = true
+      row.name:set_visible(shell_visible)
       row.time:set_text(status.text)
-      row.time:set_visible(true)
-      if row.icon ~= nil then
-        local icon = row.icon
-        if row.icon_image ~= EMPTY_TEXT then
-          icon:set_visible(true)
-        else
-          icon:set_visible(false)
-        end
+      row.time:set_visible(shell_visible)
+      if row.icon_image ~= EMPTY_TEXT then
+        row.icon:set_visible(shell_visible)
+      else
+        row.icon:set_visible(false)
       end
     else
       row.icon:set_visible(false)
@@ -267,7 +355,36 @@ function HudPanel:Update(source)
       row.time:set_visible(false)
     end
   end
+  self._any_active = any_active
+  self._card_bg:set_visible(shell_visible)
+  self._skill_bg:set_visible(shell_visible and has_skill)
+  self._status_bg:set_visible(shell_visible and any_active)
   return view
+end
+
+---整体显隐：进房等待态与阵亡等待态下 HUD 整体隐藏，只在真正入场后常驻。
+---@param visible boolean
+---@return boolean
+function HudPanel:set_visible(visible)
+  if not self._initialized then
+    error("HudPanel 需先调用 Init", 2)
+  end
+  self._shell_visible = visible == true
+  local shell_visible = self._shell_visible
+  self._card_bg:set_visible(shell_visible)
+  for i = 1, #self._stat_rows do
+    local row = self._stat_rows[i]
+    row.caption:set_visible(shell_visible)
+    row.value:set_visible(shell_visible)
+  end
+  local has_skill = self._has_skill == true
+  self._skill_bg:set_visible(shell_visible and has_skill)
+  self._skill_caption:set_visible(shell_visible and has_skill)
+  self._skill_slot_bg:set_visible(shell_visible and has_skill)
+  self._skill_name:set_visible(shell_visible and has_skill)
+  self._skill_icon:set_visible(shell_visible and has_skill and self._skill_icon_visible == true)
+  self._status_bg:set_visible(shell_visible and self._any_active == true)
+  return true
 end
 
 ---@param sw number
@@ -283,75 +400,96 @@ function HudPanel:Relayout(sw, sh)
   if self._factory.set_layout_size ~= nil then
     self._factory:set_layout_size(sw, sh)
   end
-  local scale = math.min(sw / REFERENCE_WIDTH, sh / REFERENCE_HEIGHT)
-  local margin = round(MARGIN * scale)
-  local top = margin + round(TOP_SAFE_INSET * scale)
-  local line_height = round(LINE_HEIGHT * scale)
-  local caption_width = round(CAPTION_WIDTH * scale)
-  local value_width = round(VALUE_WIDTH * scale)
-  local gap = round(GAP * scale)
-  local stat_font = LayoutUtil.scaled_font(STAT_FONT_SIZE, scale, MIN_FONT_SIZE)
-  local section_gap = round(SECTION_GAP * scale)
-  local skill_caption_width = round(SKILL_CAPTION_WIDTH * scale)
-  local skill_caption_height = round(SKILL_CAPTION_HEIGHT * scale)
-  local skill_icon_size = round(SKILL_ICON_SIZE * scale)
-  local skill_icon_gap = round(SKILL_ICON_GAP * scale)
-  local skill_name_width = round(SKILL_NAME_WIDTH * scale)
-  local skill_name_height = round(SKILL_NAME_HEIGHT * scale)
-  local skill_font = LayoutUtil.scaled_font(SKILL_FONT_SIZE, scale, MIN_FONT_SIZE)
-  local status_icon_size = round(STATUS_ICON_SIZE * scale)
-  local status_name_width = round(STATUS_NAME_WIDTH * scale)
-  local status_time_width = round(STATUS_TIME_WIDTH * scale)
-  local status_height = round(STATUS_HEIGHT * scale)
-  local status_gap = round(STATUS_GAP * scale)
-  local status_font = LayoutUtil.scaled_font(STATUS_FONT_SIZE, scale, MIN_FONT_SIZE)
+  Layout.compute_into(sw, sh, self._frame)
+  local frame = self._frame
+  local scale = frame.scale
+  local pad = frame.hud_pad
+  local row_height = frame.hud_row_height
+  local row_gap = frame.hud_row_gap
+  local value_gap = math.max(4, round4(VALUE_GAP * scale))
+  local caption_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
+  local value_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
 
+  local card = frame.hud_card
+  self._card_bg:set_position(card.x, card.y)
+  self._card_bg:set_size(card.w, card.h)
+  local inner_w = card.w - pad * 2
+  local caption_width = math.max(CAPTION_MIN_WIDTH, round4(CAPTION_WIDTH * scale))
+  if caption_width > inner_w - value_gap - 32 then
+    caption_width = math.max(32, math.floor(inner_w * 0.48))
+  end
+  local value_width = math.max(1, inner_w - caption_width - value_gap)
   local stat_rows = self._stat_rows
-  local y = top
   for i = 1, #stat_rows do
     local row = stat_rows[i]
-    local caption = row.caption
-    caption:set_position(margin, y)
-    caption:set_size(caption_width, line_height)
-    caption:set_font_size(stat_font)
-    local value = row.value
-    value:set_position(margin + caption_width + gap, y)
-    value:set_size(value_width, line_height)
-    value:set_font_size(stat_font)
-    y = y + line_height
+    local row_y = pad + (i - 1) * (row_height + row_gap)
+    row.caption:set_position(pad, row_y)
+    row.caption:set_size(caption_width, row_height)
+    row.caption:set_font_size(caption_font)
+    row.value:set_position(pad + caption_width + value_gap, row_y)
+    row.value:set_size(value_width, row_height)
+    row.value:set_font_size(value_font)
   end
 
-  local skill_caption = self._skill_caption
-  skill_caption:set_position(sw - margin - skill_caption_width, top)
-  skill_caption:set_size(skill_caption_width, skill_caption_height)
-  skill_caption:set_font_size(skill_font)
-  local skill_icon = self._skill_icon
-  skill_icon:set_position(sw - margin - skill_icon_size, top + skill_caption_height + skill_icon_gap)
-  skill_icon:set_size(skill_icon_size, skill_icon_size)
-  local skill_name = self._skill_name
-  skill_name:set_position(sw - margin - skill_name_width, top + skill_caption_height + skill_icon_gap + skill_icon_size + skill_icon_gap)
-  skill_name:set_size(skill_name_width, skill_name_height)
-  skill_name:set_font_size(skill_font)
-
+  local status = frame.hud_status
+  self._status_bg:set_position(status.x, status.y)
+  self._status_bg:set_size(status.w, status.h)
+  local status_pad = frame.status_pad
+  local status_height = frame.status_row_height
+  local status_gap = frame.status_row_gap
+  local status_inner_w = status.w - status_pad * 2
+  local status_icon_size = math.max(12, math.min(status_height, round4(STATUS_ICON_SIZE * scale)))
+  local status_name_width = math.min(
+    math.max(48, round4(STATUS_NAME_WIDTH * scale)),
+    math.max(36, math.floor((status_inner_w - status_icon_size - value_gap * 2) * 0.56))
+  )
+  local status_time_width = math.max(
+    1,
+    status_inner_w - status_icon_size - status_name_width - value_gap * 2
+  )
   local status_rows = self._status_rows
-  local status_y = top + #stat_rows * line_height + section_gap
-  local status_name_x = margin + status_icon_size + gap
-  local status_time_x = status_name_x + status_name_width + gap
   for i = 1, #status_rows do
     local row = status_rows[i]
-    local icon = row.icon
-    icon:set_position(margin, status_y)
-    icon:set_size(status_icon_size, status_icon_size)
-    local name = row.name
-    name:set_position(status_name_x, status_y)
-    name:set_size(status_name_width, status_height)
-    name:set_font_size(status_font)
-    local time = row.time
-    time:set_position(status_time_x, status_y)
-    time:set_size(status_time_width, status_height)
-    time:set_font_size(status_font)
-    status_y = status_y + status_height + status_gap
+    local row_y = status_pad + (i - 1) * (status_height + status_gap)
+    local icon_y = row_y + math.floor((status_height - status_icon_size) * 0.5)
+    row.icon:set_position(status_pad, icon_y)
+    row.icon:set_size(status_icon_size, status_icon_size)
+    local name_x = status_pad + status_icon_size + value_gap
+    row.name:set_position(name_x, row_y)
+    row.name:set_size(status_name_width, status_height)
+    row.name:set_font_size(caption_font)
+    row.time:set_position(name_x + status_name_width + value_gap, row_y)
+    row.time:set_size(status_time_width, status_height)
+    row.time:set_font_size(caption_font)
   end
+
+  local skill = frame.hud_skill
+  self._skill_bg:set_position(skill.x, skill.y)
+  self._skill_bg:set_size(skill.w, skill.h)
+  local skill_pad = pad
+  local skill_caption_height = math.max(16, round4(SKILL_CAPTION_HEIGHT * scale))
+  local skill_name_height = math.max(16, round4(SKILL_NAME_HEIGHT * scale))
+  local skill_icon_gap = math.max(4, round4(SKILL_ICON_GAP * scale))
+  local skill_width = math.max(1, skill.w - skill_pad * 2)
+  local max_slot = math.min(
+    skill_width,
+    skill.h - skill_pad * 2 - skill_caption_height - skill_name_height - skill_icon_gap * 2
+  )
+  local slot_size = math.max(24, math.min(round4(SKILL_SLOT_SIZE * scale), max_slot))
+  local icon_size = math.max(16, slot_size - 8)
+  self._skill_caption:set_position(skill_pad, skill_pad)
+  self._skill_caption:set_size(skill_width, skill_caption_height)
+  self._skill_caption:set_font_size(caption_font)
+  local slot_x = math.floor((skill.w - slot_size) * 0.5)
+  local slot_y = skill_pad + skill_caption_height + skill_icon_gap
+  self._skill_slot_bg:set_position(slot_x, slot_y)
+  self._skill_slot_bg:set_size(slot_size, slot_size)
+  local icon_offset = math.floor((slot_size - icon_size) * 0.5)
+  self._skill_icon:set_position(slot_x + icon_offset, slot_y + icon_offset)
+  self._skill_icon:set_size(icon_size, icon_size)
+  self._skill_name:set_position(skill_pad, slot_y + slot_size + skill_icon_gap)
+  self._skill_name:set_size(skill_width, skill_name_height)
+  self._skill_name:set_font_size(caption_font)
   return true
 end
 

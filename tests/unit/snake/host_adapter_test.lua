@@ -420,7 +420,7 @@ describe("server.gate Host 宿主适配", function()
     local catchup_ticks = SNAPSHOT_INTERVAL_TICKS * 2 - 1
     fake:advance_time(FIXED_STEP_S * catchup_ticks)
 
-    assert.are.equal(9, #timeline)
+    assert.are.equal(8, #timeline)
 
     assert.are.equal(Protocol.CHANNELS.EVENT, timeline[1].channel)
     assert.is_true(timeline[1].broadcast)
@@ -449,25 +449,20 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(player2, timeline[5].player)
     assert.are.equal(3, timeline[5].message.tick)
 
-    assert.are.equal(Protocol.CHANNELS.EVENT, timeline[6].channel)
-    assert.are.equal(1, #timeline[6].message.events)
-    assert.are.equal(Protocol.EVENT_TYPES.GM_INJECT, timeline[6].message.events[1].event_type)
-    assert.are.equal(4, timeline[6].message.events[1].tick)
-    assert.are.equal("ping", timeline[6].message.events[1].action)
-    assert.are.equal("tick-4", timeline[6].message.events[1].text)
+    -- 生产构建下 GM 自定义事件不注册，被静默忽略且不产出任何事件。
 
-    assert.are.equal(Protocol.CHANNELS.REVIVE, timeline[7].channel)
+    assert.are.equal(Protocol.CHANNELS.REVIVE, timeline[6].channel)
+    assert.are.equal(player1, timeline[6].player)
+    assert.is_false(timeline[6].broadcast)
+    assert.are.equal("batch-revive-p1", timeline[6].message.request_id)
+    assert.is_false(timeline[6].message.ok)
+
+    assert.are.equal(Protocol.CHANNELS.SNAPSHOT, timeline[7].channel)
     assert.are.equal(player1, timeline[7].player)
-    assert.is_false(timeline[7].broadcast)
-    assert.are.equal("batch-revive-p1", timeline[7].message.request_id)
-    assert.is_false(timeline[7].message.ok)
-
+    assert.are.equal(6, timeline[7].message.tick)
     assert.are.equal(Protocol.CHANNELS.SNAPSHOT, timeline[8].channel)
-    assert.are.equal(player1, timeline[8].player)
+    assert.are.equal(player2, timeline[8].player)
     assert.are.equal(6, timeline[8].message.tick)
-    assert.are.equal(Protocol.CHANNELS.SNAPSHOT, timeline[9].channel)
-    assert.are.equal(player2, timeline[9].player)
-    assert.are.equal(6, timeline[9].message.tick)
 
     for i = 1, #timeline do
       assert.are.equal(i, timeline[i].message.seq)
@@ -691,9 +686,8 @@ describe("server.gate Host 宿主适配", function()
       mode = Protocol.REVIVE_MODES.FREE,
     }))
     fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(event_count_before_gm + 1, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.GM_INJECT, events[#events].events[1].event_type)
-    assert.are.equal("host-gm-ok", events[#events].events[1].text)
+    -- 生产构建下 GM 自定义事件被忽略：不产出事件，也不影响随后的正常复活指令。
+    assert.are.equal(event_count_before_gm, #events)
     assert.are.equal(1, #revive_receipts)
     assert.are.equal(player1, revive_receipts[1].player)
     assert.are.equal("after-gm-revive", revive_receipts[1].message.request_id)

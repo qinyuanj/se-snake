@@ -1,10 +1,14 @@
 local FakeHost = require("tests.support.fake_host")
 local ClientApp = require("client.gate.api")
+local UiKit = require("client.arena_panels.api")
+local Protocol = require("common.arena_messages.api").Protocol
+
+local Tokens = UiKit.Tokens
 
 local function install_fake_ui(fake, resolution)
   local root = { kind = "EUIRootNode" }
   local eui_manager = {
-    GetRootNode = function(_, self)
+    GetRootNode = function()
       return root
     end,
     GetDeviceResolution = function()
@@ -25,20 +29,22 @@ local function install_fake_ui(fake, resolution)
     created = {},
     vector2_calls = 0,
   }
-  local prev_world = _G.World
-  local prev_vector2 = _G.Vector2
+  local prev = {
+    World = _G.World,
+    Vector2 = _G.Vector2,
+    Color = _G.Color,
+    Enums = _G.Enums,
+  }
   _G.World = {
     CreateUnit = function(_, unit_type, values)
-      local node = {
-        unit_type = unit_type,
-        Parent = values.Parent,
-        Text = values.Text,
-        Image = values.Image,
-        Visible = values.Visible,
-        FontSize = values.FontSize,
-        Position = values.Position,
-        Size = values.Size,
-      }
+      local node = { unit_type = unit_type }
+      if type(values) == "table" then
+        for key, value in pairs(values) do
+          node[key] = value
+        end
+      end
+      node.Position = node.Position or { x = 0, y = 0 }
+      node.Size = node.Size or { x = 0, y = 0 }
       ui.created[#ui.created + 1] = node
       return node
     end,
@@ -49,10 +55,87 @@ local function install_fake_ui(fake, resolution)
       return { x = x, y = y }
     end,
   }
+  _G.Color = {
+    New = function(r, g, b, a)
+      return { r = r, g = g, b = b, a = a }
+    end,
+  }
+  _G.Enums = {
+    TextFontType = { YUANTI_REGULAR = "regular", YUANTI_BOLD = "bold" },
+    EUITextHorizontalAlignment = { Left = 0, Center = 1, Right = 2 },
+    EUITextVerticalAlignment = { Top = 0, Center = 1, Bottom = 2 },
+  }
   return ui, function()
-    _G.World = prev_world
-    _G.Vector2 = prev_vector2
+    _G.World = prev.World
+    _G.Vector2 = prev.Vector2
+    _G.Color = prev.Color
+    _G.Enums = prev.Enums
   end
+end
+
+local function find_created(ui, name)
+  for i = 1, #ui.created do
+    if ui.created[i].Name == name then
+      return ui.created[i]
+    end
+  end
+  return nil
+end
+
+local function require_created(ui, name)
+  local found = find_created(ui, name)
+  assert.is_not_nil(found, "缺少宿主节点: " .. name)
+  return found
+end
+
+local function make_held_skill_snapshot()
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+    tick = 10,
+    snakes = {
+      {
+        entity_id = 7,
+        kind = Protocol.ENTITY_KINDS.PLAYER,
+        account_id = "acc-1",
+        color_index = 3,
+        x_m = 0,
+        y_m = 0,
+        heading_rad = 0,
+        score = 10,
+        held_skill = Protocol.SKILLS.INK_BOMB,
+        segments = {},
+        attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+        buffs = {
+          speed_boots_ticks = 0,
+          giantize_ticks = 0,
+          vacuum_ticks = 0,
+          golden_bell_ticks = 0,
+          protection_ticks = 0,
+          mud_slowed = false,
+        },
+        leaving = false,
+      },
+    },
+    pickups = {},
+    placed = {},
+    projectiles = {},
+    effects = {},
+    revive_waiting = {},
+    local_player = {
+      entity_id = 7,
+      account_id = "acc-1",
+      gold_beans = 20,
+      paradise_coins = 50,
+      lifetime_revive_count = 0,
+      session_revive_count = 0,
+      upgrades = {
+        SNAKE_BODY = 0,
+        SPEED = 0,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+    },
+  })
 end
 
 describe("client.gate Bootstrap HUD 宿主适配入口", function()
@@ -74,13 +157,16 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     fake:uninstall()
   end)
 
-  it("create_ui_factory 在宿主适配层经 World:CreateUnit 创建 EggyUI 普通控件并返回节点适配器", function()
+  it("create_ui_factory 创建 EUI 控件并写入锚点、颜色、按钮三态与左下原点坐标", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
     assert.is_not_nil(ClientApp.Bootstrap.create_ui_factory)
     local factory = assert(ClientApp.Bootstrap.create_ui_factory())
-    local label = assert(factory:create_label("score"))
-    local image = assert(factory:create_image("icon"))
+    local label = assert(factory:create_label("score", { color = Tokens.COLOR.HUD_LABEL }))
+    local image = assert(factory:create_image("icon", {
+      image = Tokens.ASSET.ROUND_RECT,
+      color = Tokens.COLOR.HUD_SURFACE,
+    }))
 
     assert.are.equal(2, #ui.created)
     assert.are.equal("EUITextLabel", ui.created[1].unit_type)
@@ -89,6 +175,13 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.are.equal(ui.root, ui.created[2].Parent)
     assert.are.equal(false, ui.created[1].Visible)
     assert.are.equal(false, ui.created[2].Visible)
+    assert.are.same({ x = 0, y = 0 }, ui.created[1].Anchor)
+    assert.are.same({ x = 0, y = 0 }, ui.created[2].Anchor)
+    assert.are.same({ r = 168, g = 184, b = 212, a = 255 }, ui.created[1].TextColor)
+    assert.are.same({ r = 20, g = 30, b = 48, a = 255 }, ui.created[2].Color)
+    assert.are.equal(Tokens.ASSET.ROUND_RECT, ui.created[2].Image)
+    assert.is_false(ui.created[1].TouchEnabled)
+    assert.is_false(ui.created[2].TouchEnabled)
 
     label:set_text("积分")
     label:set_visible(true)
@@ -105,27 +198,207 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.are.equal(24, ui.created[1].FontSize)
     assert.are.equal("official://image/14095", ui.created[2].Image)
     assert.are.equal(true, ui.created[2].Visible)
+
+    local button = assert(factory:create_button("btn_cast_skill", {
+      image = Tokens.ASSET.SKILL_BTN,
+      press_image = Tokens.ASSET.SKILL_BTN_PRESS,
+      disable_image = Tokens.ASSET.SKILL_BTN,
+      color = Tokens.COLOR.TINT_WHITE,
+      press_color = Tokens.COLOR.SKILL_BTN_PRESS,
+      disable_color = Tokens.COLOR.SKILL_BTN_DISABLED,
+      text = "释放技能",
+      text_color = Tokens.COLOR.BTN_GOLD_TEXT,
+      disabled = true,
+    }))
+    local button_node = ui.created[3]
+    assert.are.equal("EUIImage", button_node.unit_type)
+    assert.are.same({ x = 0, y = 0 }, button_node.Anchor)
+    assert.are.equal(Tokens.ASSET.SKILL_BTN, button_node.Image)
+    assert.are.same({ r = 150, g = 150, b = 150, a = 255 }, button_node.Color)
+    local label_node = require_created(ui, "btn_cast_skill_text")
+    assert.are.equal("EUITextLabel", label_node.unit_type)
+    assert.are.equal(button_node, label_node.Parent)
+    assert.are.same({ r = 58, g = 42, b = 0, a = 255 }, label_node.TextColor)
+    assert.are.equal("释放技能", label_node.Text)
+    assert.are.equal(20, label_node.FontSize)
+    assert.is_false(button_node.TouchEnabled)
+
+    button:set_disabled(false)
+    assert.is_true(button_node.TouchEnabled)
+    assert.are.same({ r = 255, g = 255, b = 255, a = 255 }, button_node.Color)
+    button:set_disabled(true)
+    assert.is_false(button_node.TouchEnabled)
+    assert.are.same({ r = 150, g = 150, b = 150, a = 255 }, button_node.Color)
+
+    button:set_size(108, 108)
+    button:set_position(100, 200)
+    assert.are.same({ x = 100, y = 412 }, button_node.Position)
+    assert.are.same({ x = 108, y = 108 }, button_node.Size)
+
+    local enabled = assert(factory:create_button("btn_enabled"))
+    local enabled_node = require_created(ui, "btn_enabled")
+    assert.is_true(enabled_node.TouchEnabled)
+    assert.are.equal(Tokens.ASSET.ROUND_RECT, enabled_node.Image)
+    enabled:set_disabled(true)
+    assert.is_false(enabled_node.TouchEnabled)
   end)
 
-  it("create_hud 组装面板并在 GetDeviceResolution 上完成首次原地重排", function()
+  it("create_hud 组装 5 行 HUD 并按引擎左下原点换算顶层与子节点坐标", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
     assert.is_not_nil(ClientApp.Bootstrap.create_hud)
     local panel = assert(ClientApp.Bootstrap.create_hud())
     assert.is_not_nil(panel)
-    assert.is_true(#ui.created >= 31, "HUD 应经宿主适配入口创建全部 EUI 节点")
-    local first = ui.created[1]
-    assert.are.equal("EUITextLabel", first.unit_type)
-    assert.are.same({ x = 16, y = 576 }, first.Position)
-    assert.are.same({ x = 64, y = 21 }, first.Size)
-    assert.are.equal(16, first.FontSize)
+    assert.are.equal(35, #ui.created, "HUD 应经宿主适配入口创建 35 个 EUI 节点")
+    for i = 1, #ui.created do
+      assert.are.same({ x = 0, y = 0 }, ui.created[i].Anchor, ui.created[i].Name .. " 锚点应为 (0,0)")
+    end
+
+    local card_bg = ui.created[1]
+    assert.are.equal("hud_card_bg", card_bg.Name)
+    assert.are.equal("EUIImage", card_bg.unit_type)
+    -- 1280x720：主卡逻辑矩形 (32,136,176,132)，顶层 y_eui = 720 - 136 - 132 = 452。
+    assert.are.same({ x = 32, y = 452 }, card_bg.Position)
+    assert.are.same({ x = 176, y = 132 }, card_bg.Size)
+    assert.are.equal(Tokens.ASSET.ROUND_RECT, card_bg.Image)
+    assert.are.same({ r = 20, g = 30, b = 48, a = 255 }, card_bg.Color)
+
+    local status_bg = require_created(ui, "hud_status_bg")
+    -- 状态卡逻辑矩形 (32,276,176,156)：y_eui = 720 - 276 - 156 = 288。
+    assert.are.same({ x = 32, y = 288 }, status_bg.Position)
+    assert.are.same({ x = 176, y = 156 }, status_bg.Size)
+    assert.are.same({ r = 20, g = 30, b = 48, a = 255 }, status_bg.Color)
+
+    local skill_bg = require_created(ui, "hud_skill_bg")
+    -- 技能卡逻辑矩形 (1136,148,112,108)：y_eui = 720 - 148 - 108 = 464。
+    assert.are.same({ x = 1136, y = 464 }, skill_bg.Position)
+    assert.are.same({ x = 112, y = 108 }, skill_bg.Size)
+    assert.are.same({ r = 20, g = 30, b = 48, a = 255 }, skill_bg.Color)
+
+    local score_caption = require_created(ui, "stat_score_caption")
+    -- 主卡内局部逻辑 (8,8,48,20)：子节点 y_eui = 父高 132 - 8 - 20 = 104。
+    assert.are.same({ x = 8, y = 104 }, score_caption.Position)
+    assert.are.same({ x = 48, y = 20 }, score_caption.Size)
+    assert.are.equal("积分", score_caption.Text)
+    assert.are.equal(12, score_caption.FontSize)
+    assert.are.same({ r = 168, g = 184, b = 212, a = 255 }, score_caption.TextColor)
+
+    local score_value = require_created(ui, "stat_score_value")
+    assert.are.same({ x = 60, y = 104 }, score_value.Position)
+    assert.are.same({ x = 108, y = 20 }, score_value.Size)
+    assert.are.equal(13, score_value.FontSize)
+    assert.are.same({ r = 240, g = 245, b = 255, a = 255 }, score_value.TextColor)
+
+    local accent = { r = 255, g = 214, b = 86, a = 255 }
+    local normal_text = { r = 240, g = 245, b = 255, a = 255 }
+    assert.are.same(normal_text, require_created(ui, "stat_segments_value").TextColor)
+    assert.are.same(accent, require_created(ui, "stat_speed_value").TextColor)
+    assert.are.same(accent, require_created(ui, "stat_size_value").TextColor)
+    assert.are.same(accent, require_created(ui, "stat_magnet_value").TextColor)
+    assert.are.same({ x = 8, y = 8 }, require_created(ui, "stat_magnet_caption").Position)
+    assert.are.same({ x = 60, y = 8 }, require_created(ui, "stat_magnet_value").Position)
+
+    local skill_caption = require_created(ui, "skill_caption")
+    -- 技能卡内局部逻辑 (8,8,96,16)：子节点 y_eui = 父高 108 - 8 - 16 = 84。
+    assert.are.same({ x = 8, y = 84 }, skill_caption.Position)
+    assert.are.same({ x = 96, y = 16 }, skill_caption.Size)
+    assert.are.equal("头顶技能", skill_caption.Text)
+    assert.are.same(accent, skill_caption.TextColor)
+
+    local skill_slot = require_created(ui, "skill_slot_bg")
+    assert.are.same({ x = 34, y = 36 }, skill_slot.Position)
+    assert.are.same({ x = 44, y = 44 }, skill_slot.Size)
+    assert.are.equal(Tokens.ASSET.SKILL_SLOT, skill_slot.Image)
+    assert.are.same({ r = 34, g = 48, b = 72, a = 255 }, skill_slot.Color)
+
+    local skill_icon = require_created(ui, "skill_icon")
+    assert.are.same({ x = 38, y = 40 }, skill_icon.Position)
+    assert.are.same({ x = 36, y = 36 }, skill_icon.Size)
+
+    local skill_name = require_created(ui, "skill_name")
+    assert.are.same({ x = 8, y = 16 }, skill_name.Position)
+    assert.are.same({ x = 96, y = 16 }, skill_name.Size)
+    assert.are.same(normal_text, skill_name.TextColor)
+
+    local status_icon = require_created(ui, "status_speed_boots_icon")
+    -- 状态卡内局部逻辑 (8,10,16,16)：子节点 y_eui = 父高 156 - 10 - 16 = 130。
+    assert.are.same({ x = 8, y = 130 }, status_icon.Position)
+    assert.are.same({ x = 16, y = 16 }, status_icon.Size)
+    assert.are.equal("official://image/14050", status_icon.Image)
+
+    local status_name = require_created(ui, "status_speed_boots_name")
+    assert.are.same({ x = 28, y = 128 }, status_name.Position)
+    assert.are.same({ x = 60, y = 20 }, status_name.Size)
+    assert.are.equal("飞毛腿", status_name.Text)
+    assert.are.same({ r = 168, g = 184, b = 212, a = 255 }, status_name.TextColor)
+
+    local status_time = require_created(ui, "status_speed_boots_time")
+    assert.are.same({ x = 92, y = 128 }, status_time.Position)
+    assert.are.same({ x = 76, y = 20 }, status_time.Size)
+    assert.are.same(normal_text, status_time.TextColor)
+
+    local protection_time = require_created(ui, "status_protection_time")
+    assert.are.same({ x = 92, y = 8 }, protection_time.Position)
+    assert.are.same({ x = 76, y = 20 }, protection_time.Size)
 
     local before_count = #ui.created
     assert.is_true(panel:Relayout(1920, 1080))
     assert.are.equal(before_count, #ui.created)
-    assert.are.same({ x = 24, y = 864 }, first.Position)
-    assert.are.same({ x = 96, y = 32 }, first.Size)
-    assert.are.equal(24, first.FontSize)
+    -- 1920x1080：主卡逻辑 (48,204,264,196)：y_eui = 1080 - 204 - 196 = 680。
+    assert.are.same({ x = 48, y = 680 }, card_bg.Position)
+    assert.are.same({ x = 264, y = 196 }, card_bg.Size)
+    -- 状态卡逻辑 (48,412,264,212)：y_eui = 1080 - 412 - 212 = 456。
+    assert.are.same({ x = 48, y = 456 }, status_bg.Position)
+    assert.are.same({ x = 264, y = 212 }, status_bg.Size)
+    -- 技能卡逻辑 (1704,216,168,152)：y_eui = 1080 - 216 - 152 = 712。
+    assert.are.same({ x = 1704, y = 712 }, skill_bg.Position)
+    assert.are.same({ x = 168, y = 152 }, skill_bg.Size)
+    -- 主卡子节点按父高 196 换算：score_caption y = 196 - 12 - 28 = 156。
+    assert.are.same({ x = 12, y = 156 }, score_caption.Position)
+    assert.are.same({ x = 72, y = 28 }, score_caption.Size)
+    assert.are.equal(16, score_caption.FontSize)
+    assert.are.same({ x = 92, y = 156 }, score_value.Position)
+    assert.are.same({ x = 160, y = 28 }, score_value.Size)
+    assert.are.equal(20, score_value.FontSize)
+    -- 技能卡子节点按父高 152 换算：caption y = 152 - 12 - 24 = 116，name y = 152 - 116 - 24 = 12。
+    assert.are.same({ x = 12, y = 116 }, skill_caption.Position)
+    assert.are.same({ x = 144, y = 24 }, skill_caption.Size)
+    assert.are.same({ x = 52, y = 44 }, skill_slot.Position)
+    assert.are.same({ x = 64, y = 64 }, skill_slot.Size)
+    assert.are.same({ x = 56, y = 48 }, skill_icon.Position)
+    assert.are.same({ x = 56, y = 56 }, skill_icon.Size)
+    assert.are.same({ x = 12, y = 12 }, skill_name.Position)
+    assert.are.same({ x = 144, y = 24 }, skill_name.Size)
+    -- 状态卡子节点按父高 212 换算：icon y = 212 - 14 - 24 = 174，name/time y = 212 - 12 - 28 = 172。
+    assert.are.same({ x = 12, y = 174 }, status_icon.Position)
+    assert.are.same({ x = 24, y = 24 }, status_icon.Size)
+    assert.are.same({ x = 44, y = 172 }, status_name.Position)
+    assert.are.same({ x = 88, y = 28 }, status_name.Size)
+    assert.are.same({ x = 140, y = 172 }, status_time.Position)
+    assert.are.same({ x = 112, y = 28 }, status_time.Size)
+    assert.are.same({ x = 140, y = 12 }, protection_time.Position)
+  end)
+
+  it("Bootstrap.init 自动挂载后无技能置灰技能键，持有技能后恢复可点击", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    local button = require_created(ui, "btn_cast_skill")
+    assert.are.equal("EUIImage", button.unit_type)
+    assert.are.same({ x = 0, y = 0 }, button.Anchor)
+    assert.are.equal(Tokens.ASSET.SKILL_BTN, button.Image)
+    local skill_label = require_created(ui, "btn_cast_skill_text")
+    assert.are.equal("释放技能", skill_label.Text)
+    assert.are.equal(20, skill_label.FontSize)
+    -- 右下技能键逻辑 (1168,624,80,80)：y_eui = 720 - 624 - 80 = 16。
+    assert.are.same({ x = 1168, y = 16 }, button.Position)
+    assert.are.same({ x = 80, y = 80 }, button.Size)
+    assert.is_false(button.TouchEnabled)
+
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(
+      assert(Protocol.encode_envelope(make_held_skill_snapshot()))
+    )
+    assert.is_true(button.TouchEnabled)
   end)
 
   it("缺少 World 或 EuiManager 时安全返回 UI 不可用", function()
@@ -141,3 +414,4 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.is_not_nil(missing_err)
   end)
 end)
+

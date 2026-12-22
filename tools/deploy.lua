@@ -7,7 +7,7 @@ local M = {}
 
 function M.usage()
   return table.concat({
-    "用法: lua tools/cli.lua deploy [--clean] [--apply] [--allow-delete]",
+    "用法: lua tools/cli.lua deploy [--clean] [--apply] [--allow-delete] [--dev]",
     "",
     "把仓库 client/common/server 三端根下的 .lua 文件与目录精确同步到编辑器宿主目录（自动排除非 .lua 文件）。",
     "默认只显示新增、修改、删除与未变计划，不写宿主，也不连接编辑器。",
@@ -21,6 +21,7 @@ function M.usage()
     "  --apply          应用计划；缺省仅 dry-run。",
     "  --allow-delete   授权删除计划中的宿主文件及编辑器地图中的三端残留；同时清理过大或过旧的宿主 log.txt。",
     "  --clean          只清理仓库拥有的宿主三端条目，不复制、不做编辑器收尾；同样受上述两项保护。",
+    "  --dev            开发期部署：仅宿主副本的 DevConfig.GM_ENABLED 注入 true，工作树保持生产态 false。",
     "  --help, -h       显示帮助。",
     "",
   }, "\n") .. "\n"
@@ -49,7 +50,7 @@ local function report(plan, say)
 end
 
 function M.run(opts, ctx, out)
-  local plan, plan_err = core.plan(ctx, { clean = opts.clean })
+  local plan, plan_err = core.plan(ctx, { clean = opts.clean, dev = opts.dev })
   if not plan then
     out.err("deploy: " .. tostring(plan_err))
     return exit_code.FAILURE
@@ -102,7 +103,7 @@ local function run_deploy(opts)
 end
 
 function M.main(args)
-  local opts = { apply = false, allow_delete = false, clean = false }
+  local opts = { apply = false, allow_delete = false, clean = false, dev = false }
   for _, arg in ipairs(args or {}) do
     if arg == "--help" or arg == "-h" then
       io.write(M.usage())
@@ -113,6 +114,8 @@ function M.main(args)
       opts.allow_delete = true
     elseif arg == "--clean" then
       opts.clean = true
+    elseif arg == "--dev" then
+      opts.dev = true
     else
       io.stderr:write("deploy: 未知参数: " .. arg .. "\n")
       return exit_code.USAGE

@@ -1,9 +1,20 @@
 -- HUD 展示文案与官方图标映射；资源 URI 只来自 docs/design/asset-plan.md。
+---@class ClientHudStatDef
+---@field id string
+---@field label string
+---@field accent boolean
+
+---@class ClientHudStatusDef
+---@field id string
+---@field kind string
+---@field label string
+---@field icon string?
+
 ---@class ClientHudConfig
 ---@field SKILL_NAMES table<string, string>
 ---@field SKILL_ICONS table<string, string>
----@field STAT_ROWS table[]
----@field STATUS_ROWS table[]
+---@field STAT_ROWS ClientHudStatDef[]
+---@field STATUS_ROWS ClientHudStatusDef[]
 local HudConfig = {}
 
 HudConfig.SKILL_NAMES = {
@@ -31,12 +42,16 @@ HudConfig.SKILL_ICONS = {
   DisguiseMine = "official://image/14107",
 }
 
+HudConfig.TITLE = "战斗 HUD"
+HudConfig.SKILL_CAPTION = "头顶技能"
+
+-- 展开 5 行常驻数值：积分、蛇身节与三项属性档位各自独立直读，热路径查表零拼接。
 HudConfig.STAT_ROWS = {
-  { id = "score", label = "积分" },
-  { id = "segments", label = "蛇身节" },
-  { id = "speed", label = "速度" },
-  { id = "size", label = "体型" },
-  { id = "magnet", label = "吸收" },
+  { id = "score", label = "积分", accent = false },
+  { id = "segments", label = "蛇身节", accent = false },
+  { id = "speed", label = "速度", accent = true },
+  { id = "size", label = "体型", accent = true },
+  { id = "magnet", label = "吸收", accent = true },
 }
 
 HudConfig.STATUS_ROWS = {

@@ -13,6 +13,13 @@ local DEFAULT_STORE_SCOPE = "global"
 local PURCHASE_PANEL_SHOW_TIME_S = 10
 local GM_EVENT_NAME = Kernel.Config.EVENTS.GM
 local GM_ACTION_PATTERN = "^[A-Za-z0-9_%.-]+$"
+-- 开发期 GM 构建开关：生产构建恒为关闭，既不注册 GM 传输通道也不接受 GM 自定义事件。
+local DEV_GM_CHANNEL = Kernel.DevConfig.GM_CHANNEL
+
+-- 按运行期真源读取构建开关：生产构建恒为关闭。
+local function dev_gm_enabled()
+  return Kernel.DevConfig.GM_ENABLED == true
+end
 
 -- 待实机编辑器商品 RawId 配置确认后替换；此处仅作为宿主映射占位键。
 local GOODS_ID_BY_PRODUCT = {
@@ -32,6 +39,15 @@ local GM_ALLOWED_FIELDS = {
   skill = true,
   value = true,
   text = true,
+}
+
+-- 协议信封头字段：解包开发期 GM RemoteEvent 时剥离头字段，其余字段统一进入 validate_gm_payload。
+local GM_ENVELOPE_HEADER_FIELDS = {
+  type = true,
+  seq = true,
+  version = true,
+  channel = true,
+  request_id = true,
 }
 
 local GM_SKILL_SET = {}
@@ -88,6 +104,7 @@ local Host = {
 ---@field player_order string[]
 ---@field player_connections table<string, ServerHostConnection[]>
 ---@field command_remote ServerHostRemoteEvent?
+---@field gm_remote ServerHostRemoteEvent?
 ---@field outbound table<string, ServerHostRemoteEvent>
 ---@field connections ServerHostConnection[]
 ---@field gm_seq integer
@@ -529,6 +546,24 @@ local function submit_gm_payload(session, account_id, payload)
   return session.runtime:submit_gm(account_id, message)
 end
 
+---@param message table
+---@return table?
+local function extract_gm_fields(message)
+  if type(message) ~= "table" or message.type ~= Protocol.MESSAGE_TYPES.GM_COMMAND then
+    return nil
+  end
+  local raw = {}
+  for key, value in pairs(message) do
+    if not GM_ENVELOPE_HEADER_FIELDS[key] then
+      if not GM_ALLOWED_FIELDS[key] then
+        return nil
+      end
+      raw[key] = value
+    end
+  end
+  return raw
+end
+
 ---@param session ServerHostSession
 ---@param player any
 ---@param account_id string
@@ -569,7 +604,7 @@ local function attach_player_connections(session, player, account_id)
 
   ---@type any
   local gm_signal = nil
-  if type(player.GetCustomEventSignal) == "function" then
+  if dev_gm_enabled() and type(player.GetCustomEventSignal) == "function" then
     local ok, signal = pcall(player.GetCustomEventSignal, player, GM_EVENT_NAME)
     if ok then
       gm_signal = signal
@@ -676,6 +711,7 @@ function Host.mount()
     player_order = {},
     player_connections = {},
     command_remote = command_remote,
+    gm_remote = nil,
     outbound = {},
     connections = {},
     gm_seq = 0,
@@ -892,6 +928,44 @@ function Host.mount()
   end)
   session.connections[#session.connections + 1] = command_connection
 
+  -- 开发期 GM 专用通道：仅开发构建创建；生产构建不存在该 RemoteEvent，玩家无法伪造 GM 指令。
+  if dev_gm_enabled() then
+    ---@type ServerHostRemoteEvent?
+    local gm_remote = RemoteEvent.New(DEV_GM_CHANNEL)
+    if gm_remote == nil then
+      purchase:dispose()
+      persistence:dispose()
+      runtime:dispose()
+      return false, "remote_event_unavailable"
+    end
+    session.gm_remote = gm_remote
+    local gm_connection = gm_remote.OnServerEvent:Connect(function(player, payload)
+      if active_session ~= session then
+        return
+      end
+      local account_id = resolve_account_id(player)
+      if account_id == nil then
+        return
+      end
+      local message = Protocol.decode_payload(payload)
+      if message == nil then
+        return
+      end
+      local raw_fields = extract_gm_fields(message)
+      if raw_fields == nil then
+        return
+      end
+      run_spawned(task_service, function()
+        if active_session ~= session then
+          return
+        end
+        attach_player_connections(session, player, account_id)
+        return submit_gm_payload(session, account_id, raw_fields)
+      end)
+    end)
+    session.connections[#session.connections + 1] = gm_connection
+  end
+
   local purchase_connection = commodity_service.GoodsPurchaseCompleted:Connect(
     function(goods_id, goods_num, player)
       if active_session ~= session then
@@ -943,6 +1017,7 @@ function Host.dispose()
   session.player_connections = {}
   session.outbound = {}
   session.command_remote = nil
+  session.gm_remote = nil
   session.task_service = nil
   session.players_service = nil
   if session.purchase ~= nil then
