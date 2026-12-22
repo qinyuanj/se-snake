@@ -501,6 +501,103 @@ local function collect_spoke_reference_violations()
   return violations
 end
 
+local UNIT_FACADE_WHITELIST = {
+  ["tests/unit/snake/tick_timers_test.lua"] = {
+    invariant = "固定十阶段调度顺序必须直接替换各阶段处理器并精确断言调用次序。",
+    modules = {
+      ["server.arena.state"] = true,
+      ["server.arena.commands"] = true,
+      ["server.arena.events"] = true,
+      ["server.arena.tick"] = true,
+      ["server.arena.movement"] = true,
+      ["server.arena.absorption"] = true,
+      ["server.arena.auto_turret"] = true,
+      ["server.arena.disguise_mine"] = true,
+      ["server.arena.collision"] = true,
+      ["server.arena.natural_spawn"] = true,
+      ["server.arena.npc"] = true,
+      ["server.arena.skills"] = true,
+      ["server.arena.spawn"] = true,
+      ["server.arena.drop_pool"] = true,
+      ["server.arena.mud_swamp"] = true,
+      ["server.arena.area_skills"] = true,
+      ["server.arena.snapshot"] = true,
+      ["server.arena.session"] = true,
+      ["server.arena.revive"] = true,
+    },
+  },
+  ["tests/unit/snake/performance_test.lua"] = {
+    invariant = "空间网格与候选缓冲预分配容量及首拍身份复用无法由公开业务输出等价证明。",
+    modules = {
+      ["server.arena.spatial_grid"] = true,
+    },
+  },
+}
+
+local UNIT_FACADE_MODULE_PREFIXES = {
+  "common.arena_rules.",
+  "common.arena_messages.",
+  "server.arena.",
+  "server.gate.",
+  "client.gate.",
+  "client.arena_view.",
+  "client.arena_panels.",
+}
+
+local function validate_unit_facade_whitelist(whitelist)
+  local violations = {}
+  for path, entry in pairs(whitelist) do
+    if path:match("^tests/unit/") == nil or path:match("%.lua$") == nil or path:find("*", 1, true) then
+      violations[#violations + 1] = path .. ": 白名单键必须是精确 tests/unit Lua 文件路径"
+    end
+    if type(entry.invariant) ~= "string" or entry.invariant == "" then
+      violations[#violations + 1] = path .. ": 白名单必须说明守护的实现不变量"
+    end
+    if type(entry.modules) ~= "table" then
+      violations[#violations + 1] = path .. ": 白名单 modules 必须是精确模块集合"
+    else
+      for module_name in pairs(entry.modules) do
+        if type(module_name) ~= "string" or module_name:find("*", 1, true) then
+          violations[#violations + 1] = path .. ": 白名单禁止目录通配目标 " .. tostring(module_name)
+        end
+      end
+    end
+  end
+  table.sort(violations)
+  return violations
+end
+
+local function find_unit_facade_violations(path, src, whitelist)
+  local violations = {}
+  if path:match("^tests/unit/") == nil then
+    return violations
+  end
+  local allowed = (whitelist or UNIT_FACADE_WHITELIST)[path]
+  local allowed_modules = allowed and allowed.modules or nil
+  local code = strip_comments_only(src)
+  for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
+    for _, prefix in ipairs(UNIT_FACADE_MODULE_PREFIXES) do
+      if dst:sub(1, #prefix) == prefix and dst ~= prefix .. "api"
+        and not (allowed_modules and allowed_modules[dst])
+      then
+        violations[#violations + 1] = path .. ": 单测禁止绕过 api.lua 深层引用 " .. dst
+      end
+    end
+  end
+  return violations
+end
+
+local function collect_unit_facade_violations()
+  local violations = validate_unit_facade_whitelist(UNIT_FACADE_WHITELIST)
+  for _, path in ipairs(list_lua_files_recursive("tests/unit")) do
+    for _, message in ipairs(find_unit_facade_violations(path, read_text(path))) do
+      violations[#violations + 1] = message
+    end
+  end
+  table.sort(violations)
+  return violations
+end
+
 local function tarjan_cycles(nodes, adj)
   local index, stack, onStack, indices, lowlink, cycles = 0, {}, {}, {}, {}, {}
   local function strongconnect(v)
@@ -755,6 +852,72 @@ describe("repo mechanical contracts", function()
       'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
     assert.are.equal(1, #deepClient)
     assert.is_truthy(deepClient[1]:find("深层引用", 1, true))
+  end)
+
+  it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()
+    local violations = collect_unit_facade_violations()
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+    assert.are.same({}, validate_unit_facade_whitelist(UNIT_FACADE_WHITELIST))
+  end)
+
+  it("单元测试门面准入正负例自测：放行门面与支撑层，拦截深引及白名单越权", function()
+    local facade = 'local Core = require("server.arena.api")\n'
+      .. 'local Layout = require("client.arena_panels.api")\n'
+      .. 'local Spoke = require("common.packages.spoke.api")\n'
+    assert.are.same({}, find_unit_facade_violations("tests/unit/snake/probe_test.lua", facade))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/support/probe.lua",
+      'local State = require("server.arena.state")'
+    ))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/native/repo_contracts_test.lua",
+      'local State = require("server.arena.state")'
+    ))
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/unit/snake/probe_test.lua",
+      '-- require("server.arena.state")\nreturn require("server.main") and require("client.main")'
+    ))
+
+    local deep = find_unit_facade_violations("tests/unit/snake/probe_test.lua", table.concat({
+      'local State = require("server.arena.state")',
+      'local Layout = require("client.arena_panels.ui_layout")',
+    }, "\n"))
+    assert.are.equal(2, #deep)
+    assert.is_truthy(deep[1]:find("server.arena.state", 1, true))
+    assert.is_truthy(deep[2]:find("client.arena_panels.ui_layout", 1, true))
+
+    assert.are.same({}, find_unit_facade_violations(
+      "tests/unit/snake/performance_test.lua",
+      'local SpatialGrid = require("server.arena.spatial_grid")'
+    ))
+    local overreach = find_unit_facade_violations("tests/unit/snake/performance_test.lua", table.concat({
+      'local SpatialGrid = require("server.arena.spatial_grid")',
+      'local Revive = require("server.arena.revive")',
+    }, "\n"))
+    assert.are.equal(1, #overreach)
+    assert.is_truthy(overreach[1]:find("server.arena.revive", 1, true))
+    local wrongPath = find_unit_facade_violations(
+      "tests/unit/snake/other_test.lua",
+      'local SpatialGrid = require("server.arena.spatial_grid")'
+    )
+    assert.are.equal(1, #wrongPath)
+  end)
+
+  it("单元测试门面白名单负例自测：禁止目录通配、非单测路径与缺失不变量说明", function()
+    local violations = validate_unit_facade_whitelist({
+      ["tests/unit/snake"] = {
+        invariant = "目录路径不得作为豁免",
+        modules = { ["server.arena.*"] = true },
+      },
+      ["tests/unit/snake/probe_test.lua"] = {
+        modules = { ["server.arena.state"] = true },
+      },
+      ["tests/support/probe.lua"] = {
+        invariant = "支撑层不需要白名单",
+        modules = { ["server.arena.state"] = true },
+      },
+    })
+    assert.are.equal(4, #violations)
   end)
 
   it("目录即深模块边界契约：三端业务源码零环、无跨端 require、无 init.lua、跨目录必经 api.lua", function()
