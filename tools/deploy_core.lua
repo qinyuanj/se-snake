@@ -1,6 +1,9 @@
 local M = {}
 
 M.REALMS = { "client", "common", "server" }
+M.DEV_CONFIG_REL = "common/arena_rules/dev_config.lua"
+M.GM_ENABLED_FALSE = "GM_ENABLED = false"
+M.GM_ENABLED_TRUE = "GM_ENABLED = true"
 
 local LOG_NAME = "log.txt"
 local LOG_MAX_BYTES = 512 * 1024
@@ -85,8 +88,8 @@ local function plan_delete(p, display, path, dir)
   p.changes.delete[#p.changes.delete + 1] = display
 end
 
-local function plan_write(p, kind, rel, src, dst)
-  p.writes[#p.writes + 1] = { rel = rel, src = src, dst = dst }
+local function plan_write(p, kind, rel, src, dst, body)
+  p.writes[#p.writes + 1] = { rel = rel, src = src, dst = dst, body = body }
   p.changes[kind][#p.changes[kind] + 1] = rel
 end
 
@@ -95,18 +98,26 @@ local function plan_ensure_dir(p, rel, dst)
   p.changes.add[#p.changes.add + 1] = rel .. "/"
 end
 
-local function same_bytes(fs, src, dst, rel)
-  local src_body = fs.read_file(src)
+local function expected_body(p, fs, rel, src)
+  if p.dev and rel == M.DEV_CONFIG_REL then
+    return p.dev_body, p.dev_body
+  end
+  return fs.read_file(src), nil
+end
+
+local function same_bytes(p, fs, src, dst, rel)
+  local src_body, override_body = expected_body(p, fs, rel, src)
   local dst_body = fs.read_file(dst)
   if src_body == nil or dst_body == nil then fail("无法比较文件: " .. rel) end
-  return src_body == dst_body
+  return src_body == dst_body, override_body
 end
 
 local function compare_file(p, fs, rel, src, dst)
-  if same_bytes(fs, src, dst, rel) then
+  local matched, override_body = same_bytes(p, fs, src, dst, rel)
+  if matched then
     p.changes.unchanged = p.changes.unchanged + 1
   else
-    plan_write(p, "change", rel, src, dst)
+    plan_write(p, "change", rel, src, dst, override_body)
   end
 end
 
@@ -120,7 +131,9 @@ local function compare_dir_target(p, fs, t, dst_scheduled_for_delete)
   if not dst_dir then
     if #src_files == 0 then plan_ensure_dir(p, t.rel, t.dst) end
     for _, file in ipairs(src_files) do
-      plan_write(p, "add", t.rel .. "/" .. file, t.src .. "/" .. file, t.dst .. "/" .. file)
+      local rel = t.rel .. "/" .. file
+      local override_body = p.dev and rel == M.DEV_CONFIG_REL and p.dev_body or nil
+      plan_write(p, "add", rel, t.src .. "/" .. file, t.dst .. "/" .. file, override_body)
     end
     return
   end
@@ -133,7 +146,8 @@ local function compare_dir_target(p, fs, t, dst_scheduled_for_delete)
     if in_dst[file] then
       compare_file(p, fs, rel, src, dst)
     else
-      plan_write(p, "add", rel, src, dst)
+      local override_body = p.dev and rel == M.DEV_CONFIG_REL and p.dev_body or nil
+      plan_write(p, "add", rel, src, dst, override_body)
     end
   end
   local pruned = false
@@ -150,15 +164,30 @@ local function compare_file_target(p, fs, t, dst_scheduled_for_delete)
   local dst_exists = not dst_scheduled_for_delete and fs.exists(t.dst)
   if dst_exists and fs.is_dir(t.dst) then
     plan_delete(p, t.rel .. "/", t.dst, true)
-    plan_write(p, "add", t.rel, t.src, t.dst)
+    local override_body = p.dev and t.rel == M.DEV_CONFIG_REL and p.dev_body or nil
+    plan_write(p, "add", t.rel, t.src, t.dst, override_body)
   elseif not dst_exists then
-    plan_write(p, "add", t.rel, t.src, t.dst)
+    local override_body = p.dev and t.rel == M.DEV_CONFIG_REL and p.dev_body or nil
+    plan_write(p, "add", t.rel, t.src, t.dst, override_body)
   else
     compare_file(p, fs, t.rel, t.src, t.dst)
   end
 end
 
-local function build(ctx, clean)
+-- 开发期部署：仅改写宿主副本中的构建开关，工作树保持生产态 false。
+local function dev_config_body(fs, root, dev)
+  local path = root .. "/" .. M.DEV_CONFIG_REL
+  local body = fs.read_file(path)
+  if body == nil then fail("读不出开发期配置: " .. M.DEV_CONFIG_REL) end
+  if dev then
+    local patched, count = body:gsub(M.GM_ENABLED_FALSE, M.GM_ENABLED_TRUE, 1)
+    if count ~= 1 then fail("宿主配置缺少唯一的 GM_ENABLED = false 行") end
+    return patched
+  end
+  return body
+end
+
+local function build(ctx, clean, dev)
   local fs, root, ws = ctx.fs, ctx.root, ctx.ws
   for _, realm in ipairs(M.REALMS) do
     local path = root .. "/" .. realm
@@ -167,6 +196,8 @@ local function build(ctx, clean)
   if not fs.is_dir(ws) then fail("编辑器宿主目录不存在（缺 " .. tostring(ws) .. "）") end
 
   local p = new_plan(root, ws, clean)
+  p.dev = dev == true
+  p.dev_body = (not clean and p.dev) and dev_config_body(fs, root, true) or nil
   local targets, stale = collect(fs, root, ws)
   if clean then
     for _, t in ipairs(targets) do
@@ -198,7 +229,7 @@ end
 -- 只读规划：不改宿主、不改入参；失败返回 nil, err。
 function M.plan(ctx, opts)
   opts = opts or {}
-  local ok, res = pcall(build, ctx, opts.clean == true)
+  local ok, res = pcall(build, ctx, opts.clean == true, opts.dev == true)
   if not ok then return nil, tostring(res) end
   return res
 end
@@ -229,8 +260,8 @@ local function remove_checked(fs, item)
   end
 end
 
-local function verify_after(ctx)
-  local after, err = M.plan(ctx, { clean = false })
+local function verify_after(ctx, dev)
+  local after, err = M.plan(ctx, { clean = false, dev = dev == true })
   if not after then fail("部署后校验失败：" .. tostring(err)) end
   local c = after.changes
   if #c.add > 0 or #c.change > 0 or #c.delete > 0 then
@@ -259,13 +290,17 @@ local function mutate(p, ctx, lines)
     if not fs.is_dir(dir) then fail("建不出宿主目录: " .. dir) end
   end
   for _, w in ipairs(p.writes) do
-    local body, read_err = fs.read_file(w.src)
-    if body == nil then fail("读不出源文件: " .. w.rel .. "（" .. tostring(read_err) .. "）") end
+    local body = w.body
+    if body == nil then
+      local read_err
+      body, read_err = fs.read_file(w.src)
+      if body == nil then fail("读不出源文件: " .. w.rel .. "（" .. tostring(read_err) .. "）") end
+    end
     local ok, write_err = fs.write_file(w.dst, body)
     if not ok then fail("写入失败: " .. w.rel .. "（" .. tostring(write_err) .. "）") end
   end
   if #p.writes > 0 then lines[#lines + 1] = "已写入 " .. #p.writes .. " 个文件" end
-  verify_after(ctx)
+  verify_after(ctx, p.dev)
 end
 
 local REASON_LABEL = { size = "超过 512KB", age = "超过 4 小时未写入" }

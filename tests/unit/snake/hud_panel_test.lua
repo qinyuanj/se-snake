@@ -1,5 +1,10 @@
 local UiKit = require("client.arena_panels.api")
+local Layout = require("client.arena_panels.ui_layout")
+local LayoutUtil = require("client.arena_panels.layout_util")
+local Tokens = require("client.arena_panels.ui_tokens")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
+
+local MIN_FONT_SIZE = 12
 
 local function make_snake(opts)
   opts = opts or {}
@@ -34,6 +39,125 @@ local function make_view(snake)
   }
 end
 
+local function node(factory, name)
+  local found = factory.nodes[name]
+  assert.is_not_nil(found, "缺少节点: " .. name)
+  return found
+end
+
+local function assert_hidden(factory, names)
+  for i = 1, #names do
+    local name = names[i]
+    assert.is_false(node(factory, name):is_effectively_visible(), name .. " 应不可见")
+  end
+end
+
+local function assert_visible(factory, name)
+  assert.is_true(node(factory, name):is_effectively_visible(), name .. " 应可见")
+end
+
+local function assert_visible_in_viewport(factory, sw, sh)
+  local visible_count = 0
+  for _, item in ipairs(factory.order) do
+    if item:is_effectively_visible() then
+      visible_count = visible_count + 1
+      local rect = item:world_rect()
+      assert.is_true(rect.w > 0 and rect.h > 0, item.name .. " 可见尺寸应为正")
+      assert.is_true(rect.x >= 0, item.name .. " 左边界越出视口")
+      assert.is_true(rect.y >= 0, item.name .. " 上边界越出视口")
+      assert.is_true(rect.x + rect.w <= sw, item.name .. " 右边界越出视口")
+      assert.is_true(rect.y + rect.h <= sh, item.name .. " 下边界越出视口")
+      if item.parent ~= nil then
+        local parent_rect = item.parent:world_rect()
+        assert.is_true(rect.x >= parent_rect.x, item.name .. " 左边界越出父容器")
+        assert.is_true(rect.y >= parent_rect.y, item.name .. " 上边界越出父容器")
+        assert.is_true(
+          rect.x + rect.w <= parent_rect.x + parent_rect.w,
+          item.name .. " 右边界越出父容器"
+        )
+        assert.is_true(
+          rect.y + rect.h <= parent_rect.y + parent_rect.h,
+          item.name .. " 下边界越出父容器"
+        )
+      end
+    end
+  end
+  assert.is_true(visible_count > 0, "视口内应存在可见节点")
+end
+
+local function assert_fonts_controlled(factory, sw, sh)
+  local frame = assert(Layout.compute(sw, sh))
+  local expected_caption = LayoutUtil.scaled_font(Tokens.FONT_SIZE.CAPTION, frame.scale, MIN_FONT_SIZE)
+  local expected_value = LayoutUtil.scaled_font(Tokens.FONT_SIZE.BODY, frame.scale, MIN_FONT_SIZE)
+  for _, item in ipairs(factory.order) do
+    if item:is_effectively_visible() and item.kind == "EUITextLabel" then
+      local expected = item.name:match("_value$") and expected_value or expected_caption
+      assert.are.equal(expected, item.FontSize, item.name .. " 字号应受控")
+      assert.is_true(item.FontSize >= MIN_FONT_SIZE, item.name .. " 字号不得低于最小值")
+      assert.is_true(item.FontSize <= Tokens.FONT_SIZE.BODY, item.name .. " 字号不得超出受控字阶")
+    end
+  end
+end
+
+local function assert_same_row_no_overlap(factory)
+  local stat_ids = { "score", "segments", "speed", "size", "magnet" }
+  for i = 1, #stat_ids do
+    local id = stat_ids[i]
+    local caption = node(factory, "stat_" .. id .. "_caption"):world_rect()
+    local value = node(factory, "stat_" .. id .. "_value"):world_rect()
+    assert.are.equal(caption.y, value.y, "stat " .. id .. " 同行应对齐")
+    assert.is_true(
+      caption.x + caption.w <= value.x,
+      "stat " .. id .. " caption 与 value 不得重叠"
+    )
+  end
+  local status_ids = {
+    "speed_boots",
+    "giantize",
+    "vacuum",
+    "golden_bell",
+    "mud_swamp",
+    "protection",
+  }
+  for i = 1, #status_ids do
+    local id = status_ids[i]
+    local icon = node(factory, "status_" .. id .. "_icon"):world_rect()
+    local name = node(factory, "status_" .. id .. "_name"):world_rect()
+    local time = node(factory, "status_" .. id .. "_time"):world_rect()
+    assert.is_true(icon.x + icon.w <= name.x, "status " .. id .. " 图标与名称不得重叠")
+    assert.is_true(name.x + name.w <= time.x, "status " .. id .. " 名称与时间不得重叠")
+  end
+  local skill_caption = node(factory, "skill_caption"):world_rect()
+  local skill_slot = node(factory, "skill_slot_bg"):world_rect()
+  local skill_icon = node(factory, "skill_icon"):world_rect()
+  local skill_name = node(factory, "skill_name"):world_rect()
+  assert.is_true(
+    skill_caption.y + skill_caption.h <= skill_slot.y,
+    "skill_caption 不得与技能底槽重叠"
+  )
+  assert.is_true(
+    skill_slot.y + skill_slot.h <= skill_name.y,
+    "技能底槽不得与 skill_name 重叠"
+  )
+  assert.is_true(skill_icon.x >= skill_slot.x and skill_icon.y >= skill_slot.y, "skill_icon 应位于底槽内")
+  assert.is_true(
+    skill_icon.x + skill_icon.w <= skill_slot.x + skill_slot.w
+      and skill_icon.y + skill_icon.h <= skill_slot.y + skill_slot.h,
+    "skill_icon 应位于底槽内"
+  )
+end
+
+local function assert_rows_stacked(factory, container_name, row_names)
+  local container = node(factory, container_name):world_rect()
+  local prev_bottom = container.y
+  for i = 1, #row_names do
+    local rect = node(factory, row_names[i]):world_rect()
+    assert.is_true(rect.y >= prev_bottom, row_names[i] .. " 行间不得重叠")
+    assert.is_true(rect.y + rect.h <= container.y + container.h, row_names[i] .. " 应在容器内")
+    prev_bottom = rect.y + rect.h
+  end
+end
+
 describe("client.arena_panels HUD 面板", function()
   it("Init 经注入工厂创建并缓存全部节点句柄，重复 Init 不重复创建", function()
     assert.is_not_nil(UiKit.HudPanel, "client.arena_panels.api 应公开 HudPanel")
@@ -41,10 +165,34 @@ describe("client.arena_panels HUD 面板", function()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
     local first_count = factory.create_count
-    assert.is_true(first_count >= 24, "HUD 应创建统计、技能与状态节点，实际: " .. tostring(first_count))
-    for _, node in ipairs(factory.order) do
-      assert.are.equal(false, node.Visible, node.name .. " 初始应隐藏")
+    assert.are.equal(35, first_count, "HUD 应创建 3 张底板、5 行主卡、技能卡与 6 行状态卡节点")
+    for _, item in ipairs(factory.order) do
+      assert.are.equal(false, item.Visible, item.name .. " 初始应隐藏")
     end
+    local expected_names = {
+      "hud_card_bg",
+      "hud_status_bg",
+      "hud_skill_bg",
+      "stat_score_caption",
+      "stat_score_value",
+      "stat_segments_caption",
+      "stat_segments_value",
+      "stat_speed_caption",
+      "stat_speed_value",
+      "stat_size_caption",
+      "stat_size_value",
+      "stat_magnet_caption",
+      "stat_magnet_value",
+      "skill_caption",
+      "skill_slot_bg",
+      "skill_icon",
+      "skill_name",
+    }
+    for i = 1, #expected_names do
+      assert.is_not_nil(factory.nodes[expected_names[i]], "应创建节点: " .. expected_names[i])
+    end
+    assert.is_nil(factory.nodes.stat_attr_caption, "旧合并行 stat_attr_caption 应已删除")
+    assert.is_nil(factory.nodes.stat_attr_value, "旧合并行 stat_attr_value 应已删除")
 
     panel:Init()
     assert.are.equal(first_count, factory.create_count)
@@ -54,7 +202,7 @@ describe("client.arena_panels HUD 面板", function()
     end)
   end)
 
-  it("Update 将视图模型文本、图标与可见性原地写入缓存节点", function()
+  it("Update 逐行写入 5 行主卡、三项档位文本、技能卡与状态卡可见性", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
@@ -82,50 +230,64 @@ describe("client.arena_panels HUD 面板", function()
       },
     })))
 
-    assert.are.equal("积分", factory.nodes.stat_score_caption.Text)
-    assert.are.equal("蛇身节", factory.nodes.stat_segments_caption.Text)
-    assert.are.equal("速度", factory.nodes.stat_speed_caption.Text)
-    assert.are.equal("体型", factory.nodes.stat_size_caption.Text)
-    assert.are.equal("吸收", factory.nodes.stat_magnet_caption.Text)
-    assert.are.equal("37", score_value.Text)
-    assert.are.equal("3", factory.nodes.stat_segments_value.Text)
-    assert.are.equal("7", factory.nodes.stat_speed_value.Text)
-    assert.are.equal("12", factory.nodes.stat_size_value.Text)
-    assert.are.equal("3", factory.nodes.stat_magnet_value.Text)
+    assert_visible(factory, "hud_card_bg")
+    local stat_expectations = {
+      { id = "score", caption = "积分", value = "37" },
+      { id = "segments", caption = "蛇身节", value = "3" },
+      { id = "speed", caption = "速度", value = "7" },
+      { id = "size", caption = "体型", value = "12" },
+      { id = "magnet", caption = "吸收", value = "3" },
+    }
+    for i = 1, #stat_expectations do
+      local row = stat_expectations[i]
+      local caption = node(factory, "stat_" .. row.id .. "_caption")
+      local value = node(factory, "stat_" .. row.id .. "_value")
+      assert.are.equal(row.caption, caption.Text, "主卡第 " .. i .. " 行 caption 文案")
+      assert.are.equal(row.value, value.Text, "主卡第 " .. i .. " 行 value 文本")
+      assert_visible(factory, "stat_" .. row.id .. "_caption")
+      assert_visible(factory, "stat_" .. row.id .. "_value")
+    end
 
+    assert_visible(factory, "hud_skill_bg")
+    assert_visible(factory, "skill_caption")
     assert.are.equal("头顶技能", factory.nodes.skill_caption.Text)
-    assert.is_true(factory.nodes.skill_icon.Visible)
+    assert_visible(factory, "skill_slot_bg")
+    assert.are.equal(Tokens.ASSET.SKILL_SLOT, factory.nodes.skill_slot_bg.Image)
+    assert_visible(factory, "skill_icon")
     assert.are.equal("official://image/14095", skill_icon.Image)
-    assert.is_true(factory.nodes.skill_name.Visible)
+    assert_visible(factory, "skill_name")
     assert.are.equal("金钟罩", factory.nodes.skill_name.Text)
 
-    assert.is_true(factory.nodes.status_speed_boots_icon.Visible)
+    assert_visible(factory, "hud_status_bg")
+    assert_visible(factory, "status_speed_boots_icon")
     assert.are.equal("official://image/14050", factory.nodes.status_speed_boots_icon.Image)
-    assert.is_true(factory.nodes.status_speed_boots_name.Visible)
+    assert_visible(factory, "status_speed_boots_name")
     assert.are.equal("飞毛腿", factory.nodes.status_speed_boots_name.Text)
-    assert.is_true(speed_boots_time.Visible)
+    assert_visible(factory, "status_speed_boots_time")
     assert.are.equal("10.0s", speed_boots_time.Text)
 
-    assert.are.equal(false, factory.nodes.status_giantize_name.Visible)
-    assert.are.equal(false, factory.nodes.status_giantize_time.Visible)
-    assert.are.equal(false, factory.nodes.status_giantize_icon.Visible)
+    assert_hidden(factory, {
+      "status_giantize_icon",
+      "status_giantize_name",
+      "status_giantize_time",
+    })
 
-    assert.is_true(factory.nodes.status_vacuum_time.Visible)
+    assert_visible(factory, "status_vacuum_time")
     assert.are.equal("2.0s", factory.nodes.status_vacuum_time.Text)
-    assert.is_true(factory.nodes.status_golden_bell_time.Visible)
+    assert_visible(factory, "status_golden_bell_time")
     assert.are.equal("1.0s", factory.nodes.status_golden_bell_time.Text)
 
-    assert.is_true(factory.nodes.status_mud_swamp_icon.Visible)
+    assert_visible(factory, "status_mud_swamp_icon")
     assert.are.equal("official://image/21675", factory.nodes.status_mud_swamp_icon.Image)
-    assert.is_true(factory.nodes.status_mud_swamp_name.Visible)
+    assert_visible(factory, "status_mud_swamp_name")
     assert.are.equal("泥巴沼泽", factory.nodes.status_mud_swamp_name.Text)
-    assert.is_true(factory.nodes.status_mud_swamp_time.Visible)
+    assert_visible(factory, "status_mud_swamp_time")
     assert.are.equal("生效中", factory.nodes.status_mud_swamp_time.Text)
 
-    assert.are.equal(false, factory.nodes.status_protection_icon.Visible)
-    assert.is_true(factory.nodes.status_protection_name.Visible)
+    assert_hidden(factory, { "status_protection_icon" })
+    assert_visible(factory, "status_protection_name")
     assert.are.equal("出生保护", factory.nodes.status_protection_name.Text)
-    assert.is_true(factory.nodes.status_protection_time.Visible)
+    assert_visible(factory, "status_protection_time")
     assert.are.equal("3.0s", factory.nodes.status_protection_time.Text)
 
     panel:Update(make_view(make_snake({
@@ -133,22 +295,64 @@ describe("client.arena_panels HUD 面板", function()
       segments = { { x_m = -1, y_m = 0 } },
       held_skill = "AutoTurret",
     })))
-    assert.is_true(factory.nodes.skill_name.Visible)
+    assert_visible(factory, "hud_skill_bg")
+    assert_visible(factory, "skill_caption")
+    assert_visible(factory, "skill_slot_bg")
+    assert_visible(factory, "skill_name")
     assert.are.equal("自动炮台", factory.nodes.skill_name.Text)
-    assert.are.equal(false, factory.nodes.skill_icon.Visible)
-    assert.are.equal(false, factory.nodes.status_speed_boots_time.Visible)
-    assert.are.equal(false, factory.nodes.status_protection_time.Visible)
-    assert.are.equal(false, factory.nodes.status_mud_swamp_time.Visible)
+    assert_hidden(factory, { "skill_icon" })
+    assert.are.equal("1", factory.nodes.stat_segments_value.Text)
+    assert.are.equal("0", factory.nodes.stat_speed_value.Text)
+    assert.are.equal("0", factory.nodes.stat_size_value.Text)
+    assert.are.equal("0", factory.nodes.stat_magnet_value.Text)
+    assert_hidden(factory, {
+      "hud_status_bg",
+      "status_speed_boots_icon",
+      "status_speed_boots_name",
+      "status_speed_boots_time",
+      "status_giantize_icon",
+      "status_giantize_name",
+      "status_giantize_time",
+      "status_vacuum_icon",
+      "status_vacuum_name",
+      "status_vacuum_time",
+      "status_golden_bell_icon",
+      "status_golden_bell_name",
+      "status_golden_bell_time",
+      "status_mud_swamp_icon",
+      "status_mud_swamp_name",
+      "status_mud_swamp_time",
+      "status_protection_icon",
+      "status_protection_name",
+      "status_protection_time",
+    })
+    assert_visible(factory, "hud_card_bg")
     assert.are.equal(initial_count, factory.create_count)
     assert.are.equal(score_value, factory.nodes.stat_score_value)
+
     panel:Update(make_view(nil))
     assert.are.equal("0", factory.nodes.stat_score_value.Text)
-    assert.are.equal(false, factory.nodes.skill_name.Visible)
-    assert.are.equal(false, factory.nodes.skill_icon.Visible)
+    assert.are.equal("0", factory.nodes.stat_segments_value.Text)
+    assert.are.equal("0", factory.nodes.stat_speed_value.Text)
+    assert.are.equal("0", factory.nodes.stat_size_value.Text)
+    assert.are.equal("0", factory.nodes.stat_magnet_value.Text)
+    assert_visible(factory, "hud_card_bg")
+    assert_hidden(factory, {
+      "hud_skill_bg",
+      "skill_caption",
+      "skill_slot_bg",
+      "skill_icon",
+      "skill_name",
+      "hud_status_bg",
+      "status_speed_boots_name",
+      "status_speed_boots_time",
+      "status_protection_name",
+      "status_protection_time",
+    })
     assert.are.equal(initial_count, factory.create_count)
   end)
 
-  it("Relayout 在 1920x1080 与 1280x720 原地更新位置、尺寸与字号且零新建节点", function()
+  it("Relayout 在 1920x1080 与 1920x886 以世界矩形校验视口、字号、同行不重叠且零新建节点", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     assert.has_error(function()
@@ -157,74 +361,210 @@ describe("client.arena_panels HUD 面板", function()
     panel:Init()
     local initial_count = factory.create_count
     local first_node = factory.order[1]
+    panel:Update(make_view(make_snake({
+      score = 37,
+      segments = {
+        { x_m = -1, y_m = 0 },
+        { x_m = -2, y_m = 0 },
+        { x_m = -3, y_m = 0 },
+      },
+      attributes = { speed_tier = 7, size_tier = 12, magnet_tier = 3 },
+      held_skill = "GoldenBell",
+      buffs = {
+        speed_boots_ticks = 299,
+        giantize_ticks = 150,
+        vacuum_ticks = 60,
+        golden_bell_ticks = 30,
+        protection_ticks = 90,
+        mud_slowed = true,
+      },
+    })))
 
     assert.is_true(panel:Relayout(1920, 1080))
-    assert.are.same({ x = 24, y = 184 }, factory.nodes.stat_score_caption.Position)
-    assert.are.same({ width = 96, height = 32 }, factory.nodes.stat_score_caption.Size)
-    assert.are.equal(24, factory.nodes.stat_score_caption.FontSize)
-    assert.are.same({ x = 132, y = 184 }, factory.nodes.stat_score_value.Position)
-    assert.are.same({ width = 128, height = 32 }, factory.nodes.stat_score_value.Size)
-    assert.are.equal(24, factory.nodes.stat_score_value.FontSize)
-    assert.are.same({ x = 24, y = 312 }, factory.nodes.stat_magnet_caption.Position)
+    assert.are.same({ x = 48, y = 204 }, factory.nodes.hud_card_bg.Position)
+    assert.are.same({ width = 264, height = 196 }, factory.nodes.hud_card_bg.Size)
+    assert.are.same({ x = 48, y = 412 }, factory.nodes.hud_status_bg.Position)
+    assert.are.same({ width = 264, height = 212 }, factory.nodes.hud_status_bg.Size)
+    assert.are.same({ x = 1704, y = 216 }, factory.nodes.hud_skill_bg.Position)
+    assert.are.same({ width = 168, height = 152 }, factory.nodes.hud_skill_bg.Size)
 
-    assert.are.same({ x = 1736, y = 184 }, factory.nodes.skill_caption.Position)
-    assert.are.same({ width = 160, height = 32 }, factory.nodes.skill_caption.Size)
-    assert.are.equal(20, factory.nodes.skill_caption.FontSize)
-    assert.are.same({ x = 1832, y = 224 }, factory.nodes.skill_icon.Position)
-    assert.are.same({ width = 64, height = 64 }, factory.nodes.skill_icon.Size)
-    assert.are.same({ x = 1736, y = 296 }, factory.nodes.skill_name.Position)
-    assert.are.same({ width = 160, height = 32 }, factory.nodes.skill_name.Size)
-    assert.are.equal(20, factory.nodes.skill_name.FontSize)
+    local stat_rows_1080 = {
+      { id = "score", y = 12, world_y = 216 },
+      { id = "segments", y = 48, world_y = 252 },
+      { id = "speed", y = 84, world_y = 288 },
+      { id = "size", y = 120, world_y = 324 },
+      { id = "magnet", y = 156, world_y = 360 },
+    }
+    for i = 1, #stat_rows_1080 do
+      local row = stat_rows_1080[i]
+      local caption = node(factory, "stat_" .. row.id .. "_caption")
+      local value = node(factory, "stat_" .. row.id .. "_value")
+      assert.are.same({ x = 12, y = row.y }, caption.Position)
+      assert.are.same({ width = 72, height = 28 }, caption.Size)
+      assert.are.equal(16, caption.FontSize)
+      assert.are.same({ x = 92, y = row.y }, value.Position)
+      assert.are.same({ width = 160, height = 28 }, value.Size)
+      assert.are.equal(20, value.FontSize)
+      assert.are.same({ x = 60, y = row.world_y, w = 72, h = 28 }, caption:world_rect())
+      assert.are.same({ x = 140, y = row.world_y, w = 160, h = 28 }, value:world_rect())
+    end
 
-    assert.are.same({ x = 24, y = 360 }, factory.nodes.status_speed_boots_icon.Position)
-    assert.are.same({ width = 24, height = 24 }, factory.nodes.status_speed_boots_icon.Size)
-    assert.are.same({ x = 60, y = 360 }, factory.nodes.status_speed_boots_name.Position)
-    assert.are.same({ width = 96, height = 28 }, factory.nodes.status_speed_boots_name.Size)
-    assert.are.same({ x = 168, y = 360 }, factory.nodes.status_speed_boots_time.Position)
-    assert.are.same({ width = 96, height = 28 }, factory.nodes.status_speed_boots_time.Size)
-    assert.are.equal(20, factory.nodes.status_speed_boots_time.FontSize)
-    assert.are.same({ x = 168, y = 520 }, factory.nodes.status_protection_time.Position)
+    assert.are.same({ x = 12, y = 12 }, factory.nodes.skill_caption.Position)
+    assert.are.same({ width = 144, height = 24 }, factory.nodes.skill_caption.Size)
+    assert.are.equal(16, factory.nodes.skill_caption.FontSize)
+    assert.are.same({ x = 52, y = 44 }, factory.nodes.skill_slot_bg.Position)
+    assert.are.same({ width = 64, height = 64 }, factory.nodes.skill_slot_bg.Size)
+    assert.are.same({ x = 56, y = 48 }, factory.nodes.skill_icon.Position)
+    assert.are.same({ width = 56, height = 56 }, factory.nodes.skill_icon.Size)
+    assert.are.same({ x = 12, y = 116 }, factory.nodes.skill_name.Position)
+    assert.are.same({ width = 144, height = 24 }, factory.nodes.skill_name.Size)
+    assert.are.same({ x = 1716, y = 228, w = 144, h = 24 }, factory.nodes.skill_caption:world_rect())
+    assert.are.same({ x = 1756, y = 260, w = 64, h = 64 }, factory.nodes.skill_slot_bg:world_rect())
+    assert.are.same({ x = 1760, y = 264, w = 56, h = 56 }, factory.nodes.skill_icon:world_rect())
+    assert.are.same({ x = 1716, y = 332, w = 144, h = 24 }, factory.nodes.skill_name:world_rect())
+
+    local status_rows_1080 = {
+      { id = "speed_boots", y = 12, world_y = 424, icon_y = 14, icon_world_y = 426 },
+      { id = "giantize", y = 44, world_y = 456, icon_y = 46, icon_world_y = 458 },
+      { id = "vacuum", y = 76, world_y = 488, icon_y = 78, icon_world_y = 490 },
+      { id = "golden_bell", y = 108, world_y = 520, icon_y = 110, icon_world_y = 522 },
+      { id = "mud_swamp", y = 140, world_y = 552, icon_y = 142, icon_world_y = 554 },
+      { id = "protection", y = 172, world_y = 584, icon_y = 174, icon_world_y = 586 },
+    }
+    for i = 1, #status_rows_1080 do
+      local row = status_rows_1080[i]
+      local icon = node(factory, "status_" .. row.id .. "_icon")
+      local name = node(factory, "status_" .. row.id .. "_name")
+      local time = node(factory, "status_" .. row.id .. "_time")
+      assert.are.same({ x = 12, y = row.icon_y }, icon.Position)
+      assert.are.same({ width = 24, height = 24 }, icon.Size)
+      assert.are.same({ x = 44, y = row.y }, name.Position)
+      assert.are.same({ width = 88, height = 28 }, name.Size)
+      assert.are.equal(16, name.FontSize)
+      assert.are.same({ x = 140, y = row.y }, time.Position)
+      assert.are.same({ width = 112, height = 28 }, time.Size)
+      assert.are.equal(16, time.FontSize)
+      assert.are.same({ x = 60, y = row.icon_world_y, w = 24, h = 24 }, icon:world_rect())
+      assert.are.same({ x = 92, y = row.world_y, w = 88, h = 28 }, name:world_rect())
+      assert.are.same({ x = 188, y = row.world_y, w = 112, h = 28 }, time:world_rect())
+    end
+
+    assert_visible_in_viewport(factory, 1920, 1080)
+    assert_fonts_controlled(factory, 1920, 1080)
+    assert_same_row_no_overlap(factory)
+    assert_rows_stacked(factory, "hud_card_bg", {
+      "stat_score_caption",
+      "stat_segments_caption",
+      "stat_speed_caption",
+      "stat_size_caption",
+      "stat_magnet_caption",
+    })
+    assert_rows_stacked(factory, "hud_status_bg", {
+      "status_speed_boots_name",
+      "status_giantize_name",
+      "status_vacuum_name",
+      "status_golden_bell_name",
+      "status_mud_swamp_name",
+      "status_protection_name",
+    })
     assert.are.equal(initial_count, factory.create_count)
 
-    assert.is_true(panel:Relayout(1280, 720))
-    assert.are.same({ x = 16, y = 123 }, factory.nodes.stat_score_caption.Position)
-    assert.are.same({ width = 64, height = 21 }, factory.nodes.stat_score_caption.Size)
-    assert.are.equal(16, factory.nodes.stat_score_caption.FontSize)
-    assert.are.same({ x = 88, y = 123 }, factory.nodes.stat_score_value.Position)
-    assert.are.same({ width = 85, height = 21 }, factory.nodes.stat_score_value.Size)
-    assert.are.same({ x = 16, y = 207 }, factory.nodes.stat_magnet_caption.Position)
+    assert.is_true(panel:Relayout(1920, 886))
+    assert.are.same({ x = 88, y = 168 }, factory.nodes.hud_card_bg.Position)
+    assert.are.same({ width = 216, height = 168 }, factory.nodes.hud_card_bg.Size)
+    assert.are.same({ x = 88, y = 344 }, factory.nodes.hud_status_bg.Position)
+    assert.are.same({ width = 216, height = 180 }, factory.nodes.hud_status_bg.Size)
+    assert.are.same({ x = 1696, y = 176 }, factory.nodes.hud_skill_bg.Position)
+    assert.are.same({ width = 136, height = 124 }, factory.nodes.hud_skill_bg.Size)
+    assert.are.same({ x = 8, y = 8 }, factory.nodes.stat_score_caption.Position)
+    assert.are.same({ width = 60, height = 24 }, factory.nodes.stat_score_caption.Size)
+    assert.are.equal(13, factory.nodes.stat_score_caption.FontSize)
+    assert.are.same({ x = 76, y = 8 }, factory.nodes.stat_score_value.Position)
+    assert.are.same({ width = 132, height = 24 }, factory.nodes.stat_score_value.Size)
+    assert.are.equal(16, factory.nodes.stat_score_value.FontSize)
+    assert.are.same({ x = 96, y = 176, w = 60, h = 24 }, factory.nodes.stat_score_caption:world_rect())
+    assert.are.same({ x = 164, y = 176, w = 132, h = 24 }, factory.nodes.stat_score_value:world_rect())
+    assert.are.same({ x = 8, y = 136 }, factory.nodes.stat_magnet_caption.Position)
+    assert.are.same({ x = 96, y = 304, w = 60, h = 24 }, factory.nodes.stat_magnet_caption:world_rect())
+    assert.are.same({ x = 164, y = 304, w = 132, h = 24 }, factory.nodes.stat_magnet_value:world_rect())
 
-    assert.are.same({ x = 1157, y = 123 }, factory.nodes.skill_caption.Position)
-    assert.are.same({ width = 107, height = 21 }, factory.nodes.skill_caption.Size)
+    assert.are.same({ x = 8, y = 8 }, factory.nodes.skill_caption.Position)
+    assert.are.same({ width = 120, height = 20 }, factory.nodes.skill_caption.Size)
     assert.are.equal(13, factory.nodes.skill_caption.FontSize)
-    assert.are.same({ x = 1221, y = 149 }, factory.nodes.skill_icon.Position)
-    assert.are.same({ width = 43, height = 43 }, factory.nodes.skill_icon.Size)
-    assert.are.same({ x = 1157, y = 197 }, factory.nodes.skill_name.Position)
-    assert.are.same({ width = 107, height = 21 }, factory.nodes.skill_name.Size)
-    assert.are.equal(13, factory.nodes.skill_name.FontSize)
+    assert.are.same({ x = 42, y = 36 }, factory.nodes.skill_slot_bg.Position)
+    assert.are.same({ width = 52, height = 52 }, factory.nodes.skill_slot_bg.Size)
+    assert.are.same({ x = 46, y = 40 }, factory.nodes.skill_icon.Position)
+    assert.are.same({ width = 44, height = 44 }, factory.nodes.skill_icon.Size)
+    assert.are.same({ x = 8, y = 96 }, factory.nodes.skill_name.Position)
+    assert.are.same({ width = 120, height = 20 }, factory.nodes.skill_name.Size)
+    assert.are.same({ x = 1704, y = 184, w = 120, h = 20 }, factory.nodes.skill_caption:world_rect())
+    assert.are.same({ x = 1738, y = 212, w = 52, h = 52 }, factory.nodes.skill_slot_bg:world_rect())
+    assert.are.same({ x = 1742, y = 216, w = 44, h = 44 }, factory.nodes.skill_icon:world_rect())
+    assert.are.same({ x = 1704, y = 272, w = 120, h = 20 }, factory.nodes.skill_name:world_rect())
 
-    assert.are.same({ x = 16, y = 239 }, factory.nodes.status_speed_boots_icon.Position)
-    assert.are.same({ width = 16, height = 16 }, factory.nodes.status_speed_boots_icon.Size)
-    assert.are.same({ x = 40, y = 239 }, factory.nodes.status_speed_boots_name.Position)
-    assert.are.same({ width = 64, height = 19 }, factory.nodes.status_speed_boots_name.Size)
-    assert.are.same({ x = 112, y = 239 }, factory.nodes.status_speed_boots_time.Position)
-    assert.are.same({ width = 64, height = 19 }, factory.nodes.status_speed_boots_time.Size)
-    assert.are.equal(13, factory.nodes.status_speed_boots_time.FontSize)
-    assert.are.same({ x = 112, y = 349 }, factory.nodes.status_protection_time.Position)
+    assert.are.same({ x = 8, y = 10 }, factory.nodes.status_speed_boots_icon.Position)
+    assert.are.same({ width = 20, height = 20 }, factory.nodes.status_speed_boots_icon.Size)
+    assert.are.same({ x = 36, y = 8 }, factory.nodes.status_speed_boots_name.Position)
+    assert.are.same({ width = 72, height = 24 }, factory.nodes.status_speed_boots_name.Size)
+    assert.are.equal(13, factory.nodes.status_speed_boots_name.FontSize)
+    assert.are.same({ x = 116, y = 8 }, factory.nodes.status_speed_boots_time.Position)
+    assert.are.same({ width = 92, height = 24 }, factory.nodes.status_speed_boots_time.Size)
+    assert.are.same({ x = 96, y = 354, w = 20, h = 20 }, factory.nodes.status_speed_boots_icon:world_rect())
+    assert.are.same({ x = 124, y = 352, w = 72, h = 24 }, factory.nodes.status_speed_boots_name:world_rect())
+    assert.are.same({ x = 204, y = 352, w = 92, h = 24 }, factory.nodes.status_speed_boots_time:world_rect())
+    assert.are.same({ x = 116, y = 148 }, factory.nodes.status_protection_time.Position)
+    assert.are.same({ x = 204, y = 492, w = 92, h = 24 }, factory.nodes.status_protection_time:world_rect())
+
+    assert_visible_in_viewport(factory, 1920, 886)
+    assert_fonts_controlled(factory, 1920, 886)
+    assert_same_row_no_overlap(factory)
+    assert_rows_stacked(factory, "hud_card_bg", {
+      "stat_score_caption",
+      "stat_segments_caption",
+      "stat_speed_caption",
+      "stat_size_caption",
+      "stat_magnet_caption",
+    })
+    assert_rows_stacked(factory, "hud_status_bg", {
+      "status_speed_boots_name",
+      "status_giantize_name",
+      "status_vacuum_name",
+      "status_golden_bell_name",
+      "status_mud_swamp_name",
+      "status_protection_name",
+    })
+    assert.is_true(
+      factory.nodes.skill_caption:world_rect().x > factory.nodes.stat_score_caption:world_rect().x,
+      "技能卡应位于主卡右侧"
+    )
     assert.are.equal(initial_count, factory.create_count)
     assert.are.equal(first_node, factory.order[1])
 
-    assert.is_true(panel:Relayout(2560, 1440))
-    assert.are.same({ x = 32, y = 245 }, factory.nodes.stat_score_caption.Position)
-    assert.are.same({ width = 128, height = 43 }, factory.nodes.stat_score_caption.Size)
-    assert.are.equal(32, factory.nodes.stat_score_caption.FontSize)
-    assert.are.same({ x = 176, y = 245 }, factory.nodes.stat_score_value.Position)
-    assert.are.same({ width = 171, height = 43 }, factory.nodes.stat_score_value.Size)
-    assert.are.same({ x = 32, y = 481 }, factory.nodes.status_speed_boots_icon.Position)
-    assert.are.same({ x = 224, y = 481 }, factory.nodes.status_speed_boots_time.Position)
+    assert.is_true(panel:Relayout(1280, 720))
+    assert_visible_in_viewport(factory, 1280, 720)
+    assert_fonts_controlled(factory, 1280, 720)
+    assert_same_row_no_overlap(factory)
+    assert.are.same({ x = 32, y = 136 }, factory.nodes.hud_card_bg.Position)
+    assert.are.same({ x = 40, y = 144, w = 48, h = 20 }, factory.nodes.stat_score_caption:world_rect())
+    assert.are.equal(12, factory.nodes.stat_score_caption.FontSize)
+    assert.are.equal(13, factory.nodes.stat_score_value.FontSize)
+
+    assert.is_true(panel:Relayout(720, 1280))
+    assert_visible_in_viewport(factory, 720, 1280)
+    assert_fonts_controlled(factory, 720, 1280)
+    assert_same_row_no_overlap(factory)
+    assert.are.same({ x = 20, y = 236 }, factory.nodes.hud_card_bg.Position)
+    assert.are.equal(12, factory.nodes.stat_score_caption.FontSize)
+    assert.are.equal(12, factory.nodes.stat_score_value.FontSize)
+    assert.are.equal(initial_count, factory.create_count)
+    assert.are.equal(first_node, factory.order[1])
+
+    assert.is_true(panel:Relayout(1920, 886))
     assert.is_false(panel:Relayout(0, 0))
     assert.is_false(panel:Relayout(-100, 720))
-    assert.are.same({ x = 32, y = 481 }, factory.nodes.status_speed_boots_icon.Position)
+    assert.are.same({ x = 88, y = 168 }, factory.nodes.hud_card_bg.Position)
+    assert.are.same({ x = 96, y = 176, w = 60, h = 24 }, factory.nodes.stat_score_caption:world_rect())
     assert.are.equal(initial_count, factory.create_count)
   end)
 end)
+

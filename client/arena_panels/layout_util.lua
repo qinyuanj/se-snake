@@ -28,4 +28,16 @@ function LayoutUtil.scaled_font(base_size, scale, min_font_size)
   return size
 end
 
+---@param value number
+---@return integer
+function LayoutUtil.round4(value)
+  return math.floor(value / 4 + 0.5) * 4
+end
+
+---@param value number
+---@return integer
+function LayoutUtil.floor4(value)
+  return math.floor(value / 4) * 4
+end
+
 return LayoutUtil

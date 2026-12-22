@@ -2,9 +2,11 @@
 local Config = require("common.arena_rules.config")
 local Formulas = require("common.arena_rules.formulas")
 local AccountToken = require("common.arena_rules.account_token")
+local DevConfig = require("common.arena_rules.dev_config")
 
 return {
   Config = Config,
   Formulas = Formulas,
   AccountToken = AccountToken,
+  DevConfig = DevConfig,
 }

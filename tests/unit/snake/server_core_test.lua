@@ -402,7 +402,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.same({}, waiting:drain_events())
   end)
 
-  it("GM 指令在指令阶段产出对齐协议的 GM 注入事件且不改变玩法状态", function()
+  it("生产构建下 GM 指令被忽略：不产出事件也不改变玩法状态", function()
     local sim = Core.Simulation.new({ seed = FIXED_SEED })
     assert.are.equal(true, sim:submit("acc-1", enterMessage(1, "enter-1"), 1))
     assert.are.equal(true, sim:submit("acc-1", selectColorMessage(2, "color-1", 7), 1))
@@ -419,18 +419,8 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(1, sim:step())
 
     local events = sim:drain_events()
-    assert.are.equal(2, #events)
+    assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SPAWN, events[1].event_type)
-    assert.are.same({
-      event_type = Protocol.EVENT_TYPES.GM_INJECT,
-      tick = 1,
-      action = "set_score",
-      entity_id = 1,
-      x_m = 12.5,
-      y_m = -4.5,
-      value = Config.SCORE.INITIAL,
-      text = "GM",
-    }, events[2])
     assert.are.equal(Config.SCORE.INITIAL, sim:snapshot().snakes[1].score)
   end)
 
@@ -576,7 +566,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local snap_a, events_a = run(FIXED_SEED)
     local snap_b, events_b = run(FIXED_SEED)
     assert.are.same(events_a, events_b)
-    assert.are.equal(3, #events_a)
+    assert.are.equal(2, #events_a)
 
     local encoded_a = assert(Protocol.encode(Protocol.new_message(
       Protocol.MESSAGE_TYPES.SNAPSHOT,
@@ -643,8 +633,8 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(true, sim:submit("acc-1", fresh_gm, 4))
     assert.are.equal(4, sim:step())
     local fresh_events = sim:drain_events()
-    assert.are.equal(1, #fresh_events)
-    assert.are.equal(Protocol.EVENT_TYPES.GM_INJECT, fresh_events[1].event_type)
+    -- 生产构建下 GM 指令被忽略，既不产出事件也不影响后续指令流。
+    assert.are.equal(0, #fresh_events)
   end)
 
   it("公开快照为递归只读副本，事件与快照的外部修改不污染内部状态", function()
@@ -677,6 +667,26 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(1, #events)
     events[1].entity_id = 999
     events[1].x_m = -99
+    assert.are.equal(true, sim:submit("acc-2", enterMessage(1, "enter-2")))
+    assert.are.equal(true, sim:submit("acc-2", selectColorMessage(2, "color-2", 6)))
+    assert.are.equal(2, sim:step())
+    local next_events = sim:drain_events()
+    assert.are.equal(1, #next_events)
+    assert.are.equal(Protocol.EVENT_TYPES.SPAWN, next_events[1].event_type)
+    assert.are.equal(2, next_events[1].entity_id)
+    assert.are.equal("acc-2", next_events[1].account_id)
+    assert.are.equal(1, sim:snapshot().snakes[1].entity_id)
+    local moved = sim:snapshot().snakes[1]
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    assert.is_near(original_x + math.cos(original_heading) * step_m, moved.x_m, 1e-9)
+  end)
+
+  it("生产构建下 GM 指令即使直接入队也不产出事件", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    assert.are.equal(true, sim:submit("acc-1", enterMessage(1, "enter-1")))
+    assert.are.equal(true, sim:submit("acc-1", selectColorMessage(2, "color-1", 5)))
+    assert.are.equal(1, sim:step())
+    sim:drain_events()
     local gm = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 3, {
       request_id = "gm-after-copy",
       action = "inspect",
@@ -684,13 +694,8 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(true, sim:submit("acc-1", gm))
     assert.are.equal(2, sim:step())
     local next_events = sim:drain_events()
-    assert.are.equal(1, #next_events)
-    assert.are.equal(Protocol.EVENT_TYPES.GM_INJECT, next_events[1].event_type)
-    assert.are.equal("inspect", next_events[1].action)
+    assert.are.equal(0, #next_events)
     assert.are.equal(1, sim:snapshot().snakes[1].entity_id)
-    local moved = sim:snapshot().snakes[1]
-    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-    assert.is_near(original_x + math.cos(original_heading) * step_m, moved.x_m, 1e-9)
   end)
 
   it("指令入队拒绝非法账号、非法消息与越界 tick", function()

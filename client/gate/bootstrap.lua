@@ -37,19 +37,27 @@ local active_session = nil
 local PLACEHOLDER_METERS_TO_UNITS = 1
 local RESOLUTION_POLL_INTERVAL_FRAMES = 30
 local ENTER_ROOM_RETRY_INTERVAL_S = 0.6
-local MOBILE_MARGIN_BASE = 24
-local MOBILE_MIN_MARGIN = 12
-local JOYSTICK_SIZE_BASE = 160
-local JOYSTICK_MIN_SIZE = 120
-local SKILL_BUTTON_SIZE_BASE = 96
-local SKILL_BUTTON_MIN_SIZE = 72
-local LEADERBOARD_TOGGLE_WIDTH_BASE = 128
-local LEADERBOARD_TOGGLE_HEIGHT_BASE = 48
-local LEADERBOARD_TOGGLE_TOP_BASE = 160 + 144 + 12
-local LEADERBOARD_TOGGLE_MIN_HEIGHT = 36
+-- 开发期 GM 构建开关：生产构建恒为关闭，客户端既不创建 GM 节点也不建立 GM 传输通道。
+local DEV_GM_CHANNEL = Kernel.DevConfig.GM_CHANNEL
+
+-- 按运行期真源读取构建开关：生产构建恒为关闭。
+local function dev_gm_enabled()
+  return Kernel.DevConfig.GM_ENABLED == true
+end
+
 local LayoutUtil = UiKit.LayoutUtil
 local valid_resolution = LayoutUtil.valid_resolution
-local round_value = LayoutUtil.round
+
+-- 进入战斗时隐藏不需要的原生 CoreGui 操控控件，仅保留自定义左下摇杆与右下技能键。
+local DISABLED_CORE_GUI_TYPES = {
+  "Joystick",
+  "JumpButton",
+  "RollButton",
+  "RushButton",
+  "LiftButton",
+  "BattleButton",
+  "ResetButton",
+}
 
 ---@param service_name string
 ---@return any?
@@ -88,13 +96,195 @@ local function resolve_current_camera()
   return nil
 end
 
-local function apply_adapter_position(adapter)
-  local layout = adapter._factory._layout
-  local screen_height = layout ~= nil and layout.height or 0
-  local y = adapter._logical_y
-  if screen_height > 0 then
-    y = screen_height - adapter._logical_y - adapter._height
+-- 面板层只下发 RGBA 表；引擎颜色构造只允许发生在宿主适配层。
+---@param rgba table?
+---@return any?
+local function to_engine_color(rgba)
+  if type(rgba) ~= "table" then
+    return nil
   end
+  if Color == nil or Color.New == nil then
+    return nil
+  end
+  return Color.New(rgba[1], rgba[2], rgba[3], rgba[4] or 255)
+end
+
+-- 内置圆体字阶：面板只声明常规体或粗圆体两种受控档位。
+---@param bold boolean?
+---@return any?
+local function to_engine_font(bold)
+  if Enums == nil or Enums.TextFontType == nil then
+    return nil
+  end
+  if bold == true then
+    return Enums.TextFontType.YUANTI_BOLD
+  end
+  return Enums.TextFontType.YUANTI_REGULAR
+end
+
+---@param align string?
+---@return any?
+local function to_engine_align_h(align)
+  if Enums == nil or Enums.EUITextHorizontalAlignment == nil then
+    return nil
+  end
+  if align == "center" then
+    return Enums.EUITextHorizontalAlignment.Center
+  end
+  if align == "right" then
+    return Enums.EUITextHorizontalAlignment.Right
+  end
+  return Enums.EUITextHorizontalAlignment.Left
+end
+
+---@param align string?
+---@return any?
+local function to_engine_align_v(align)
+  if Enums == nil or Enums.EUITextVerticalAlignment == nil then
+    return nil
+  end
+  if align == "top" then
+    return Enums.EUITextVerticalAlignment.Top
+  end
+  if align == "bottom" then
+    return Enums.EUITextVerticalAlignment.Bottom
+  end
+  return Enums.EUITextVerticalAlignment.Center
+end
+
+-- 九宫格安全钳制：上+下 必须小于高度，左+右 必须小于宽度，否则贴图折叠爆裂。
+---@param stretch table?
+---@param width number
+---@param height number
+---@return any?
+local function to_engine_stretch(stretch, width, height)
+  if type(stretch) ~= "table" then
+    return nil
+  end
+  if Vector4 == nil or Vector4.New == nil then
+    return nil
+  end
+  local max_vertical = math.max(0, math.floor(height * 0.4))
+  local max_horizontal = math.max(0, math.floor(width * 0.4))
+  local top = math.min(stretch.top or 0, max_vertical)
+  local bottom = math.min(stretch.bottom or 0, max_vertical)
+  local left = math.min(stretch.left or 0, max_horizontal)
+  local right = math.min(stretch.right or 0, max_horizontal)
+  return Vector4.New(top, bottom, left, right)
+end
+
+-- SE 实测约束：EUIImage 的 StretchAreaPercentEnabled 默认 true，此时 StretchArea 按比例解释而非像素；
+-- 本仓 Token 的九宫格边距全部是像素安全值，必须显式关闭百分比解释并同时写入 StretchArea。
+---@param node any
+---@param stretch table?
+---@param width number
+---@param height number
+---@return boolean
+local function apply_engine_stretch(node, stretch, width, height)
+  if node == nil then
+    return false
+  end
+  local value = to_engine_stretch(stretch, width, height)
+  if value == nil then
+    return false
+  end
+  node.StretchAreaPercentEnabled = false
+  node.StretchArea = value
+  return true
+end
+
+---@param rgba table?
+---@return table?
+local function copy_rgba(rgba)
+  if type(rgba) ~= "table" then
+    return nil
+  end
+  local r = rgba[1]
+  local g = rgba[2]
+  local b = rgba[3]
+  local a = rgba[4] or 255
+  if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" or type(a) ~= "number" then
+    return nil
+  end
+  return { r, g, b, a }
+end
+
+---@param cached table?
+---@param rgba table?
+---@return boolean
+local function same_rgba(cached, rgba)
+  if cached == nil or type(rgba) ~= "table" then
+    return false
+  end
+  return cached[1] == rgba[1]
+    and cached[2] == rgba[2]
+    and cached[3] == rgba[3]
+    and cached[4] == (rgba[4] or 255)
+end
+
+---@param adapter table
+---@param node any
+---@param field string
+---@param cache_key string
+---@param rgba table?
+local function apply_adapter_color(adapter, node, field, cache_key, rgba)
+  if type(rgba) ~= "table" then
+    return
+  end
+  local cached = adapter[cache_key]
+  if same_rgba(cached, rgba) then
+    return
+  end
+  local color = to_engine_color(rgba)
+  if color == nil then
+    return
+  end
+  node[field] = color
+  if cached == nil then
+    adapter[cache_key] = { rgba[1], rgba[2], rgba[3], rgba[4] or 255 }
+  else
+    cached[1] = rgba[1]
+    cached[2] = rgba[2]
+    cached[3] = rgba[3]
+    cached[4] = rgba[4] or 255
+  end
+end
+
+---@param adapter table
+local function adapter_apply_stretch(adapter)
+  local stretch = adapter._stretch
+  if stretch == nil then
+    return
+  end
+  if adapter._stretch_w == adapter._width and adapter._stretch_h == adapter._height then
+    return
+  end
+  if apply_engine_stretch(adapter._node, stretch, adapter._width, adapter._height) then
+    adapter._stretch_w = adapter._width
+    adapter._stretch_h = adapter._height
+  end
+end
+
+-- 统一逻辑左上原点换算为引擎左下原点：顶层节点相对屏高，容器子节点相对父容器高。
+---@param adapter table
+local function apply_adapter_position(adapter)
+  local parent_adapter = adapter._parent_adapter
+  local container_height
+  if parent_adapter ~= nil then
+    container_height = parent_adapter._height
+  else
+    local layout = adapter._factory._layout
+    container_height = layout ~= nil and layout.height or 0
+  end
+  local y = adapter._logical_y
+  if container_height > 0 then
+    y = container_height - adapter._logical_y - adapter._height
+  end
+  if adapter._engine_x == adapter._logical_x and adapter._engine_y == y then
+    return
+  end
+  adapter._engine_x = adapter._logical_x
+  adapter._engine_y = y
   adapter._node.Position = Vector2.New(adapter._logical_x, y)
 end
 
@@ -105,27 +295,73 @@ local function adapter_set_position(self, x, y)
 end
 
 local function adapter_set_size(self, width, height)
+  local size_changed = self._node_w ~= width or self._node_h ~= height
   self._width = width
   self._height = height
-  self._node.Size = Vector2.New(width, height)
+  if size_changed then
+    self._node_w = width
+    self._node_h = height
+    self._node.Size = Vector2.New(width, height)
+  end
+  adapter_apply_stretch(self)
   apply_adapter_position(self)
+  local children = self._children
+  if children ~= nil then
+    for i = 1, #children do
+      local child = children[i]
+      -- 铺满父容器的子节点（按钮文字标签）必须跟随父级尺寸，
+      -- 否则重排后文字框与按钮底板尺寸脱节。
+      if child._fill_parent == true then
+        adapter_set_size(child, width, height)
+      else
+        apply_adapter_position(child)
+      end
+    end
+  end
 end
 
 ---@class ClientEuiNodeAdapter
 ---@field _factory table
 ---@field _node any
+---@field _parent_adapter table?
+---@field _children table[]?
 ---@field _logical_x number
 ---@field _logical_y number
 ---@field _width number
 ---@field _height number
+---@field _engine_x number?
+---@field _engine_y number?
+---@field _node_w number?
+---@field _node_h number?
+---@field _text string?
+---@field _image string?
+---@field _font_size number?
+---@field _visible boolean?
+---@field _touch_enabled boolean?
+---@field _opacity number?
+---@field _z_order number?
+---@field _applied_color_rgba table?
+---@field _applied_text_color_rgba table?
+---@field _stretch table?
+---@field _stretch_w number?
+---@field _stretch_h number?
+---@field _fill_parent boolean?
 local EuiNodeAdapter = {}
 EuiNodeAdapter.__index = EuiNodeAdapter
 
 function EuiNodeAdapter:set_text(text)
+  if self._text == text then
+    return
+  end
+  self._text = text
   self._node.Text = text
 end
 
 function EuiNodeAdapter:set_image(image)
+  if self._image == image then
+    return
+  end
+  self._image = image
   self._node.Image = image
 end
 
@@ -133,48 +369,220 @@ function EuiNodeAdapter:set_color(r, g, b)
   if Color == nil or Color.New == nil then
     return
   end
+  local cached = self._applied_color_rgba
+  if cached ~= nil and cached[1] == r and cached[2] == g and cached[3] == b and cached[4] == 255 then
+    return
+  end
   self._node.Color = Color.New(r, g, b, 255)
+  if cached == nil then
+    self._applied_color_rgba = { r, g, b, 255 }
+  else
+    cached[1] = r
+    cached[2] = g
+    cached[3] = b
+    cached[4] = 255
+  end
+end
+
+---@param rgba table?
+function EuiNodeAdapter:set_rgba(rgba)
+  apply_adapter_color(self, self._node, "Color", "_applied_color_rgba", rgba)
+end
+
+---@param rgba table?
+function EuiNodeAdapter:set_text_color(rgba)
+  apply_adapter_color(self, self._node, "TextColor", "_applied_text_color_rgba", rgba)
+end
+
+---@param opacity number?
+function EuiNodeAdapter:set_opacity(opacity)
+  if type(opacity) ~= "number" then
+    return
+  end
+  if self._opacity == opacity then
+    return
+  end
+  self._opacity = opacity
+  self._node.Opacity = opacity
+end
+
+---@param z_order number?
+function EuiNodeAdapter:set_z_order(z_order)
+  if type(z_order) ~= "number" then
+    return
+  end
+  if self._z_order == z_order then
+    return
+  end
+  self._z_order = z_order
+  self._node.LocalZOrder = z_order
+end
+
+---@param stretch table?
+function EuiNodeAdapter:set_stretch(stretch)
+  self._stretch = stretch
+  self._stretch_w = nil
+  self._stretch_h = nil
+  adapter_apply_stretch(self)
+end
+
+---@param disabled boolean
+function EuiNodeAdapter:set_disabled(disabled)
+  local touch_enabled = disabled ~= true
+  if self._touch_enabled == touch_enabled then
+    return
+  end
+  self._touch_enabled = touch_enabled
+  self._node.TouchEnabled = touch_enabled
 end
 
 function EuiNodeAdapter:set_visible(visible)
+  if self._visible == visible then
+    return
+  end
+  self._visible = visible
   self._node.Visible = visible
+end
+
+---@param callback fun()
+---@return any?
+function EuiNodeAdapter:on_click(callback)
+  local on_clicked = self._node.OnClicked
+  if on_clicked ~= nil and on_clicked.Connect ~= nil then
+    return on_clicked:Connect(callback)
+  end
+  return nil
 end
 
 EuiNodeAdapter.set_position = adapter_set_position
 EuiNodeAdapter.set_size = adapter_set_size
 
 function EuiNodeAdapter:set_font_size(size)
+  if self._font_size == size then
+    return
+  end
+  self._font_size = size
   self._node.FontSize = size
 end
 
+---宿主按钮适配器：底板是 EUIImage 色块，文案是挂在底板下的子 EUITextLabel。
+---
+---SE 实测约束（2026-12 试玩取证）：`EUIButton.ButtonText` 只在按钮贴图自带文本框时（如 10059/10049）
+---才落在按钮内；11081 圆角矩形不渲染内建文字，改用 `EUIButton` 会得到空白按钮。
+---而 `EUIButton` 不渲染子节点，因此按钮一律走「EUIImage 色块 + 子 EUITextLabel」，
+---这也是官方 `eggy-se-ui-dev` 的 `_createColorBtn` 模式。
 ---@class ClientEuiButtonAdapter
 ---@field _factory table
 ---@field _node any
+---@field _label table?
+---@field _parent_adapter table?
+---@field _children table[]?
 ---@field _logical_x number
 ---@field _logical_y number
 ---@field _width number
 ---@field _height number
+---@field _engine_x number?
+---@field _engine_y number?
+---@field _node_w number?
+---@field _node_h number?
+---@field _visible boolean?
+---@field _touch_enabled boolean?
+---@field _z_order number?
+---@field _stretch table?
+---@field _stretch_w number?
+---@field _stretch_h number?
+---@field _normal_rgba table?
+---@field _press_rgba table?
+---@field _disable_rgba table?
+---@field _applied_color_rgba table?
+---@field _disabled boolean
 local EuiButtonAdapter = {}
 EuiButtonAdapter.__index = EuiButtonAdapter
 
 function EuiButtonAdapter:set_text(text)
-  self._node.ButtonText = text
+  if self._label ~= nil then
+    self._label:set_text(text)
+  end
 end
 
 function EuiButtonAdapter:set_visible(visible)
+  if self._visible == visible then
+    return
+  end
+  self._visible = visible
   self._node.Visible = visible
+  if self._label ~= nil then
+    self._label:set_visible(visible)
+  end
 end
 
 function EuiButtonAdapter:set_disabled(disabled)
-  self._node.Disabled = disabled == true
+  local is_disabled = disabled == true
+  if self._disabled == is_disabled then
+    return
+  end
+  self._disabled = is_disabled
+  local touch_enabled = not is_disabled
+  if self._touch_enabled ~= touch_enabled then
+    self._touch_enabled = touch_enabled
+    self._node.TouchEnabled = touch_enabled
+  end
+  local rgba = is_disabled and self._disable_rgba or self._normal_rgba
+  if rgba ~= nil then
+    apply_adapter_color(self, self._node, "Color", "_applied_color_rgba", rgba)
+  end
+end
+
+---@param rgba table?
+function EuiButtonAdapter:set_rgba(rgba)
+  if same_rgba(self._normal_rgba, rgba) then
+    return
+  end
+  local copied = copy_rgba(rgba)
+  if copied == nil then
+    return
+  end
+  self._normal_rgba = copied
+  if not self._disabled then
+    apply_adapter_color(self, self._node, "Color", "_applied_color_rgba", copied)
+  end
+end
+
+---@param rgba table?
+function EuiButtonAdapter:set_text_color(rgba)
+  if self._label ~= nil then
+    self._label:set_text_color(rgba)
+  end
+end
+
+---@param z_order number?
+function EuiButtonAdapter:set_z_order(z_order)
+  if type(z_order) ~= "number" then
+    return
+  end
+  if self._z_order == z_order then
+    return
+  end
+  self._z_order = z_order
+  self._node.LocalZOrder = z_order
+end
+
+---@param stretch table?
+function EuiButtonAdapter:set_stretch(stretch)
+  self._stretch = stretch
+  self._stretch_w = nil
+  self._stretch_h = nil
+  adapter_apply_stretch(self)
+end
+
+function EuiButtonAdapter:set_font_size(size)
+  if self._label ~= nil then
+    self._label:set_font_size(size)
+  end
 end
 
 EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
-
-function EuiButtonAdapter:set_font_size(size)
-  self._node.ButtonTextFontSize = size
-end
 
 function EuiButtonAdapter:on_click(callback)
   local on_clicked = self._node.OnClicked
@@ -182,6 +590,35 @@ function EuiButtonAdapter:on_click(callback)
     return on_clicked:Connect(callback)
   end
   return nil
+end
+
+---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
+---@param adapter table
+local function bind_button_press(adapter)
+  local node = adapter._node
+  if node == nil then
+    return
+  end
+  local began = node.OnTouchBegan
+  if began ~= nil and began.Connect ~= nil then
+    began:Connect(function()
+      if adapter._disabled then
+        return
+      end
+      if adapter._press_rgba ~= nil then
+        apply_adapter_color(adapter, node, "Color", "_applied_color_rgba", adapter._press_rgba)
+      end
+    end)
+  end
+  local ended = node.OnTouchEnded
+  if ended ~= nil and ended.Connect ~= nil then
+    ended:Connect(function()
+      local rgba = adapter._disabled and adapter._disable_rgba or adapter._normal_rgba
+      if rgba ~= nil then
+        apply_adapter_color(adapter, node, "Color", "_applied_color_rgba", rgba)
+      end
+    end)
+  end
 end
 
 ---@class ClientEuiUiFactory
@@ -192,34 +629,106 @@ end
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
 
-local function wrap_eui_node(factory, node)
-  if node == nil then
-    return nil
+---@param factory ClientEuiUiFactory
+---@param parent_opt any?
+---@return any, table?
+local function resolve_parent(factory, parent_opt)
+  if type(parent_opt) == "table" and parent_opt._node ~= nil then
+    return parent_opt._node, parent_opt
   end
-  factory._nodes[#factory._nodes + 1] = node
-  return setmetatable({
-    _factory = factory,
-    _node = node,
-    _logical_x = 0,
-    _logical_y = 0,
-    _width = 0,
-    _height = 0,
-  }, EuiNodeAdapter)
+  return parent_opt or factory._parent, nil
 end
 
-local function wrap_eui_button(factory, node)
+---@param parent_adapter table?
+---@param child table
+local function attach_child(parent_adapter, child)
+  if parent_adapter == nil then
+    return
+  end
+  local children = parent_adapter._children
+  if children == nil then
+    children = {}
+    parent_adapter._children = children
+  end
+  children[#children + 1] = child
+end
+
+---@param factory table
+---@param node any
+---@param parent_adapter table?
+---@param initial table?
+---@return table?
+local function wrap_eui_node(factory, node, parent_adapter, initial)
   if node == nil then
     return nil
   end
+  initial = initial or {}
   factory._nodes[#factory._nodes + 1] = node
-  return setmetatable({
+  local adapter = setmetatable({
     _factory = factory,
     _node = node,
+    _parent_adapter = parent_adapter,
+    _children = nil,
     _logical_x = 0,
     _logical_y = 0,
     _width = 0,
     _height = 0,
+    _engine_x = 0,
+    _engine_y = 0,
+    _node_w = 0,
+    _node_h = 0,
+    _text = initial.text,
+    _image = initial.image,
+    _font_size = initial.font_size,
+    _visible = initial.visible == true,
+    _touch_enabled = initial.touch_enabled == true,
+    _opacity = initial.opacity,
+    _z_order = initial.z_order,
+    _applied_color_rgba = copy_rgba(initial.color),
+    _applied_text_color_rgba = copy_rgba(initial.text_color),
+    _stretch = nil,
+  }, EuiNodeAdapter)
+  attach_child(parent_adapter, adapter)
+  return adapter
+end
+
+---@param factory table
+---@param node any
+---@param parent_adapter table?
+---@param stretch table?
+---@param initial table?
+---@return table?
+local function wrap_eui_button(factory, node, parent_adapter, stretch, initial)
+  if node == nil then
+    return nil
+  end
+  initial = initial or {}
+  factory._nodes[#factory._nodes + 1] = node
+  local adapter = setmetatable({
+    _factory = factory,
+    _node = node,
+    _parent_adapter = parent_adapter,
+    _children = nil,
+    _logical_x = 0,
+    _logical_y = 0,
+    _width = 0,
+    _height = 0,
+    _engine_x = 0,
+    _engine_y = 0,
+    _node_w = 0,
+    _node_h = 0,
+    _visible = initial.visible == true,
+    _touch_enabled = initial.touch_enabled == true,
+    _z_order = initial.z_order,
+    _stretch = stretch,
+    _normal_rgba = copy_rgba(initial.normal_color),
+    _press_rgba = copy_rgba(initial.press_color),
+    _disable_rgba = copy_rgba(initial.disable_color),
+    _applied_color_rgba = copy_rgba(initial.applied_color),
+    _disabled = initial.disabled == true,
   }, EuiButtonAdapter)
+  attach_child(parent_adapter, adapter)
+  return adapter
 end
 
 function EuiUiFactory:_create_unit(unit_type, values)
@@ -234,38 +743,131 @@ function EuiUiFactory:_create_unit(unit_type, values)
   return node
 end
 
-function EuiUiFactory:create_label(name)
-  local text_color = nil
-  if Color ~= nil and Color.New ~= nil then
-    text_color = Color.New(255, 255, 255, 255)
+function EuiUiFactory:create_container(name, options)
+  if type(options) ~= "table" then
+    options = {}
   end
-  local node = self:_create_unit("EUITextLabel", {
+  local parent_node, parent_adapter = resolve_parent(self, options.parent)
+  local node = self:_create_unit("EUILayout", {
     Name = name,
-    Parent = self._parent,
+    Parent = parent_node,
     Anchor = Vector2.New(0, 0),
-    Text = "",
-    TextColor = text_color,
-    FontSize = 16,
     Visible = false,
+    LocalZOrder = options.z_order or UiKit.Tokens.Z.HUD_BG,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
   })
-  return wrap_eui_node(self, node)
+  return wrap_eui_node(self, node, parent_adapter, {
+    visible = false,
+    touch_enabled = false,
+    z_order = options.z_order or UiKit.Tokens.Z.HUD_BG,
+  })
 end
 
-function EuiUiFactory:create_image(name)
-  -- SE 的 EUIImage 默认按比例解释九宫格边距；本仓配置使用像素值。
-  local node = self:_create_unit("EUIImage", {
+function EuiUiFactory:create_label(name, options)
+  if type(options) ~= "table" then
+    options = {}
+  end
+  local parent_node, parent_adapter = resolve_parent(self, options.parent)
+  local text_color = to_engine_color({ 255, 255, 255, 255 })
+  local values = {
     Name = name,
-    Parent = self._parent,
+    Parent = parent_node,
     Anchor = Vector2.New(0, 0),
-    Image = "",
-    StretchAreaPercentEnabled = false,
+    Text = options.text or "",
+    TextColor = text_color,
+    FontSize = options.font_size or 16,
     Visible = false,
+    TouchEnabled = false,
+    SwallowTouchEnabled = false,
+    LocalZOrder = options.z_order or UiKit.Tokens.Z.MODAL_CONTENT,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
+  }
+  local font = to_engine_font(options.bold)
+  if font ~= nil then
+    values.Font = font
+  end
+  local align_h = to_engine_align_h(options.align_h)
+  if align_h ~= nil then
+    values.TextHorizontalAlignment = align_h
+  end
+  local align_v = to_engine_align_v(options.align_v)
+  if align_v ~= nil then
+    values.TextVerticalAlignment = align_v
+  end
+  if options.color ~= nil then
+    local rgba = to_engine_color(options.color)
+    if rgba ~= nil then
+      values.TextColor = rgba
+    end
+  end
+  local node = self:_create_unit("EUITextLabel", values)
+  return wrap_eui_node(self, node, parent_adapter, {
+    text = values.Text,
+    font_size = values.FontSize,
+    visible = false,
+    touch_enabled = false,
+    z_order = values.LocalZOrder,
+    text_color = options.color or { 255, 255, 255, 255 },
   })
-  return wrap_eui_node(self, node)
+end
+
+function EuiUiFactory:create_image(name, options)
+  if type(options) ~= "table" then
+    options = {}
+  end
+  local parent_node, parent_adapter = resolve_parent(self, options.parent)
+  local touch_enabled = options.touch_enabled == true
+  local swallow_touch = touch_enabled and (options.swallow_touch ~= false)
+  local values = {
+    Name = name,
+    Parent = parent_node,
+    Anchor = Vector2.New(0, 0),
+    Image = options.image or "",
+    Visible = false,
+    TouchEnabled = touch_enabled,
+    SwallowTouchEnabled = swallow_touch,
+    LocalZOrder = options.z_order or UiKit.Tokens.Z.MODAL_CONTENT,
+    Position = Vector2.New(0, 0),
+    Size = Vector2.New(0, 0),
+  }
+  if options.color ~= nil then
+    local rgba = to_engine_color(options.color)
+    if rgba ~= nil then
+      values.Color = rgba
+    end
+  end
+  if type(options.opacity) == "number" then
+    values.Opacity = options.opacity
+  end
+  if type(options.z_order) == "number" then
+    values.LocalZOrder = options.z_order
+  end
+  if type(options.stretch) == "table" then
+    values.StretchAreaPercentEnabled = false
+  end
+  local node = self:_create_unit("EUIImage", values)
+  local adapter = wrap_eui_node(self, node, parent_adapter, {
+    image = values.Image,
+    visible = false,
+    touch_enabled = touch_enabled,
+    z_order = values.LocalZOrder,
+    opacity = options.opacity,
+    color = options.color,
+  })
+  if adapter == nil then
+    return nil
+  end
+  if type(options.stretch) == "table" and node ~= nil then
+    node.StretchAreaPercentEnabled = false
+  end
+  if touch_enabled and node ~= nil then
+    node.TouchEnabled = true
+    node.SwallowTouchEnabled = swallow_touch
+  end
+  adapter._stretch = options.stretch
+  return adapter
 end
 
 function EuiUiFactory:set_layout_size(screen_width, screen_height)
@@ -544,25 +1146,79 @@ function WorldRenderFactory:create(descriptor)
   return WorldRenderHandle.new(self, descriptor)
 end
 
-function EuiUiFactory:create_button(name)
-  local text_color = nil
-  if Color ~= nil and Color.New ~= nil then
-    text_color = Color.New(28, 32, 44, 255)
+function EuiUiFactory:create_button(name, options)
+  if type(options) ~= "table" then
+    options = {}
   end
-  local node = self:_create_unit("EUIButton", {
+  local tokens = UiKit.Tokens
+  local parent_node, parent_adapter = resolve_parent(self, options.parent)
+  local image = options.image or tokens.ASSET.ROUND_RECT
+  local stretch = options.stretch
+  if stretch == nil and image == tokens.ASSET.ROUND_RECT then
+    stretch = tokens.STRETCH.BUTTON
+  end
+  local is_disabled = options.disabled == true
+  local normal_rgba = options.color or tokens.COLOR.BTN_BLUE
+  local press_rgba = options.press_color or options.color or tokens.COLOR.BTN_BLUE_PRESS
+  local disable_rgba = options.disable_color or tokens.COLOR.BTN_DISABLED
+  local normal_color = to_engine_color(normal_rgba)
+  local disable_color = to_engine_color(disable_rgba)
+  local values = {
     Name = name,
-    Parent = self._parent,
+    Parent = parent_node,
     Anchor = Vector2.New(0, 0),
-    ButtonText = "",
-    ButtonTextFontSize = 16,
-    ButtonTextColor = text_color,
-    Disabled = false,
-    TouchEnabled = true,
+    Image = image,
+    Color = is_disabled and disable_color or normal_color,
+    TouchEnabled = not is_disabled,
+    SwallowTouchEnabled = true,
     Visible = false,
+    LocalZOrder = options.z_order or tokens.Z.MODAL_CONTENT,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
+  }
+  if type(stretch) == "table" then
+    values.StretchAreaPercentEnabled = false
+  end
+  local node = self:_create_unit("EUIImage", values)
+  if node ~= nil then
+    node.TouchEnabled = not is_disabled
+    node.SwallowTouchEnabled = true
+    if type(stretch) == "table" then
+      node.StretchAreaPercentEnabled = false
+    end
+  end
+  local applied_rgba = is_disabled and disable_rgba or normal_rgba
+  local adapter = wrap_eui_button(self, node, parent_adapter, stretch, {
+    visible = false,
+    touch_enabled = not is_disabled,
+    z_order = values.LocalZOrder,
+    disabled = is_disabled,
+    normal_color = normal_rgba,
+    press_color = press_rgba,
+    disable_color = disable_rgba,
+    applied_color = applied_rgba,
   })
-  return wrap_eui_button(self, node)
+  if adapter == nil then
+    return nil
+  end
+  -- 按钮文案由子 EUITextLabel 承载：EUIImage 不渲染内建文字，
+  -- 子标签铺满按钮底板并居中对齐，文字才会稳定落在按钮内。
+  local label = self:create_label(name .. "_text", {
+    parent = adapter,
+    text = options.text or "",
+    color = options.text_color or tokens.COLOR.BTN_BLUE_TEXT,
+    bold = options.bold ~= false,
+    font_size = options.font_size or tokens.FONT_SIZE.BUTTON,
+    align_h = "center",
+    align_v = "center",
+    z_order = options.z_order or tokens.Z.MODAL_CONTENT,
+  })
+  if label ~= nil then
+    label._fill_parent = true
+    adapter._label = label
+  end
+  bind_button_press(adapter)
+  return adapter
 end
 
 ---@return any?
@@ -737,9 +1393,6 @@ local function sync_visible_panels(session)
     return
   end
   local view = session.projection:view()
-  if session.hud_panel ~= nil then
-    session.hud_panel:Update(view)
-  end
   local color_visible = false
   if session.color_panel ~= nil then
     session.color_panel:Update(view)
@@ -752,11 +1405,26 @@ local function sync_visible_panels(session)
     local revive_view = session.revive_panel:view()
     revive_visible = revive_view ~= nil and revive_view.visible == true
   end
+  -- 进房等待态与阵亡等待态都不是"在场"状态：常驻 HUD、技能键与摇杆整体隐藏，
+  -- 避免玩家在未入场时看到满屏零值或点到无效控件。
+  local in_arena = not color_visible and not revive_visible
+  if session.hud_panel ~= nil then
+    session.hud_panel:Update(view)
+    session.hud_panel:set_visible(in_arena)
+  end
+  if session.skill_button ~= nil then
+    session.skill_button:set_visible(in_arena)
+  end
+  if session.joystick ~= nil then
+    -- 摇杆头固定绘制在节点左下角（随手指移动），未入场时整体隐藏，
+    -- 避免等待态出现一个无处可拖的摇杆头。
+    session.joystick.Visible = in_arena
+  end
+  local leaderboard_open = session.leaderboard_visible == true
+    and not color_visible
+    and not revive_visible
   if session.leaderboard_panel ~= nil then
-    local leaderboard_visible = session.leaderboard_visible == true
-      and not color_visible
-      and not revive_visible
-    session.leaderboard_panel:set_visible(leaderboard_visible)
+    session.leaderboard_panel:set_visible(leaderboard_open)
   end
   if session.leaderboard_toggle ~= nil then
     local toggle_visible = not color_visible and not revive_visible
@@ -764,6 +1432,15 @@ local function sync_visible_panels(session)
     session.leaderboard_toggle:set_text(
       session.leaderboard_visible == true and "关闭榜单" or "榜单"
     )
+  end
+  if session.gm_panel ~= nil then
+    -- 榜单为居中模态，展开时同样收起 GM 抽屉并隐藏入口，避免两层面板互相打架。
+    local gm_entry_visible = not color_visible and not revive_visible and not leaderboard_open
+    if not gm_entry_visible then
+      session.gm_panel:collapse()
+    end
+    session.gm_panel:set_entry_visible(gm_entry_visible)
+    session.gm_panel:Update(view)
   end
   update_skill_button(session, view)
 end
@@ -775,42 +1452,38 @@ local function relayout_mobile_controls(session, screen_width, screen_height)
   if not valid_resolution(screen_width) or not valid_resolution(screen_height) then
     return false
   end
-  local scale = math.min(screen_width / 1920, screen_height / 1080)
-  local margin = round_value(MOBILE_MARGIN_BASE * scale)
-  if margin < MOBILE_MIN_MARGIN then
-    margin = MOBILE_MIN_MARGIN
+  -- 摇杆、技能键与榜单开关的几何全部取自 ui_layout 单一真源，避免两处常量各自漂移。
+  local frame = session.ui_frame
+  if frame == nil then
+    frame = UiKit.Layout.new_frame()
+    session.ui_frame = frame
   end
-  local joystick_size = round_value(JOYSTICK_SIZE_BASE * scale)
-  if joystick_size < JOYSTICK_MIN_SIZE then
-    joystick_size = JOYSTICK_MIN_SIZE
+  if not UiKit.Layout.compute_into(screen_width, screen_height, frame) then
+    return false
   end
-  local skill_size = round_value(SKILL_BUTTON_SIZE_BASE * scale)
-  if skill_size < SKILL_BUTTON_MIN_SIZE then
-    skill_size = SKILL_BUTTON_MIN_SIZE
+  -- set_layout_size 必须早于任何 set_position：左下原点换算依赖工厂当前屏幕高度。
+  local factories = session.ui_factories
+  for i = 1, #factories do
+    factories[i]:set_layout_size(screen_width, screen_height)
   end
+  local joystick = frame.joystick
   if session.joystick ~= nil then
-    session.joystick.Position = Vector2.New(margin, margin)
-    session.joystick.Size = Vector2.New(joystick_size, joystick_size)
+    -- EUIJoystick 同样采用引擎左下角原点，由逻辑左上角换算 y_eui = screen_height - y - h。
+    session.joystick.Position = Vector2.New(joystick.x, screen_height - joystick.y - joystick.h)
+    session.joystick.Size = Vector2.New(joystick.w, joystick.h)
   end
+  local skill = frame.skill_button
   if session.skill_button ~= nil then
     session.skill_button:set_position(
-      screen_width - margin - skill_size,
-      screen_height - margin - skill_size
+      skill.x,
+      skill.y
     )
-    session.skill_button:set_size(skill_size, skill_size)
+    session.skill_button:set_size(skill.w, skill.h)
   end
+  local toggle = frame.leaderboard_toggle
   if session.leaderboard_toggle ~= nil then
-    local toggle_width = round_value(LEADERBOARD_TOGGLE_WIDTH_BASE * scale)
-    if toggle_width < 1 then
-      toggle_width = 1
-    end
-    local toggle_height = round_value(LEADERBOARD_TOGGLE_HEIGHT_BASE * scale)
-    if toggle_height < LEADERBOARD_TOGGLE_MIN_HEIGHT then
-      toggle_height = LEADERBOARD_TOGGLE_MIN_HEIGHT
-    end
-    local toggle_top = margin + round_value(LEADERBOARD_TOGGLE_TOP_BASE * scale)
-    session.leaderboard_toggle:set_position(screen_width - margin - toggle_width, toggle_top)
-    session.leaderboard_toggle:set_size(toggle_width, toggle_height)
+    session.leaderboard_toggle:set_position(toggle.x, toggle.y)
+    session.leaderboard_toggle:set_size(toggle.w, toggle.h)
   end
   return true
 end
@@ -835,6 +1508,9 @@ local function relayout_session_panels(session, screen_width, screen_height)
   end
   if session.leaderboard_panel ~= nil then
     session.leaderboard_panel:Relayout(screen_width, screen_height)
+  end
+  if session.gm_panel ~= nil then
+    session.gm_panel:Relayout(screen_width, screen_height)
   end
   relayout_mobile_controls(session, screen_width, screen_height)
   return true
@@ -887,14 +1563,19 @@ local function create_joystick(session)
   local ok, joystick = pcall(world.CreateUnit, world, "EUIJoystick", {
     Parent = root,
     Name = "joystick_move",
-    Position = Vector2.New(MOBILE_MIN_MARGIN, MOBILE_MIN_MARGIN),
-    Size = Vector2.New(JOYSTICK_MIN_SIZE, JOYSTICK_MIN_SIZE),
+    Position = Vector2.New(0, 0),
+    Size = Vector2.New(UiKit.Layout.JOYSTICK_MIN_SIZE, UiKit.Layout.JOYSTICK_MIN_SIZE),
     Enabled = true,
+    -- SE 实测约束：EUIJoystick 只有在 Enabled、TouchEnabled、Visible 三者同时成立时才接受输入。
+    TouchEnabled = true,
+    SwallowTouchEnabled = true,
   })
   if not ok or joystick == nil then
     return nil
   end
   joystick.Enabled = true
+  joystick.TouchEnabled = true
+  joystick.SwallowTouchEnabled = true
   if joystick.OnValueChanged ~= nil and joystick.OnValueChanged.Connect ~= nil then
     local connection = joystick.OnValueChanged:Connect(function(angle, distance)
       if active_session ~= session or session.input == nil then
@@ -915,6 +1596,24 @@ local function create_joystick(session)
   return joystick
 end
 
+local function disable_unused_core_gui()
+  local starter_gui = get_game_service("StarterGui")
+  if starter_gui == nil or type(starter_gui.SetCoreGuiEnabled) ~= "function" then
+    return
+  end
+  if Enums == nil or Enums.CoreGuiType == nil then
+    return
+  end
+  local core_types = Enums.CoreGuiType
+  for i = 1, #DISABLED_CORE_GUI_TYPES do
+    local key = DISABLED_CORE_GUI_TYPES[i]
+    local enum_value = core_types[key]
+    if enum_value ~= nil then
+      pcall(starter_gui.SetCoreGuiEnabled, starter_gui, enum_value, false)
+    end
+  end
+end
+
 ---@param session ClientBootstrapSession
 ---@return table?
 local function create_skill_button(session)
@@ -922,7 +1621,21 @@ local function create_skill_button(session)
   if factory == nil then
     return nil
   end
-  local button = factory:create_button("btn_cast_skill")
+  local tokens = UiKit.Tokens
+  local button = factory:create_button("btn_cast_skill", {
+    image = tokens.ASSET.SKILL_BTN,
+    press_image = tokens.ASSET.SKILL_BTN_PRESS,
+    disable_image = tokens.ASSET.SKILL_BTN,
+    color = tokens.COLOR.TINT_WHITE,
+    press_color = tokens.COLOR.SKILL_BTN_PRESS,
+    disable_color = tokens.COLOR.SKILL_BTN_DISABLED,
+    text = "释放技能",
+    text_color = tokens.COLOR.BTN_GOLD_TEXT,
+    bold = true,
+    font_size = tokens.FONT_SIZE.BUTTON,
+    z_order = tokens.Z.HUD_ACCENT,
+    disabled = true,
+  })
   if button == nil then
     return nil
   end
@@ -948,12 +1661,24 @@ local function create_leaderboard_toggle(session)
   if factory == nil then
     return nil
   end
-  local button = factory:create_button("btn_toggle_leaderboard")
+  local tokens = UiKit.Tokens
+  local button = factory:create_button("btn_toggle_leaderboard", {
+    image = tokens.ASSET.ROUND_RECT,
+    color = tokens.COLOR.BTN_BLUE,
+    press_color = tokens.COLOR.BTN_BLUE_PRESS,
+    disable_color = tokens.COLOR.BTN_DISABLED,
+    text = "榜单",
+    text_color = tokens.COLOR.BTN_BLUE_TEXT,
+    bold = true,
+    font_size = tokens.FONT_SIZE.BUTTON,
+    stretch = tokens.STRETCH.BUTTON,
+    z_order = tokens.Z.HUD_CONTENT,
+  })
   if button == nil then
     return nil
   end
   button:set_text("榜单")
-  button:set_font_size(18)
+  button:set_font_size(tokens.FONT_SIZE.BUTTON)
   button:set_disabled(false)
   button:set_visible(false)
   button:on_click(function()
@@ -968,8 +1693,69 @@ local function create_leaderboard_toggle(session)
   return button
 end
 
+---创建开发期 GM 抽屉面板；生产构建（开关关闭）直接返回 nil，不产生任何 GM 节点。
+---@param session ClientBootstrapSession
+---@param parent any?
+---@return table?, string?
+local function create_gm_panel(session, parent)
+  if not dev_gm_enabled() then
+    return nil
+  end
+  local factory = Bootstrap.create_ui_factory(parent)
+  if factory == nil then
+    return nil
+  end
+  ---@type table?
+  local panel = nil
+  panel = UiKit.GmPanel.new(factory, {
+    on_command = function(fields)
+      if active_session ~= session or panel == nil then
+        return
+      end
+      local current_panel = panel
+      local ok = Bootstrap.send_gm(fields)
+      if ok then
+        current_panel:set_status("已发送：" .. tostring(fields.action))
+      else
+        current_panel:set_status("指令发送失败")
+      end
+    end,
+  })
+  local init_ok, init_err = pcall(panel.Init, panel)
+  if not init_ok then
+    return nil, tostring(init_err)
+  end
+  local listener = Bootstrap.on_message(function(message)
+    if active_session ~= session or panel == nil then
+      return
+    end
+    local current_panel = panel
+    if message.type ~= Protocol.MESSAGE_TYPES.EVENT then
+      return
+    end
+    local events = message.events
+    if type(events) ~= "table" then
+      return
+    end
+    for i = 1, #events do
+      local event = events[i]
+      if event ~= nil and event.event_type == Protocol.EVENT_TYPES.GM_INJECT then
+        local text = event.text
+        if type(text) == "string" and #text > 0 then
+          current_panel:set_status(text)
+        end
+      end
+    end
+  end)
+  if listener ~= nil then
+    session.panel_listeners[#session.panel_listeners + 1] = listener
+  end
+  return panel
+end
+
 ---@param session ClientBootstrapSession
 local function auto_mount_session(session)
+  disable_unused_core_gui()
   local ok, panel = pcall(Bootstrap.create_leaderboard_panel)
   if ok and panel ~= nil then
     session.leaderboard_panel = panel
@@ -998,7 +1784,15 @@ local function auto_mount_session(session)
   create_joystick(session)
   create_skill_button(session)
   create_leaderboard_toggle(session)
-  relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
+  local gm_panel = create_gm_panel(session, nil)
+  if gm_panel ~= nil then
+    session.gm_panel = gm_panel
+  end
+  -- 面板在 Bootstrap.init 的首次重排之后才创建，必须再跑一次全量重排，
+  -- 否则 GM 抽屉等后建面板永远停在 0x0 几何上。
+  if valid_resolution(session.ui_layout.width) and valid_resolution(session.ui_layout.height) then
+    relayout_session_panels(session, session.ui_layout.width, session.ui_layout.height)
+  end
   sync_visible_panels(session)
 end
 
@@ -1027,12 +1821,16 @@ end
 ---@field panel_listeners ClientMessageListener[]
 ---@field local_account_id string?
 ---@field ui_layout { width: number, height: number }
+---@field ui_frame table?
 ---@field ui_factories table[]
 ---@field mobile_nodes any[]
 ---@field hud_panel table?
 ---@field color_panel table?
 ---@field revive_panel table?
 ---@field leaderboard_panel table?
+---@field gm_panel table?
+---@field gm_remote any?
+---@field gm_seq integer
 ---@field joystick any?
 ---@field skill_button table?
 ---@field leaderboard_toggle table?
@@ -1084,6 +1882,14 @@ function Bootstrap.init(options)
   if command_remote == nil then
     return false, "remote_event_unavailable"
   end
+  -- 开发期 GM 传输通道：生产构建不创建，普通玩家无从伪造 GM 指令。
+  local gm_remote = nil
+  if dev_gm_enabled() then
+    gm_remote = RemoteEvent.New(DEV_GM_CHANNEL)
+    if gm_remote == nil then
+      return false, "remote_event_unavailable"
+    end
+  end
 
   local local_account_id = nil
   local visual_config = nil
@@ -1109,6 +1915,7 @@ function Bootstrap.init(options)
   ---@type ClientBootstrapSession
   local session = {
     command_remote = command_remote,
+    gm_remote = gm_remote,
     inbound_remotes = {},
     connections = {},
     projection = projection,
@@ -1120,12 +1927,15 @@ function Bootstrap.init(options)
     panel_listeners = {},
     local_account_id = local_account_id,
     ui_layout = { width = 0, height = 0 },
+    ui_frame = nil,
     ui_factories = {},
     mobile_nodes = {},
     hud_panel = nil,
     color_panel = nil,
     revive_panel = nil,
     leaderboard_panel = nil,
+    gm_panel = nil,
+    gm_seq = 0,
     joystick = nil,
     skill_button = nil,
     leaderboard_toggle = nil,
@@ -1273,6 +2083,9 @@ function Bootstrap.dispose()
     session.color_panel = nil
     session.revive_panel = nil
     session.leaderboard_panel = nil
+    session.gm_panel = nil
+    session.gm_remote = nil
+    session.gm_seq = 0
     session.joystick = nil
     session.skill_button = nil
     session.leaderboard_toggle = nil
@@ -1342,6 +2155,47 @@ function Bootstrap.send(message)
     return false, "not_initialized"
   end
   return channel:send(session.command_remote, message)
+end
+
+-- 开发期 GM 指令下发：走独立的开发通道，生产构建直接拒绝。
+---@param fields table?
+---@return boolean, string?
+function Bootstrap.send_gm(fields)
+  local session = active_session
+  if session == nil then
+    return false, "not_initialized"
+  end
+  if not dev_gm_enabled() then
+    return false, "gm_disabled"
+  end
+  local remote = session.gm_remote
+  if remote == nil then
+    return false, "gm_unavailable"
+  end
+  session.gm_seq = session.gm_seq + 1
+  local payload = {}
+  if type(fields) == "table" then
+    for key, value in pairs(fields) do
+      payload[key] = value
+    end
+  end
+  payload.request_id = "gmc-" .. tostring(session.gm_seq)
+  ---@type any
+  local protocol_api = Protocol
+  local message, message_err = protocol_api.new_message(
+    protocol_api.MESSAGE_TYPES.GM_COMMAND,
+    session.gm_seq,
+    payload
+  )
+  if message == nil then
+    return false, message_err
+  end
+  local envelope, encode_err = protocol_api.encode_envelope(message)
+  if envelope == nil then
+    return false, encode_err
+  end
+  remote:FireServer(envelope)
+  return true
 end
 
 -- 生产 EggyUI 普通控件创建入口只留在宿主适配层；面板只接收节点适配器。

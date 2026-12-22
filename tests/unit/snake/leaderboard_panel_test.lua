@@ -3,6 +3,8 @@ local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local MAX_VISIBLE_ENTRIES = 10
+local MIN_FONT_SIZE = 12
+local TEXT_KINDS = { EUITextLabel = true, EUIButton = true }
 
 local function leaderboard_message(seq, board, data_version, entries)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, seq, {
@@ -12,13 +14,64 @@ local function leaderboard_message(seq, board, data_version, entries)
   })
 end
 
-local function assert_node_inside_screen(node, sw, sh)
-  assert.is_true(node.Position.x >= 0, node.name .. " 横坐标越界")
-  assert.is_true(node.Position.y >= 0, node.name .. " 纵坐标越界")
-  assert.is_true(node.Position.x + node.Size.width <= sw + 1, node.name .. " 右侧越界")
-  assert.is_true(node.Position.y + node.Size.height <= sh + 1, node.name .. " 底部越界")
-  assert.is_true(node.Size.width > 0, node.name .. " 宽度应为正数")
-  assert.is_true(node.Size.height > 0, node.name .. " 高度应为正数")
+local function full_entries(prefix, count)
+  local entries = {}
+  for i = 1, count do
+    entries[i] = { rank = i, account_id = prefix .. "-" .. tostring(i), value = 100 - i }
+  end
+  return entries
+end
+
+local function rects_overlap(a, b)
+  return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+end
+
+local function assert_rect_inside(inner, outer, label)
+  assert.is_true(inner.w > 0, label .. " 宽度应为正数")
+  assert.is_true(inner.h > 0, label .. " 高度应为正数")
+  assert.is_true(inner.x >= outer.x - 1, label .. " 左侧越界")
+  assert.is_true(inner.y >= outer.y - 1, label .. " 顶部越界")
+  assert.is_true(inner.x + inner.w <= outer.x + outer.w + 1, label .. " 右侧越界")
+  assert.is_true(inner.y + inner.h <= outer.y + outer.h + 1, label .. " 底部越界")
+end
+
+local function assert_visible_geometry(factory, sw, sh)
+  local viewport = { x = 0, y = 0, w = sw, h = sh }
+  for _, node in ipairs(factory.order) do
+    if node:is_effectively_visible() then
+      local rect = node:world_rect()
+      assert_rect_inside(rect, viewport, node.name)
+      if TEXT_KINDS[node.kind] then
+        assert.is_true(node.FontSize >= MIN_FONT_SIZE, node.name .. " 字号应不小于 12")
+        assert.is_true(rect.h >= node.FontSize, node.name .. " 文本高度应容纳字号")
+      end
+    end
+  end
+end
+
+local function snapshot_geometry(factory)
+  local snapshot = {}
+  for i, node in ipairs(factory.order) do
+    local rect = node:world_rect()
+    snapshot[i] = {
+      name = node.name,
+      x = rect.x,
+      y = rect.y,
+      w = rect.w,
+      h = rect.h,
+      font_size = node.FontSize,
+      visible = node:is_effectively_visible(),
+    }
+  end
+  return snapshot
+end
+
+local function count_subtree(node)
+  local total = 1
+  for _, child in ipairs(node.children) do
+    total = total + count_subtree(child)
+  end
+  return total
 end
 
 describe("client.arena_panels LeaderboardPanel 榜单面板", function()
@@ -28,23 +81,69 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     local panel = UiKit.LeaderboardPanel.new(factory)
     panel:Init()
     local first_count = factory.create_count
-    assert.is_true(first_count >= 77, "榜单面板应一次建齐标题、榜单行与平台展示节点")
+    local mask = factory.nodes.leaderboard_modal_mask
+    local bg = factory.nodes.leaderboard_modal_bg
+    assert.is_not_nil(mask)
+    assert.is_not_nil(bg)
+    assert.is_nil(mask.parent, "全屏遮罩应为顶层节点")
+    assert.is_nil(bg.parent, "弹窗底板应为顶层节点")
+    assert.are.equal(#factory.order, 1 + count_subtree(bg), "不应创建游离或多余的节点")
+    local expected_direct = {
+      "leaderboard_title",
+      "leaderboard_subtitle",
+      "leaderboard_kills_card",
+      "leaderboard_revives_card",
+      "leaderboard_platform_title",
+      "leaderboard_platform_contribution_card",
+      "leaderboard_platform_coins_card",
+    }
+    assert.are.equal(#expected_direct, #bg.children, "底板直接子节点应恰好为标题、副标题、两块榜单卡与平台展示节点")
+    local direct_children = {}
+    for _, child in ipairs(bg.children) do
+      direct_children[child.name] = child
+    end
     for _, node in ipairs(factory.order) do
       assert.is_false(node.Visible, node.name .. " 初始应隐藏")
     end
     for _, board_id in ipairs({ "kills", "revives" }) do
-      assert.is_not_nil(factory.nodes["leaderboard_" .. board_id .. "_title"])
-      assert.is_not_nil(factory.nodes["leaderboard_" .. board_id .. "_rank_caption"])
-      assert.is_not_nil(factory.nodes["leaderboard_" .. board_id .. "_player_caption"])
-      assert.is_not_nil(factory.nodes["leaderboard_" .. board_id .. "_value_caption"])
-      assert.is_not_nil(factory.nodes["leaderboard_" .. board_id .. "_empty"])
+      local prefix = "leaderboard_" .. board_id
+      local card = direct_children[prefix .. "_card"]
+      assert.is_not_nil(card, prefix .. " 应有独立子卡")
+      local expected_children = {
+        prefix .. "_title",
+        prefix .. "_rank_caption",
+        prefix .. "_player_caption",
+        prefix .. "_value_caption",
+        prefix .. "_empty",
+      }
       for row = 1, MAX_VISIBLE_ENTRIES do
-        local prefix = "leaderboard_" .. board_id .. "_row_" .. tostring(row)
-        assert.is_not_nil(factory.nodes[prefix .. "_rank"])
-        assert.is_not_nil(factory.nodes[prefix .. "_player"])
-        assert.is_not_nil(factory.nodes[prefix .. "_value"])
+        local row_prefix = prefix .. "_row_" .. tostring(row)
+        expected_children[#expected_children + 1] = row_prefix .. "_rank"
+        expected_children[#expected_children + 1] = row_prefix .. "_player"
+        expected_children[#expected_children + 1] = row_prefix .. "_value"
       end
-      assert.is_nil(factory.nodes["leaderboard_" .. board_id .. "_row_11_rank"])
+      assert.are.equal(#expected_children, #card.children, prefix .. " 子卡应恰好含标题、表头、空态与 10 行节点")
+      local children_by_name = {}
+      for _, child in ipairs(card.children) do
+        children_by_name[child.name] = child
+      end
+      for _, name in ipairs(expected_children) do
+        local node = children_by_name[name]
+        assert.is_not_nil(node, name .. " 应挂在榜单子卡内")
+        assert.are.equal(card, node.parent, name .. " 的父节点应为榜单子卡")
+      end
+      assert.is_nil(factory.nodes[prefix .. "_row_11_rank"])
+    end
+    for _, platform_id in ipairs({ "contribution", "coins" }) do
+      local prefix = "leaderboard_platform_" .. platform_id
+      local card = direct_children[prefix .. "_card"]
+      assert.is_not_nil(card, prefix .. " 应有独立子卡")
+      assert.are.equal(2, #card.children, prefix .. " 子卡应恰好含名称与来源两个文本节点")
+      for _, suffix in ipairs({ "_title", "_source" }) do
+        local node = factory.nodes[prefix .. suffix]
+        assert.is_not_nil(node, prefix .. suffix .. " 应存在")
+        assert.are.equal(card, node.parent, prefix .. suffix .. " 的父节点应为平台子卡")
+      end
     end
     assert.are.equal("贡献榜", factory.nodes.leaderboard_platform_contribution_title.Text)
     assert.are.equal("投币榜", factory.nodes.leaderboard_platform_coins_title.Text)
@@ -161,12 +260,22 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     end)
     panel:Init()
     panel:Update(nil)
+    assert.is_true(panel:apply_message(leaderboard_message(
+      30,
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      1,
+      full_entries("kills", MAX_VISIBLE_ENTRIES)
+    )))
+    assert.is_true(panel:apply_message(leaderboard_message(
+      31,
+      Protocol.LEADERBOARD_BOARDS.REVIVES,
+      1,
+      full_entries("revives", MAX_VISIBLE_ENTRIES)
+    )))
     local initial_count = factory.create_count
     local title = factory.nodes.leaderboard_title
     local kills_title = factory.nodes.leaderboard_kills_title
     local revives_title = factory.nodes.leaderboard_revives_title
-    local first_row = factory.nodes.leaderboard_kills_row_1_rank
-    local last_row = factory.nodes.leaderboard_kills_row_10_rank
     local platform_title = factory.nodes.leaderboard_platform_title
 
     local resolutions = {
@@ -174,6 +283,7 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       { 1280, 720, false },
       { 2560, 1440, false },
       { 720, 1280, true },
+      { 1024, 600, false },
       { 844, 390, false },
     }
     local title_font_by_width = {}
@@ -182,36 +292,119 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       local sh = resolution[2]
       local portrait = resolution[3]
       assert.is_true(panel:Relayout(sw, sh))
-      assert_node_inside_screen(title, sw, sh)
-      assert_node_inside_screen(kills_title, sw, sh)
-      assert_node_inside_screen(revives_title, sw, sh)
-      assert_node_inside_screen(first_row, sw, sh)
-      assert_node_inside_screen(last_row, sw, sh)
-      assert_node_inside_screen(platform_title, sw, sh)
-      assert_node_inside_screen(factory.nodes.leaderboard_platform_contribution_title, sw, sh)
-      assert_node_inside_screen(factory.nodes.leaderboard_platform_coins_source, sw, sh)
-      assert.is_true(title.FontSize >= 12)
-      assert.is_true(first_row.FontSize >= 12)
-      assert.is_true(first_row.Size.height >= first_row.FontSize)
-      assert.are.equal(initial_count, factory.create_count)
+      assert_visible_geometry(factory, sw, sh)
+      local bg_rect = factory.nodes.leaderboard_modal_bg:world_rect()
+      local kills_card = factory.nodes.leaderboard_kills_card
+      local revives_card = factory.nodes.leaderboard_revives_card
+      local kills_card_rect = kills_card:world_rect()
+      local revives_card_rect = revives_card:world_rect()
+      local kills_title_rect = kills_title:world_rect()
+      local revives_title_rect = revives_title:world_rect()
+      assert.is_true(title:is_effectively_visible())
+      assert.is_true(platform_title:is_effectively_visible())
+      assert_rect_inside(kills_card_rect, bg_rect, kills_card.name)
+      assert_rect_inside(revives_card_rect, bg_rect, revives_card.name)
+      assert.is_false(rects_overlap(kills_card_rect, revives_card_rect), "两块榜单卡不应重叠")
       if portrait then
-        assert.are.equal(kills_title.Position.x, revives_title.Position.x)
-        assert.is_true(kills_title.Position.y < revives_title.Position.y)
+        assert.are.equal(kills_card_rect.x, revives_card_rect.x, "竖屏双榜应同列")
+        assert.is_true(kills_card_rect.y + kills_card_rect.h <= revives_card_rect.y + 1, "竖屏双榜应上下排列")
+        assert.are.equal(kills_title_rect.x, revives_title_rect.x)
+        assert.is_true(kills_title_rect.y < revives_title_rect.y)
       else
-        assert.are.equal(kills_title.Position.y, revives_title.Position.y)
-        assert.is_true(kills_title.Position.x < revives_title.Position.x)
+        assert.are.equal(kills_card_rect.y, revives_card_rect.y, "横屏双榜应同行")
+        assert.is_true(kills_card_rect.x + kills_card_rect.w <= revives_card_rect.x + 1, "横屏双榜应并排排列")
+        assert.are.equal(kills_title_rect.y, revives_title_rect.y)
+        assert.is_true(kills_title_rect.x < revives_title_rect.x)
       end
+      for _, board_id in ipairs({ "kills", "revives" }) do
+        local prefix = "leaderboard_" .. board_id
+        local card = factory.nodes[prefix .. "_card"]
+        local card_rect = card:world_rect()
+        for _, suffix in ipairs({ "_title", "_rank_caption", "_player_caption", "_value_caption" }) do
+          local node = factory.nodes[prefix .. suffix]
+          assert.is_true(node:is_effectively_visible(), node.name .. " 应可见")
+          assert_rect_inside(node:world_rect(), card_rect, node.name)
+        end
+        local previous_row_rect = nil
+        local visible_row_count = panel._visible_row_count
+        assert.is_true(
+          visible_row_count >= 1 and visible_row_count <= MAX_VISIBLE_ENTRIES,
+          "可见行数应落在 1.." .. MAX_VISIBLE_ENTRIES
+        )
+        for row = 1, MAX_VISIBLE_ENTRIES do
+          local row_prefix = prefix .. "_row_" .. tostring(row)
+          local rank = factory.nodes[row_prefix .. "_rank"]
+          local player = factory.nodes[row_prefix .. "_player"]
+          local value = factory.nodes[row_prefix .. "_value"]
+          local should_be_visible = row <= visible_row_count
+          for _, node in ipairs({ rank, player, value }) do
+            assert.are.equal(
+              should_be_visible,
+              node:is_effectively_visible(),
+              node.name .. " 可见性应与可见行数一致"
+            )
+            assert_rect_inside(node:world_rect(), card_rect, node.name)
+          end
+          if should_be_visible then
+            local rank_rect = rank:world_rect()
+            local player_rect = player:world_rect()
+            local value_rect = value:world_rect()
+            assert.are.equal(rank_rect.y, player_rect.y, row_prefix .. " 同行应共基线")
+            assert.are.equal(player_rect.y, value_rect.y, row_prefix .. " 同行应共基线")
+            assert.is_true(rank_rect.x + rank_rect.w <= player_rect.x + 1, row_prefix .. " 排名与玩家列不应重叠")
+            assert.is_true(player_rect.x + player_rect.w <= value_rect.x + 1, row_prefix .. " 玩家与数值列不应重叠")
+            local row_rect = {
+              x = rank_rect.x,
+              y = rank_rect.y,
+              w = value_rect.x + value_rect.w - rank_rect.x,
+              h = rank_rect.h,
+            }
+            if previous_row_rect ~= nil then
+              assert.is_true(previous_row_rect.y + previous_row_rect.h <= row_rect.y + 1, "榜单行不应垂直重叠")
+              assert.is_false(rects_overlap(previous_row_rect, row_rect), "相邻榜单行不应重叠")
+            end
+            previous_row_rect = row_rect
+          else
+            previous_row_rect = nil
+          end
+        end
+      end
+      local platform_cards = {}
+      for _, platform_id in ipairs({ "contribution", "coins" }) do
+        local prefix = "leaderboard_platform_" .. platform_id
+        local card = factory.nodes[prefix .. "_card"]
+        local card_rect = card:world_rect()
+        assert.is_true(card:is_effectively_visible(), card.name .. " 应可见")
+        assert_rect_inside(card_rect, bg_rect, card.name)
+        local title_node = factory.nodes[prefix .. "_title"]
+        local source_node = factory.nodes[prefix .. "_source"]
+        assert_rect_inside(title_node:world_rect(), card_rect, title_node.name)
+        assert_rect_inside(source_node:world_rect(), card_rect, source_node.name)
+        assert.is_false(rects_overlap(title_node:world_rect(), source_node:world_rect()), "平台名称与来源不应重叠")
+        platform_cards[#platform_cards + 1] = card_rect
+      end
+      assert.is_false(rects_overlap(platform_cards[1], platform_cards[2]), "平台展示卡不应重叠")
+      assert.are.equal(initial_count, factory.create_count)
       title_font_by_width[sw] = title.FontSize
     end
     assert.is_true(title_font_by_width[1280] < title_font_by_width[1920])
     assert.is_true(title_font_by_width[1920] < title_font_by_width[2560])
 
     assert.is_true(panel:Relayout(1920, 1080))
-    local last_position = { x = title.Position.x, y = title.Position.y }
+    local snapshot = snapshot_geometry(factory)
+    local layout_width = factory.layout_width
+    local layout_height = factory.layout_height
     assert.is_false(panel:Relayout(0, 1080))
     assert.is_false(panel:Relayout(1920, 0))
     assert.is_false(panel:Relayout(-1, 1080))
-    assert.are.same(last_position, title.Position)
+    assert.is_false(panel:Relayout(0 / 0, 1080))
+    assert.is_false(panel:Relayout(1920, 0 / 0))
+    assert.is_false(panel:Relayout(math.huge, 1080))
+    assert.is_false(panel:Relayout(nil, 1080))
+    assert.is_false(panel:Relayout(1920, nil))
+    assert.are.same(snapshot, snapshot_geometry(factory), "无效分辨率不得改动现有几何")
+    assert.are.equal(layout_width, factory.layout_width)
+    assert.are.equal(layout_height, factory.layout_height)
     assert.are.equal(initial_count, factory.create_count)
   end)
 end)

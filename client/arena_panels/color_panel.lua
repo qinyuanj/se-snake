@@ -1,30 +1,29 @@
--- 进房选色面板：Init 经注入工厂创建并缓存 12 色节点，Update/Relayout 仅原地更新。
+-- 进房选色面板：全屏 14588 遮罩 + 明亮 31003 底板 + 12 张 11081 奶白子卡。
+-- 单击圆形色块或配色按钮均即刻发送 SELECT_COLOR，不设二次确认按钮。
 local ColorConfig = require("client.arena_panels.color_config")
 local ColorModel = require("client.arena_panels.color_model")
+local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local Tokens = require("client.arena_panels.ui_tokens")
 
 local COLOR_COUNT = ColorConfig.COLOR_COUNT
 local COLORS = ColorConfig.COLORS
 local EMPTY_TEXT = ColorConfig.EMPTY_TEXT
 
-local REFERENCE_LONG_SIDE = 1920
-local REFERENCE_SHORT_SIDE = 1080
-local OUTER_MARGIN = 24
-local MAX_PANEL_WIDTH = 1120
+local MAX_PANEL_WIDTH = 1080
+local PORTRAIT_MAX_PANEL_WIDTH = 680
+local DESIGN_HEIGHT = 600
 local PANEL_PADDING = 32
 local TITLE_HEIGHT = 44
 local HINT_HEIGHT = 28
-local STATUS_HEIGHT = 30
+local STATUS_HEIGHT = 32
 local SECTION_GAP = 16
-local CELL_HEIGHT = 60
-local CELL_GAP = 14
-local SWATCH_SIZE = 44
-local SWATCH_GAP = 12
+local CELL_HEIGHT = 68
+local CELL_GAP = 12
+local CARD_PAD = 8
+local SWATCH_SIZE = 40
+local SWATCH_GAP = 8
 local BUTTON_HEIGHT = 44
-local TITLE_FONT_SIZE = 28
-local HINT_FONT_SIZE = 16
-local STATUS_FONT_SIZE = 16
-local BUTTON_FONT_SIZE = 20
 local MIN_FONT_SIZE = 12
 local LANDSCAPE_COLUMNS = 4
 local PORTRAIT_COLUMNS = 3
@@ -32,6 +31,7 @@ local PORTRAIT_COLUMNS = 3
 ---@class ClientColorNodeAdapter
 ---@field set_text fun(self: ClientColorNodeAdapter, text: string)
 ---@field set_color (fun(self: ClientColorNodeAdapter, r: integer, g: integer, b: integer))?
+---@field set_rgba (fun(self: ClientColorNodeAdapter, rgba: table))?
 ---@field set_visible fun(self: ClientColorNodeAdapter, visible: boolean)
 ---@field set_position fun(self: ClientColorNodeAdapter, x: number, y: number)
 ---@field set_size fun(self: ClientColorNodeAdapter, width: number, height: number)
@@ -40,12 +40,13 @@ local PORTRAIT_COLUMNS = 3
 ---@field on_click (fun(self: ClientColorNodeAdapter, callback: fun()))?
 
 ---@class ClientColorUiFactory
----@field create_label fun(self: ClientColorUiFactory, name: string): ClientColorNodeAdapter?
----@field create_image fun(self: ClientColorUiFactory, name: string): ClientColorNodeAdapter?
----@field create_button fun(self: ClientColorUiFactory, name: string): ClientColorNodeAdapter?
+---@field create_label fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
+---@field create_image fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
+---@field create_button fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field set_layout_size (fun(self: ClientColorUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientColorOptionNodes
+---@field card ClientColorNodeAdapter
 ---@field swatch ClientColorNodeAdapter
 ---@field button ClientColorNodeAdapter
 
@@ -54,15 +55,20 @@ local PORTRAIT_COLUMNS = 3
 ---@field _model ClientColorModel
 ---@field _on_select (fun(color_index: integer))?
 ---@field _initialized boolean
+---@field _modal_mask ClientColorNodeAdapter
+---@field _modal_bg ClientColorNodeAdapter
 ---@field _title ClientColorNodeAdapter
 ---@field _hint ClientColorNodeAdapter
 ---@field _status ClientColorNodeAdapter
+---@field _frame ClientUiLayoutFrame
+---@field _modal_rect ClientUiRect
 ---@field _options ClientColorOptionNodes[]
 local ColorPanel = {}
 ColorPanel.__index = ColorPanel
 
-local round = LayoutUtil.round
+local round4 = LayoutUtil.round4
 local valid_resolution = LayoutUtil.valid_resolution
+local scaled_font = LayoutUtil.scaled_font
 
 ---@param node ClientColorNodeAdapter?
 ---@param name string
@@ -78,6 +84,8 @@ end
 ---@param view table
 local function apply_view(panel, view)
   local visible = view.visible
+  panel._modal_mask:set_visible(visible)
+  panel._modal_bg:set_visible(visible)
   panel._title:set_visible(visible)
   panel._hint:set_visible(visible)
   panel._status:set_text(view.status_text)
@@ -87,7 +95,18 @@ local function apply_view(panel, view)
   for i = 1, #options do
     local option = options[i]
     local entry = colors[i]
+    option.card:set_visible(visible)
+    if option.card.set_rgba ~= nil then
+      if entry.selected then
+        option.card:set_rgba(Tokens.COLOR.CARD_SELECTED)
+      else
+        option.card:set_rgba(Tokens.COLOR.CARD_CREAM)
+      end
+    end
     option.swatch:set_visible(visible)
+    if option.swatch.set_disabled ~= nil then
+      option.swatch:set_disabled(not entry.enabled)
+    end
     option.button:set_text(entry.label)
     option.button:set_visible(visible)
     if option.button.set_disabled ~= nil then
@@ -118,6 +137,8 @@ function ColorPanel.new(factory, options)
     _model = model or ColorModel.new(options),
     _on_select = on_select,
     _initialized = false,
+    _frame = Layout.new_frame(),
+    _modal_rect = Layout.new_rect(),
     _options = {},
   }, ColorPanel)
 end
@@ -128,13 +149,56 @@ function ColorPanel:Init()
     return self
   end
   local factory = self._factory
-  local title = require_node(factory:create_label("color_title"), "color_title")
+  local modal_mask = require_node(factory:create_image("color_modal_mask", {
+    image = Tokens.ASSET.MODAL_MASK,
+    color = Tokens.COLOR.TINT_WHITE,
+    opacity = Tokens.OPACITY.MODAL_MASK,
+    touch_enabled = true,
+    swallow_touch = true,
+    z_order = Tokens.Z.MODAL_MASK,
+  }), "color_modal_mask")
+  modal_mask:set_visible(false)
+  local modal_bg = require_node(factory:create_image("color_modal_bg", {
+    image = Tokens.ASSET.MODAL_PANEL,
+    color = Tokens.COLOR.TINT_WHITE,
+    opacity = Tokens.OPACITY.SOLID,
+    stretch = Tokens.STRETCH.MODAL_PANEL,
+    z_order = Tokens.Z.MODAL_PANEL,
+  }), "color_modal_bg")
+  modal_bg:set_visible(false)
+  self._modal_mask = modal_mask
+  self._modal_bg = modal_bg
+
+  local title = require_node(factory:create_label("color_title", {
+    parent = modal_bg,
+    color = Tokens.COLOR.TEXT_DARK,
+    bold = true,
+    font_size = Tokens.FONT_SIZE.TITLE,
+    align_h = "center",
+    align_v = "center",
+    z_order = Tokens.Z.MODAL_LABEL,
+  }), "color_title")
   title:set_text(ColorConfig.TITLE)
   title:set_visible(false)
-  local hint = require_node(factory:create_label("color_hint"), "color_hint")
+  local hint = require_node(factory:create_label("color_hint", {
+    parent = modal_bg,
+    color = Tokens.COLOR.TEXT_SUB,
+    font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center",
+    align_v = "center",
+    z_order = Tokens.Z.MODAL_LABEL,
+  }), "color_hint")
   hint:set_text(ColorConfig.HINT)
   hint:set_visible(false)
-  local status = require_node(factory:create_label("color_status"), "color_status")
+  local status = require_node(factory:create_label("color_status", {
+    parent = modal_bg,
+    color = Tokens.COLOR.TEXT_GOLD,
+    bold = true,
+    font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center",
+    align_v = "center",
+    z_order = Tokens.Z.MODAL_LABEL,
+  }), "color_status")
   status:set_text(EMPTY_TEXT)
   status:set_visible(false)
   self._title = title
@@ -146,28 +210,63 @@ function ColorPanel:Init()
     local def = COLORS[i]
     ---@cast def ClientColorPaletteDef
     local prefix = "color_" .. tostring(i)
-    local swatch = require_node(factory:create_image(prefix .. "_swatch"), prefix .. "_swatch")
+    local card = require_node(factory:create_image(prefix .. "_card", {
+      parent = modal_bg,
+      image = Tokens.ASSET.ROUND_RECT,
+      color = Tokens.COLOR.CARD_CREAM,
+      stretch = Tokens.STRETCH.SUB_CARD,
+      z_order = Tokens.Z.MODAL_CARD,
+    }), prefix .. "_card")
+    card:set_visible(false)
+    local swatch = require_node(factory:create_image(prefix .. "_swatch", {
+      parent = card,
+      image = Tokens.ASSET.CIRCLE,
+      touch_enabled = true,
+      swallow_touch = true,
+      z_order = Tokens.Z.MODAL_CONTENT,
+    }), prefix .. "_swatch")
     swatch:set_visible(false)
     if swatch.set_color ~= nil then
       swatch:set_color(def.r, def.g, def.b)
     end
-    local button = require_node(factory:create_button(prefix .. "_button"), prefix .. "_button")
+    if swatch.set_disabled ~= nil then
+      swatch:set_disabled(true)
+    end
+    local button = require_node(factory:create_button(prefix .. "_button", {
+      parent = card,
+      image = Tokens.ASSET.ROUND_RECT,
+      color = Tokens.COLOR.BTN_BLUE,
+      press_color = Tokens.COLOR.BTN_BLUE_PRESS,
+      disable_color = Tokens.COLOR.BTN_DISABLED,
+      text = def.label,
+      text_color = Tokens.COLOR.BTN_BLUE_TEXT,
+      bold = true,
+      font_size = Tokens.FONT_SIZE.BUTTON,
+      stretch = Tokens.STRETCH.BUTTON,
+      z_order = Tokens.Z.MODAL_CONTENT,
+      disabled = true,
+    }), prefix .. "_button")
     button:set_text(def.label)
     button:set_visible(false)
     if button.set_disabled ~= nil then
       button:set_disabled(true)
     end
+    local color_index = i
+    local function trigger_select()
+      ---@type table?
+      local entry = self._model:view().colors[color_index]
+      if entry ~= nil and entry.enabled and self._on_select ~= nil then
+        self._on_select(color_index)
+      end
+    end
+    if swatch.on_click ~= nil then
+      swatch:on_click(trigger_select)
+    end
     if button.on_click ~= nil then
-      local color_index = i
-      button:on_click(function()
-        ---@type table?
-        local entry = self._model:view().colors[color_index]
-        if entry ~= nil and entry.enabled and self._on_select ~= nil then
-          self._on_select(color_index)
-        end
-      end)
+      button:on_click(trigger_select)
     end
     options[i] = {
+      card = card,
       swatch = swatch,
       button = button,
     }
@@ -215,34 +314,34 @@ function ColorPanel:Relayout(sw, sh)
   if self._factory.set_layout_size ~= nil then
     self._factory:set_layout_size(sw, sh)
   end
+  Layout.compute_into(sw, sh, self._frame)
+  local frame = self._frame
+  local scale = frame.scale
   local portrait = sw < sh
-  local scale
-  if portrait then
-    scale = math.min(sw / REFERENCE_SHORT_SIDE, sh / REFERENCE_LONG_SIDE)
-  else
-    scale = math.min(sw / REFERENCE_LONG_SIDE, sh / REFERENCE_SHORT_SIDE)
-  end
-  local screen_margin = round(OUTER_MARGIN * scale)
-  local max_width = sw - screen_margin * 2
-  if max_width < 1 then
-    max_width = sw
-  end
-  local panel_width = round(MAX_PANEL_WIDTH * scale)
-  if panel_width > max_width then
-    panel_width = max_width
-  end
-  local padding = round(PANEL_PADDING * scale)
-  local title_height = round(TITLE_HEIGHT * scale)
-  local hint_height = round(HINT_HEIGHT * scale)
-  local status_height = round(STATUS_HEIGHT * scale)
-  local section_gap = round(SECTION_GAP * scale)
-  local cell_height = round(CELL_HEIGHT * scale)
-  local cell_gap = round(CELL_GAP * scale)
-  local swatch_size = round(SWATCH_SIZE * scale)
-  local swatch_gap = round(SWATCH_GAP * scale)
-  local button_height = round(BUTTON_HEIGHT * scale)
+  local design_width = portrait and PORTRAIT_MAX_PANEL_WIDTH or MAX_PANEL_WIDTH
+  local modal = Layout.modal_frame(frame, design_width, DESIGN_HEIGHT, self._modal_rect)
+  local panel_width = modal.w
+  local padding = math.max(16, round4(PANEL_PADDING * scale))
+  local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
+  local hint_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
+  local status_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
+  local button_font = scaled_font(Tokens.FONT_SIZE.BUTTON, scale, MIN_FONT_SIZE)
+  local title_height = math.max(title_font + 8, round4(TITLE_HEIGHT * scale))
+  local hint_height = math.max(hint_font + 6, round4(HINT_HEIGHT * scale))
+  local status_height = math.max(status_font + 8, round4(STATUS_HEIGHT * scale))
+  local section_gap = math.max(8, round4(SECTION_GAP * scale))
+  local cell_gap = math.max(8, round4(CELL_GAP * scale))
+  local card_pad = math.max(4, round4(CARD_PAD * scale))
   local columns = portrait and PORTRAIT_COLUMNS or LANDSCAPE_COLUMNS
   local rows = math.floor((COLOR_COUNT + columns - 1) / columns)
+  local fixed_height = padding * 2
+    + title_height
+    + hint_height
+    + section_gap * 2
+    + status_height
+    + (rows - 1) * cell_gap
+  local max_cell_height = math.floor((frame.modal_avail_height - fixed_height) / rows)
+  local cell_height = math.min(math.max(44, round4(CELL_HEIGHT * scale)), math.max(44, max_cell_height))
   local panel_height = padding * 2
     + title_height
     + hint_height
@@ -251,54 +350,57 @@ function ColorPanel:Relayout(sw, sh)
     + (rows - 1) * cell_gap
     + section_gap
     + status_height
-  local panel_x = round((sw - panel_width) / 2)
-  local panel_y = round((sh - panel_height) / 2)
-  local inner_width = panel_width - padding * 2
-  local title_font = LayoutUtil.scaled_font(TITLE_FONT_SIZE, scale, MIN_FONT_SIZE)
-  local hint_font = LayoutUtil.scaled_font(HINT_FONT_SIZE, scale, MIN_FONT_SIZE)
-  local status_font = LayoutUtil.scaled_font(STATUS_FONT_SIZE, scale, MIN_FONT_SIZE)
-  local button_font = LayoutUtil.scaled_font(BUTTON_FONT_SIZE, scale, MIN_FONT_SIZE)
+  local panel_x = modal.x
+  local panel_y = frame.modal_top
+  if frame.modal_avail_height > panel_height then
+    panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
+  end
+  self._modal_mask:set_position(0, 0)
+  self._modal_mask:set_size(sw, sh)
+  self._modal_bg:set_position(panel_x, panel_y)
+  self._modal_bg:set_size(panel_width, panel_height)
 
-  local content_x = panel_x + padding
-  local title_y = panel_y + padding
+  local inner_width = math.max(1, panel_width - padding * 2)
+  local title_y = padding
   local title_node = self._title
-  title_node:set_position(content_x, title_y)
+  title_node:set_position(padding, title_y)
   title_node:set_size(inner_width, title_height)
   title_node:set_font_size(title_font)
   local hint_y = title_y + title_height
   local hint_node = self._hint
-  hint_node:set_position(content_x, hint_y)
+  hint_node:set_position(padding, hint_y)
   hint_node:set_size(inner_width, hint_height)
   hint_node:set_font_size(hint_font)
 
   local grid_y = hint_y + hint_height + section_gap
   local cell_width = math.floor((inner_width - cell_gap * (columns - 1)) / columns)
-  local button_width = cell_width - swatch_size - swatch_gap
-  if button_width < 1 then
-    button_width = 1
-  end
+  local card_inner_h = math.max(24, cell_height - card_pad * 2)
+  local swatch_size = math.max(20, math.min(round4(SWATCH_SIZE * scale), card_inner_h))
+  local swatch_gap = math.max(4, round4(SWATCH_GAP * scale))
+  local button_height = math.max(28, math.min(round4(BUTTON_HEIGHT * scale), card_inner_h))
+  local button_width = math.max(1, cell_width - card_pad * 2 - swatch_size - swatch_gap)
   local options = self._options
   for i = 1, #options do
     local option = options[i]
     local zero_based = i - 1
     local column = zero_based % columns
     local row = math.floor(zero_based / columns)
-    local cell_x = content_x + column * (cell_width + cell_gap)
+    local cell_x = padding + column * (cell_width + cell_gap)
     local cell_y = grid_y + row * (cell_height + cell_gap)
-    local swatch_y = cell_y + math.floor((cell_height - swatch_size) / 2)
-    local button_y = cell_y + math.floor((cell_height - button_height) / 2)
-    local swatch = option.swatch
-    swatch:set_position(cell_x, swatch_y)
-    swatch:set_size(swatch_size, swatch_size)
-    local button = option.button
-    button:set_position(cell_x + swatch_size + swatch_gap, button_y)
-    button:set_size(button_width, button_height)
-    button:set_font_size(button_font)
+    option.card:set_position(cell_x, cell_y)
+    option.card:set_size(cell_width, cell_height)
+    local swatch_y = math.floor((cell_height - swatch_size) * 0.5)
+    local button_y = math.floor((cell_height - button_height) * 0.5)
+    option.swatch:set_position(card_pad, swatch_y)
+    option.swatch:set_size(swatch_size, swatch_size)
+    option.button:set_position(card_pad + swatch_size + swatch_gap, button_y)
+    option.button:set_size(button_width, button_height)
+    option.button:set_font_size(button_font)
   end
 
-  local status_y = panel_y + panel_height - padding - status_height
+  local status_y = panel_height - padding - status_height
   local status_node = self._status
-  status_node:set_position(content_x, status_y)
+  status_node:set_position(padding, status_y)
   status_node:set_size(inner_width, status_height)
   status_node:set_font_size(status_font)
   return true

@@ -43,8 +43,12 @@ local function install_fake_ui(fake, resolution)
         Text = values.Text,
         ButtonText = values.ButtonText,
         Image = values.Image,
+        Color = values.Color,
+        TextColor = values.TextColor,
         Visible = values.Visible,
         Disabled = values.Disabled,
+        TouchEnabled = values.TouchEnabled,
+        SwallowTouchEnabled = values.SwallowTouchEnabled,
         FontSize = values.FontSize,
         ButtonTextFontSize = values.ButtonTextFontSize,
         Position = values.Position,
@@ -87,8 +91,14 @@ local function install_fake_ui(fake, resolution)
       if values.Name ~= nil then
         ui.by_name[values.Name] = node
       end
-      if unit_type == "EUIButton" then
-        ui.buttons[#ui.buttons + 1] = node
+      -- 按钮是「EUIImage 色块 + 子 EUITextLabel」，文案标签出现即登记其色块为按钮。
+      if unit_type == "EUITextLabel"
+        and type(values.Name) == "string"
+        and values.Name:sub(-5) == "_text"
+        and values.Parent ~= nil
+        and values.Parent.Name == values.Name:sub(1, -6)
+      then
+        ui.buttons[#ui.buttons + 1] = values.Parent
       end
       return node
     end,
@@ -251,7 +261,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     fake:uninstall()
   end)
 
-  it("create_ui_factory 支持创建 EUIButton 并适配 ButtonText/Disabled/OnClicked", function()
+  it("create_ui_factory 支持创建色块按钮并适配文案子标签/禁用态/OnClicked", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
     local factory = assert(ClientApp.Bootstrap.create_ui_factory())
@@ -269,11 +279,13 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     button:set_size(120, 44)
 
     local raw = ui.created[1]
-    assert.are.equal("EUIButton", raw.unit_type)
+    assert.are.equal("EUIImage", raw.unit_type)
     assert.are.equal(ui.root, raw.Parent)
-    assert.are.equal("购买", raw.ButtonText)
-    assert.are.equal(20, raw.ButtonTextFontSize)
-    assert.is_true(raw.Disabled)
+    local label = ui.by_name["buy_text"]
+    assert.is_not_nil(label, "按钮文案应由子标签承载")
+    assert.are.equal("购买", label.Text)
+    assert.are.equal(20, label.FontSize)
+    assert.is_false(raw.TouchEnabled, "禁用按钮必须关闭触控")
     assert.is_true(raw.Visible)
     assert.are.same({ x = 100, y = 476 }, raw.Position)
     assert.are.same({ x = 120, y = 44 }, raw.Size)
@@ -311,7 +323,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, buy_msg.type)
     assert.are.equal(Protocol.UPGRADES.REVIVE_TIME_CARD, buy_msg.product)
     assert.is_true(panel:view().shop_by_id.REVIVE_TIME_CARD.pending)
-    assert.is_true(time_card_button.Disabled)
+    assert.is_false(time_card_button.TouchEnabled, "购买中的按钮必须关闭触控")
 
     shop_remote.OnClientEvent:Fire(assert(Protocol.encode(Protocol.new_message(
       Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
@@ -408,9 +420,9 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     assert.are.equal("80", paradise_coins_value.Text)
     assert.are.equal("2/20", snake_body_level.Text)
     assert.is_true(free_button.Visible)
-    assert.is_true(free_button.Disabled)
+    assert.is_false(free_button.TouchEnabled, "不可用的复活入口必须关闭触控")
     assert.is_true(keep_button.Visible)
-    assert.is_false(keep_button.Disabled)
+    assert.is_true(keep_button.TouchEnabled, "可用的复活入口必须保留触控")
     assert.is_false(leaderboard_title.Visible)
     assert.is_false(leaderboard_toggle.Visible)
 
@@ -422,7 +434,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     }))))
     assert.are.equal("0.0s", revive_countdown.Text)
     assert.are.equal("20", gold_beans_value.Text)
-    assert.is_false(free_button.Disabled)
+    assert.is_true(free_button.TouchEnabled, "复活条件满足后免费复活入口应恢复触控")
 
     snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(4, 300))))
     assert.is_false(revive_caption.Visible)

@@ -4,6 +4,8 @@ local VisualFeedback = require("client.arena_view.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local COLOR_COUNT = Kernel.Config.PALETTE.COLOR_COUNT
+local MIN_FONT_SIZE = 12
+local TEXT_KINDS = { EUITextLabel = true, EUIButton = true }
 
 local function make_snake(color_index)
   return {
@@ -36,13 +38,56 @@ local function make_view(color_index)
   return { local_entity_id = 7, snakes = { make_snake(color_index) } }
 end
 
-local function assert_node_inside_screen(node, sw, sh)
-  assert.is_true(node.Position.x >= 0, node.name .. " 横坐标越界")
-  assert.is_true(node.Position.y >= 0, node.name .. " 纵坐标越界")
-  assert.is_true(node.Position.x + node.Size.width <= sw + 1, node.name .. " 右侧越界")
-  assert.is_true(node.Position.y + node.Size.height <= sh + 1, node.name .. " 底部越界")
-  assert.is_true(node.Size.width > 0, node.name .. " 宽度应为正数")
-  assert.is_true(node.Size.height > 0, node.name .. " 高度应为正数")
+local function rects_overlap(a, b)
+  return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+end
+
+local function assert_rect_inside(inner, outer, label)
+  assert.is_true(inner.w > 0, label .. " 宽度应为正数")
+  assert.is_true(inner.h > 0, label .. " 高度应为正数")
+  assert.is_true(inner.x >= outer.x - 1, label .. " 左侧越界")
+  assert.is_true(inner.y >= outer.y - 1, label .. " 顶部越界")
+  assert.is_true(inner.x + inner.w <= outer.x + outer.w + 1, label .. " 右侧越界")
+  assert.is_true(inner.y + inner.h <= outer.y + outer.h + 1, label .. " 底部越界")
+end
+
+local function assert_visible_geometry(factory, sw, sh)
+  local viewport = { x = 0, y = 0, w = sw, h = sh }
+  for _, node in ipairs(factory.order) do
+    if node:is_effectively_visible() then
+      local rect = node:world_rect()
+      assert_rect_inside(rect, viewport, node.name)
+      if TEXT_KINDS[node.kind] then
+        assert.is_true(node.FontSize >= MIN_FONT_SIZE, node.name .. " 字号应不小于 12")
+        assert.is_true(rect.h >= node.FontSize, node.name .. " 文本高度应容纳字号")
+      end
+    end
+  end
+end
+
+local function snapshot_geometry(factory)
+  local snapshot = {}
+  for i, node in ipairs(factory.order) do
+    local rect = node:world_rect()
+    snapshot[i] = {
+      name = node.name,
+      x = rect.x,
+      y = rect.y,
+      w = rect.w,
+      h = rect.h,
+      font_size = node.FontSize,
+      visible = node:is_effectively_visible(),
+    }
+  end
+  return snapshot
+end
+
+local function count_subtree(node)
+  local total = 1
+  for _, child in ipairs(node.children) do
+    total = total + count_subtree(child)
+  end
+  return total
 end
 
 describe("client.arena_panels ColorPanel 进房选色面板", function()
@@ -52,7 +97,27 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     local panel = UiKit.ColorPanel.new(factory)
     panel:Init()
     local first_count = factory.create_count
-    assert.are.equal(COLOR_COUNT * 2 + 3, first_count)
+    local mask = factory.nodes.color_modal_mask
+    local bg = factory.nodes.color_modal_bg
+    assert.is_not_nil(mask)
+    assert.is_not_nil(bg)
+    assert.is_nil(mask.parent, "全屏遮罩应为顶层节点")
+    assert.is_nil(bg.parent, "弹窗底板应为顶层节点")
+    assert.are.equal(COLOR_COUNT + 3, #bg.children, "底板应恰好包含标题、提示、状态与 12 张色卡")
+    assert.are.equal(#factory.order, 1 + count_subtree(bg), "不应创建游离或多余的节点")
+    for i = 1, COLOR_COUNT do
+      local prefix = "color_" .. tostring(i)
+      local card = factory.nodes[prefix .. "_card"]
+      local swatch = factory.nodes[prefix .. "_swatch"]
+      local button = factory.nodes[prefix .. "_button"]
+      assert.is_not_nil(card, prefix .. " 应有色卡节点")
+      assert.is_not_nil(swatch, prefix .. " 应有色块节点")
+      assert.is_not_nil(button, prefix .. " 应有按钮节点")
+      assert.are.equal(bg, card.parent, "色卡应挂在弹窗底板内")
+      assert.are.equal(card, swatch.parent, "色块应挂在色卡容器内")
+      assert.are.equal(card, button.parent, "按钮应挂在色卡容器内")
+      assert.are.equal(2, #card.children, "每张色卡应恰好含 1 个色块与 1 个按钮")
+    end
     for _, node in ipairs(factory.order) do
       assert.is_false(node.Visible, node.name .. " 初始应隐藏")
     end
@@ -73,9 +138,12 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
       assert.are.equal(shared_palette[i].rgb.b, color.b)
       local swatch = factory.nodes["color_" .. tostring(i) .. "_swatch"]
       local button = factory.nodes["color_" .. tostring(i) .. "_button"]
+      local button_label = factory.nodes["color_" .. tostring(i) .. "_button_text"]
       assert.is_not_nil(swatch)
       assert.is_not_nil(button)
-      assert.are.equal(color.label, button.ButtonText)
+      assert.is_not_nil(button_label, "按钮文案应由子标签承载")
+      assert.are.equal(button, button_label.parent, "按钮文案标签应挂在按钮色块内")
+      assert.are.equal(color.label, button_label.Text)
       assert.are.equal(color.r, swatch.Color.r)
       assert.are.equal(color.g, swatch.Color.g)
       assert.are.equal(color.b, swatch.Color.b)
@@ -153,7 +221,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     panel:Update(nil)
     local initial_count = factory.create_count
     local title = factory.nodes.color_title
-    local first_button = factory.nodes.color_1_button
+    local bg = factory.nodes.color_modal_bg
 
     local resolutions = {
       { 1920, 1080, 4 },
@@ -167,34 +235,70 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
       local sh = resolution[2]
       local expected_columns = resolution[3]
       assert.is_true(panel:Relayout(sw, sh))
-      assert_node_inside_screen(title, sw, sh)
-      assert.is_true(title.FontSize >= 12)
-      assert.is_true(first_button.FontSize >= 12)
-      local columns_by_x = {}
+      assert_visible_geometry(factory, sw, sh)
+      local bg_rect = bg:world_rect()
+      local columns_by_swatch_x = {}
+      local rows_by_swatch_y = {}
       local column_count = 0
+      local row_count = 0
+      local cards = {}
       for i = 1, COLOR_COUNT do
-        local swatch = factory.nodes["color_" .. tostring(i) .. "_swatch"]
-        local button = factory.nodes["color_" .. tostring(i) .. "_button"]
-        assert_node_inside_screen(swatch, sw, sh)
-        assert_node_inside_screen(button, sw, sh)
-        assert.is_true(button.FontSize >= 12)
-        if not columns_by_x[swatch.Position.x] then
-          columns_by_x[swatch.Position.x] = true
+        local prefix = "color_" .. tostring(i)
+        local card = factory.nodes[prefix .. "_card"]
+        local swatch = factory.nodes[prefix .. "_swatch"]
+        local button = factory.nodes[prefix .. "_button"]
+        assert.is_true(card:is_effectively_visible(), card.name .. " 应可见")
+        assert.is_true(swatch:is_effectively_visible(), swatch.name .. " 应可见")
+        assert.is_true(button:is_effectively_visible(), button.name .. " 应可见")
+        local card_rect = card:world_rect()
+        local swatch_rect = swatch:world_rect()
+        local button_rect = button:world_rect()
+        assert_rect_inside(card_rect, bg_rect, card.name)
+        assert_rect_inside(swatch_rect, card_rect, swatch.name)
+        assert_rect_inside(button_rect, card_rect, button.name)
+        assert.is_false(rects_overlap(swatch_rect, button_rect), card.name .. " 色块与按钮不应重叠")
+        cards[#cards + 1] = card_rect
+        if columns_by_swatch_x[swatch_rect.x] == nil then
+          columns_by_swatch_x[swatch_rect.x] = 0
           column_count = column_count + 1
+        end
+        columns_by_swatch_x[swatch_rect.x] = columns_by_swatch_x[swatch_rect.x] + 1
+        if rows_by_swatch_y[swatch_rect.y] == nil then
+          rows_by_swatch_y[swatch_rect.y] = true
+          row_count = row_count + 1
+        end
+      end
+      for i = 1, #cards do
+        for j = i + 1, #cards do
+          assert.is_false(rects_overlap(cards[i], cards[j]), "同一行/列的色卡不应重叠")
         end
       end
       assert.are.equal(expected_columns, column_count, "颜色网格列数应适配横竖屏")
+      assert.are.equal(math.ceil(COLOR_COUNT / expected_columns), row_count, "颜色网格行数应随列数变化")
+      for _, count in pairs(columns_by_swatch_x) do
+        assert.are.equal(COLOR_COUNT / expected_columns, count, "每列色块数量应均匀")
+      end
       title_font_by_width[sw] = title.FontSize
       assert.are.equal(initial_count, factory.create_count)
     end
     assert.is_true(title_font_by_width[1280] < title_font_by_width[1920])
     assert.is_true(title_font_by_width[1920] < title_font_by_width[2560])
 
-    local last_position = { x = title.Position.x, y = title.Position.y }
+    assert.is_true(panel:Relayout(1920, 1080))
+    local snapshot = snapshot_geometry(factory)
+    local layout_width = factory.layout_width
+    local layout_height = factory.layout_height
     assert.is_false(panel:Relayout(0, 1080))
     assert.is_false(panel:Relayout(1920, -1))
     assert.is_false(panel:Relayout(0 / 0, 1080))
-    assert.are.same(last_position, title.Position)
+    assert.is_false(panel:Relayout(1920, 0 / 0))
+    assert.is_false(panel:Relayout(-1, 1080))
+    assert.is_false(panel:Relayout(math.huge, 1080))
+    assert.is_false(panel:Relayout(nil, 1080))
+    assert.is_false(panel:Relayout(1920, nil))
+    assert.are.same(snapshot, snapshot_geometry(factory), "无效分辨率不得改动现有几何")
+    assert.are.equal(layout_width, factory.layout_width)
+    assert.are.equal(layout_height, factory.layout_height)
     assert.are.equal(initial_count, factory.create_count)
   end)
 end)

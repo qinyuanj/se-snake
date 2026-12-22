@@ -1,10 +1,14 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
+local LayoutUtil = require("client.arena_panels.layout_util")
+local Tokens = require("client.arena_panels.ui_tokens")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
 local Config = Kernel.Config
 local EXPECTED_PENALTY_TEXT = "免费复活或乐园币复活将重置本局成长属性，仅保留商城永久强化；保级复活可保留阵亡前全部状态。"
+local DESIGN_WIDTH = 1120
+local DESIGN_HEIGHT = 784
 
 local function make_shop(overrides)
   overrides = overrides or {}
@@ -51,26 +55,167 @@ local function make_snapshot(opts)
   }
 end
 
+local function assert_color(node, token, label)
+  assert.is_not_nil(node.Color, label .. " 缺少染色")
+  assert.are.equal(token[1], node.Color.r, label .. " R")
+  assert.are.equal(token[2], node.Color.g, label .. " G")
+  assert.are.equal(token[3], node.Color.b, label .. " B")
+  assert.are.equal(token[4], node.Color.a, label .. " A")
+end
+
+local function assert_text_color(node, token, label)
+  assert.is_not_nil(node.TextColor, label .. " 缺少字色")
+  assert.are.equal(token[1], node.TextColor[1], label .. " R")
+  assert.are.equal(token[2], node.TextColor[2], label .. " G")
+  assert.are.equal(token[3], node.TextColor[3], label .. " B")
+  assert.are.equal(token[4], node.TextColor[4], label .. " A")
+end
+
+local function assert_asset_registered(node, expected, label)
+  assert.are.equal(expected, node.Image, label .. " 贴图")
+  assert.is_not_nil(Tokens.ASSET_META[node.Image], label .. " 资产未登记")
+end
+
+---按钮文案由挂在色块下的子 EUITextLabel 承载。
+local function button_label(node)
+  return node ~= nil and node._label or nil
+end
+
+local function assert_stretch_valid(node, label)
+  assert.is_not_nil(node.StretchArea, label .. " 应有安全九宫格")
+  assert.is_true(node.Size.width > 0 and node.Size.height > 0, label .. " 应有正尺寸")
+  assert.is_true(
+    node.StretchArea.top + node.StretchArea.bottom < node.Size.height,
+    label .. " 纵向九宫格折叠"
+  )
+  assert.is_true(
+    node.StretchArea.left + node.StretchArea.right < node.Size.width,
+    label .. " 横向九宫格折叠"
+  )
+end
+
+local function rect_inside(inner, outer)
+  local epsilon = 0.001
+  return inner.x >= outer.x - epsilon
+    and inner.y >= outer.y - epsilon
+    and inner.x + inner.w <= outer.x + outer.w + epsilon
+    and inner.y + inner.h <= outer.y + outer.h + epsilon
+end
+
+local function rects_overlap(a, b)
+  return a.x < b.x + b.w
+    and b.x < a.x + a.w
+    and a.y < b.y + b.h
+    and b.y < a.y + a.h
+end
+
+local function waiting_snapshot()
+  return make_snapshot({
+    tick = 100,
+    gold_beans = 20,
+    paradise_coins = 80,
+    shop = make_shop({
+      SNAKE_BODY = { level = 20, max_level = 20, price_gold_beans = 5, at_max_level = true },
+      SPEED = { level = 2, max_level = 30, price_gold_beans = 15, at_max_level = false },
+    }),
+    revive = {
+      remaining_ticks = 180,
+      total_ticks = 240,
+      available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
+    },
+  })
+end
+
 describe("client.arena_panels RevivePanel 复活等待与商城面板", function()
-  it("Init 经注入工厂创建并缓存全部节点句柄，重复 Init 不重复创建", function()
+  it("Init 在真实父子容器内创建全量节点并登记 14588/31003/11081 资产与 Token", function()
     assert.is_not_nil(UiKit.RevivePanel, "client.arena_panels.api 应公开 RevivePanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)
     panel:Init()
     local first_count = factory.create_count
-    assert.is_true(first_count >= 40, "复活与商城面板应创建全部节点，实际: " .. tostring(first_count))
+    assert.is_true(first_count >= 50, "复活与商城面板应创建全部容器与节点，实际: " .. tostring(first_count))
     for _, node in ipairs(factory.order) do
       assert.is_false(node.Visible, node.name .. " 初始应隐藏")
+      assert.is_false(node:is_effectively_visible(), node.name .. " 初始不应有效可见")
     end
+
+    local root = factory.nodes.revive_root
+    local mask = factory.nodes.revive_modal_mask
+    local bg = factory.nodes.revive_modal_bg
+    assert.are.equal("EUILayout", root.kind)
+    assert.is_nil(root.parent)
+    assert.are.equal(root, mask.parent)
+    assert.are.equal(root, bg.parent)
+
+    assert_asset_registered(mask, Tokens.ASSET.MODAL_MASK, "遮罩")
+    assert.are.equal("official://image/14588", mask.Image)
+    assert.are.equal(Tokens.OPACITY.MODAL_MASK, mask.Opacity)
+    assert.are.equal(Tokens.Z.MODAL_MASK, mask.LocalZOrder)
+    assert.is_true(mask.TouchEnabled)
+    assert.is_true(mask.SwallowTouchEnabled)
+
+    assert_asset_registered(bg, Tokens.ASSET.MODAL_PANEL, "底板")
+    assert.are.equal("official://image/31003", bg.Image)
+    assert.are.equal(Tokens.Z.MODAL_PANEL, bg.LocalZOrder)
+    assert.are.same(Tokens.STRETCH.MODAL_PANEL, bg._raw_stretch)
+
+    local cards = {
+      factory.nodes.revive_penalty_card,
+      factory.nodes.revive_mode_free_card,
+      factory.nodes.revive_mode_paradise_coin_card,
+      factory.nodes.revive_mode_keep_revive_card,
+      factory.nodes.revive_shop_card,
+    }
+    for _, card in ipairs(cards) do
+      assert.are.equal("EUIImage", card.kind)
+      assert.are.equal(bg, card.parent, card.name .. " 应挂在底板容器内")
+      assert_asset_registered(card, Tokens.ASSET.ROUND_RECT, card.name)
+      assert.are.equal("official://image/11081", card.Image)
+      assert_color(card, Tokens.COLOR.CARD_CREAM, card.name)
+      assert.are.equal(Tokens.Z.MODAL_CARD, card.LocalZOrder)
+      assert.are.same(Tokens.STRETCH.SUB_CARD, card._raw_stretch)
+    end
+
+    assert.are.equal(factory.nodes.revive_penalty_card, factory.nodes.revive_penalty_text.parent)
+    assert.are.equal(factory.nodes.revive_mode_free_card, factory.nodes.revive_mode_free_label.parent)
+    assert.are.equal(factory.nodes.revive_mode_free_card, factory.nodes.revive_mode_free_button.parent)
+    assert.are.equal(factory.nodes.revive_shop_card, factory.nodes.revive_shop_SNAKE_BODY_name.parent)
+    assert.are.equal(factory.nodes.revive_shop_card, factory.nodes.revive_shop_SNAKE_BODY_button.parent)
+    assert.are.equal(bg, factory.nodes.revive_countdown_caption.parent)
+    assert.are.equal(bg, factory.nodes.revive_shop_title.parent)
+    assert.are.equal(bg, factory.nodes.revive_feedback_text.parent)
+
+    local button_count = 0
+    for _, node in ipairs(factory.order) do
+      if node.is_button == true then
+        button_count = button_count + 1
+        assert.are.equal("official://image/11081", node.Image, node.name .. " 应统一使用 11081")
+        assert.are_not.equal("official://image/10049", node.Image)
+        assert.are_not.equal("official://image/10047", node.Image)
+        assert.are.same(Tokens.STRETCH.BUTTON, node._raw_stretch)
+        assert.are.equal(Tokens.Z.MODAL_CONTENT, node.LocalZOrder)
+        local label = button_label(node)
+        assert.is_not_nil(label, node.name .. " 应带文案子标签")
+        assert.are.equal(node, label.parent, node.name .. " 文案标签应挂在按钮内")
+      end
+    end
+    assert.are.equal(8, button_count, "三种复活入口与五种商城商品共 8 个按钮")
+    assert_color(factory.nodes.revive_mode_free_button, Tokens.COLOR.BTN_GOLD, "复活按钮")
+    assert_text_color(button_label(factory.nodes.revive_mode_free_button), Tokens.COLOR.BTN_GOLD_TEXT, "复活按钮字色")
+    assert_color(factory.nodes.revive_shop_SNAKE_BODY_button, Tokens.COLOR.BTN_BLUE, "商城按钮")
+    assert_text_color(button_label(factory.nodes.revive_shop_SNAKE_BODY_button), Tokens.COLOR.BTN_BLUE_TEXT, "商城按钮字色")
 
     panel:Init()
     assert.are.equal(first_count, factory.create_count)
     assert.has_error(function()
       UiKit.RevivePanel.new(nil)
     end)
+    assert.has_error(function()
+      UiKit.RevivePanel.new({ create_label = function() end, create_button = function() end })
+    end)
   end)
 
-  it("Update 原地刷新倒计时、惩罚文案、三种复活入口、商城满级置灰与 pending/回执反馈", function()
+  it("Update 原地刷新文案、有效可见性、触控状态与基于 model enabled 的点击 gate", function()
     local requested_revives = {}
     local requested_purchases = {}
     local factory = FakeUiFactory.new()
@@ -87,53 +232,55 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     local countdown_node = factory.nodes.revive_countdown_value
     local card_button = factory.nodes.revive_shop_REVIVE_TIME_CARD_button
     local body_button = factory.nodes.revive_shop_SNAKE_BODY_button
+    local free_button = factory.nodes.revive_mode_free_button
+    local keep_button = factory.nodes.revive_mode_keep_revive_button
 
-    panel:Update(make_snapshot({
-      tick = 100,
-      gold_beans = 20,
-      paradise_coins = 80,
-      shop = make_shop({
-        SNAKE_BODY = { level = 20, max_level = 20, price_gold_beans = 5, at_max_level = true },
-        SPEED = { level = 2, max_level = 30, price_gold_beans = 15, at_max_level = false },
-      }),
-      revive = {
-        remaining_ticks = 180,
-        total_ticks = 240,
-        available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
-      },
-    }))
+    panel:Update(waiting_snapshot())
+    for _, node in ipairs(factory.order) do
+      assert.is_true(node:is_effectively_visible(), node.name .. " 等待态应有效可见")
+    end
+    assert.is_true(factory.nodes.revive_modal_mask.TouchEnabled)
+    assert.is_true(factory.nodes.revive_modal_mask.SwallowTouchEnabled)
+    assert.is_false(factory.nodes.revive_countdown_caption.TouchEnabled)
 
-    assert.is_true(countdown_node.Visible)
     assert.are.equal("6.0s", countdown_node.Text)
     assert.are.equal(EXPECTED_PENALTY_TEXT, factory.nodes.revive_penalty_text.Text)
     assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("80", factory.nodes.revive_paradise_coins_value.Text)
 
-    assert.is_true(factory.nodes.revive_mode_free_button.Disabled)
+    assert.is_true(free_button.Disabled)
+    assert.is_false(free_button.TouchEnabled)
     assert.are.equal("等待中", factory.nodes.revive_mode_free_status.Text)
+    assert.is_false(free_button:simulate_click())
     assert.is_true(factory.nodes.revive_mode_paradise_coin_button.Disabled)
+    assert.is_false(factory.nodes.revive_mode_paradise_coin_button.TouchEnabled)
     assert.are.equal("不可用", factory.nodes.revive_mode_paradise_coin_status.Text)
-    assert.is_false(factory.nodes.revive_mode_keep_revive_button.Disabled)
+    assert.is_false(keep_button.Disabled)
+    assert.is_true(keep_button.TouchEnabled)
     assert.are.equal("可复活", factory.nodes.revive_mode_keep_revive_status.Text)
 
     assert.are.equal("永久蛇身", factory.nodes.revive_shop_SNAKE_BODY_name.Text)
     assert.are.equal("5 金豆", factory.nodes.revive_shop_SNAKE_BODY_price.Text)
     assert.are.equal("20/20", factory.nodes.revive_shop_SNAKE_BODY_level.Text)
     assert.are.equal("已满级", factory.nodes.revive_shop_SNAKE_BODY_status.Text)
-    assert.are.equal("已满级", body_button.ButtonText)
+    assert.are.equal("已满级", button_label(body_button).Text)
     assert.is_true(body_button.Disabled)
+    assert.is_false(body_button.TouchEnabled)
     assert.is_false(body_button:simulate_click())
 
     assert.are.equal("2/30", factory.nodes.revive_shop_SPEED_level.Text)
     assert.are.equal("15 金豆", factory.nodes.revive_shop_SPEED_price.Text)
     assert.is_false(factory.nodes.revive_shop_SPEED_button.Disabled)
+    assert.is_true(factory.nodes.revive_shop_SPEED_button.TouchEnabled)
 
     assert.is_true(card_button:simulate_click())
     assert.are.same({ Protocol.UPGRADES.REVIVE_TIME_CARD }, requested_purchases)
     assert.is_true(panel:begin_purchase(Protocol.UPGRADES.REVIVE_TIME_CARD, "buy-card-1"))
     assert.is_true(card_button.Disabled)
+    assert.is_false(card_button.TouchEnabled)
+    assert.is_false(card_button:simulate_click())
     assert.are.equal("待确认", factory.nodes.revive_shop_REVIVE_TIME_CARD_status.Text)
-    assert.are.equal("待确认", card_button.ButtonText)
+    assert.are.equal("待确认", button_label(card_button).Text)
     assert.are.equal("6.0s", countdown_node.Text)
     assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
 
@@ -150,6 +297,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       revive_remaining_ticks = 30,
     }))
     assert.is_false(card_button.Disabled)
+    assert.is_true(card_button.TouchEnabled)
     assert.are.equal("1/12", factory.nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
     assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("1.0s", countdown_node.Text)
@@ -171,10 +319,12 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("购买失败: 余额不足", factory.nodes.revive_feedback_text.Text)
 
-    assert.is_true(factory.nodes.revive_mode_keep_revive_button:simulate_click())
+    assert.is_true(keep_button:simulate_click())
     assert.are.same({ Protocol.REVIVE_MODES.KEEP_REVIVE }, requested_revives)
     assert.is_true(panel:begin_revive(Protocol.REVIVE_MODES.KEEP_REVIVE, "rev-1"))
-    assert.is_true(factory.nodes.revive_mode_keep_revive_button.Disabled)
+    assert.is_true(keep_button.Disabled)
+    assert.is_false(keep_button.TouchEnabled)
+    assert.is_false(keep_button:simulate_click())
     assert.are.equal("待确认", factory.nodes.revive_mode_keep_revive_status.Text)
 
     assert.is_true(panel:apply_receipt({
@@ -186,11 +336,153 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_false(countdown_node.Visible)
     assert.is_false(factory.nodes.revive_penalty_text.Visible)
     assert.is_false(card_button.Visible)
+    for _, node in ipairs(factory.order) do
+      assert.is_false(node:is_effectively_visible(), node.name .. " 复活成功后应整体隐藏")
+    end
     assert.are.equal(initial_count, factory.create_count)
     assert.are.equal(countdown_node, factory.nodes.revive_countdown_value)
   end)
 
-  it("Relayout 在 1920x1080、1280x720 与 2560x1440 原地更新位置、尺寸与字号且零新建节点", function()
+  it("1920x1080、720x1280、2402x1080 多画幅几何、父子局部坐标、引擎左下换算、字号与资产均正确", function()
+    local viewports = {
+      { 1920, 1080 },
+      { 720, 1280 },
+      { 2402, 1080 },
+    }
+    local measured = {}
+    for _, viewport in ipairs(viewports) do
+      local sw, sh = viewport[1], viewport[2]
+      local factory = FakeUiFactory.new()
+      local panel = UiKit.RevivePanel.new(factory)
+      panel:Init()
+      assert.is_true(panel:Relayout(sw, sh))
+      panel:Update(waiting_snapshot())
+
+      local frame = assert(UiKit.Layout.compute(sw, sh))
+      local scale = frame.scale
+      local expected = UiKit.Layout.modal_frame(
+        frame,
+        DESIGN_WIDTH,
+        DESIGN_HEIGHT,
+        UiKit.Layout.new_rect()
+      )
+      local root = factory.nodes.revive_root
+      local mask = factory.nodes.revive_modal_mask
+      local bg = factory.nodes.revive_modal_bg
+      local root_rect = root:world_rect()
+      local mask_rect = mask:world_rect()
+      local bg_rect = bg:world_rect()
+      assert.are.same({ x = 0, y = 0, w = sw, h = sh }, root_rect)
+      assert.are.same({ x = 0, y = 0, w = sw, h = sh }, mask_rect)
+      assert.are.same({ x = expected.x, y = expected.y, w = expected.w, h = expected.h }, bg_rect)
+      assert.are_not.equal(LayoutUtil.round4(720 * scale), bg_rect.h, "禁止 720*scale 硬写底板高")
+      assert.are.equal(LayoutUtil.round4(DESIGN_HEIGHT * scale), bg_rect.h)
+      local left_margin = bg_rect.x
+      local right_margin = sw - (bg_rect.x + bg_rect.w)
+      assert.is_true(math.abs(left_margin - right_margin) <= 2, "面板应水平居中")
+      assert_stretch_valid(bg, "底板")
+
+      local mask_engine = mask:engine_rect(sh)
+      assert.are.same({ x = 0, y = 0, w = sw, h = sh }, {
+        x = mask_engine.x,
+        y = mask_engine.y,
+        w = mask_engine.w,
+        h = mask_engine.h,
+      })
+      local bg_engine = bg:engine_rect(sh)
+      assert.are.equal(bg_rect.x, bg_engine.x)
+      assert.are.equal(sh - bg_rect.y - bg_rect.h, bg_engine.y)
+
+      local cards = {
+        factory.nodes.revive_penalty_card,
+        factory.nodes.revive_mode_free_card,
+        factory.nodes.revive_mode_paradise_coin_card,
+        factory.nodes.revive_mode_keep_revive_card,
+        factory.nodes.revive_shop_card,
+      }
+      local card_rects = {}
+      for _, card in ipairs(cards) do
+        assert.is_true(card:is_effectively_visible(), card.name .. " 应有效可见")
+        local card_rect = card:world_rect()
+        assert.is_true(card_rect.w > 0 and card_rect.h > 0, card.name .. " 应有正尺寸")
+        assert.is_true(rect_inside(card_rect, bg_rect), card.name .. " 应位于底板内")
+        assert_stretch_valid(card, card.name)
+        local engine = card:engine_rect(sh)
+        assert.are.equal(card_rect.x, engine.x, card.name .. " 引擎 X")
+        assert.are.equal(sh - card_rect.y - card_rect.h, engine.y, card.name .. " 引擎 Y")
+        for j = 1, #card_rects do
+          assert.is_false(
+            rects_overlap(card_rect, card_rects[j].rect),
+            card.name .. " 与 " .. card_rects[j].name .. " 不应重叠"
+          )
+        end
+        card_rects[#card_rects + 1] = { name = card.name, rect = card_rect }
+      end
+
+      local title_font = LayoutUtil.scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, 12)
+      local body_font = LayoutUtil.scaled_font(Tokens.FONT_SIZE.BODY, scale, 12)
+      local button_font = LayoutUtil.scaled_font(Tokens.FONT_SIZE.BUTTON, scale, 12)
+      local caption_font = LayoutUtil.scaled_font(Tokens.FONT_SIZE.CAPTION, scale, 12)
+      assert.are.equal(title_font, factory.nodes.revive_countdown_caption.FontSize)
+      assert.are.equal(caption_font, factory.nodes.revive_gold_beans_caption.FontSize)
+      assert.are.equal(body_font, factory.nodes.revive_shop_SNAKE_BODY_name.FontSize)
+      assert.are.equal(button_font, button_label(factory.nodes.revive_shop_SNAKE_BODY_button).FontSize)
+      assert.is_true(title_font >= 12 and body_font >= 12 and button_font >= 12 and caption_font >= 12)
+
+      local text_nodes = {}
+      for _, node in ipairs(factory.order) do
+        if node.kind == "EUITextLabel" then
+          assert.is_true(node:is_effectively_visible(), node.name .. " 应有效可见")
+          local rect = node:world_rect()
+          assert.is_true(rect.w > 0 and rect.h > 0, node.name .. " 应有正尺寸")
+          assert.is_true(rect.x >= 0 and rect.y >= 0 and rect.x + rect.w <= sw and rect.y + rect.h <= sh,
+            node.name .. " 越出屏幕")
+          assert.is_true(rect_inside(rect, bg_rect), node.name .. " 越出底板")
+          assert.is_true(rect_inside(rect, node.parent:world_rect()), node.name .. " 越出父容器")
+          local engine = node:engine_rect(sh)
+          assert.are.equal(rect.x, engine.x, node.name .. " 引擎 X 换算")
+          assert.are.equal(sh - rect.y - rect.h, engine.y, node.name .. " 引擎 Y 换算")
+          if node.kind == "EUITextLabel" then
+            assert.is_true(node.FontSize >= 12, node.name .. " 字号过小")
+            assert.is_false(node.TouchEnabled, node.name .. " 文本不应拦截触控")
+          end
+          if node.is_button == true then
+            assert.is_true(node.SwallowTouchEnabled, node.name .. " 按钮应吞并触控")
+            assert.is_true(
+              node.StretchArea.top + node.StretchArea.bottom < rect.h
+                and node.StretchArea.left + node.StretchArea.right < rect.w,
+              node.name .. " 按钮九宫格折叠"
+            )
+          end
+          for j = 1, #text_nodes do
+            assert.is_false(
+              rects_overlap(rect, text_nodes[j].rect),
+              node.name .. " 与 " .. text_nodes[j].name .. " 文本/按钮重叠"
+            )
+          end
+          text_nodes[#text_nodes + 1] = { name = node.name, rect = rect }
+        end
+      end
+      assert.is_true(#text_nodes >= 40, "应检查全部可见文本与按钮")
+
+      measured[sw] = {
+        bg_w = bg_rect.w,
+        bg_h = bg_rect.h,
+        bg_x = bg_rect.x,
+        title_font = factory.nodes.revive_countdown_caption.FontSize,
+        button_font = button_label(factory.nodes.revive_shop_SNAKE_BODY_button).FontSize,
+      }
+    end
+    assert.is_true(measured[720].bg_w < measured[1920].bg_w)
+    assert.is_true(measured[720].bg_h < measured[1920].bg_h)
+    assert.is_true(measured[720].title_font < measured[1920].title_font)
+    assert.is_true(measured[720].button_font < measured[1920].button_font)
+    assert.are.equal(measured[1920].bg_w, measured[2402].bg_w)
+    assert.are.equal(measured[1920].title_font, measured[2402].title_font)
+    assert.is_true(measured[2402].bg_x > measured[1920].bg_x)
+  end)
+
+  it("Relayout 非法分辨率回退且跨画幅零新建节点，未 Init 时报错", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)
     assert.has_error(function()
@@ -198,34 +490,16 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     end)
     panel:Init()
     local initial_count = factory.create_count
-    local title_node = factory.nodes.revive_countdown_caption
-    local buy_button = factory.nodes.revive_shop_SNAKE_BODY_button
-
-    assert.is_true(panel:Relayout(1920, 1080))
-    assert.are.same({ x = 560, y = 120 }, title_node.Position)
-    assert.are.same({ width = 180, height = 36 }, title_node.Size)
-    assert.are.equal(24, title_node.FontSize)
-    local button_width_1080 = buy_button.Size.width
-    local button_font_1080 = buy_button.ButtonTextFontSize
-    assert.is_true(button_width_1080 > 0)
-    assert.is_true(button_font_1080 >= 10)
-
-    assert.is_true(panel:Relayout(1280, 720))
-    assert.are.same({ x = 373, y = 80 }, title_node.Position)
-    assert.are.same({ width = 120, height = 24 }, title_node.Size)
-    assert.are.equal(16, title_node.FontSize)
-    assert.is_true(buy_button.Size.width < button_width_1080)
-    assert.is_true(buy_button.ButtonTextFontSize < button_font_1080)
-
-    assert.is_true(panel:Relayout(2560, 1440))
-    assert.are.same({ x = 747, y = 160 }, title_node.Position)
-    assert.are.same({ width = 240, height = 48 }, title_node.Size)
-    assert.are.equal(32, title_node.FontSize)
-    assert.is_true(buy_button.Size.width > button_width_1080)
-
+    panel:Relayout(1920, 1080)
+    local bg = factory.nodes.revive_modal_bg
+    local before = bg:world_rect()
     assert.is_false(panel:Relayout(0, 720))
     assert.is_false(panel:Relayout(1280, -1))
-    assert.are.same({ x = 747, y = 160 }, title_node.Position)
+    assert.is_false(panel:Relayout(math.huge, 720))
+    assert.are.same(before, bg:world_rect())
+    panel:Relayout(720, 1280)
+    panel:Relayout(2402, 1080)
     assert.are.equal(initial_count, factory.create_count)
+    assert.are.equal(bg, factory.nodes.revive_modal_bg)
   end)
 end)

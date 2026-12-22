@@ -69,7 +69,16 @@ files["client/gate/bootstrap.lua"] = {
     "RemoteEvent",
     "Vector2",
     "Vector3",
+    "Vector4",
     "World",
+    "game",
+  },
+}
+
+-- 试玩自测资产：仅 Studio 下加载的自测脚本需要访问引擎服务句柄。
+-- 这是一处显式的窄授权，不适用于 client/ 下的生产代码。
+files["client/test/ui/"] = {
+  read_globals = {
     "game",
   },
 }

@@ -396,6 +396,38 @@ describe("deploy CLI 薄壳", function()
     assert.are.equal(before, fs.mutations())
   end)
 
+  it("--dev 只在宿主副本注入 GM 开关，工作树保持生产态；默认部署恢复关闭", function()
+    local fs, ctx = seeded()
+    fs.file(ROOT .. "/common/arena_rules/dev_config.lua", "local D = {}\nD.GM_ENABLED = false\nreturn D\n")
+    fs.file(WS .. "/common/arena_rules/dev_config.lua", "local D = {}\nD.GM_ENABLED = false\nreturn D\n")
+
+    local init_code, init_out = run_cli(ctx, { apply = true })
+    assert.are.equal(0, init_code, init_out.err)
+
+    local before_dev = assert(core.plan(ctx, { dev = true }))
+    assert.same({ core.DEV_CONFIG_REL }, before_dev.changes.change)
+    assert.are.equal(1, #before_dev.writes)
+
+    local clean_dev = assert(core.plan(ctx, { dev = true, clean = true }))
+    assert.are.equal(0, #clean_dev.writes)
+
+    local code, out = run_cli(ctx, { dev = true, apply = true })
+    assert.are.equal(0, code, out.err)
+    assert.matches("D.GM_ENABLED = true", fs.read_file(WS .. "/common/arena_rules/dev_config.lua"), 1, true)
+    assert.matches("D.GM_ENABLED = false", fs.read_file(ROOT .. "/common/arena_rules/dev_config.lua"), 1, true)
+
+    local after_dev = assert(core.plan(ctx, { dev = true }))
+    assert.same({}, after_dev.changes.change)
+    assert.are.equal(0, #after_dev.writes)
+    local after_prod = assert(core.plan(ctx, {}))
+    assert.same({ core.DEV_CONFIG_REL }, after_prod.changes.change)
+
+    code, out = run_cli(ctx, { apply = true })
+    assert.are.equal(0, code, out.err)
+    assert.matches("D.GM_ENABLED = false", fs.read_file(WS .. "/common/arena_rules/dev_config.lua"), 1, true)
+    assert_converged(ctx)
+  end)
+
   it("修改与删除计划逐项列出，dry-run 提示删除需要授权", function()
     local fs, ctx = seeded()
     fs.file(WS .. "/client/main.lua", "old")
