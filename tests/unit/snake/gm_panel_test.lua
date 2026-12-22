@@ -2,8 +2,31 @@
 local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
-local GmConfig = UiKit.GmConfig
 local Tokens = UiKit.Tokens
+
+-- 独立字面量规格：GM 五个 Tab、三属性、十技能与四快捷意图来自 ADR-0004，避免拿 GmConfig 自证。
+local TAB_SPECS = {
+  { id = "attr", label = "属性" },
+  { id = "body", label = "蛇体" },
+  { id = "skill", label = "技能" },
+  { id = "immortal", label = "无敌" },
+  { id = "quick", label = "快捷" },
+}
+local ATTRIBUTE_SPECS = {
+  { id = "speed", action = "attr.speed.delta", max_action = "attr.speed.max" },
+  { id = "size", action = "attr.size.delta", max_action = "attr.size.max" },
+  { id = "magnet", action = "attr.magnet.delta", max_action = "attr.magnet.max" },
+}
+local SKILL_IDS = {
+  "InkBomb", "FireRing", "MudSwamp", "AutoTurret", "Scalpel",
+  "GoldenBell", "Vacuum", "SpeedBoots", "Giantize", "DisguiseMine",
+}
+local QUICK_SPECS = {
+  { id = "max", action = "quick.max" },
+  { id = "reset_score", action = "quick.reset_score" },
+  { id = "kill", action = "quick.kill" },
+  { id = "clear", action = "quick.clear" },
+}
 
 local VIEWPORTS = {
   { 1920, 1440 },
@@ -72,7 +95,6 @@ describe("client.arena_panels GM 抽屉面板", function()
       seen[item.name] = true
     end
 
-    assert.are.equal(5, GmConfig.TAB_COUNT)
     local tab_count = 0
     for _, item in ipairs(factory.order) do
       if item.name:match("^gm_tab_") and not item.name:match("_text$") then
@@ -83,7 +105,7 @@ describe("client.arena_panels GM 抽屉面板", function()
     end
     assert.are.equal(5, tab_count)
 
-    for _, tab in ipairs(GmConfig.TABS) do
+    for _, tab in ipairs(TAB_SPECS) do
       local tab_node = node(factory, "gm_tab_" .. tab.id)
       assert.are.equal(tab.label, node(factory, "gm_tab_" .. tab.id .. "_text").Text)
       assert.are.equal(tab_node, node(factory, "gm_tab_" .. tab.id .. "_text").parent)
@@ -137,7 +159,7 @@ describe("client.arena_panels GM 抽屉面板", function()
 
     local function visible_pages()
       local list = {}
-      for _, tab in ipairs(GmConfig.TABS) do
+      for _, tab in ipairs(TAB_SPECS) do
         if node(factory, "gm_page_" .. tab.id):is_effectively_visible() then
           list[#list + 1] = tab.id
         end
@@ -145,10 +167,10 @@ describe("client.arena_panels GM 抽屉面板", function()
       return list
     end
 
-    for _, tab in ipairs(GmConfig.TABS) do
+    for _, tab in ipairs(TAB_SPECS) do
       assert.is_true(node(factory, "gm_tab_" .. tab.id):simulate_click())
       assert.are.same({ tab.id }, visible_pages(), "同一时刻只能有一个 Tab 页可见")
-      for _, other in ipairs(GmConfig.TABS) do
+      for _, other in ipairs(TAB_SPECS) do
         local page = node(factory, "gm_page_" .. other.id)
         local should_show = other.id == tab.id
         assert.are.equal(should_show, page:is_effectively_visible(), "Tab 页可见性错误: " .. other.id)
@@ -190,7 +212,7 @@ describe("client.arena_panels GM 抽屉面板", function()
     local created = factory.create_count
     assert.is_true(node(factory, "gm_toggle"):simulate_click())
 
-    local attr_cfg = GmConfig.ATTRIBUTES
+    local attr_cfg = ATTRIBUTE_SPECS
     for _, def in ipairs(attr_cfg) do
       assert.is_true(node(factory, "gm_attr_" .. def.id .. "_minus"):simulate_click())
       assert.are.same({ action = def.action, value = -1 }, commands[#commands])
@@ -218,9 +240,9 @@ describe("client.arena_panels GM 抽屉面板", function()
     assert.are.same({ action = "score.set", value = 9999 }, commands[#commands])
 
     assert.is_true(node(factory, "gm_tab_skill"):simulate_click())
-    for _, def in ipairs(GmConfig.SKILLS) do
-      assert.is_true(node(factory, "gm_skill_" .. def.id):simulate_click())
-      assert.are.same({ action = "skill.grant", skill = def.id }, commands[#commands])
+    for _, skill_id in ipairs(SKILL_IDS) do
+      assert.is_true(node(factory, "gm_skill_" .. skill_id):simulate_click())
+      assert.are.same({ action = "skill.grant", skill = skill_id }, commands[#commands])
     end
     assert.is_true(node(factory, "gm_skill_clear"):simulate_click())
     assert.are.same({ action = "skill.clear" }, commands[#commands])
@@ -232,7 +254,7 @@ describe("client.arena_panels GM 抽屉面板", function()
     assert.are.same({ action = "immortal.off" }, commands[#commands])
 
     assert.is_true(node(factory, "gm_tab_quick"):simulate_click())
-    for _, def in ipairs(GmConfig.QUICK) do
+    for _, def in ipairs(QUICK_SPECS) do
       assert.is_true(node(factory, "gm_quick_" .. def.id):simulate_click())
       assert.are.same({ action = def.action }, commands[#commands])
     end
@@ -248,7 +270,7 @@ describe("client.arena_panels GM 抽屉面板", function()
     allowed["skill.clear"] = true
     allowed["immortal.on"] = true
     allowed["immortal.off"] = true
-    for _, def in ipairs(GmConfig.QUICK) do
+    for _, def in ipairs(QUICK_SPECS) do
       allowed[def.action] = true
     end
     assert.is_true(#commands > 20)
@@ -334,7 +356,7 @@ describe("client.arena_panels GM 抽屉面板", function()
       end
       assert.is_true(drawer:is_effectively_visible(), label .. " 抽屉未展开")
 
-      for _, tab in ipairs(GmConfig.TABS) do
+      for _, tab in ipairs(TAB_SPECS) do
         assert.is_true(node(factory, "gm_tab_" .. tab.id):simulate_click(), label .. " Tab 不可点击: " .. tab.id)
         local leaves = {}
         for _, item in ipairs(factory.order) do
@@ -409,14 +431,14 @@ describe("client.arena_panels GM 抽屉面板", function()
       end
     end
     local expected_buttons = 2
-      + #GmConfig.TABS
-      + #GmConfig.ATTRIBUTES * 2
+      + #TAB_SPECS
+      + #ATTRIBUTE_SPECS * 2
       + 1
       + 3
-      + #GmConfig.SKILLS
+      + #SKILL_IDS
       + 1
       + 2
-      + #GmConfig.QUICK
+      + #QUICK_SPECS
     assert.are.equal(expected_buttons, #buttons)
 
     local skill_button = node(factory, "gm_skill_InkBomb")

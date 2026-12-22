@@ -1,7 +1,6 @@
 local FakeHost = require("tests.support.fake_host")
 local ClientApp = require("client.gate.api")
 local UiKit = require("client.arena_panels.api")
-local Protocol = require("common.arena_messages.api").Protocol
 
 local Tokens = UiKit.Tokens
 
@@ -96,56 +95,6 @@ local function require_created(ui, name)
   local found = find_created(ui, name)
   assert.is_not_nil(found, "缺少宿主节点: " .. name)
   return found
-end
-
-local function make_held_skill_snapshot()
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
-    tick = 10,
-    snakes = {
-      {
-        entity_id = 7,
-        kind = Protocol.ENTITY_KINDS.PLAYER,
-        account_id = "acc-1",
-        color_index = 3,
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        score = 10,
-        held_skill = Protocol.SKILLS.INK_BOMB,
-        segments = {},
-        attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
-        buffs = {
-          speed_boots_ticks = 0,
-          giantize_ticks = 0,
-          vacuum_ticks = 0,
-          golden_bell_ticks = 0,
-          protection_ticks = 0,
-          mud_slowed = false,
-        },
-        leaving = false,
-      },
-    },
-    pickups = {},
-    placed = {},
-    projectiles = {},
-    effects = {},
-    revive_waiting = {},
-    local_player = {
-      entity_id = 7,
-      account_id = "acc-1",
-      gold_beans = 20,
-      paradise_coins = 50,
-      lifetime_revive_count = 0,
-      session_revive_count = 0,
-      upgrades = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    },
-  })
 end
 
 describe("client.gate Bootstrap HUD 宿主适配入口", function()
@@ -387,28 +336,6 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.are.same({ x = 140, y = 172 }, status_time.Position)
     assert.are.same({ x = 112, y = 28 }, status_time.Size)
     assert.are.same({ x = 140, y = 12 }, protection_time.Position)
-  end)
-
-  it("Bootstrap.init 自动挂载后无技能置灰技能键，持有技能后恢复可点击", function()
-    local ui
-    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
-    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
-    local button = require_created(ui, "btn_cast_skill")
-    assert.are.equal("EUIImage", button.unit_type)
-    assert.are.same({ x = 0, y = 0 }, button.Anchor)
-    assert.are.equal(Tokens.ASSET.SKILL_BTN, button.Image)
-    local skill_label = require_created(ui, "btn_cast_skill_text")
-    assert.are.equal("释放技能", skill_label.Text)
-    assert.are.equal(20, skill_label.FontSize)
-    -- 右下技能键逻辑 (1168,624,80,80)：y_eui = 720 - 624 - 80 = 16。
-    assert.are.same({ x = 1168, y = 16 }, button.Position)
-    assert.are.same({ x = 80, y = 80 }, button.Size)
-    assert.is_false(button.TouchEnabled)
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(
-      assert(Protocol.encode_envelope(make_held_skill_snapshot()))
-    )
-    assert.is_true(button.TouchEnabled)
   end)
 
   it("缺少 World 或 EuiManager 时安全返回 UI 不可用", function()

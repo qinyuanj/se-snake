@@ -92,7 +92,6 @@ end
 
 describe("client.arena_panels ColorPanel 进房选色面板", function()
   it("Init 经注入工厂创建并缓存 12 色可区分选项，重复 Init 不重复创建", function()
-    assert.is_not_nil(UiKit.ColorPanel, "client.arena_panels.api 应公开 ColorPanel")
     local factory = FakeUiFactory.new()
     local panel = UiKit.ColorPanel.new(factory)
     panel:Init()

@@ -162,19 +162,14 @@ local function apply_view(panel, view)
 end
 
 ---@param factory ClientLeaderboardUiFactory
----@param options table?
 ---@return ClientLeaderboardPanel
-function LeaderboardPanel.new(factory, options)
+function LeaderboardPanel.new(factory)
   if type(factory) ~= "table" or type(factory.create_label) ~= "function" then
     error("LeaderboardPanel.new 需要注入提供 create_label 的 UI 工厂", 2)
   end
-  local model = nil
-  if type(options) == "table" then
-    model = options.model
-  end
   return setmetatable({
     _factory = factory,
-    _model = model or LeaderboardModel.new(),
+    _model = LeaderboardModel.new(),
     _initialized = false,
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
