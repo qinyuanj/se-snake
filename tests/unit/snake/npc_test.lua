@@ -1,7 +1,6 @@
 local Core = require("server.arena.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local ArenaScenarios = require("tests.support.arena_scenarios")
 
 local Config = Kernel.Config
 local FIXED_SEED = 20261220
@@ -126,27 +125,6 @@ local function distance_sq(ax, ay, bx, by)
 end
 
 describe("server.arena 公开门面：NPC 数量档位与生命周期", function()
-  it("NPC 目标数量六档对照表覆盖全部人数边界", function()
-    local cases = {
-      { 0, 0 },
-      { 1, 50 },
-      { 49, 50 },
-      { 50, 40 },
-      { 59, 40 },
-      { 60, 30 },
-      { 69, 30 },
-      { 70, 20 },
-      { 79, 20 },
-      { 80, 10 },
-      { 89, 10 },
-      { 90, 0 },
-      { 100, 0 },
-    }
-    for _, case in ipairs(cases) do
-      assert.are.equal(case[2], Core.NPC.target_count(case[1]), tostring(case[1]))
-    end
-  end)
-
   it("无人时不生成 NPC，有真人时按目标档位补足 NPC（含 1 人与 49 人边界）", function()
     local idle = Core.Simulation.new({ seed = FIXED_SEED })
     for _ = 1, 5 do
@@ -178,6 +156,13 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
     local boundary_snapshot = boundary:snapshot()
     assert.are.equal(49, #snakes_of_kind(boundary_snapshot, Protocol.ENTITY_KINDS.PLAYER))
     assert.are.equal(50, #snakes_of_kind(boundary_snapshot, Protocol.ENTITY_KINDS.NPC))
+
+    local full = Core.Simulation.new({ seed = FIXED_SEED })
+    add_players(full, account_ids("full-", 100), 1)
+    assert.are.equal(1, full:step())
+    local full_snapshot = full:snapshot()
+    assert.are.equal(100, #snakes_of_kind(full_snapshot, Protocol.ENTITY_KINDS.PLAYER))
+    assert.are.equal(0, #snakes_of_kind(full_snapshot, Protocol.ENTITY_KINDS.NPC))
   end)
 
   it("真人增加跨档时把多余 NPC 标记为待退场，覆盖 49/50 至 89/90 全部边界", function()
@@ -211,6 +196,25 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
       assert.are.equal(50, alive)
       assert.are.equal(step_case.active, active)
       assert.are.equal(step_case.leaving, leaving)
+    end
+
+    -- 59/69/79/89 档内上界：独立开局避免跨档微步进中自然阵亡干扰计数。
+    local upper_bounds = {
+      { players = 59, active = 40, leaving = 10 },
+      { players = 69, active = 30, leaving = 20 },
+      { players = 79, active = 20, leaving = 30 },
+      { players = 89, active = 10, leaving = 40 },
+    }
+    for index, bound in ipairs(upper_bounds) do
+      local fresh = Core.Simulation.new({ seed = FIXED_SEED })
+      add_players(fresh, account_ids("ub-" .. index .. "-a-", 49), 1)
+      assert.are.equal(1, fresh:step())
+      add_players(fresh, account_ids("ub-" .. index .. "-b-", bound.players - 49), 2)
+      assert.are.equal(2, fresh:step())
+      local alive_now, active_now, leaving_now = npc_partition(fresh:snapshot())
+      assert.are.equal(50, alive_now)
+      assert.are.equal(bound.active, active_now)
+      assert.are.equal(bound.leaving, leaving_now)
     end
   end)
 
@@ -469,10 +473,119 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
   end)
 end)
 
--- #21 尚未实现 NPC AI 主动施放技能，这里直接验证待退场 NPC 阵亡结算时的放置物清理契约。
 describe("server.arena.collision：待退场 NPC 阵亡清理放置物", function()
   it("待退场 NPC 阵亡时清理其放置物，非待退场 NPC 阵亡不影响放置物", function()
-    local result = ArenaScenarios.leaving_npc_placed_cleanup(FIXED_SEED)
-    assert.are.same({ result.active_npc_id, 999 }, result.placed_owner_ids)
+    local function placed_ids_by_owner(snapshot, min_remaining)
+      local result = {}
+      for _, placed in ipairs(snapshot.placed) do
+        if (placed.remaining_ticks or 0) > min_remaining then
+          local owner_id = placed.owner_id
+          result[owner_id] = result[owner_id] or {}
+          result[owner_id][#result[owner_id] + 1] = placed.entity_id
+        end
+      end
+      return result
+    end
+
+    local function present_placed_ids(snapshot)
+      local ids = {}
+      for _, placed in ipairs(snapshot.placed) do
+        ids[placed.entity_id] = true
+      end
+      return ids
+    end
+
+    -- 1. 非待退场活跃 NPC 真实阵亡后，其放置物继续保留。
+    local active_sim = Core.Simulation.new({ seed = FIXED_SEED })
+    add_players(active_sim, account_ids("keep-", 1), 1)
+    assert.are.equal(1, active_sim:step())
+    active_sim:drain_events()
+    for _ = 2, 601 do
+      active_sim:step()
+      active_sim:drain_events()
+    end
+    add_players(active_sim, account_ids("keep-extra-", 49), 602)
+    assert.are.equal(602, active_sim:step())
+    active_sim:drain_events()
+
+    local kept_active = 0
+    for tick = 603, 2000 do
+      local before = active_sim:snapshot()
+      local npc_by_id = {}
+      for _, snake in ipairs(snakes_of_kind(before, Protocol.ENTITY_KINDS.NPC)) do
+        npc_by_id[snake.entity_id] = snake
+      end
+      local owned_by = placed_ids_by_owner(before, 2)
+      assert.are.equal(tick, active_sim:step())
+      local after = active_sim:snapshot()
+      local present = present_placed_ids(after)
+      for _, event in ipairs(active_sim:drain_events()) do
+        if event.event_type == Protocol.EVENT_TYPES.DEATH then
+          local npc = npc_by_id[event.entity_id]
+          local owned = owned_by[event.entity_id]
+          if npc ~= nil and not npc.leaving and owned ~= nil then
+            local all_kept = true
+            for _, placed_id in ipairs(owned) do
+              if not present[placed_id] then
+                all_kept = false
+              end
+            end
+            if all_kept then
+              kept_active = kept_active + 1
+            end
+          end
+        end
+      end
+      if kept_active >= 1 then
+        break
+      end
+    end
+    assert.is_true(kept_active >= 1, "应观测到活跃 NPC 阵亡后其放置物保留的真实案例")
+
+    -- 2. 真人全部退房使幸存 NPC 全部进入待退场，待退场 NPC 真实阵亡后其放置物立即清理。
+    local leave_sim = Core.Simulation.new({ seed = FIXED_SEED })
+    add_players(leave_sim, account_ids("leave-solo-", 1), 1)
+    assert.are.equal(1, leave_sim:step())
+    leave_sim:drain_events()
+    for _ = 2, 601 do
+      leave_sim:step()
+      leave_sim:drain_events()
+    end
+    assert.is_true(leave_sim:leave("leave-solo-1"))
+    assert.are.equal(602, leave_sim:step())
+    local after_leave = leave_sim:snapshot()
+    local _, active_after, leaving_after = npc_partition(after_leave)
+    assert.is_true(leaving_after > 0)
+    assert.are.equal(0, active_after)
+    leave_sim:drain_events()
+
+    local cleaned_leaving = 0
+    for tick = 603, 2000 do
+      local before = leave_sim:snapshot()
+      local npc_by_id = {}
+      for _, snake in ipairs(snakes_of_kind(before, Protocol.ENTITY_KINDS.NPC)) do
+        npc_by_id[snake.entity_id] = snake
+      end
+      local owned_by = placed_ids_by_owner(before, 2)
+      assert.are.equal(tick, leave_sim:step())
+      local after = leave_sim:snapshot()
+      local present = present_placed_ids(after)
+      for _, event in ipairs(leave_sim:drain_events()) do
+        if event.event_type == Protocol.EVENT_TYPES.DEATH then
+          local npc = npc_by_id[event.entity_id]
+          local owned = owned_by[event.entity_id]
+          if npc ~= nil and npc.leaving and owned ~= nil then
+            for _, placed_id in ipairs(owned) do
+              assert.is_nil(present[placed_id], "待退场 NPC 阵亡后其放置物应立即清理")
+            end
+            cleaned_leaving = cleaned_leaving + 1
+          end
+        end
+      end
+      if cleaned_leaving >= 1 then
+        break
+      end
+    end
+    assert.is_true(cleaned_leaving >= 1, "应观测到待退场 NPC 阵亡后其放置物被清理的真实案例")
   end)
 end)
