@@ -3,7 +3,6 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 
 local Config = Kernel.Config
-local AI = Config.NPC.AI
 local TICK_RATE = Config.TICK_RATE
 local FIXED_SEED = 20261220
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
@@ -255,7 +254,7 @@ local function is_decision_tick(tick)
   local current = 1
   local phase = 0
   while current < tick do
-    current = current + Core.NPC.AI.decision_interval_ticks(phase)
+    current = current + (phase == 0 and 8 or 7)
     phase = (phase + 1) % 2
   end
   return current == tick
@@ -334,172 +333,8 @@ local function find_attack_spawn_point(snapshot, actor, skill)
   return nil
 end
 
-local function point_at(distance_m, angle_deg, origin_x_m, origin_y_m, heading_rad)
-  local angle_rad = (heading_rad or 0) + math.rad(angle_deg or 0)
-  return (origin_x_m or 0) + math.cos(angle_rad) * distance_m,
-    (origin_y_m or 0) + math.sin(angle_rad) * distance_m
-end
-
-local function enemy_head(entity_id, distance_m, angle_deg, heading_rad)
-  local x_m, y_m = point_at(distance_m, angle_deg, 0, 0, heading_rad)
-  return {
-    entity_id = entity_id,
-    in_use = true,
-    x_m = x_m,
-    y_m = y_m,
-    segments = {},
-  }
-end
-
-describe("server.arena 公开门面：NPC AI 决策节拍与目标筛选", function()
-  it("决策间隔纯函数返回整数 tick，8 与 7 交替等价 0.25 s", function()
-    local fn = Core.NPC.AI and Core.NPC.AI.decision_interval_ticks
-    assert.is_function(fn)
-    local intervals = {}
-    local total = 0
-    for step = 0, 9 do
-      local ticks = fn(step)
-      assert.are.equal("integer", math.type(ticks), "step " .. tostring(step))
-      intervals[#intervals + 1] = ticks
-      total = total + ticks
-    end
-    assert.are.same({ 8, 7, 8, 7, 8, 7, 8, 7, 8, 7 }, intervals)
-    assert.are.equal(15, fn(0) + fn(1))
-    assert.are.equal(15, math.tointeger(AI.DECISION_INTERVAL_S * 2 * Config.TICK_RATE))
-    assert.are.equal(75, total)
-  end)
-
-  it("合法拾取物按食物、属性与未持技能时的技能道具筛选，并尊重拾取冷却", function()
-    local fn = Core.NPC.AI and Core.NPC.AI.visible_pickup_kind
-    assert.is_function(fn)
-    local empty = { entity_id = 10, held_skill = nil }
-    local holding = {
-      entity_id = 10,
-      held_skill = Protocol.SKILLS.GOLDEN_BELL,
-    }
-
-    for _, kind in ipairs({
-      Protocol.PICKUP_KINDS.FOOD1,
-      Protocol.PICKUP_KINDS.FOOD3,
-      Protocol.PICKUP_KINDS.FOOD5,
-      Protocol.PICKUP_KINDS.FOOD10,
-      Protocol.PICKUP_KINDS.SPEED_PICKUP,
-      Protocol.PICKUP_KINDS.SIZE_PICKUP,
-      Protocol.PICKUP_KINDS.MAGNET_PICKUP,
-    }) do
-      local target = { pickup_kind = kind, x_m = 0, y_m = 0 }
-      assert.are.equal(kind, fn(empty, target), kind)
-      assert.are.equal(kind, fn(holding, target), kind)
-    end
-
-    assert.are.equal(
-      Protocol.PICKUP_KINDS.INK_BOMB,
-      fn(empty, { pickup_kind = Protocol.PICKUP_KINDS.INK_BOMB, x_m = 0, y_m = 0 })
-    )
-    assert.are.equal(
-      Protocol.PICKUP_KINDS.DISGUISE_MINE,
-      fn(empty, { pickup_kind = Protocol.PICKUP_KINDS.DISGUISE_MINE, x_m = 0, y_m = 0 })
-    )
-    assert.is_nil(fn(holding, { pickup_kind = Protocol.PICKUP_KINDS.INK_BOMB, x_m = 0, y_m = 0 }))
-    assert.is_nil(fn(holding, { pickup_kind = Protocol.PICKUP_KINDS.DISGUISE_MINE, x_m = 0, y_m = 0 }))
-    assert.is_nil(fn(empty, { pickup_kind = Protocol.PICKUP_KINDS.GOLDEN_BELL, in_use = false }))
-    assert.is_nil(fn(empty, { pickup_kind = "UnknownPickup", x_m = 0, y_m = 0 }))
-    assert.is_nil(fn(empty, { pickup_kind = "", x_m = 0, y_m = 0 }))
-
-    local cooling_for_self = {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
-      x_m = 0,
-      y_m = 0,
-      cooldown_entity_id = 10,
-      cooldown_ticks = 5,
-    }
-    local cooling_for_other = {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
-      x_m = 0,
-      y_m = 0,
-      cooldown_entity_id = 11,
-      cooldown_ticks = 5,
-    }
-    assert.is_nil(fn(empty, cooling_for_self))
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, fn(empty, cooling_for_other))
-  end)
-
-  it("敌方 DisguiseMine 对 NPC 呈现为 Food5，自身与同账号地雷不可追逐", function()
-    local fn = Core.NPC.AI and Core.NPC.AI.visible_pickup_kind
-    assert.is_function(fn)
-    local npc = { entity_id = 10, held_skill = Protocol.SKILLS.GOLDEN_BELL }
-    local enemy_mine = {
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-      owner_id = 7,
-      owner_account_id = nil,
-      x_m = 5,
-      y_m = -3,
-    }
-    assert.are.equal(Config.SKILLS.DisguiseMine.DISGUISE_AS, fn(npc, enemy_mine))
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD5, fn(npc, enemy_mine))
-
-    local own_mine = {
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-      owner_id = 10,
-      owner_account_id = nil,
-      x_m = 5,
-      y_m = -3,
-    }
-    assert.is_nil(fn(npc, own_mine))
-
-    local player = { entity_id = 20, account_id = "acc-1", held_skill = nil }
-    local same_account_mine = {
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-      owner_id = 99,
-      owner_account_id = "acc-1",
-      x_m = 5,
-      y_m = -3,
-    }
-    local enemy_player_mine = {
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-      owner_id = 98,
-      owner_account_id = "acc-2",
-      x_m = 5,
-      y_m = -3,
-    }
-    assert.is_nil(fn(player, same_account_mine))
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD5, fn(player, enemy_player_mine))
-
-    assert.is_nil(fn(npc, {
-      kind = Protocol.PLACED_KINDS.AUTO_TURRET,
-      owner_id = 7,
-      x_m = 5,
-      y_m = -3,
-    }))
-    assert.is_nil(fn(npc, {
-      kind = Protocol.PLACED_KINDS.MUD_SWAMP,
-      owner_id = 7,
-      x_m = 5,
-      y_m = -3,
-    }))
-  end)
-end)
-
 describe("server.arena 公开门面：NPC AI 边界回场", function()
-  it("距边界小于 5 m 才触发回场判定，精确 5 m 不触发", function()
-    local fn = Core.NPC.AI.is_near_boundary
-    assert.is_function(fn)
-    assert.is_false(fn(95, 0))
-    assert.is_true(fn(95.001, 0))
-    assert.is_false(fn(-95, 0))
-    assert.is_true(fn(-95.001, 0))
-    assert.is_false(fn(0, 95))
-    assert.is_true(fn(0, 95.001))
-    assert.is_false(fn(0, -95))
-    assert.is_true(fn(0, -95.001))
-    assert.is_false(fn(95, 95))
-    assert.is_true(fn(95.001, -90))
-    assert.is_false(fn(94.999, -95))
-    assert.is_true(fn(-90, -95.001))
-    assert.is_false(fn(0, 0))
-  end)
-
-  it("固定种子脚本化：接近边界小于 5 m 的 NPC 强制朝场内转向且不撞墙", function()
+  local function edge_lure(offset_m)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
     spawn_observer(sim, rng)
@@ -516,8 +351,10 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
     local lure_y_m = actor.y_m
     if out_x ~= 0 then
       lure_x_m = out_x * (HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M)
+      lure_y_m = lure_y_m + offset_m
     else
       lure_y_m = out_y * (HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M)
+      lure_x_m = lure_x_m + offset_m
     end
     rng:push_int(FOOD1_ROLL)
     rng:push_float(unit_for_natural_x(lure_x_m))
@@ -535,7 +372,11 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
     end
     assert.is_not_nil(lure_id)
     sim:drain_events()
+    return sim, chosen_id, out_x, out_y, lure_id
+  end
 
+  it("固定种子脚本化：接近边界小于 5 m 的 NPC 强制朝场内转向且不撞墙", function()
+    local sim, chosen_id, out_x, out_y, lure_id = edge_lure(0)
     local enter_tick = nil
     local enter_distance = nil
     for tick = 7, 130 do
@@ -550,18 +391,22 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
       end
       local now = assert(find_snake(sim:snapshot(), chosen_id))
       local distance_m = boundary_distance(now)
-      if distance_m < AI.BOUNDARY_AVOID_DISTANCE_M then
+      if distance_m < 5 then
+        assert.is_true(math.cos(now.heading_rad) * out_x + math.sin(now.heading_rad) * out_y > 0.9)
         enter_tick = tick
         enter_distance = distance_m
         break
       end
     end
     assert.is_not_nil(enter_tick, "NPC 应接近边界进入 5 m 范围")
-    assert.is_true(enter_distance < AI.BOUNDARY_AVOID_DISTANCE_M)
-    assert.is_true(sim:remove_pickup(lure_id))
+    assert.is_true(enter_distance < 5)
 
     for tick = enter_tick + 1, enter_tick + 20 do
       assert.are.equal(tick, sim:step())
+      if tick == enter_tick + 1 then
+        local turning = assert(find_snake(sim:snapshot(), chosen_id))
+        assert.is_true(math.cos(turning.heading_rad) * out_x + math.sin(turning.heading_rad) * out_y < 0.98)
+      end
       for _, event in ipairs(sim:drain_events()) do
         assert.is_false(
           event.event_type == Protocol.EVENT_TYPES.DEATH
@@ -572,6 +417,7 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
       end
     end
     local after = assert(find_snake(sim:snapshot(), chosen_id))
+    assert.is_not_nil(find_pickup(sim:snapshot(), lure_id))
     local outward_component = math.cos(after.heading_rad) * out_x
       + math.sin(after.heading_rad) * out_y
     assert.is_true(
@@ -583,31 +429,60 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
       "回场后应远离边界"
     )
   end)
+
+  it("距墙恰好 5 m 时仍追逐诱饵，进入后下一拍才回场", function()
+    local low_m, high_m = 1.757541473, 1.757541474
+    for _ = 1, 30 do
+      local offset_m = (low_m + high_m) / 2
+      local sim, npc_id, out_x, out_y = edge_lure(offset_m)
+      step_to(sim, 24)
+      local edge = assert(find_snake(sim:snapshot(), npc_id))
+      local distance_m = boundary_distance(edge)
+      if distance_m == 5 then
+        assert.is_true(math.cos(edge.heading_rad) * out_x + math.sin(edge.heading_rad) * out_y > 0.9)
+        step_to(sim, 25)
+        local inside = assert(find_snake(sim:snapshot(), npc_id))
+        assert.is_near(0, angle_delta(edge.heading_rad, inside.heading_rad), 1e-9)
+        assert.is_true(boundary_distance(inside) < 5)
+        step_to(sim, 26)
+        local turning = assert(find_snake(sim:snapshot(), npc_id))
+        assert.is_near(math.rad(12), math.abs(angle_delta(inside.heading_rad, turning.heading_rad)), 1e-9)
+        return
+      end
+      if distance_m < 5 then low_m = offset_m else high_m = offset_m end
+    end
+    error("无法通过公开诱饵夹具到达 5 m 边界")
+  end)
 end)
 
 describe("server.arena 公开门面：NPC AI 无目标平滑漫游", function()
   local function run_wander(seed, ticks)
     local rng = new_script_rng()
+    rng.int_default = 830
     local sim = Core.Simulation.new({ seed = seed, rng = rng })
     spawn_observer(sim, rng)
-    local tracked = assert(find_isolated_npc(sim:snapshot(), 20, 25))
+    step_to(sim, 5)
+    local tracked = assert(find_isolated_npc(sim:snapshot(), 25, 25))
     local tracked_id = tracked.entity_id
+    rng:push_float(unit_for_natural_x(tracked.x_m + math.cos(tracked.heading_rad) * BASE_STEP_M))
+    rng:push_float(unit_for_natural_y(tracked.y_m + math.sin(tracked.heading_rad) * BASE_STEP_M))
+    step_to(sim, 7)
     local history = {}
-    for tick = 1, ticks do
-      if tick > 1 then
-        assert.are.equal(tick, sim:step())
-        -- 清除自然刷新物，确保该 NPC 全程处于无目标漫游状态。
-        for _, pickup in ipairs(sim:snapshot().pickups) do
-          assert.is_true(sim:remove_pickup(pickup.entity_id))
-        end
+    for index = 1, ticks do
+      local snapshot = sim:snapshot()
+      local now = assert(find_snake(snapshot, tracked_id))
+      assert.are.equal(Protocol.SKILLS.FIRE_RING, now.held_skill)
+      assert.is_true(boundary_distance(now) >= 5)
+      for _, pickup in ipairs(snapshot.pickups) do
+        assert.are.equal(Protocol.SKILLS.FIRE_RING, pickup.pickup_kind)
       end
-      local now = assert(find_snake(sim:snapshot(), tracked_id))
-      history[tick] = {
+      history[index] = {
         x_m = now.x_m,
         y_m = now.y_m,
         heading_rad = now.heading_rad,
       }
       sim:drain_events()
+      if index < ticks then sim:step() end
     end
     return tracked_id, history
   end
@@ -867,10 +742,6 @@ describe("server.arena 公开门面：NPC AI 攻击技能释放", function()
       local at_nine = sim:snapshot()
       local actor_nine = assert(find_snake(at_nine, npc_id))
       assert.are.equal(skill, actor_nine.held_skill)
-      assert.is_false(
-        Core.NPC.AI.should_cast(actor_nine, skill, at_nine.snakes),
-        "隔离 NPC 在 tick 9 不应有几何命中目标"
-      )
 
       local cast_tick = nil
       local previous_actor = actor_nine
@@ -967,7 +838,7 @@ describe("server.arena 公开门面：NPC AI 攻击技能释放", function()
 end)
 
 describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
-  it("固定种子脚本化：当前目标被移除后在非决策拍立即重选最近目标", function()
+  local function replace_target_on_side(side)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
     spawn_observer(sim, rng)
@@ -999,8 +870,8 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     local to_a_11 = direction_angle(npc11.x_m, npc11.y_m, target_a_x_m, target_a_y_m)
     local dir_a_x = math.cos(to_a_11)
     local dir_a_y = math.sin(to_a_11)
-    local target_b_x_m = npc11.x_m - dir_a_y * 4
-    local target_b_y_m = npc11.y_m + dir_a_x * 4
+    local target_b_x_m = npc11.x_m - dir_a_y * 4 * side
+    local target_b_y_m = npc11.y_m + dir_a_x * 4 * side
     rng:push_int(FOOD1_ROLL)
     rng:push_float(unit_for_natural_x(target_b_x_m))
     rng:push_float(unit_for_natural_y(target_b_y_m))
@@ -1018,10 +889,18 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     step_to(sim, 13)
     sim:drain_events()
     assert.is_not_nil(find_pickup(sim:snapshot(), target_a_id))
-    assert.is_true(sim:remove_pickup(target_a_id))
+    spawn_player_at(sim, rng, "collector", 14, target_a_x_m, target_a_y_m, to_a_11)
 
     assert.are.equal(14, sim:step())
-    sim:drain_events()
+    local collected = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    local collector = assert(sim:snapshot("collector").local_player)
+    local removed_by_collector = false
+    for _, event in ipairs(collected) do
+      if event.pickup_id == target_a_id and event.entity_id == collector.entity_id then
+        removed_by_collector = true
+      end
+    end
+    assert.is_true(removed_by_collector)
     local npc14 = assert(find_snake(sim:snapshot(), npc_id))
     local to_b_14 = direction_angle(npc14.x_m, npc14.y_m, target_b_x_m, target_b_y_m)
     assert.are.equal(15, sim:step())
@@ -1029,15 +908,25 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     assert.is_false(is_decision_tick(15))
     local npc15 = assert(find_snake(sim:snapshot(), npc_id))
     local to_b_15 = direction_angle(npc15.x_m, npc15.y_m, target_b_x_m, target_b_y_m)
+    local desired_turn = angle_delta(npc14.heading_rad, to_b_14)
+    local turn_limit = math.rad(12)
+    assert.is_true(math.abs(desired_turn) > turn_limit)
+    assert.is_near(desired_turn > 0 and turn_limit or -turn_limit,
+      angle_delta(npc14.heading_rad, npc15.heading_rad), 1e-9)
     assert.is_true(
       math.abs(angle_delta(npc15.heading_rad, to_b_15))
         < math.abs(angle_delta(npc14.heading_rad, to_b_14)),
       "目标 A 被移除后应立即转向最近目标 B"
     )
     assert.is_not_nil(find_pickup(sim:snapshot(), target_b_id))
+  end
+
+  it("固定种子脚本化：当前目标被移除后在非决策拍立即重选最近目标", function()
+    replace_target_on_side(1)
+    replace_target_on_side(-1)
   end)
 
-  it("固定种子脚本化：持有技能时跳过更近的 SkillPickup，改选合法食物目标", function()
+  local function prefer_legal_pickup(roll, kind)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
     spawn_observer(sim, rng)
@@ -1060,8 +949,8 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
 
     step_to(sim, 11)
     local npc11 = assert(find_snake(sim:snapshot(), npc_id))
-    local gold_x_m = npc11.x_m - math.cos(npc11.heading_rad) * 1.5
-    local gold_y_m = npc11.y_m - math.sin(npc11.heading_rad) * 1.5
+    local gold_x_m = npc11.x_m + math.sin(npc11.heading_rad) * 3
+    local gold_y_m = npc11.y_m - math.cos(npc11.heading_rad) * 3
     rng:push_int(901)
     rng:push_float(unit_for_natural_x(gold_x_m))
     rng:push_float(unit_for_natural_y(gold_y_m))
@@ -1083,7 +972,7 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     local food_angle_rad = npc17.heading_rad + math.pi / 2
     local food_x_m = npc17.x_m + math.cos(food_angle_rad) * 10
     local food_y_m = npc17.y_m + math.sin(food_angle_rad) * 10
-    rng:push_int(FOOD1_ROLL)
+    rng:push_int(roll)
     rng:push_float(unit_for_natural_x(food_x_m))
     rng:push_float(unit_for_natural_y(food_y_m))
     step_to(sim, 18)
@@ -1097,6 +986,7 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
       end
     end
     assert.is_not_nil(food_id)
+    assert.are.equal(kind, assert(find_pickup(sim:snapshot(), food_id)).pickup_kind)
     sim:drain_events()
 
     step_to(sim, 23)
@@ -1119,38 +1009,53 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     assert.is_true(is_decision_tick(24))
     local npc24 = assert(find_snake(sim:snapshot(), npc_id))
     local to_food_24 = direction_angle(npc24.x_m, npc24.y_m, food_x_m, food_y_m)
+    local to_gold_24 = direction_angle(npc24.x_m, npc24.y_m, gold_x_m, gold_y_m)
+    assert.is_true(angle_delta(npc24.heading_rad, to_food_24) > 0)
+    assert.is_true(angle_delta(npc24.heading_rad, to_gold_24) < 0)
     assert.are.equal(25, sim:step())
     local npc25 = assert(find_snake(sim:snapshot(), npc_id))
     local to_food_25 = direction_angle(npc25.x_m, npc25.y_m, food_x_m, food_y_m)
     assert.is_true(
       math.abs(angle_delta(npc25.heading_rad, to_food_25))
         < math.abs(angle_delta(npc24.heading_rad, to_food_24)),
-      "应改选并转向合法食物目标"
+      "应改选并转向合法目标：" .. kind
     )
     assert.is_not_nil(find_pickup(sim:snapshot(), gold_id))
     assert.is_not_nil(find_pickup(sim:snapshot(), food_id))
     assert.are.equal(Protocol.SKILLS.FIRE_RING, npc25.held_skill)
+  end
+
+  it("固定种子脚本化：持有技能时跳过更近的 SkillPickup，改选合法目标", function()
+    for _, row in ipairs({
+      { FOOD1_ROLL, Protocol.PICKUP_KINDS.FOOD1 },
+      { 550, Protocol.PICKUP_KINDS.FOOD3 },
+      { 650, Protocol.PICKUP_KINDS.FOOD5 },
+      { 700, Protocol.PICKUP_KINDS.SPEED_PICKUP },
+      { 750, Protocol.PICKUP_KINDS.SIZE_PICKUP },
+      { 800, Protocol.PICKUP_KINDS.MAGNET_PICKUP },
+    }) do
+      prefer_legal_pickup(row[1], row[2])
+    end
   end)
 
   it("固定种子脚本化：其他 NPC 将敌方 DisguiseMine 当作可追逐目标", function()
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
+    local function after_cast(roll)
+      local rng = new_script_rng()
+      local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
+      spawn_observer(sim, rng)
+      step_to(sim, 5)
+      local placer = assert(find_isolated_npc(sim:snapshot(), 20, 25))
+      rng:push_int(roll)
+      rng:push_float(unit_for_natural_x(placer.x_m + math.cos(placer.heading_rad) * BASE_STEP_M))
+      rng:push_float(unit_for_natural_y(placer.y_m + math.sin(placer.heading_rad) * BASE_STEP_M))
+      step_to(sim, 7)
+      local pickups = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+      assert.are.equal(1, #pickups)
+      assert.are.equal(placer.entity_id, pickups[1].entity_id)
+      return sim, placer.entity_id
+    end
 
-    local snapshot5 = sim:snapshot()
-    local placer = assert(find_isolated_npc(snapshot5, 20, 25))
-    local placer_id = placer.entity_id
-    local predicted_x_m = placer.x_m + math.cos(placer.heading_rad) * BASE_STEP_M
-    local predicted_y_m = placer.y_m + math.sin(placer.heading_rad) * BASE_STEP_M
-    rng:push_int(990)
-    rng:push_float(unit_for_natural_x(predicted_x_m))
-    rng:push_float(unit_for_natural_y(predicted_y_m))
-    assert.are.equal(6, sim:step())
-    assert.are.equal(7, sim:step())
-    local pickups = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
-    assert.are.equal(1, #pickups)
-    assert.are.equal(placer_id, pickups[1].entity_id)
+    local sim, placer_id = after_cast(990)
 
     local snapshot7 = sim:snapshot()
     local mine = nil
@@ -1194,6 +1099,15 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
         < math.abs(angle_delta(chaser9.heading_rad, to_mine_9)),
       "NPC 应转向追逐敌方 DisguiseMine"
     )
+    step_to(sim, 15)
+    local owner = assert(find_snake(sim:snapshot(), placer_id))
+    local control, control_id = after_cast(870)
+    assert.are.equal(Protocol.PLACED_KINDS.AUTO_TURRET, control:snapshot().placed[1].kind)
+    step_to(control, 15)
+    local control_owner = assert(find_snake(control:snapshot(), control_id))
+    assert.is_near(control_owner.heading_rad, owner.heading_rad, 1e-9, "放置者不应追逐自身地雷")
+    assert.is_near(control_owner.x_m, owner.x_m, 1e-9)
+    assert.is_near(control_owner.y_m, owner.y_m, 1e-9)
     local still_there = false
     for _, placed in ipairs(sim:snapshot().placed) do
       if placed.entity_id == mine.entity_id then
@@ -1202,6 +1116,63 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
       end
     end
     assert.is_true(still_there)
+  end)
+
+  it("炮台受击的 NPC 不会在决策拍掉头追逐自己的冷却 Food10", function()
+    local rng = new_script_rng()
+    rng.int_default = 830
+    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
+    spawn_observer(sim, rng)
+    step_to(sim, 5)
+    local npc = assert(find_isolated_npc(sim:snapshot(), 25, 25))
+    for _, feed in ipairs({ { tick = 6, roll = 830 }, { tick = 18, roll = 650 }, { tick = 24, roll = 650 } }) do
+      step_to(sim, feed.tick - 1)
+      local snake = assert(find_snake(sim:snapshot(), npc.entity_id))
+      rng:push_int(feed.roll)
+      rng:push_float(unit_for_natural_x(snake.x_m + math.cos(snake.heading_rad) * BASE_STEP_M))
+      rng:push_float(unit_for_natural_y(snake.y_m + math.sin(snake.heading_rad) * BASE_STEP_M))
+      step_to(sim, feed.tick + 1)
+    end
+    step_to(sim, 91)
+    sim:drain_events()
+    local before = assert(find_snake(sim:snapshot(), npc.entity_id))
+    assert.are.equal(20, before.score)
+    spawn_player_at(sim, rng, "turret_owner", 92, before.x_m + 7, before.y_m, math.pi)
+    step_to(sim, 95)
+    rng:push_int(870)
+    rng:push_float(unit_for_natural_x(before.x_m + 7 - BASE_STEP_M * 5))
+    rng:push_float(unit_for_natural_y(before.y_m))
+    step_to(sim, 97)
+    local turret_owner = assert(sim:snapshot("turret_owner").local_player)
+    assert.are.equal(Protocol.SKILLS.AUTO_TURRET,
+      assert(find_snake(sim:snapshot(), turret_owner.entity_id)).held_skill)
+    assert.is_true(sim:submit("turret_owner", Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, 3, {
+      request_id = "turret_owner:cast",
+      skill = Protocol.SKILLS.AUTO_TURRET,
+    }), 98))
+    step_to(sim, 99)
+    local snapshot = sim:snapshot()
+    local victim = assert(find_snake(snapshot, npc.entity_id))
+    assert.are.equal(10, victim.score)
+    local drop
+    for _, pickup in ipairs(snapshot.pickups) do
+      if pickup.cooldown_entity_id == npc.entity_id then drop = pickup end
+    end
+    assert.is_not_nil(drop)
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop.pickup_kind)
+    assert.are.equal(29, drop.cooldown_ticks)
+    local distance_m = math.sqrt((drop.x_m - victim.x_m)^2 + (drop.y_m - victim.y_m)^2)
+    assert.is_near(7 / 3, distance_m, 1e-8)
+    for _, pickup in ipairs(snapshot.pickups) do
+      if pickup.entity_id ~= drop.entity_id then
+        assert.is_true((pickup.x_m - victim.x_m)^2 + (pickup.y_m - victim.y_m)^2 > distance_m^2)
+      end
+    end
+    assert.are.equal(100, sim:step())
+    local after = assert(find_snake(sim:snapshot(), npc.entity_id))
+    local to_drop = direction_angle(after.x_m, after.y_m, drop.x_m, drop.y_m)
+    assert.is_near(math.pi, math.abs(angle_delta(after.heading_rad, to_drop)), 1e-8)
+    assert.are.equal(28, assert(find_pickup(sim:snapshot(), drop.entity_id)).cooldown_ticks)
   end)
 end)
 
@@ -1258,7 +1229,7 @@ describe("server.arena 公开门面：NPC AI 不做高级避蛇", function()
         local head_y_m = actor.y_m + math.sin(actor.heading_rad) * 6 + perp_y * 3
         local candidate_heading = math.atan(perp_y, perp_x)
         if is_safe_spawn_point(snapshot, head_x_m, head_y_m, candidate_heading, 5.01) then
-          assert.is_true(sim:set_permanent_levels("enemy", { SNAKE_BODY = 10 }))
+          assert.is_true(sim:set_account_context("enemy", { permanent_levels = { SNAKE_BODY = 10 } }))
           spawn_player_at(
             sim,
             rng,
@@ -1397,255 +1368,128 @@ describe("server.arena 公开门面：NPC AI 拾取即用技能", function()
   end
 end)
 
-describe("server.arena 公开门面：NPC AI 四种技能检测几何", function()
-  it("InkBomb 仅接受前方 15~25 m 且 ±30° 内的敌方蛇头（边界闭区间）", function()
-    local fn = Core.NPC.AI.is_in_ink_bomb_range
-    assert.is_function(fn)
-    local function inside(distance_m, angle_deg, heading_rad)
-      local x_m, y_m = point_at(distance_m, angle_deg, 0, 0, heading_rad)
-      return fn(0, 0, heading_rad or 0, x_m, y_m)
+describe("server.arena 公开门面：NPC 攻击技能决策拍几何边界", function()
+  local function polar(distance_m, angle_deg)
+    local angle_rad = math.rad(angle_deg)
+    return distance_m * math.cos(angle_rad), distance_m * math.sin(angle_rad)
+  end
+
+  local function prepare_boundary(group)
+    local rng = new_script_rng()
+    rng.int_default = 830
+    local sim = Core.Simulation.new({ seed = group.seed or FIXED_SEED, rng = rng })
+    spawn_observer(sim, rng)
+    step_to(sim, 5)
+    local npc = assert(find_isolated_npc(sim:snapshot(), 25, 25))
+    rng:push_int(group.roll)
+    rng:push_float(unit_for_natural_x(npc.x_m + math.cos(npc.heading_rad) * BASE_STEP_M))
+    rng:push_float(unit_for_natural_y(npc.y_m + math.sin(npc.heading_rad) * BASE_STEP_M))
+    step_to(sim, 7)
+    return sim, rng, npc
+  end
+
+  local function run_boundary(group, label, forward_m, lateral_m, expected, options)
+    options = options or {}
+    local sim, rng, npc = prepare_boundary(group)
+    step_to(sim, 17)
+    local actor = assert(find_snake(sim:snapshot(), npc.entity_id))
+    assert.are.equal(group.skill, actor.held_skill, label)
+    local dir_x, dir_y = math.cos(actor.heading_rad), math.sin(actor.heading_rad)
+    local at_x = actor.x_m + dir_x * BASE_STEP_M * 7
+    local at_y = actor.y_m + dir_y * BASE_STEP_M * 7
+    local target_x = at_x + dir_x * forward_m - dir_y * lateral_m
+    local target_y = at_y + dir_y * forward_m + dir_x * lateral_m
+    local heading = actor.heading_rad + (options.heading_offset or 0)
+    local moves = options.moves or 0
+    if 24 - moves <= 17 then sim, rng = prepare_boundary(group) end
+    if options.body then
+      assert.is_true(sim:set_account_context("target", { permanent_levels = { SNAKE_BODY = 10 } }))
     end
-    assert.is_true(inside(15.0, 0))
-    assert.is_true(inside(25.0, 0))
-    assert.is_true(inside(20.0, 30))
-    assert.is_true(inside(20.0, -30))
-    assert.is_true(inside(15.0, 30))
-    assert.is_false(inside(14.999, 0))
-    assert.is_false(inside(25.001, 0))
-    assert.is_false(inside(20.0, 30.5))
-    assert.is_false(inside(20.0, -30.5))
-    assert.is_false(inside(20.0, 150))
-    assert.is_true(inside(20.0, 0, math.pi / 2))
-    assert.is_false(inside(20.0, -90, math.pi / 2))
-    assert.is_false(inside(20.0, 180, math.pi / 2))
-  end)
-
-  it("MudSwamp 仅接受前方 5~15 m 且 ±45° 内的敌方蛇头（边界闭区间）", function()
-    local fn = Core.NPC.AI.is_in_mud_swamp_range
-    assert.is_function(fn)
-    local function inside(distance_m, angle_deg, heading_rad)
-      local x_m, y_m = point_at(distance_m, angle_deg, 0, 0, heading_rad)
-      return fn(0, 0, heading_rad or 0, x_m, y_m)
+    step_to(sim, 23 - moves)
+    sim:drain_events()
+    spawn_player_at(sim, rng, "target", 24 - moves,
+      target_x - math.cos(heading) * BASE_STEP_M * moves,
+      target_y - math.sin(heading) * BASE_STEP_M * moves, heading)
+    step_to(sim, 23)
+    for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
+      assert.are_not.equal(npc.entity_id, event.entity_id, label)
     end
-    assert.is_true(inside(5.0, 0))
-    assert.is_true(inside(15.0, 0))
-    assert.is_true(inside(10.0, 45))
-    assert.is_true(inside(10.0, -45))
-    assert.is_true(inside(5.0, 45))
-    assert.is_false(inside(4.999, 0))
-    assert.is_false(inside(15.001, 0))
-    assert.is_false(inside(10.0, 45.5))
-    assert.is_false(inside(10.0, -45.5))
-    assert.is_false(inside(10.0, 135))
-    assert.is_true(inside(10.0, 0, math.pi / 2))
-    assert.is_false(inside(10.0, -90, math.pi / 2))
+    assert.are.equal(24, sim:step())
+    local snapshot = sim:snapshot()
+    local caster = assert(find_snake(snapshot, npc.entity_id))
+    local target = assert(sim:snapshot("target").local_player)
+    local enemy = assert(find_snake(snapshot, target.entity_id))
+    assert.is_near(at_x, caster.x_m, 1e-8, label)
+    assert.is_near(at_y, caster.y_m, 1e-8, label)
+    assert.is_near(0, angle_delta(actor.heading_rad, caster.heading_rad), 1e-8, label)
+    assert.is_near(target_x, enemy.x_m, 1e-8, label)
+    assert.is_near(target_y, enemy.y_m, 1e-8, label)
+    if options.body then
+      assert.are.equal(11, #enemy.segments, label)
+      local tail = enemy.segments[#enemy.segments]
+      assert.is_true((tail.x_m - at_x) * dir_x + (tail.y_m - at_y) * dir_y < options.body, label)
+    end
+    local matched = false
+    for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
+      if event.entity_id == npc.entity_id then
+        assert.are.equal(group.skill, event.skill, label)
+        assert.are.equal(24, event.tick, label)
+        matched = true
+      end
+    end
+    assert.are.equal(expected, matched, label)
+    if expected then
+      assert.is_nil(caster.held_skill, label)
+    else
+      assert.are.equal(group.skill, caster.held_skill, label)
+    end
+  end
+
+  for _, group in ipairs({
+    { skill = Protocol.SKILLS.INK_BOMB, roll = 810, seed = 20261229,
+      near = 15, far = 25, angle = 30, center = 20 },
+    { skill = Protocol.SKILLS.MUD_SWAMP, roll = 850,
+      near = 5, far = 15, angle = 45, center = 10 },
+  }) do
+    it(group.skill .. " 扇形内外长宽边界由决策拍施放验证", function()
+      for _, row in ipairs({
+        { group.near, 0, true, { heading_offset = math.pi } },
+        { group.far, 0, true },
+        { group.near - 0.05, 0, false, { heading_offset = math.pi, moves = 3 } },
+        { group.far + 0.05, 0, false },
+        { group.center, group.angle, true },
+        { group.center, -group.angle, true },
+        { group.center, group.angle + 0.5, false },
+        { group.center, -group.angle - 0.5, false },
+        { group.center, 150, false },
+      }) do
+        local forward_m, lateral_m = polar(row[1], row[2])
+        run_boundary(group, row[1] .. " m / " .. row[2] .. "°", forward_m, lateral_m, row[3], row[4])
+      end
+      local body_group = { skill = group.skill, roll = group.roll, seed = 20261229 }
+      run_boundary(body_group, "仅蛇身进入扇形", group.far + 1, 0, false, { body = group.far })
+    end)
+  end
+
+  it("FireRing 只识别 5 m 闭圆内的敌方蛇头", function()
+    local group = { skill = Protocol.SKILLS.FIRE_RING, roll = 830 }
+    run_boundary(group, "正前方 5 m", 5, 0, true, { heading_offset = math.pi })
+    run_boundary(group, "侧方 5 m", 3, 4, true, { heading_offset = math.pi, moves = 3 })
+    run_boundary(group, "圈外 5.05 m", 5.05, 0, false, { heading_offset = math.pi })
+    run_boundary(group, "仅蛇身入圈", 6, 0, false, { body = 5 })
   end)
 
-  it("FireRing 仅接受以自身为圆心 5 m 圆内的敌方蛇头（边界闭区间）", function()
-    local fn = Core.NPC.AI.is_in_fire_ring_range
-    assert.is_function(fn)
-    assert.is_true(fn(0, 0, 0, 5.0, 0))
-    assert.is_true(fn(0, 0, 0, 0, -5.0))
-    assert.is_true(fn(0, 0, 0, 3.0, 4.0))
-    assert.is_true(fn(10, -10, math.pi, 10, -15))
-    assert.is_false(fn(0, 0, 0, 3.0, 4.001))
-    assert.is_false(fn(0, 0, 0, 5.001, 0))
-    assert.is_false(fn(10, -10, math.pi, 10, -15.001))
-  end)
-
-  it("Scalpel 仅接受前方 10 m × 2 m 矩形内的点（含侧边与端点）", function()
-    local fn = Core.NPC.AI.is_in_scalpel_slash
-    assert.is_function(fn)
-    assert.is_true(fn(0, 0, 0, 10.0, 1.0))
-    assert.is_true(fn(0, 0, 0, 10.0, -1.0))
-    assert.is_true(fn(0, 0, 0, 0.0, 1.0))
-    assert.is_true(fn(0, 0, 0, 5.0, 0.0))
-    assert.is_false(fn(0, 0, 0, 10.0, 1.001))
-    assert.is_false(fn(0, 0, 0, 10.0, -1.001))
-    assert.is_false(fn(0, 0, 0, 10.001, 0.0))
-    assert.is_false(fn(0, 0, 0, -0.001, 0.0))
-    assert.is_false(fn(0, 0, 0, 5.0, 1.001))
-    assert.is_true(fn(0, 0, math.pi / 2, 1.0, 5.0))
-    assert.is_false(fn(0, 0, math.pi / 2, 1.001, 5.0))
-    assert.is_false(fn(0, 0, math.pi / 2, -1.001, 5.0))
+  it("Scalpel 识别闭矩形两侧边界与单独入界的敌方蛇身", function()
+    local group = { skill = Protocol.SKILLS.SCALPEL, roll = 890 }
+    for _, sign in ipairs({ -1, 1 }) do
+      run_boundary(group, "端点与侧边 " .. sign, 10, sign, true)
+      run_boundary(group, "侧边外 " .. sign, 10, sign * 1.05, false)
+    end
+    run_boundary(group, "仅蛇身入界", 11.5, 0, true, { body = 10 })
+    run_boundary(group, "蛇头蛇身均在侧边外", 11.5, 1.05, false, { body = 10 })
+    run_boundary(group, "矩形后端闭边界", 0, 1, true, { heading_offset = -math.pi / 2, moves = 15 })
+    run_boundary(group, "矩形后端外", -0.05, 1, false, { heading_offset = -math.pi / 2, moves = 15 })
+    run_boundary(group, "矩形前端外", 10.05, 0, false, { heading_offset = math.pi })
   end)
 end)
-
-describe("server.arena 公开门面：NPC AI 技能释放判定", function()
-  local npc = { entity_id = 1, x_m = 0, y_m = 0, heading_rad = 0, in_use = true }
-
-  it("Buff 类与放置类技能拾取即用，攻击类无目标时不释放", function()
-    local fn = Core.NPC.AI.should_cast
-    assert.is_function(fn)
-    for _, skill in ipairs({
-      Protocol.SKILLS.GOLDEN_BELL,
-      Protocol.SKILLS.VACUUM,
-      Protocol.SKILLS.SPEED_BOOTS,
-      Protocol.SKILLS.GIANTIZE,
-      Protocol.SKILLS.AUTO_TURRET,
-      Protocol.SKILLS.DISGUISE_MINE,
-    }) do
-      assert.is_true(fn(npc, skill, {}), skill)
-      assert.is_true(fn(npc, skill, nil), skill)
-    end
-    for _, skill in ipairs({
-      Protocol.SKILLS.INK_BOMB,
-      Protocol.SKILLS.MUD_SWAMP,
-      Protocol.SKILLS.FIRE_RING,
-      Protocol.SKILLS.SCALPEL,
-    }) do
-      assert.is_false(fn(npc, skill, {}), skill)
-      assert.is_false(fn(npc, skill, nil), skill)
-    end
-    assert.is_false(fn(npc, "UnknownSkill", { enemy_head(2, 1, 0) }))
-  end)
-
-  it("InkBomb 与 MudSwamp 多目标中命中任一敌方蛇头即释放，自身与仅蛇身不触发", function()
-    local fn = Core.NPC.AI.should_cast
-    for _, skill in ipairs({ Protocol.SKILLS.INK_BOMB, Protocol.SKILLS.MUD_SWAMP }) do
-      local inside_distance_m = skill == Protocol.SKILLS.INK_BOMB and 20 or 10
-      local outside_distance_m = skill == Protocol.SKILLS.INK_BOMB and 30 or 3
-      local outside_angle = skill == Protocol.SKILLS.INK_BOMB and 50 or 60
-
-      local self_inside = enemy_head(npc.entity_id, inside_distance_m, 0)
-      assert.is_false(fn(npc, skill, { self_inside }), skill .. " 不应检测自身")
-      local outside_only = {
-        enemy_head(2, outside_distance_m, 0),
-        enemy_head(3, inside_distance_m, outside_angle),
-      }
-      assert.is_false(fn(npc, skill, outside_only), skill .. " 区域外不应释放")
-      local multi_target = {
-        enemy_head(2, outside_distance_m, 0),
-        enemy_head(3, inside_distance_m, 0),
-        enemy_head(4, inside_distance_m, 0),
-      }
-      assert.is_true(fn(npc, skill, multi_target), skill .. " 多目标应释放")
-
-      local body_only = {
-        entity_id = 2,
-        in_use = true,
-        x_m = outside_distance_m,
-        y_m = 0,
-        segments = {
-          { x_m = inside_distance_m, y_m = 0 },
-        },
-      }
-      assert.is_false(fn(npc, skill, { body_only }), skill .. " 仅蛇身不应触发")
-    end
-  end)
-
-  it("FireRing 多目标中仅 5 m 圆内敌方蛇头触发，蛇身不触发", function()
-    local fn = Core.NPC.AI.should_cast
-    assert.is_true(fn(npc, Protocol.SKILLS.FIRE_RING, {
-      enemy_head(2, 6, 0),
-      enemy_head(3, 5, 0),
-    }))
-    assert.is_false(fn(npc, Protocol.SKILLS.FIRE_RING, {
-      enemy_head(2, 6, 0),
-    }))
-    assert.is_false(fn(npc, Protocol.SKILLS.FIRE_RING, {
-      {
-        entity_id = 2,
-        in_use = true,
-        x_m = 6,
-        y_m = 0,
-        segments = { { x_m = 1, y_m = 0 } },
-      },
-    }))
-  end)
-
-  it("Scalpel 同时识别敌方蛇头与蛇身节，并兼容内部数组形态", function()
-    local fn = Core.NPC.AI.should_cast
-    assert.is_true(fn(npc, Protocol.SKILLS.SCALPEL, {
-      enemy_head(2, 9, 0),
-      enemy_head(3, 20, 0),
-    }))
-    assert.is_true(fn(npc, Protocol.SKILLS.SCALPEL, {
-      {
-        entity_id = 2,
-        in_use = true,
-        x_m = 20,
-        y_m = 0,
-        segments = { { x_m = 10, y_m = 1 } },
-      },
-    }))
-    assert.is_true(fn(npc, Protocol.SKILLS.SCALPEL, {
-      {
-        entity_id = 2,
-        in_use = true,
-        x_m = 20,
-        y_m = 0,
-        segment_count = 1,
-        segment_x_m = { 5 },
-        segment_y_m = { -1 },
-      },
-    }))
-    assert.is_false(fn(npc, Protocol.SKILLS.SCALPEL, {
-      {
-        entity_id = 2,
-        in_use = true,
-        x_m = 20,
-        y_m = 0,
-        segments = { { x_m = 10.5, y_m = 1.2 } },
-      },
-    }))
-    assert.is_false(fn(npc, Protocol.SKILLS.SCALPEL, {
-      {
-        entity_id = 2,
-        in_use = false,
-        x_m = 5,
-        y_m = 0,
-        segments = {},
-      },
-    }, 1))
-  end)
-end)
-
-describe("server.arena 公开门面：NPC AI 技能检测元数据", function()
-  it("攻击类技能经共享映射解析检测器、查询半径与蛇身节策略，未知技能返回 nil", function()
-    local ai = Core.NPC.AI
-    assert.is_function(ai.resolve_skill_detector)
-    local scalpel_query_radius_m = math.sqrt(
-      AI.SCALPEL_DETECT_LENGTH_M * AI.SCALPEL_DETECT_LENGTH_M
-        + (AI.SCALPEL_DETECT_WIDTH_M / 2) * (AI.SCALPEL_DETECT_WIDTH_M / 2)
-    )
-    local cases = {
-      {
-        skill = Protocol.SKILLS.INK_BOMB,
-        detect = ai.is_in_ink_bomb_range,
-        query_radius_m = AI.INK_BOMB_MAX_RANGE_M,
-        checks_segments = false,
-      },
-      {
-        skill = Protocol.SKILLS.MUD_SWAMP,
-        detect = ai.is_in_mud_swamp_range,
-        query_radius_m = AI.MUD_SWAMP_MAX_RANGE_M,
-        checks_segments = false,
-      },
-      {
-        skill = Protocol.SKILLS.FIRE_RING,
-        detect = ai.is_in_fire_ring_range,
-        query_radius_m = AI.FIRE_RING_DETECT_RADIUS_M,
-        checks_segments = false,
-      },
-      {
-        skill = Protocol.SKILLS.SCALPEL,
-        detect = ai.is_in_scalpel_slash,
-        query_radius_m = scalpel_query_radius_m,
-        checks_segments = true,
-      },
-    }
-    for _, case in ipairs(cases) do
-      local detector = ai.resolve_skill_detector(case.skill)
-      assert.is_table(detector, case.skill)
-      assert.are.equal(case.detect, detector.detect, case.skill)
-      assert.are.equal(case.query_radius_m, detector.query_radius_m, case.skill)
-      assert.are.equal(case.checks_segments, detector.checks_segments, case.skill)
-    end
-    assert.is_nil(ai.resolve_skill_detector(Protocol.SKILLS.GOLDEN_BELL))
-    assert.is_nil(ai.resolve_skill_detector("UnknownSkill"))
-    assert.is_nil(ai.resolve_skill_detector(nil))
-  end)
-end)
-
 

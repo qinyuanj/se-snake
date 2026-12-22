@@ -314,8 +314,8 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     })
     local sim = Core.Simulation.new({
       rng = rng,
-      permanent_upgrades = { ["acc-1"] = upgrades },
     })
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = upgrades }))
     spawn_at_wall(sim, "acc-1")
 
     local initial = sim:snapshot("acc-1")
@@ -408,8 +408,8 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     })
     local sim = Core.Simulation.new({
       rng = rng,
-      permanent_upgrades = { ["acc-1"] = upgrades },
     })
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = upgrades }))
     spawn_at_wall(sim, "acc-1")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
     step_until_tick(sim, death_tick)
@@ -643,7 +643,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(9, player.gold_beans)
     assert.are.equal(120, player.paradise_coins)
     assert.are.equal(3, player.lifetime_revive_count)
-    assert.is_true(sim:set_permanent_levels("acc-1", { SPEED = 2 }))
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { SPEED = 2 } }))
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = 10 }))
     local updated = sim:snapshot("acc-1").local_player
     assert.are.equal(10, updated.gold_beans)

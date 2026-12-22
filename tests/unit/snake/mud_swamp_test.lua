@@ -2,29 +2,18 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
-local ArenaScenarios = require("tests.support.arena_scenarios")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
-local TICK_RATE = Config.TICK_RATE
-local FIRST_NATURAL_SPAWN_TICK = assert(math.tointeger(
-  TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
-))
+local TICK_RATE = Helpers.TICK_RATE
+local FIRST_NATURAL_SPAWN_TICK = Helpers.NATURAL_SPAWN_INTERVAL_TICKS
 local UNIT_CENTER = 0.5
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SPAWN_MARGIN_M = Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MIN_X_M = -HALF_WIDTH_M + SPAWN_MARGIN_M
-local SAFE_MAX_X_M = HALF_WIDTH_M - SPAWN_MARGIN_M
-local SAFE_MIN_Y_M = -HALF_HEIGHT_M + SPAWN_MARGIN_M
-local SAFE_MAX_Y_M = HALF_HEIGHT_M - SPAWN_MARGIN_M
-local POOL_MARGIN_M = Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local POOL_MIN_X_M = -HALF_WIDTH_M + POOL_MARGIN_M
-local POOL_MAX_X_M = HALF_WIDTH_M - POOL_MARGIN_M
-local POOL_MIN_Y_M = -HALF_HEIGHT_M + POOL_MARGIN_M
-local POOL_MAX_Y_M = HALF_HEIGHT_M - POOL_MARGIN_M
-local BASE_SPEED_MPS = Formulas.effectiveSpeedMps(0, 0, false, false, false)
-local BASE_STEP_M = BASE_SPEED_MPS / TICK_RATE
+local SAFE_MAX_X_M = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M
+local SAFE_MAX_Y_M = HALF_HEIGHT_M - Config.SPAWN.BOUNDARY_MARGIN_M
+local BASE_STEP_M = Helpers.BASE_STEP_M
 local MUD_SPEED_MPS = Config.SPECIAL_OVERRIDES.ENEMY_MUD_SWAMP.SPEED_MPS
 local MUD_STEP_M = MUD_SPEED_MPS / TICK_RATE
 local COLLISION_OFFSET_M = 0.3
@@ -33,48 +22,17 @@ local GOLDEN_BELL_ROLL = 901
 local SPEED_BOOTS_ROLL = 941
 local FOOD1_ROLL = 1
 
-local function unit_for_x(x_m)
-  return (x_m - POOL_MIN_X_M) / (POOL_MAX_X_M - POOL_MIN_X_M)
-end
-
-local function unit_for_y(y_m)
-  return (y_m - POOL_MIN_Y_M) / (POOL_MAX_Y_M - POOL_MIN_Y_M)
-end
-
-local function safe_spawn_unit_for_x(x_m)
-  return (x_m - SAFE_MIN_X_M) / (SAFE_MAX_X_M - SAFE_MIN_X_M)
-end
-
-local function safe_spawn_unit_for_y(y_m)
-  return (y_m - SAFE_MIN_Y_M) / (SAFE_MAX_Y_M - SAFE_MIN_Y_M)
-end
-
-local function enter_message(seq, request_id)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
-    request_id = request_id,
-  })
-end
-
-local function select_color_message(seq, request_id, color_index)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
-    request_id = request_id,
-    color_index = color_index,
-  })
-end
-
-local function cast_skill_message(seq, request_id, skill)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
-    request_id = request_id,
-    skill = skill,
-  })
-end
-
-local function direction_message(seq, direction_x, direction_y)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, seq, {
-    direction_x = direction_x,
-    direction_y = direction_y,
-  })
-end
+local unit_for_x = Helpers.unit_for_natural_x
+local unit_for_y = Helpers.unit_for_natural_y
+local safe_spawn_unit_for_x = Helpers.unit_for_spawn_x
+local safe_spawn_unit_for_y = Helpers.unit_for_spawn_y
+local enter_message = Helpers.enter_message
+local select_color_message = Helpers.select_color_message
+local cast_skill_message = Helpers.cast_skill_message
+local direction_message = Helpers.direction_message
+local step_to = Helpers.step_to
+local find_snake = Helpers.find_snake
+local distance_between = Helpers.distance_between
 
 local function spawn_snake(sim, account_id, color_index, tick)
   assert.are.equal(true, sim:submit(
@@ -89,33 +47,10 @@ local function spawn_snake(sim, account_id, color_index, tick)
   ))
 end
 
-local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
-  assert.are.equal(target_tick, tick)
-end
-
-local function find_snake(snapshot, account_id)
-  for i = 1, #snapshot.snakes do
-    if snapshot.snakes[i].account_id == account_id then
-      return snapshot.snakes[i]
-    end
-  end
-  return nil
-end
-
 local function is_inside_mud(snake, placed)
   local dx_m = snake.x_m - placed.x_m
   local dy_m = snake.y_m - placed.y_m
   return dx_m * dx_m + dy_m * dy_m <= placed.radius_m * placed.radius_m
-end
-
-local function distance_between(first, second)
-  local dx_m = first.x_m - second.x_m
-  local dy_m = first.y_m - second.y_m
-  return math.sqrt(dx_m * dx_m + dy_m * dy_m)
 end
 
 local function orbit_b_to(sim, target_tick, center_x_m, center_y_m, on_before_step)
@@ -426,7 +361,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.is_true(b_at_landing.buffs.protection_ticks > 0)
     assert.is_false(a_at_landing.buffs.mud_slowed)
     assert.is_false(b_at_landing.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_at_landing))
     assert.is_near(
       before_landing.placed[1].x_m,
       landed_mud.x_m,
@@ -463,7 +397,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.is_true(is_inside_mud(a_protected, protected.placed[1]))
     assert.is_false(b_protected.buffs.mud_slowed)
     assert.is_false(a_protected.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_protected))
 
     step_to(sim, 90)
     local before_unprotect = sim:snapshot()
@@ -472,7 +405,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(1, b_before_unprotect.buffs.protection_ticks)
     assert.is_true(is_inside_mud(b_before_unprotect, before_unprotect.placed[1]))
     assert.is_false(b_before_unprotect.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_before_unprotect))
 
     step_to(sim, 91)
     local unprotected = sim:snapshot()
@@ -483,8 +415,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.is_true(is_inside_mud(a_unprotected, unprotected.placed[1]))
     assert.is_true(b_unprotected.buffs.mud_slowed)
     assert.is_false(a_unprotected.buffs.mud_slowed)
-    assert.are.equal(MUD_SPEED_MPS, Core.Attributes.speed_mps(b_unprotected))
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(a_unprotected))
     assert.is_near(b_before_unprotect.x_m + MUD_STEP_M, b_unprotected.x_m, 1e-9)
     assert.is_near(a_before_unprotect.x_m + BASE_STEP_M, a_unprotected.x_m, 1e-9)
     sim:drain_events()
@@ -505,7 +435,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(full_boot_ticks, b_mud_with_boots.buffs.speed_boots_ticks)
     assert.is_true(is_inside_mud(b_mud_with_boots, mud_with_boots.placed[1]))
     assert.is_true(b_mud_with_boots.buffs.mud_slowed)
-    assert.are.equal(MUD_SPEED_MPS, Core.Attributes.speed_mps(b_mud_with_boots))
     assert.is_near(b_unprotected.x_m + MUD_STEP_M, b_mud_with_boots.x_m, 1e-9)
     assert.is_near(a_unprotected.x_m + BASE_STEP_M, a_mud_with_boots.x_m, 1e-9)
     assert.is_false(a_mud_with_boots.buffs.mud_slowed)
@@ -527,11 +456,9 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.is_false(is_inside_mud(b_after_exit, after_exit.placed[1]))
     assert.is_false(b_after_exit.buffs.mud_slowed)
     local boosted_speed_mps = Formulas.effectiveSpeedMps(0, 0, true, false, false)
-    assert.are.equal(boosted_speed_mps, Core.Attributes.speed_mps(b_after_exit))
     assert.is_near(b_before_exit.x_m + boosted_speed_mps / TICK_RATE, b_after_exit.x_m, 1e-9)
     assert.is_true(is_inside_mud(a_after_exit, after_exit.placed[1]))
     assert.is_false(a_after_exit.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(a_after_exit))
     assert.is_near(a_before_exit.x_m + BASE_STEP_M, a_after_exit.x_m, 1e-9)
   end)
 
@@ -623,7 +550,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.is_true(b_at_landing.buffs.protection_ticks > 0)
     assert.is_true(is_inside_mud(b_at_landing, landed.placed[1]))
     assert.is_false(b_at_landing.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_at_landing))
 
     orbit_b_to(sim, 90, mud_x_m, mud_y_m)
     local protected = sim:snapshot()
@@ -631,7 +557,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(1, b_protected.buffs.protection_ticks)
     assert.is_true(is_inside_mud(b_protected, protected.placed[1]))
     assert.is_false(b_protected.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_protected))
 
     orbit_b_to(sim, 91, mud_x_m, mud_y_m)
     local unprotected = sim:snapshot()
@@ -639,7 +564,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(0, b_unprotected.buffs.protection_ticks)
     assert.is_true(is_inside_mud(b_unprotected, unprotected.placed[1]))
     assert.is_true(b_unprotected.buffs.mud_slowed)
-    assert.are.equal(MUD_SPEED_MPS, Core.Attributes.speed_mps(b_unprotected))
     assert.is_near(MUD_STEP_M, distance_between(b_protected, b_unprotected), 1e-9)
 
     orbit_b_to(sim, 92, mud_x_m, mud_y_m, function(next_tick)
@@ -659,7 +583,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(full_golden_bell_ticks, b_guarded.buffs.golden_bell_ticks)
     assert.is_true(is_inside_mud(b_guarded, guarded.placed[1]))
     assert.is_false(b_guarded.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_guarded))
     assert.is_near(BASE_STEP_M, distance_between(b_unprotected, b_guarded), 1e-9)
     local golden_bell_events = sim:drain_events()
     assert.are.equal(1, #golden_bell_events)
@@ -676,7 +599,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(1, b_bell_last_tick.buffs.golden_bell_ticks)
     assert.is_true(is_inside_mud(b_bell_last_tick, bell_last_tick.placed[1]))
     assert.is_false(b_bell_last_tick.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_bell_last_tick))
     assert.is_near(BASE_STEP_M, distance_between(b_before_bell_end, b_bell_last_tick), 1e-9)
 
     orbit_b_to(sim, 392, mud_x_m, mud_y_m)
@@ -685,7 +607,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(0, b_bell_expired.buffs.golden_bell_ticks)
     assert.is_true(is_inside_mud(b_bell_expired, bell_expired.placed[1]))
     assert.is_true(b_bell_expired.buffs.mud_slowed)
-    assert.are.equal(MUD_SPEED_MPS, Core.Attributes.speed_mps(b_bell_expired))
     assert.is_near(MUD_STEP_M, distance_between(b_bell_last_tick, b_bell_expired), 1e-9)
     assert.are.equal(1, #bell_expired.placed)
   end)
@@ -738,7 +659,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(0, b_at_cast.buffs.protection_ticks)
     assert.is_true(is_inside_mud(b_at_cast, placed))
     assert.is_false(b_at_cast.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_at_cast))
     assert.is_near(b_before_cast.x_m + BASE_STEP_M, b_at_cast.x_m, 1e-9)
     sim:drain_events()
 
@@ -755,7 +675,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(1, last_landing_tick.placed[1].activation_ticks)
     assert.is_true(is_inside_mud(b_last_landing, last_landing_tick.placed[1]))
     assert.is_false(b_last_landing.buffs.mud_slowed)
-    assert.are.equal(BASE_SPEED_MPS, Core.Attributes.speed_mps(b_last_landing))
     assert.is_near(
       b_before_last_landing.x_m + BASE_STEP_M,
       b_last_landing.x_m,
@@ -768,7 +687,6 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(0, landed.placed[1].activation_ticks)
     assert.is_true(is_inside_mud(b_landed, landed.placed[1]))
     assert.is_true(b_landed.buffs.mud_slowed)
-    assert.are.equal(MUD_SPEED_MPS, Core.Attributes.speed_mps(b_landed))
     assert.is_near(b_last_landing.x_m + MUD_STEP_M, b_landed.x_m, 1e-9)
   end)
 
@@ -808,16 +726,107 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
   end)
 
   it("放置物记录 owner_account_id，同账号复活后的新实体 ID 不被自己旧泥坑减速", function()
-    local result = ArenaScenarios.same_account_revive_mud_swamp()
-    assert.are.equal("acc-owner", result.placed_owner_account_id)
-    assert.is_true(result.revived_entity_id ~= result.old_entity_id)
-    local expected_activation_tick = 10 + assert(math.tointeger(
-      Config.SKILLS.MudSwamp.LANDING_S * TICK_RATE
+    -- 走真实公开 Simulation：施放泥坑 → 贴墙阵亡 → 乐园币复活获得新实体 ID → 保护到期后新实体入旧坑不减速，敌方入同坑锁速 5 m/s。
+    local owner_spawn = { x_m = 82, y_m = 0, heading_rad = 0 }
+    local enemy_spawn = { x_m = 60, y_m = 0, heading_rad = 0 }
+    local pickup_x_m, pickup_y_m = Helpers.snake_position_after_moves(owner_spawn, FIRST_NATURAL_SPAWN_TICK)
+    local sim = Core.Simulation.new({
+      rng = Helpers.build_rng({ owner_spawn, enemy_spawn }, {
+        [1] = { roll = MUD_SWAMP_ROLL, x_m = pickup_x_m, y_m = pickup_y_m },
+      }),
+    })
+    assert.is_true(sim:set_account_context("acc-owner", { paradise_coins = 1000 }))
+    Helpers.submit_spawns(sim, { "acc-owner", "acc-enemy" }, nil, 1)
+    step_to(sim, 1)
+    local old_entity_id = find_snake(sim:snapshot(), "acc-owner").entity_id
+    sim:drain_events()
+
+    step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
+    assert.are.equal(Protocol.SKILLS.MUD_SWAMP, find_snake(sim:snapshot(), "acc-owner").held_skill)
+    assert.is_true(sim:submit(
+      "acc-owner",
+      cast_skill_message(3, "owner-mud-cast", Protocol.SKILLS.MUD_SWAMP),
+      FIRST_NATURAL_SPAWN_TICK + 2
     ))
-    assert.are.equal(expected_activation_tick, result.activation_tick)
-    assert.are.equal(expected_activation_tick, result.update_tick)
-    assert.is_true(result.update_tick < result.expires_tick)
-    assert.is_false(result.revived_mud_slowed)
-    assert.is_true(result.enemy_mud_slowed)
+    step_to(sim, FIRST_NATURAL_SPAWN_TICK + 2)
+    local mud = sim:snapshot().placed[1]
+    assert.is_not_nil(mud)
+    assert.are.equal(old_entity_id, mud.owner_id)
+    local mud_x_m, mud_y_m = mud.x_m, mud.y_m
+
+    -- 引导 acc-enemy 保持在泥坑附近，等第 91 拍出生保护到期让贴墙的 acc-owner 真实撞墙阵亡。
+    local death_tick = 1 + Helpers.SPAWN_PROTECTION_TICKS
+    local tick = sim:snapshot().tick
+    while tick < death_tick do
+      local snap = sim:snapshot()
+      local enemy = find_snake(snap, "acc-enemy")
+      if enemy ~= nil and distance_between(enemy, { x_m = mud_x_m, y_m = mud_y_m }) > 1.0 then
+        Helpers.steer_to(sim, "acc-enemy", mud_x_m, mud_y_m, tick + 1, 100 + tick)
+      end
+      tick = sim:step()
+    end
+    assert.is_nil(find_snake(sim:snapshot(), "acc-owner"), "acc-owner 应在保护到期后真实撞墙阵亡")
+
+    -- 立即经公开协议 choose_revive 复活，获得新实体 ID，并保持两蛇在泥坑中直到复活保护期结束。
+    local revive_tick = death_tick + 1
+    assert.is_true(sim:submit(
+      "acc-owner",
+      Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+        request_id = "owner-revive",
+        mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+      }),
+      revive_tick
+    ))
+    step_to(sim, revive_tick)
+    local revived = find_snake(sim:snapshot(), "acc-owner")
+    assert.is_not_nil(revived)
+    assert.is_true(revived.entity_id ~= old_entity_id, "复活后必须分配新实体 ID")
+
+    -- 引导复活后的新实体与敌方蛇各自驶入旧泥坑内不同落点（避免互撞），直到保护到期且双方均位于旧泥坑内。
+    local owner_target_x_m = mud_x_m - 2.0
+    local owner_target_y_m = mud_y_m + 2.0
+    local enemy_target_x_m = mud_x_m - 2.0
+    local enemy_target_y_m = mud_y_m - 2.0
+    tick = revive_tick
+    local max_wait_tick = revive_tick + 360
+    while tick < max_wait_tick do
+      local snap = sim:snapshot()
+      local owner_now = find_snake(snap, "acc-owner")
+      local enemy_now = find_snake(snap, "acc-enemy")
+      local mud_now = snap.placed[1]
+      if owner_now ~= nil and enemy_now ~= nil and mud_now ~= nil
+        and owner_now.buffs.protection_ticks == 0
+        and enemy_now.buffs.protection_ticks == 0
+        and distance_between(owner_now, { x_m = owner_target_x_m, y_m = owner_target_y_m }) < 1.0
+        and distance_between(enemy_now, { x_m = enemy_target_x_m, y_m = enemy_target_y_m }) < 1.0
+      then
+        break
+      end
+      Helpers.steer_to(sim, "acc-owner", owner_target_x_m, owner_target_y_m, tick + 1, 2000 + tick)
+      Helpers.steer_to(sim, "acc-enemy", enemy_target_x_m, enemy_target_y_m, tick + 1, 3000 + tick)
+      tick = sim:step()
+    end
+    local before_check = sim:snapshot()
+    local owner_before = find_snake(before_check, "acc-owner")
+    local enemy_before = find_snake(before_check, "acc-enemy")
+    assert.are.equal(1, #before_check.placed)
+    assert.are.equal(0, owner_before.buffs.protection_ticks)
+    assert.are.equal(0, enemy_before.buffs.protection_ticks)
+    assert.is_true(is_inside_mud(owner_before, before_check.placed[1]))
+    assert.is_true(is_inside_mud(enemy_before, before_check.placed[1]))
+
+    -- 再推进一拍：新实体同账号仍免疫自己旧泥坑（按 10 m/s 前进），敌方在同一泥坑被锁速 5 m/s。
+    Helpers.steer_to(sim, "acc-owner", owner_target_x_m - 10, owner_target_y_m, tick + 1, 4001)
+    Helpers.steer_to(sim, "acc-enemy", enemy_target_x_m - 10, enemy_target_y_m, tick + 1, 4002)
+    step_to(sim, tick + 1)
+    local after_check = sim:snapshot()
+    local owner_after = find_snake(after_check, "acc-owner")
+    local enemy_after = find_snake(after_check, "acc-enemy")
+    assert.is_true(is_inside_mud(owner_after, after_check.placed[1]))
+    assert.is_true(is_inside_mud(enemy_after, after_check.placed[1]))
+    assert.is_false(owner_after.buffs.mud_slowed)
+    assert.is_true(enemy_after.buffs.mud_slowed)
+    assert.is_near(BASE_STEP_M, distance_between(owner_before, owner_after), 1e-6)
+    assert.is_near(MUD_STEP_M, distance_between(enemy_before, enemy_after), 1e-6)
   end)
 end)

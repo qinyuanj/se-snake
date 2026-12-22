@@ -904,18 +904,6 @@ local FORBIDDEN_MODULE_EDGES = {
 -- 过渡白名单：以下支撑层夹具仍直接构造内部状态，待支撑层门面收敛后逐条删除。
 -- 只放行已核实的精确文件与模块集合；文件内新增其他深 require 或任何白名单外文件深 require 均立即报错。
 local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
-  ["tests/support/arena_scenarios.lua"] = {
-    reason = "场景夹具直接注入各内部子系统状态，待场景夹具迁移公开门面后移除。",
-    modules = {
-      ["server.arena.state"] = true,
-      ["server.arena.spawn"] = true,
-      ["server.arena.collision"] = true,
-      ["server.arena.events"] = true,
-      ["server.arena.drop_pool"] = true,
-      ["server.arena.absorption"] = true,
-      ["server.arena.mud_swamp"] = true,
-    },
-  },
   ["tests/support/full_room.lua"] = {
     reason = "满房性能夹具经公开 Simulation 建房，仅保留满载掉落、放置物与 NPC 压测装配所需的最小内部依赖。",
     modules = {
@@ -931,24 +919,6 @@ local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
       ["server.gate.persistence"] = true,
       ["server.gate.purchase"] = true,
       ["server.gate.transactions"] = true,
-    },
-  },
-  ["tests/support/tick_timer_scenarios.lua"] = {
-    reason = "定时器阶段场景夹具直接替换内部阶段处理器，待阶段测试公开接缝收敛后移除。",
-    modules = {
-      ["server.arena.state"] = true,
-      ["server.arena.commands"] = true,
-      ["server.arena.events"] = true,
-      ["server.arena.tick"] = true,
-      ["server.arena.auto_turret"] = true,
-      ["server.arena.disguise_mine"] = true,
-      ["server.arena.skills"] = true,
-      ["server.arena.drop_pool"] = true,
-      ["server.arena.mud_swamp"] = true,
-      ["server.arena.area_skills"] = true,
-      ["server.arena.snapshot"] = true,
-      ["server.arena.session"] = true,
-      ["server.arena.revive"] = true,
     },
   },
 }
@@ -1215,6 +1185,38 @@ describe("repo mechanical contracts", function()
     assert.are.equal(1, #slashDeep)
     assert.is_truthy(slashDeep[1]:find("深层引用", 1, true), slashDeep[1])
     assert.is_truthy(slashDeep[1]:find("common.packages.spoke.runtime.epoch", 1, true), slashDeep[1])
+  end)
+
+  it("竞技场门面不再暴露仅供测试的规则与状态后门", function()
+    local arena = require("server.arena.api")
+    local exports = {}
+    for key in pairs(arena) do
+      exports[#exports + 1] = key
+    end
+    table.sort(exports)
+    assert.are.same({ "PHASES", "Simulation" }, exports)
+    for _, method in ipairs({ "set_permanent_levels", "remove_pickup" }) do
+      assert.is_nil(arena.Simulation[method], method)
+    end
+    local options = setmetatable({}, {
+      __index = function(_, key)
+        assert.are_not.equal("permanent_upgrades", key)
+      end,
+    })
+    assert.is_table(arena.Simulation.new(options))
+    assert.is_nil(require("server.arena.events").build)
+    assert.is_nil(require("server.arena.attributes").segment_collision_radius_m)
+    assert.is_nil(require("server.arena.collision").head_on_body_contact)
+    assert.is_nil(require("server.arena.drop_pool").lifetime_ticks)
+    local accounts = require("server.arena.accounts")
+    assert.is_nil(accounts.from_permanent_upgrades)
+    assert.is_nil(accounts.set_permanent_levels)
+    local ai_exports = {}
+    for key in pairs(require("server.arena.npc_ai")) do
+      ai_exports[#ai_exports + 1] = key
+    end
+    table.sort(ai_exports)
+    assert.are.same({ "initialize_pending", "step" }, ai_exports)
   end)
 
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()

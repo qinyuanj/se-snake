@@ -127,12 +127,6 @@ end
 
 ---@param snake table
 ---@return number
-function Attributes.segment_collision_radius_m(snake)
-  return Attributes.head_collision_radius_m(snake)
-end
-
----@param snake table
----@return number
 function Attributes.follow_spacing_m(snake)
   local permanent_levels, pickup_count = size_inputs(snake)
   local buffs = buffs_of(snake)

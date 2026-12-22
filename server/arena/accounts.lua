@@ -110,23 +110,6 @@ local function new_context()
   }
 end
 
----@param source table?
----@return table<string, SnakeAccountContext>
-function Accounts.from_permanent_upgrades(source)
-  local contexts = {}
-  if type(source) ~= "table" then
-    return contexts
-  end
-  for account_id, levels in pairs(source) do
-    if valid_account_id(account_id) and type(levels) == "table" then
-      local context = new_context()
-      context.permanent_levels = normalize_permanent_levels(levels)
-      contexts[account_id] = context
-    end
-  end
-  return contexts
-end
-
 ---@param state SimulationState
 ---@param account_id string
 ---@return SnakeAccountContext
@@ -148,23 +131,6 @@ local function merge_permanent_levels(account, levels)
     merged[key] = math.tointeger(value)
   end
   account.permanent_levels = merged
-end
-
----@param state SimulationState
----@param account_id string
----@param levels table
----@return boolean, string?
-function Accounts.set_permanent_levels(state, account_id, levels)
-  if not valid_account_id(account_id) then
-    return false, "账号标识非法"
-  end
-  local ok, err = validate_permanent_levels(levels)
-  if not ok then
-    return false, err
-  end
-  local account = Accounts.ensure(state, account_id)
-  merge_permanent_levels(account, levels)
-  return true
 end
 
 ---@param state SimulationState

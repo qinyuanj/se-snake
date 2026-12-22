@@ -99,14 +99,14 @@ describe("开发期 GM 权威操作", function()
   it("开发态：局内属性档位可增减与拉满且绝不污染永久商城等级", function()
     local sim = Core.Simulation.new({
       seed = FIXED_SEED,
-      permanent_upgrades = {
-        ["acc-1"] = {
+    })
+    assert.is_true(sim:set_account_context("acc-1", {
+      permanent_levels = {
           [Protocol.UPGRADES.SPEED] = 2,
           [Protocol.UPGRADES.SIZE] = 1,
           [Protocol.UPGRADES.MAGNET] = 0,
-        },
       },
-    })
+    }))
     spawn_player(sim)
     apply_gm(sim, 3, "attr.speed.delta", { value = 1 })
     local after_plus = sim:snapshot().snakes[1]
