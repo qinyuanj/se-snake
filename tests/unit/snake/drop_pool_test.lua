@@ -2,6 +2,7 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
+local ArenaScenarios = require("tests.support.arena_scenarios")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
@@ -575,30 +576,21 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
   end)
 
   it("DropPool 软上限 300 淘汰最早生成项且与满额自然池计数隔离", function()
-    local State = require("server.arena.state")
-    local DropPool = require("server.arena.drop_pool")
-    local state = State.new({ seed = 12345 })
     local natural_cap = Config.NATURAL_SPAWN_POOL.MAX_COUNT
-    while state.pickups.natural_count < natural_cap do
-      state.natural_spawn:step(state)
-    end
+    local result = ArenaScenarios.drop_pool_soft_cap()
     local natural_ids = {}
-    for _, pickup in ipairs(state.pickups:snapshot()) do
+    for _, pickup in ipairs(result.natural_snapshot) do
       assert.are.equal(Protocol.PICKUP_POOLS.NATURAL, pickup.pool)
       natural_ids[pickup.entity_id] = true
     end
-    assert.are.equal(natural_cap, #state.pickups:snapshot())
+    assert.are.equal(natural_cap, #result.natural_snapshot)
 
-    local spawned_drop_ids = {}
-    for _ = 1, Config.DROP_POOL.SOFT_CAP + 5 do
-      local id = DropPool.spawn_food10(state, nil, 0, 0, 0, 0, 0)
-      assert.is_not_nil(id)
-      spawned_drop_ids[#spawned_drop_ids + 1] = id
-    end
-    assert.are.equal(Config.DROP_POOL.SOFT_CAP, state.pickups.drop_count)
-    assert.are.equal(natural_cap, state.pickups.natural_count)
+    local spawned_drop_ids = result.spawned_drop_ids
+    assert.are.equal(Config.DROP_POOL.SOFT_CAP + 5, #spawned_drop_ids)
+    assert.are.equal(Config.DROP_POOL.SOFT_CAP, result.initial_drop_count)
+    assert.are.equal(natural_cap, result.initial_natural_count)
 
-    local snapshot = state.pickups:snapshot()
+    local snapshot = result.initial_snapshot
     assert.are.equal(natural_cap + Config.DROP_POOL.SOFT_CAP, #snapshot)
     local present = {}
     local drop_seen = 0
@@ -622,117 +614,58 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
       assert.is_not_nil(present[spawned_drop_ids[i]])
     end
 
-    local next_id = DropPool.spawn_food10(state, nil, 0, 0, 0, 0, 0)
-    assert.is_not_nil(next_id)
     local after = {}
-    for _, pickup in ipairs(state.pickups:snapshot()) do
+    for _, pickup in ipairs(result.after_snapshot) do
       after[pickup.entity_id] = pickup
     end
     assert.is_nil(after[spawned_drop_ids[6]])
-    assert.is_not_nil(after[next_id])
-    assert.are.equal(natural_cap, state.pickups.natural_count)
-    assert.are.equal(Config.DROP_POOL.SOFT_CAP, state.pickups.drop_count)
+    assert.is_not_nil(after[result.next_drop_id])
+    assert.are.equal(natural_cap, result.after_natural_count)
+    assert.are.equal(Config.DROP_POOL.SOFT_CAP, result.after_drop_count)
   end)
 
   it("受害者冷却在快照可观察并阻止直接拾取与吸附，归零后恢复", function()
-    local State = require("server.arena.state")
-    local DropPool = require("server.arena.drop_pool")
-    local Absorption = require("server.arena.absorption")
-    local Events = require("server.arena.events")
-    local queue = Events.new_queue()
-
-    local state = State.new({ seed = 1 })
-    local snake = assert(state:allocate_snake())
-    snake.x_m = 0
-    snake.y_m = 0
-    snake.heading_rad = 0
-    snake.score = Config.SCORE.INITIAL
-    snake.segment_count = 1
-    snake.segment_x_m = {}
-    snake.segment_y_m = {}
-    local pickup_id = assert(DropPool.spawn_food10(
-      state,
-      nil,
-      0,
-      0,
-      0,
-      snake.entity_id,
-      30
-    ))
-    local snap = state.pickups:snapshot()
+    local result = ArenaScenarios.drop_pickup_cooldown()
+    local direct = result.direct
+    local snap = direct.initial_snapshot
     assert.are.equal(1, #snap)
-    assert.are.equal(pickup_id, snap[1].entity_id)
+    assert.are.equal(direct.pickup_id, snap[1].entity_id)
     assert.are.equal(DROP_LIFETIME_TICKS, snap[1].expires_in_ticks)
-    assert.are.equal(snake.entity_id, snap[1].cooldown_entity_id)
+    assert.are.equal(direct.snake_entity_id, snap[1].cooldown_entity_id)
     assert.are.equal(30, snap[1].cooldown_ticks)
 
-    Absorption.step(state, queue)
-    assert.are.equal(1, state.pickups.drop_count)
-    assert.are.equal(Config.SCORE.INITIAL, snake.score)
-    for _ = 1, 29 do
-      DropPool.advance_timers(state)
-    end
-    snap = state.pickups:snapshot()
+    assert.are.equal(1, direct.blocked_drop_count)
+    assert.are.equal(Config.SCORE.INITIAL, direct.blocked_score)
+    snap = direct.almost_ready_snapshot
     assert.are.equal(1, snap[1].cooldown_ticks)
     assert.are.equal(DROP_LIFETIME_TICKS - 29, snap[1].expires_in_ticks)
-    Absorption.step(state, queue)
-    assert.are.equal(1, state.pickups.drop_count)
+    assert.are.equal(1, direct.almost_ready_drop_count)
 
-    DropPool.advance_timers(state)
-    snap = state.pickups:snapshot()
+    snap = direct.ready_snapshot
     assert.is_nil(snap[1].cooldown_entity_id)
     assert.is_nil(snap[1].cooldown_ticks)
-    Absorption.step(state, queue)
-    assert.are.equal(0, state.pickups.drop_count)
+    assert.are.equal(0, direct.final_drop_count)
     assert.are.equal(
       Config.SCORE.INITIAL + Config.FOOD.Food10.SCORE,
-      snake.score
+      direct.final_score
     )
-    assert.are.equal(2, snake.segment_count)
-    assert.are.same({}, state.pickups:snapshot())
+    assert.are.equal(2, direct.final_segment_count)
+    assert.are.same({}, direct.final_snapshot)
 
-    local absorb_state = State.new({ seed = 2 })
-    local magnet_snake = assert(absorb_state:allocate_snake())
-    magnet_snake.x_m = 0
-    magnet_snake.y_m = 0
-    magnet_snake.heading_rad = 0
-    magnet_snake.score = Config.SCORE.INITIAL
-    magnet_snake.segment_count = 1
-    magnet_snake.segment_x_m = {}
-    magnet_snake.segment_y_m = {}
-    magnet_snake.magnet_pickup_count = 2
-    assert.is_not_nil(DropPool.spawn_food10(
-      absorb_state,
-      nil,
-      0.75,
-      0,
-      0,
-      magnet_snake.entity_id,
-      30
-    ))
-    Absorption.step(absorb_state, queue)
-    local blocked = absorb_state.pickups:snapshot()
+    local blocked = result.magnet.blocked_snapshot
     assert.are.equal(1, #blocked)
     assert.are.equal(0.75, blocked[1].x_m)
-    for _ = 1, 30 do
-      DropPool.advance_timers(absorb_state)
-    end
-    Absorption.step(absorb_state, queue)
-    assert.are.same({}, absorb_state.pickups:snapshot())
+    assert.are.same({}, result.magnet.final_snapshot)
     assert.are.equal(
       Config.SCORE.INITIAL + Config.FOOD.Food10.SCORE,
-      magnet_snake.score
+      result.magnet.final_score
     )
 
-    local write_state = State.new({ seed = 3 })
-    local write_id = assert(DropPool.spawn_food10(write_state, nil, 1, 1, 0, 0, 0))
-    assert.is_true(DropPool.set_pickup_cooldown(write_state, write_id, 42, 15))
-    local written = write_state.pickups:snapshot()
+    local written = result.write.written_snapshot
     assert.are.equal(42, written[1].cooldown_entity_id)
     assert.are.equal(15, written[1].cooldown_ticks)
-    assert.is_false(DropPool.set_pickup_cooldown(write_state, write_id + 100, 42, 15))
-    assert.is_true(DropPool.set_pickup_cooldown(write_state, write_id, 42, 0))
-    local cleared = write_state.pickups:snapshot()
+    assert.is_false(result.write.missing_updated)
+    local cleared = result.write.cleared_snapshot
     assert.is_nil(cleared[1].cooldown_entity_id)
     assert.is_nil(cleared[1].cooldown_ticks)
   end)

@@ -1,8 +1,7 @@
 local Core = require("server.arena.api")
-local State = require("server.arena.state")
-local Collision = require("server.arena.collision")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local ArenaScenarios = require("tests.support.arena_scenarios")
 
 local Config = Kernel.Config
 local FIXED_SEED = 20261220
@@ -473,42 +472,7 @@ end)
 -- #21 尚未实现 NPC AI 主动施放技能，这里直接验证待退场 NPC 阵亡结算时的放置物清理契约。
 describe("server.arena.collision：待退场 NPC 阵亡清理放置物", function()
   it("待退场 NPC 阵亡时清理其放置物，非待退场 NPC 阵亡不影响放置物", function()
-    local state = State.new({ seed = FIXED_SEED })
-    local leaving_npc = state:allocate_npc_snake()
-    assert.is_not_nil(leaving_npc)
-    leaving_npc.kind = Protocol.ENTITY_KINDS.NPC
-    leaving_npc.leaving = true
-    leaving_npc.x_m = 0
-    leaving_npc.y_m = 0
-    leaving_npc.score = Config.SCORE.INITIAL
-    leaving_npc.segment_count = 1
-    leaving_npc.segment_x_m = { -1 }
-    leaving_npc.segment_y_m = { 0 }
-    leaving_npc.pending_death_cause = Protocol.DEATH_CAUSES.WALL
-
-    local active_npc = state:allocate_npc_snake()
-    assert.is_not_nil(active_npc)
-    active_npc.kind = Protocol.ENTITY_KINDS.NPC
-    active_npc.leaving = false
-    active_npc.x_m = 10
-    active_npc.y_m = 10
-    active_npc.score = Config.SCORE.INITIAL
-    active_npc.segment_count = 1
-    active_npc.segment_x_m = { 9 }
-    active_npc.segment_y_m = { 10 }
-    active_npc.pending_death_cause = Protocol.DEATH_CAUSES.WALL
-    local active_npc_id = active_npc.entity_id
-
-    state.placed = {
-      { id = 1, kind = Protocol.PLACED_KINDS.MUD_SWAMP, owner_id = leaving_npc.entity_id, x_m = 0, y_m = 0, radius_m = 5 },
-      { id = 2, kind = Protocol.PLACED_KINDS.MUD_SWAMP, owner_id = active_npc_id, x_m = 10, y_m = 10, radius_m = 5 },
-      { id = 3, kind = Protocol.PLACED_KINDS.MUD_SWAMP, owner_id = 999, x_m = 20, y_m = 20, radius_m = 5 },
-    }
-
-    Collision.settle_deaths(state, nil)
-
-    assert.are.equal(2, #state.placed)
-    assert.are.equal(active_npc_id, state.placed[1].owner_id)
-    assert.are.equal(999, state.placed[2].owner_id)
+    local result = ArenaScenarios.leaving_npc_placed_cleanup(FIXED_SEED)
+    assert.are.same({ result.active_npc_id, 999 }, result.placed_owner_ids)
   end)
 end)

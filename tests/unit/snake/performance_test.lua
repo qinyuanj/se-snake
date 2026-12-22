@@ -5,7 +5,6 @@ local ClientApp = require("client.gate.api")
 local VisualFeedback = require("client.arena_view.api")
 local FakeHost = require("tests.support.fake_host")
 local FullRoom = require("tests.support.full_room")
-local Revive = require("server.arena.revive")
 local SpatialGrid = require("server.arena.spatial_grid")
 local ServerApp = require("server.gate.api")
 
@@ -326,14 +325,7 @@ describe("宿主快照广播定标行为", function()
     far_snake.y_m = death_y_m
     far_snake.segment_count = 0
 
-    local local_entity_id = local_snake.entity_id
-    assert.is_true(Revive.begin_waiting(state, local_snake))
-    for i = 1, state.snake_capacity do
-      if state.snakes[i] == local_snake then
-        assert.is_true(state:release_snake_at(i))
-        break
-      end
-    end
+    local local_entity_id = room:begin_revive_waiting(local_account_id)
 
     local encoder = Protocol.SnapshotEncoder.new()
     local wire = room:write_snapshot(1, local_account_id, encoder)
