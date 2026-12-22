@@ -118,17 +118,19 @@ local function new_harness(opts)
   local purchase = ServerApp.Purchase.new({
     persistence = persistence,
     commerce = commerce,
-    validate_purchase = function(account_id, product)
-      trace[#trace + 1] = "validate"
-      return sim:validate_purchase(account_id, product)
-    end,
-    apply_purchase = function(account_id, product, request_id)
-      trace[#trace + 1] = "apply"
-      return sim:apply_purchase(account_id, product, request_id)
-    end,
-    sync_account_context = function(account_id, context)
-      sim:set_account_context(account_id, context)
-    end,
+    arena = {
+      validate_purchase = function(_, account_id, product)
+        trace[#trace + 1] = "validate"
+        return sim:validate_purchase(account_id, product)
+      end,
+      apply_purchase = opts.apply_purchase or function(_, account_id, product, request_id)
+        trace[#trace + 1] = "apply"
+        return sim:apply_purchase(account_id, product, request_id)
+      end,
+      sync_account_context = function(_, account_id, context)
+        sim:set_account_context(account_id, context)
+      end,
+    },
     send_receipt = function(player, fields)
       trace[#trace + 1] = "receipt:" .. tostring(fields.ok)
       receipts[#receipts + 1] = { player = player, fields = fields }
@@ -415,8 +417,106 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(body_price * 3, h.account_store.data["acc-1"].gold_beans)
   end)
 
-  it("核心应用失败时回滚本地扣费与等级，发送失败回执且保留人工复核 pending", function()
+  it("异常商品数量完成通知不持久化不发货，合法数量仍可完成原购买", function()
     local h = new_harness()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    h.account_store.data["acc-1"] = {
+      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      gold_beans = body_price,
+      paradise_coins = 0,
+      lifetime_kill_count = 0,
+      lifetime_revive_count = 0,
+      permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
+    }
+    assert.is_true(h.persistence:load_account("acc-1"))
+    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
+    enter_and_die(h.sim, "acc-1")
+    assert.is_true(h.purchase:request_purchase(
+      { UserId = "acc-1" },
+      "acc-1",
+      purchase_message(3, "req-goods-num", Protocol.UPGRADES.SNAKE_BODY)
+    ))
+
+    local invalid_goods_nums = { 0, 2, 1.5 }
+    for i = 1, #invalid_goods_nums do
+      local ok, err = h.purchase:on_purchase_completed(
+        "acc-1",
+        h.goods_map.SNAKE_BODY,
+        invalid_goods_nums[i]
+      )
+      assert.is_false(ok)
+      assert.are.equal("invalid_goods_num", err)
+      assert.are.equal(ServerApp.Purchase.PHASE.AWAITING_CHARGE, h.purchase:get_pending("acc-1").phase)
+    end
+    assert.are.equal(0, #h.receipts)
+    assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
+    assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+
+    assert.is_true(h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1))
+    assert.are.equal(1, #h.receipts)
+    assert.is_true(h.receipts[1].fields.ok)
+    assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+  end)
+
+  it("付后复核失败不持久化不发货不发成功回执，并保留人工复核", function()
+    local h = new_harness()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    h.account_store.data["acc-1"] = {
+      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+      gold_beans = body_price,
+      paradise_coins = 0,
+      lifetime_kill_count = 0,
+      lifetime_revive_count = 0,
+      permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
+    }
+    assert.is_true(h.persistence:load_account("acc-1"))
+    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
+    enter_and_die(h.sim, "acc-1")
+    assert.is_true(h.purchase:request_purchase(
+      { UserId = "acc-1" },
+      "acc-1",
+      purchase_message(3, "req-post-charge-invalid", Protocol.UPGRADES.SNAKE_BODY)
+    ))
+
+    local waiting_snap = h.sim:snapshot("acc-1")
+    for _ = 1, waiting_snap.local_player.revive.remaining_ticks do
+      h.sim:step()
+    end
+    assert.is_true(h.sim:submit("acc-1", Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+      request_id = "revive-before-charge-completion",
+      mode = Protocol.REVIVE_MODES.FREE,
+    })))
+    h.sim:step()
+
+    local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
+    assert.is_false(ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, err)
+    assert.are.equal(0, #h.receipts)
+    assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
+    assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+    local pending = h.purchase:get_pending("acc-1")
+    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, pending.last_error)
+    local saw_post_charge_invalid = false
+    for _, entry in ipairs(h.purchase:get_errors()) do
+      if entry.stage == "post_charge_invalid" then
+        saw_post_charge_invalid = true
+      end
+    end
+    assert.is_true(saw_post_charge_invalid)
+  end)
+
+  it("核心应用失败时回滚本地扣费与等级，发送失败回执且保留人工复核 pending", function()
+    local h = new_harness({
+      apply_purchase = function()
+        return {
+          ok = false,
+          reason = Protocol.REJECTION_REASONS.INVALID_STATE,
+        }
+      end,
+    })
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local initial_balance = body_price * 2
     h.account_store.data["acc-1"] = {
@@ -444,13 +544,6 @@ describe("server.gate Purchase 购买编排与幂等", function()
       "acc-1",
       purchase_message(3, request_id, Protocol.UPGRADES.SNAKE_BODY)
     ))
-    h.purchase._apply_purchase = function()
-      return {
-        ok = false,
-        reason = Protocol.REJECTION_REASONS.INVALID_STATE,
-      }
-    end
-
     local done_ok, done_reason = h.purchase:on_purchase_completed(
       "acc-1",
       h.goods_map.SNAKE_BODY,

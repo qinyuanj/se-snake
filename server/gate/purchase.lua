@@ -95,9 +95,7 @@ end
 ---@class SnakePurchaseOrchestrator
 ---@field _persistence SnakePersistence
 ---@field _commerce table
----@field _validate_purchase fun(account_id: string, product: string): table
----@field _apply_purchase fun(account_id: string, product: string, request_id: string): table
----@field _sync_account_context (fun(account_id: string, context: table))?
+---@field _arena SnakePurchaseArena
 ---@field _send_receipt (fun(player: any, fields: table): boolean, string?)?
 ---@field _show_time_s number
 ---@field _max_errors integer
@@ -111,14 +109,21 @@ local Purchase = {
 }
 Purchase.__index = Purchase
 
+---@class SnakePurchaseArena
+---@field validate_purchase fun(self: SnakePurchaseArena, account_id: string, product: string): table?
+---@field apply_purchase fun(self: SnakePurchaseArena, account_id: string, product: string, request_id: string): table?
+---@field sync_account_context fun(self: SnakePurchaseArena, account_id: string, context: table): boolean, string?
+
 ---@param options table
 ---@return SnakePurchaseOrchestrator
 function Purchase.new(options)
   assert(type(options) == "table", "Purchase.new 需要 options 表")
   assert(options.persistence ~= nil, "Purchase.new 缺少 persistence")
   assert(options.commerce ~= nil, "Purchase.new 缺少 commerce")
-  assert(type(options.validate_purchase) == "function", "Purchase.new 缺少 validate_purchase")
-  assert(type(options.apply_purchase) == "function", "Purchase.new 缺少 apply_purchase")
+  assert(type(options.arena) == "table", "Purchase.new 缺少 arena")
+  assert(type(options.arena.validate_purchase) == "function", "Purchase.new 缺少 arena.validate_purchase")
+  assert(type(options.arena.apply_purchase) == "function", "Purchase.new 缺少 arena.apply_purchase")
+  assert(type(options.arena.sync_account_context) == "function", "Purchase.new 缺少 arena.sync_account_context")
 
   local show_time_s = options.show_time_s
   if type(show_time_s) ~= "number" or show_time_s <= 0 then
@@ -136,9 +141,7 @@ function Purchase.new(options)
   return setmetatable({
     _persistence = options.persistence,
     _commerce = options.commerce,
-    _validate_purchase = options.validate_purchase,
-    _apply_purchase = options.apply_purchase,
-    _sync_account_context = options.sync_account_context,
+    _arena = options.arena,
     _send_receipt = options.send_receipt,
     _show_time_s = show_time_s,
     _max_errors = max_errors,
@@ -257,11 +260,9 @@ function Purchase:_rollback_committed_purchase(pending)
   if not ok then
     return false, err or "rollback_failed"
   end
-  if self._sync_account_context ~= nil then
-    local context = self._persistence:get_account_context(pending.account_id)
-    if context ~= nil then
-      self._sync_account_context(pending.account_id, context)
-    end
+  local context = self._persistence:get_account_context(pending.account_id)
+  if context ~= nil then
+    self._arena:sync_account_context(pending.account_id, context)
   end
   return true, rolled_back and nil or "rollback_not_applied"
 end
@@ -314,7 +315,7 @@ function Purchase:request_purchase(player, account_id, message)
     if existing_pending.request_id == request_id then
       return true, REJECTION_REASONS.DUPLICATE
     end
-    local conflict_quote = self._validate_purchase(account_id, product)
+    local conflict_quote = self._arena:validate_purchase(account_id, product)
     self:_emit_receipt(
       player,
       account_id,
@@ -325,7 +326,7 @@ function Purchase:request_purchase(player, account_id, message)
   end
 
   if self._persistence:get_status(account_id) ~= Persistence.STATUS.LOADED then
-    local quote = self._validate_purchase(account_id, product)
+    local quote = self._arena:validate_purchase(account_id, product)
     self:_emit_receipt(
       player,
       account_id,
@@ -335,7 +336,7 @@ function Purchase:request_purchase(player, account_id, message)
     return false, "account_not_loaded"
   end
 
-  local quote = self._validate_purchase(account_id, product)
+  local quote = self._arena:validate_purchase(account_id, product)
   if quote == nil or not quote.ok then
     local reason = quote ~= nil and quote.reason or REJECTION_REASONS.INVALID_STATE
     self:_emit_receipt(
@@ -464,7 +465,7 @@ function Purchase:_persist_and_commit(pending)
     self:_record_error("persist", pending.account_id, pending.request_id, pending.last_error)
     return false, pending.last_error
   end
-  local applied = self._apply_purchase(pending.account_id, pending.product, pending.request_id)
+  local applied = self._arena:apply_purchase(pending.account_id, pending.product, pending.request_id)
   if applied == nil or applied.ok ~= true then
     local reason = applied ~= nil and applied.reason or "apply_failed"
     pending.phase = PHASE.MANUAL_REVIEW
@@ -491,11 +492,9 @@ function Purchase:_persist_and_commit(pending)
   if applied.revive_remaining_ticks ~= nil then
     receipt.revive_remaining_ticks = applied.revive_remaining_ticks
   end
-  if self._sync_account_context ~= nil then
-    local context = self._persistence:get_account_context(pending.account_id)
-    if context ~= nil then
-      self._sync_account_context(pending.account_id, context)
-    end
+  local context = self._persistence:get_account_context(pending.account_id)
+  if context ~= nil then
+    self._arena:sync_account_context(pending.account_id, context)
   end
   self._pending[pending.account_id] = nil
   self:_emit_receipt(pending.player, pending.account_id, pending.request_id, receipt)
@@ -521,7 +520,7 @@ function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num)
     self:_record_error("invalid_goods_num", account_id, pending.request_id, tostring(goods_num))
     return false, "invalid_goods_num"
   end
-  local quote = self._validate_purchase(account_id, pending.product)
+  local quote = self._arena:validate_purchase(account_id, pending.product)
   if quote == nil or not quote.ok then
     -- 平台完成扣费后若核心状态已失效，禁止虚假发货或返回成功回执。
     pending.phase = PHASE.MANUAL_REVIEW
@@ -559,7 +558,7 @@ function Purchase:dispose()
   self._pending = {}
   self._receipts_sent = {}
   self._receipt_orders = {}
-  self._sync_account_context = nil
+  self._arena = nil
   self._send_receipt = nil
 end
 
