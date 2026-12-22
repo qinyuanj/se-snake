@@ -306,7 +306,6 @@ end
 ---@field _max_retries integer
 ---@field _max_errors integer
 ---@field _max_processed_requests integer
----@field _backoff (fun(attempt: integer))?
 ---@field _leaderboard_meta table?
 ---@field _pending_leaderboard_deltas table<string, SnakePendingLeaderboardDelta>
 ---@field _records table<string, table>
@@ -315,8 +314,6 @@ end
 local Persistence = {
   SCHEMA_VERSION = SCHEMA_VERSION,
   STATUS = STATUS,
-  new_default_record = new_default_record,
-  to_account_context = to_account_context,
 }
 Persistence.__index = Persistence
 
@@ -349,7 +346,6 @@ function Persistence.new(options)
     _max_retries = max_retries,
     _max_errors = max_errors,
     _max_processed_requests = max_processed_requests,
-    _backoff = options.backoff,
     _auto_delta_seq = 0,
     _pending_leaderboard_deltas = {},
     _leaderboard_meta = nil,
@@ -384,9 +380,6 @@ function Persistence:_with_retry(op, account_id, key, fn)
     end
     last_err = err or "storage_error"
     self:_record_error(op, account_id, key, attempt, max_attempts, last_err)
-    if attempt < max_attempts and self._backoff ~= nil then
-      self._backoff(attempt)
-    end
   end
   return false, nil, tostring(last_err)
 end
@@ -395,12 +388,6 @@ end
 ---@return string
 function Persistence:get_status(account_id)
   return self._statuses[account_id] or STATUS.UNLOADED
-end
-
----@param account_id string
----@return table?
-function Persistence:get_account(account_id)
-  return deep_copy(self._records[account_id])
 end
 
 ---@param account_id string
@@ -969,7 +956,6 @@ function Persistence:dispose()
   self._account_store = nil
   self._kills_store = nil
   self._revives_store = nil
-  self._backoff = nil
   self._auto_delta_seq = 0
   self._pending_leaderboard_deltas = {}
   self._leaderboard_meta = nil

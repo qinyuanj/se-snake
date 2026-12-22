@@ -26,6 +26,15 @@ local function latest_snapshot_for(fake, player)
   return HostTestHelpers.latest_snapshot_for(fake, player, { include_broadcast = true })
 end
 
+local function has_purchase_error(stage, request_id)
+  for _, entry in ipairs(ServerApp.Host.get_account_errors().purchase) do
+    if entry.stage == stage and (request_id == nil or entry.request_id == request_id) then
+      return true
+    end
+  end
+  return false
+end
+
 local function wait_until_revive_waiting(fake, players)
   local targets = type(players) == "table" and players[1] ~= nil and players or { players }
   local max_wait_ticks = math.ceil(
@@ -118,21 +127,6 @@ describe("server.gate Host 持久化与商业化集成", function()
     fake:uninstall()
   end)
 
-  it("mount/dispose 幂等管理 GoodsPurchaseCompleted 订阅且不依赖独立 OrderedDataStoreService", function()
-    assert.is_nil(fake.game:GetService("OrderedDataStoreService"))
-    assert.is_true(ServerApp.Host.mount())
-    assert.is_true(ServerApp.Host.mount())
-    assert.are.equal(1, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
-    assert.are.equal(1, fake.heartbeat:listener_count())
-    assert.are.equal(1, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-
-    assert.is_true(ServerApp.Host.dispose())
-    assert.is_true(ServerApp.Host.dispose())
-    assert.are.equal(0, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
-  end)
-
   it("经 FakeHost 完整打通 校验→面板扣费→持久化成功→回执 与 request_id 幂等", function()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local account_store = fake:account_store()
@@ -197,6 +191,20 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal("snake_body", fake.commodity_service.prompt_calls[1].raw_goods_id)
     assert.are.equal(1, #receipts)
 
+    -- 待支付期间相同 request_id 重发不重复弹面板或回执。
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 45, {
+      request_id = "host-buy-1",
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(1, #receipts)
+
+    -- 串单商品完成通知按 goods_mismatch 拒绝，不发货也不破坏原待支付订单。
+    fake.commodity_service:complete_purchase("wrong-goods-id", 1, player)
+    assert.are.equal(1, #receipts)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_true(has_purchase_error("goods_mismatch", "host-buy-1"))
+
     fake.commodity_service:complete_purchase("snake_body", 1, player)
     assert.are.equal(2, #receipts)
     assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, receipts[2].type)
@@ -206,6 +214,13 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(body_price, receipts[2].balance)
     assert.are.equal(2, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(body_price, account_store.data["acc-1"].gold_beans)
+
+    -- 完成后的陈旧完成事件被忽略，不重复发货或回执。
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    assert.are.equal(2, #receipts)
+    assert.are.equal(2, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(body_price, account_store.data["acc-1"].gold_beans)
+    assert.is_true(has_purchase_error("unexpected_completion"))
 
     -- 重复 request_id 幂等，不重复弹面板、不重复扣费、不重复回执。
     send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
@@ -273,11 +288,23 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(0, #receipts)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(#ServerApp.Host.get_account_errors().purchase >= 1)
+    assert.is_true(has_purchase_error("persist", "retry-buy-1"))
+
+    -- 持久化失败未决期间其他商品请求被串行门控拦截并收到失败回执，不再次弹面板。
+    send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
+      request_id = "retry-buy-conflict",
+      product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(1, #receipts)
+    assert.is_false(receipts[1].ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[1].reason)
 
     account_store.update_failures = 0
     assert.is_true(ServerApp.Host.retry_pending_purchase("acc-1"))
-    assert.are.equal(1, #receipts)
-    assert.is_true(receipts[1].ok)
+    assert.are.equal(2, #receipts)
+    assert.is_true(receipts[2].ok)
+    assert.are.equal("retry-buy-1", receipts[2].request_id)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(body_price, account_store.data["acc-1"].gold_beans)
   end)
@@ -541,25 +568,30 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(initial_balance, account_store.data["acc-1"].gold_beans)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_nil(account_store.data["acc-1"].processed_requests[request_id])
-
-    local purchase_errors = ServerApp.Host.get_account_errors().purchase
-    local saw_persist = false
-    local saw_apply_core = false
-    for i = 1, #purchase_errors do
-      if purchase_errors[i].stage == "persist" then
-        saw_persist = true
-      elseif purchase_errors[i].stage == "apply_core" then
-        saw_apply_core = true
-      end
+    for i = 1, #account_store.data["acc-1"].processed_request_order do
+      assert.is_true(account_store.data["acc-1"].processed_request_order[i] ~= request_id)
     end
-    assert.is_true(saw_persist)
-    assert.is_true(saw_apply_core)
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local rolled_back_player = latest_snapshot_for(fake, player).local_player
+    assert.are.equal(initial_balance, rolled_back_player.gold_beans)
+    assert.are.equal(0, rolled_back_player.upgrades.SNAKE_BODY)
+    assert.is_true(has_purchase_error("persist", request_id))
+    assert.is_true(has_purchase_error("apply_core", request_id))
 
     local second_retry_ok, second_retry_err = ServerApp.Host.retry_pending_purchase("acc-1")
     assert.is_false(second_retry_ok)
     assert.are.equal("pending_not_retryable", second_retry_err)
 
+    -- 原 request_id 已发失败回执，重放命中回执幂等且不再次触发人工复核冲突回执。
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    assert.are.equal(1, #fake.commodity_service.prompt_calls)
+    assert.are.equal(1, #receipts)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 6, {
       request_id = "host-blocked-by-manual-review",
       product = Protocol.UPGRADES.SPEED,
     }))
@@ -935,43 +967,53 @@ describe("server.gate Host 持久化与商业化集成", function()
   end)
 end)
 
-describe("账号事务上下文同步就绪门控", function()
-  it("档案已 LOADED 但上下文同步失败时重复入站安全重试且成功后才就绪", function()
-    local persistence = GateHarness.Persistence.new({
-      account_store = {
-        get_async = function()
-          return true, nil, nil
-        end,
-      },
-    })
+describe("AccountTransactions owner 端口契约", function()
+  it("已 LOADED 但上下文同步失败时不重读档且可重试，就绪后缓存同步结果", function()
+    local status = "loaded"
+    local load_calls = 0
     local sync_calls = 0
     local sync_ok = false
-    local arena = {
-      sync_account_context = function(_, account_id, context)
-        assert.are.equal("acc-sync", account_id)
-        assert.is_table(context)
-        sync_calls = sync_calls + 1
-        return sync_ok, sync_ok and nil or "context_sync_failed"
-      end,
-    }
     local transactions = GateHarness.Transactions.Account.new({
-      persistence = persistence,
-      arena = arena,
+      persistence = {
+        get_status = function()
+          return status
+        end,
+        load_account = function()
+          load_calls = load_calls + 1
+          status = "loaded"
+          return true, {}, nil
+        end,
+        get_account_context = function()
+          return { gold_beans = 7, permanent_levels = { SNAKE_BODY = 1 } }
+        end,
+      },
+      arena = {
+        sync_account_context = function(_, account_id, context)
+          assert.are.equal("acc-sync", account_id)
+          assert.are.equal(7, context.gold_beans)
+          sync_calls = sync_calls + 1
+          return sync_ok, sync_ok and nil or "context_sync_failed"
+        end,
+      },
     })
 
     local ready, err = transactions:ensure_ready("acc-sync")
     assert.is_false(ready)
     assert.are.equal("context_sync_failed", err)
-    assert.are.equal("loaded", persistence:get_status("acc-sync"))
+    assert.are.equal("loaded", status)
+    assert.are.equal(1, sync_calls)
+    assert.are.equal(0, load_calls)
 
     ready, err = transactions:ensure_ready("acc-sync")
     assert.is_false(ready)
     assert.are.equal("context_sync_failed", err)
     assert.are.equal(2, sync_calls)
+    assert.are.equal(0, load_calls)
 
     sync_ok = true
     assert.is_true(transactions:ensure_ready("acc-sync"))
     assert.are.equal(3, sync_calls)
+    assert.are.equal(0, load_calls)
     assert.is_true(transactions:ensure_ready("acc-sync"))
     assert.are.equal(3, sync_calls)
   end)

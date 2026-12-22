@@ -106,9 +106,7 @@ end
 ---@field _receipts_sent table<string, table<string, boolean>>
 ---@field _receipt_orders table<string, string[]>
 ---@field _errors table[]
-local Purchase = {
-  PHASE = PHASE,
-}
+local Purchase = {}
 Purchase.__index = Purchase
 
 ---@class SnakePurchaseArena
@@ -271,23 +269,6 @@ function Purchase:_rollback_committed_purchase(pending)
     return false, sync_err
   end
   return true, rolled_back and nil or "rollback_not_applied"
-end
-
----@param account_id string
----@return table?
-function Purchase:get_pending(account_id)
-  local pending = self._pending[account_id]
-  if pending == nil then
-    return nil
-  end
-  return {
-    account_id = pending.account_id,
-    request_id = pending.request_id,
-    product = pending.product,
-    raw_goods_id = pending.raw_goods_id,
-    phase = pending.phase,
-    last_error = pending.last_error,
-  }
 end
 
 ---@return table[]
