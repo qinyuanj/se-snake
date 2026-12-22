@@ -986,21 +986,23 @@ local function apply_render_color(unit, color, alpha)
   end
   local rgb = color or { r = 255, g = 255, b = 255 }
   local color3 = Color3.FromRGB(rgb.r, rgb.g, rgb.b)
-  local applied = false
-  if unit.SetSlotModelColor ~= nil and Enums ~= nil then
+  -- SE 当前 RenderUnit 的 UseSkinList=false 时 SetSlotModelColor(ALL, ...) 不抛错也不改 ModelColor1，
+  -- 因此只有启用皮肤列表时才走槽位染色，单模式必须直接写 ModelColor1~4。
+  if unit.UseSkinList == true and unit.SetSlotModelColor ~= nil and Enums ~= nil then
     local slot_group = Enums.SkinSlotIndex
     local color_group = Enums.ModelColorIndex
     local slot = slot_group ~= nil and (slot_group.ALL or slot_group.SLOT_1) or nil
     local color_index = color_group ~= nil and (color_group.MODEL_COLOR_1 or 1) or nil
     if slot ~= nil and color_index ~= nil then
-      applied = pcall(unit.SetSlotModelColor, unit, slot, color_index, color3)
+      pcall(unit.SetSlotModelColor, unit, slot, color_index, color3)
     end
   end
-  if not applied then
-    pcall(function()
-      unit.ModelColor1 = color3
-    end)
-  end
+  pcall(function()
+    unit.ModelColor1 = color3
+    unit.ModelColor2 = color3
+    unit.ModelColor3 = color3
+    unit.ModelColor4 = color3
+  end)
   pcall(function()
     unit.ModelAlpha = alpha or 1
     unit.ModelVisible = true
@@ -1582,6 +1584,19 @@ local function sync_visible_panels(session)
   update_skill_button(session, view)
 end
 
+local function set_knob_offset(knob, size, dx, dy)
+  if knob == nil or Vector2 == nil then
+    return
+  end
+  local radius = size * 0.5
+  local half = size * 0.18
+  pcall(function()
+    local offset_x = math.max(-radius + half, math.min(radius - half, dx))
+    local offset_y = math.max(-radius + half, math.min(radius - half, dy))
+    knob.Position = Vector2.New(radius + offset_x - half, radius + offset_y - half)
+  end)
+end
+
 ---@param session ClientBootstrapSession
 ---@param screen_width number
 ---@param screen_height number
@@ -1605,9 +1620,14 @@ local function relayout_mobile_controls(session, screen_width, screen_height)
   end
   local joystick = frame.joystick
   if session.joystick ~= nil then
-    -- EUIJoystick 同样采用引擎左下角原点，由逻辑左上角换算 y_eui = screen_height - y - h。
+    -- 触控底盘采用引擎左下角原点，由逻辑左上角换算 y_eui = screen_height - y - h。
     session.joystick.Position = Vector2.New(joystick.x, screen_height - joystick.y - joystick.h)
     session.joystick.Size = Vector2.New(joystick.w, joystick.h)
+    session.joystick_size = joystick.w
+    if session.joystick_knob ~= nil then
+      session.joystick_knob.Size = Vector2.New(joystick.w * 0.36, joystick.h * 0.36)
+    end
+    set_knob_offset(session.joystick_knob, joystick.w, 0, 0)
   end
   local skill = frame.skill_button
   if session.skill_button ~= nil then
@@ -1681,6 +1701,43 @@ local function dispose_node(node)
   end
 end
 
+local function read_touch_field(value, key)
+  return value[key]
+end
+
+local function read_position_xy(position)
+  return position.x, position.y
+end
+
+local function touch_xy(touch, key)
+  if touch == nil then
+    return nil
+  end
+  local pos_ok, position = pcall(read_touch_field, touch, key)
+  if not pos_ok or position == nil then
+    return nil
+  end
+  local xy_ok, x, y = pcall(read_position_xy, position)
+  if not xy_ok or type(x) ~= "number" or type(y) ~= "number" then
+    return nil
+  end
+  return x, y
+end
+
+---@param session ClientBootstrapSession
+local function clear_joystick_touch(session)
+  session.joystick_touch_id = nil
+  session.joystick_origin_x = nil
+  session.joystick_origin_y = nil
+  set_knob_offset(session.joystick_knob, session.joystick_size, 0, 0)
+end
+
+local function disconnect_local(connection)
+  if connection ~= nil and connection.Disconnect ~= nil then
+    pcall(connection.Disconnect, connection)
+  end
+end
+
 ---@param session ClientBootstrapSession
 ---@return any?
 local function create_joystick(session)
@@ -1697,46 +1754,120 @@ local function create_joystick(session)
   if not root_ok or root == nil then
     return nil
   end
-  local ok, joystick = pcall(world.CreateUnit, world, "EUIJoystick", {
+  -- SE 当前 EUIJoystick 不显示也不接收触摸，触摸盘改用可绘制、可命中的 EUIImage。
+  local size = UiKit.Layout.JOYSTICK_MIN_SIZE
+  local ok, joystick = pcall(world.CreateUnit, world, "EUIImage", {
     Parent = root,
     Name = "joystick_move",
-    Position = Vector2.New(0, 0),
-    Size = Vector2.New(UiKit.Layout.JOYSTICK_MIN_SIZE, UiKit.Layout.JOYSTICK_MIN_SIZE),
-    Enabled = true,
-    -- SE 实测约束：EUIJoystick 只有在 Enabled、TouchEnabled、Visible 三者同时成立时才接受输入。
+    Image = "official://image/11018",
+    Color = to_engine_color({ 70, 130, 180, 255 }),
+    Opacity = 0.45,
+    Visible = true,
     TouchEnabled = true,
     SwallowTouchEnabled = true,
+    LocalZOrder = UiKit.Tokens.Z.PANEL_BG,
   })
   if not ok or joystick == nil then
     return nil
   end
-  local props_ok, signal = pcall(function()
-    joystick.Enabled = true
-    joystick.TouchEnabled = true
-    joystick.SwallowTouchEnabled = true
-    return joystick.OnValueChanged
-  end)
-  if not props_ok then
+  local knob_ok, knob = pcall(world.CreateUnit, world, "EUIImage", {
+    Parent = joystick,
+    Name = "joystick_move_knob",
+    Image = "official://image/11018",
+    Color = to_engine_color({ 255, 220, 100, 255 }),
+    Opacity = 0.95,
+    Visible = true,
+    TouchEnabled = false,
+    SwallowTouchEnabled = false,
+  })
+  if not knob_ok or knob == nil then
     dispose_node(joystick)
     return nil
   end
-  local connection = safe_connect_client(signal, function(angle, distance)
+  local props_ok = pcall(function()
+    joystick.Anchor = Vector2.New(0, 0)
+    joystick.Position = Vector2.New(0, 0)
+    joystick.Size = Vector2.New(size, size)
+    joystick.Opacity = 0.45
+    knob.Anchor = Vector2.New(0, 0)
+    knob.Position = Vector2.New(size * 0.5 - size * 0.18, size * 0.5 - size * 0.18)
+    knob.Size = Vector2.New(size * 0.36, size * 0.36)
+    knob.Opacity = 0.95
+  end)
+  if not props_ok then
+    dispose_node(knob)
+    dispose_node(joystick)
+    return nil
+  end
+
+  local began_connection = safe_connect_client(joystick.OnTouchBegan, function(touch)
     if active_session ~= session or session.input == nil then
       return
     end
-    if type(angle) ~= "number" or type(distance) ~= "number" then
+    if session.joystick_touch_id ~= nil then
       return
     end
-    local radians = angle * math.pi / 180
-    session.input:set_direction(math.sin(radians) * distance, math.cos(radians) * distance)
+    local bx, by = touch_xy(touch, "BeganPosition")
+    if bx == nil or by == nil then
+      return
+    end
+    session.joystick_touch_id = touch ~= nil and touch.TouchID or nil
+    session.joystick_origin_x = bx
+    session.joystick_origin_y = by
+    set_knob_offset(knob, session.joystick_size or size, 0, 0)
   end)
-  if connection == nil then
+  local moved_connection = began_connection ~= nil and safe_connect_client(joystick.OnTouchMoved, function(touch)
+    local origin_x = session.joystick_origin_x
+    local origin_y = session.joystick_origin_y
+    if active_session ~= session or session.input == nil or origin_x == nil or origin_y == nil then
+      return
+    end
+    if session.joystick_touch_id ~= nil and touch ~= nil and touch.TouchID ~= session.joystick_touch_id then
+      return
+    end
+    local mx, my = touch_xy(touch, "MovedPosition")
+    if mx == nil or my == nil then
+      return
+    end
+    local current_size = session.joystick_size or size
+    local radius = math.max(1, current_size * 0.5)
+    local dx = (mx - origin_x) / radius
+    local dy = (my - origin_y) / radius
+    local distance = math.sqrt(dx * dx + dy * dy)
+    if distance > 1 then
+      dx = dx / distance
+      dy = dy / distance
+    end
+    session.input:set_direction(dx, -dy)
+    set_knob_offset(knob, current_size, dx * radius, dy * radius)
+  end) or nil
+  local ended_connection = moved_connection ~= nil and safe_connect_client(joystick.OnTouchEnded, function(touch)
+    if active_session ~= session or session.input == nil then
+      return
+    end
+    if session.joystick_touch_id ~= nil and touch ~= nil and touch.TouchID ~= session.joystick_touch_id then
+      return
+    end
+    clear_joystick_touch(session)
+    session.input:set_direction(0, 0)
+  end) or nil
+
+  if began_connection == nil or moved_connection == nil or ended_connection == nil then
+    disconnect_local(ended_connection)
+    disconnect_local(moved_connection)
+    disconnect_local(began_connection)
+    dispose_node(knob)
     dispose_node(joystick)
     return nil
   end
-  session.connections[#session.connections + 1] = connection
+  session.connections[#session.connections + 1] = began_connection
+  session.connections[#session.connections + 1] = moved_connection
+  session.connections[#session.connections + 1] = ended_connection
   session.joystick = joystick
+  session.joystick_knob = knob
+  session.joystick_size = size
   session.mobile_nodes[#session.mobile_nodes + 1] = joystick
+  session.mobile_nodes[#session.mobile_nodes + 1] = knob
   return joystick
 end
 
@@ -2024,6 +2155,11 @@ end
 ---@field gm_remote any?
 ---@field gm_seq integer
 ---@field joystick any?
+---@field joystick_knob any?
+---@field joystick_size number?
+---@field joystick_touch_id any?
+---@field joystick_origin_x number?
+---@field joystick_origin_y number?
 ---@field skill_button table?
 ---@field leaderboard_toggle table?
 ---@field held_skill string?
@@ -2118,6 +2254,11 @@ local function cleanup_client_session(session)
   session.gm_remote = nil
   session.gm_seq = 0
   session.joystick = nil
+  session.joystick_knob = nil
+  session.joystick_size = nil
+  session.joystick_touch_id = nil
+  session.joystick_origin_x = nil
+  session.joystick_origin_y = nil
   session.skill_button = nil
   session.leaderboard_toggle = nil
   session.held_skill = nil
@@ -2219,6 +2360,11 @@ function Bootstrap.init(options)
     gm_panel = nil,
     gm_seq = 0,
     joystick = nil,
+    joystick_knob = nil,
+    joystick_size = nil,
+    joystick_touch_id = nil,
+    joystick_origin_x = nil,
+    joystick_origin_y = nil,
     skill_button = nil,
     leaderboard_toggle = nil,
     held_skill = nil,

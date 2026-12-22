@@ -112,6 +112,8 @@ local function install_fake_engine(fake, resolution)
       if unit_type == "RenderUnit" then
         local unit = copy_values(values)
         unit.unit_type = unit_type
+        unit.UseSkinList = false
+        unit.ModelColor1 = { r = 247, g = 161, b = 161 }
         unit.SetRenderMeshWithDefaultSkin = function(self, mesh_id)
           self.mesh_id = mesh_id
           self.mesh_attempts = self.mesh_attempts or {}
@@ -119,7 +121,6 @@ local function install_fake_engine(fake, resolution)
           return mesh_id ~= "custom://missing"
         end
         unit.SetSlotModelColor = function(self, slot, color_index, color3)
-          self.color3 = color3
           self.color_calls = self.color_calls or {}
           self.color_calls[#self.color_calls + 1] = {
             slot = slot,
@@ -140,6 +141,9 @@ local function install_fake_engine(fake, resolution)
       node.unit_type = unit_type
       node.OnClicked = FakeServices.Signal.new()
       node.OnValueChanged = FakeServices.Signal.new()
+      node.OnTouchBegan = FakeServices.Signal.new()
+      node.OnTouchMoved = FakeServices.Signal.new()
+      node.OnTouchEnded = FakeServices.Signal.new()
       node.RemoveFromParent = function(self)
         self.removed_from_parent = true
       end
@@ -147,7 +151,7 @@ local function install_fake_engine(fake, resolution)
         self.destroyed = true
       end
       state.nodes[#state.nodes + 1] = node
-      if unit_type == "EUIJoystick" then
+      if values and values.Name == "joystick_move" then
         state.joysticks[#state.joysticks + 1] = node
       end
       return node
@@ -326,7 +330,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(find_node(engine, "color_title"))
     assert.is_not_nil(find_node(engine, "stat_score_caption"))
     assert.are.equal(1, #engine.joysticks)
-    assert.is_true(engine.joysticks[1].Enabled)
+    assert.are.equal("EUIImage", engine.joysticks[1].unit_type)
   end)
 
   it("双端 RemoteEvent 使用单 table envelope 经 Protocol 编解码并拒绝版本不匹配", function()
@@ -712,7 +716,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(final_result.ok)
   end)
 
-  it("client Bootstrap 挂载摇杆并映射方向输入、技能按钮随快照启用并可释放", function()
+  it("client Bootstrap 挂载触摸摇杆并映射方向输入、技能按钮随快照启用并可释放", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     assert.is_true(ServerApp.Host.mount())
@@ -724,7 +728,11 @@ describe("真实引擎宿主接入与入口启动", function()
 
     assert.are.equal(1, #engine.joysticks)
     local joystick = engine.joysticks[1]
-    assert.is_true(joystick.Enabled)
+    assert.are.equal("EUIImage", joystick.unit_type, "摇杆底圆必须用可绘制、可命中的 EUIImage")
+    assert.is_true(joystick.TouchEnabled)
+    assert.is_true(joystick.SwallowTouchEnabled)
+    local knob = assert(find_node(engine, "joystick_move_knob"))
+    assert.are.equal(joystick, knob.Parent)
     local enter_count = 0
     for i = 1, #sent do
       if sent[i].type == Protocol.MESSAGE_TYPES.ENTER_ROOM then
@@ -733,17 +741,58 @@ describe("真实引擎宿主接入与入口启动", function()
     end
     assert.are.equal(1, enter_count)
 
-    joystick.OnValueChanged:Fire(90, 1)
-    local direction
-    for i = #sent, 1, -1 do
-      if sent[i].type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
-        direction = sent[i]
-        break
+    local function last_direction()
+      for i = #sent, 1, -1 do
+        if sent[i].type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
+          return sent[i]
+        end
       end
     end
+    local cx = joystick.Position.x + joystick.Size.x * 0.5
+    local cy = joystick.Position.y + joystick.Size.y * 0.5
+    local radius = joystick.Size.x * 0.5
+    local function fire_engine_touch(signal, fields)
+      for _, key in ipairs({ "BeganPosition", "MovedPosition", "EndedPosition" }) do
+        if fields[key] ~= nil then
+          fake:tag_engine_type(fields[key], "FVector2")
+        end
+      end
+      fake:tag_engine_type(fields, "EUITouchInfo")
+      fake:with_engine_type(function()
+        signal:Fire(fields)
+      end)
+    end
+    fire_engine_touch(joystick.OnTouchBegan, { BeganPosition = { x = cx, y = cy }, TouchID = 7 })
+    fire_engine_touch(joystick.OnTouchMoved, {
+      BeganPosition = { x = cx, y = cy },
+      MovedPosition = { x = cx + radius, y = cy },
+      TouchID = 7,
+    })
+    local direction = last_direction()
     assert.is_not_nil(direction)
     assert.is_true(math.abs(direction.direction_x - 1) < 1e-6)
     assert.is_true(math.abs(direction.direction_y) < 1e-6)
+
+    fake:advance_frame(FIXED_STEP_S)
+    fire_engine_touch(joystick.OnTouchMoved, {
+      BeganPosition = { x = cx, y = cy },
+      MovedPosition = { x = cx, y = cy + radius },
+      TouchID = 7,
+    })
+    direction = last_direction()
+    assert.is_not_nil(direction)
+    assert.is_true(math.abs(direction.direction_x) < 1e-6)
+    assert.is_true(math.abs(direction.direction_y + 1) < 1e-6, "向上拖动必须映射到世界 -z（逻辑 y_m 负向）")
+
+    fake:advance_frame(FIXED_STEP_S)
+    fire_engine_touch(joystick.OnTouchEnded, {
+      EndedPosition = { x = cx, y = cy + radius },
+      TouchID = 7,
+    })
+    direction = last_direction()
+    assert.is_not_nil(direction)
+    assert.are.equal(0, direction.direction_x)
+    assert.are.equal(0, direction.direction_y)
 
     local skill_button = find_node(engine, "btn_cast_skill")
     assert.is_not_nil(skill_button)
@@ -1812,10 +1861,10 @@ describe("真实引擎宿主接入与入口启动", function()
     local joystick_calls = 0
     _G.World.CreateUnit = function(world, unit_type, values)
       local node = raw_create(world, unit_type, values)
-      if unit_type == "EUIJoystick" then
+      if values and values.Name == "joystick_move" then
         joystick_calls = joystick_calls + 1
         if joystick_calls == 1 then
-          node.OnValueChanged = {
+          node.OnTouchBegan = {
             Connect = function()
               error("simulated_joystick_connect_failure")
             end,
@@ -1853,7 +1902,15 @@ describe("真实引擎宿主接入与入口启动", function()
       end
     end
     assert.are.equal(1, #active_joysticks, "失效摇杆清理后原会话应补挂且仅保留一个可用摇杆")
-    active_joysticks[1].OnValueChanged:Fire(90, 1)
+    local joystick = active_joysticks[1]
+    local cx = joystick.Position.x + joystick.Size.x * 0.5
+    local cy = joystick.Position.y + joystick.Size.y * 0.5
+    joystick.OnTouchBegan:Fire({ BeganPosition = { x = cx, y = cy }, TouchID = 3 })
+    joystick.OnTouchMoved:Fire({
+      BeganPosition = { x = cx, y = cy },
+      MovedPosition = { x = cx + joystick.Size.x * 0.5, y = cy },
+      TouchID = 3,
+    })
     fake:advance_frame(FIXED_STEP_S)
     assert.is_true(#direction_messages > 0, "补挂后的摇杆方向事件必须能驱动输入通道发出方向指令")
   end)
