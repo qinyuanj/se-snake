@@ -85,7 +85,8 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
 
   it("达到 100 硬上限停止新增，物品永不过期，移除空位后按刷新节奏继续补充", function()
     local pool = Config.NATURAL_SPAWN_POOL
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local Helpers = require("tests.support.arena_test_helpers")
+    local sim = Core.Simulation.new({ seed = FIXED_SEED, npc_enabled = false })
 
     stepFor(sim, Config.TICK_RATE * (pool.MAX_COUNT / pool.RATE_PER_S))
     local full = sim:snapshot().pickups
@@ -97,35 +98,202 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
     assert.are.equal(full[1].entity_id, still_full[1].entity_id)
     assert.is_nil(still_full[1].expires_in_ticks)
 
-    local removed_id = still_full[1].entity_id
-    assert.is_true(sim:remove_pickup(removed_id))
-    assert.is_false(sim:remove_pickup(removed_id))
-    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+    -- 通过公开 Simulation 进房并引导玩家蛇真实吃掉自然池物品后离房，验证满池空出空位后按刷新节奏补满。
+    local function consume_natural_pickups(target_count)
+      local tick = sim:snapshot().tick
+      local enter_tick = tick + 1
+      assert.is_true(sim:submit("acc-eater", Helpers.enter_message(1, "eat-enter-" .. tick), enter_tick))
+      assert.is_true(sim:submit("acc-eater", Helpers.select_color_message(2, "eat-color-" .. tick, 1), enter_tick))
+      tick = sim:step()
+      sim:drain_events()
+      local eaten_ids = {}
+      local seq = 10
+      for _ = 1, 600 do
+        local snap = sim:snapshot()
+        local snake = Helpers.find_snake(snap, "acc-eater")
+        assert.is_not_nil(snake)
+        if pool.MAX_COUNT - #snap.pickups == target_count then
+          break
+        end
+        local nearest = nil
+        local best_dist = math.huge
+        for i = 1, #snap.pickups do
+          local d = Helpers.distance_between(snake, snap.pickups[i])
+          if d < best_dist then
+            best_dist = d
+            nearest = snap.pickups[i]
+          end
+        end
+        assert.is_not_nil(nearest)
+        seq = seq + 1
+        Helpers.steer_to(sim, "acc-eater", nearest.x_m, nearest.y_m, tick + 1, seq)
+        tick = sim:step()
+        local events = sim:drain_events()
+        for i = 1, #events do
+          if events[i].event_type == Protocol.EVENT_TYPES.PICKUP then
+            eaten_ids[#eaten_ids + 1] = events[i].pickup_id
+          end
+        end
+        if #eaten_ids >= target_count then
+          break
+        end
+      end
+      assert.is_true(sim:leave("acc-eater"))
+      sim:drain_events()
+      return eaten_ids
+    end
+    local function step_until_full(max_ticks)
+      for _ = 1, max_ticks do
+        if #sim:snapshot().pickups == pool.MAX_COUNT then
+          return
+        end
+        sim:step()
+        sim:drain_events()
+      end
+    end
+
+    local first_eaten = consume_natural_pickups(1)
+    assert.is_true(#first_eaten >= 1)
+    local removed_id = first_eaten[1]
+    local count_after_eat = #sim:snapshot().pickups
+    assert.is_true(count_after_eat < pool.MAX_COUNT)
     assert.is_nil(findPickup(sim:snapshot().pickups, removed_id))
 
-    stepFor(sim, TICKS_PER_SPAWN - 1)
-    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
-    stepFor(sim, 1)
+    -- 玩家蛇已离房不再消耗，自然池按每 6 tick 补充 1 个的节奏逐步回填至满池。
+    step_until_full(TICKS_PER_SPAWN * 10)
     local refilled = sim:snapshot().pickups
     assert.are.equal(pool.MAX_COUNT, #refilled)
     assert.is_nil(findPickup(refilled, removed_id))
-    assert.is_not_nil(findPickup(refilled, removed_id + pool.MAX_COUNT))
 
-    local first_id = refilled[1].entity_id
-    local second_id = refilled[2].entity_id
-    local newest_id = removed_id + pool.MAX_COUNT
-    assert.is_true(sim:remove_pickup(first_id))
-    assert.is_true(sim:remove_pickup(second_id))
-    assert.are.equal(pool.MAX_COUNT - 2, #sim:snapshot().pickups)
-    stepFor(sim, TICKS_PER_SPAWN)
-    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
-    stepFor(sim, TICKS_PER_SPAWN)
+    local second_eaten = consume_natural_pickups(2)
+    assert.is_true(#second_eaten >= 2)
+    assert.is_true(#sim:snapshot().pickups < pool.MAX_COUNT)
+    step_until_full(TICKS_PER_SPAWN * 10)
     local final_pickups = sim:snapshot().pickups
     assert.are.equal(pool.MAX_COUNT, #final_pickups)
-    assert.is_nil(findPickup(final_pickups, first_id))
-    assert.is_nil(findPickup(final_pickups, second_id))
-    assert.is_not_nil(findPickup(final_pickups, newest_id + 1))
-    assert.is_not_nil(findPickup(final_pickups, newest_id + 2))
+    assert.is_nil(findPickup(final_pickups, second_eaten[1]))
+    assert.is_nil(findPickup(final_pickups, second_eaten[2]))
+  end)
+
+  it("满池期间保持全局刷新相位，单空位按相位回填，双并存空位按 98→99→100 逐拍回填且旧 ID 不复活", function()
+    local pool = Config.NATURAL_SPAWN_POOL
+    local Helpers = require("tests.support.arena_test_helpers")
+    local epsilon = 1e-9
+    local float_values = {}
+    local int_values = {}
+    for index = 1, pool.MAX_COUNT do
+      int_values[index] = 1
+      if index == 1 then
+        float_values[#float_values + 1] = 0.0
+        float_values[#float_values + 1] = 0.0
+      elseif index == 2 then
+        float_values[#float_values + 1] = 20.0
+        float_values[#float_values + 1] = 0.0
+      elseif index == 3 then
+        float_values[#float_values + 1] = 20.0
+        float_values[#float_values + 1] = 0.1
+      else
+        float_values[#float_values + 1] = -90.0
+        float_values[#float_values + 1] = -90.0
+      end
+    end
+    -- 依次提供：第 903 拍吃 1 号的蛇出生、第 906 拍回填坐标、第 909 拍同拍吃 2/3 号的蛇出生、第 912/918 拍回填坐标。
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = 20.0
+    float_values[#float_values + 1] = 0.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+    float_values[#float_values + 1] = -90.0
+
+    local float_index = 0
+    local int_index = 0
+    local exact_rng = {
+      range_float = function(_, min_value, max_value)
+        float_index = float_index + 1
+        local value = float_values[float_index]
+        if value == nil then
+          value = (min_value + max_value) / 2
+        end
+        assert.is_true(value >= min_value - epsilon and value <= max_value + epsilon)
+        return value
+      end,
+      range_int = function(_, min_value, max_value)
+        int_index = int_index + 1
+        local value = int_values[int_index] or min_value
+        assert.is_true(value >= min_value and value <= max_value)
+        return value
+      end,
+    }
+
+    local sim = Core.Simulation.new({ rng = exact_rng, npc_enabled = false })
+    stepFor(sim, TICKS_PER_SPAWN * pool.MAX_COUNT)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    stepFor(sim, 302)
+    assert.are.equal(902, sim:snapshot().tick)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    sim:drain_events()
+
+    -- 非 6 倍数拍（tick 903）吃掉 1 个自然物后离房，满池相位未冻结，因此 904/905 保持 99、906 精确补满 100。
+    Helpers.submit_spawns(sim, { { account_id = "acc-phase-1", color_index = 1 } }, nil, 903)
+    assert.are.equal(903, sim:step())
+    local single_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    assert.are.equal(1, #single_events)
+    local single_removed_id = single_events[1].pickup_id
+    assert.is_true(sim:leave("acc-phase-1"))
+    assert.are.equal(99, #sim:snapshot().pickups)
+    assert.is_nil(findPickup(sim:snapshot().pickups, single_removed_id))
+
+    for tick = 904, 905 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(99, #sim:snapshot().pickups)
+    end
+    assert.are.equal(906, sim:step())
+    local refilled_single = sim:snapshot().pickups
+    assert.are.equal(100, #refilled_single)
+    assert.is_nil(findPickup(refilled_single, single_removed_id))
+
+    -- 非 6 倍数拍（tick 909）同拍吃掉 2 个相邻自然物后离房，制造两个并存空位（98），随后 912 补至 99、918 补至 100。
+    stepFor(sim, 2)
+    assert.are.equal(908, sim:snapshot().tick)
+    sim:drain_events()
+    Helpers.submit_spawns(sim, { { account_id = "acc-phase-2", color_index = 2 } }, nil, 909)
+    assert.are.equal(909, sim:step())
+    local double_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    assert.are.equal(2, #double_events)
+    local removed_a = double_events[1].pickup_id
+    local removed_b = double_events[2].pickup_id
+    assert.are_not.equal(removed_a, removed_b)
+    assert.is_true(sim:leave("acc-phase-2"))
+    local at_98 = sim:snapshot().pickups
+    assert.are.equal(98, #at_98)
+    assert.is_nil(findPickup(at_98, removed_a))
+    assert.is_nil(findPickup(at_98, removed_b))
+
+    for tick = 910, 911 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(98, #sim:snapshot().pickups)
+    end
+    assert.are.equal(912, sim:step())
+    local at_99 = sim:snapshot().pickups
+    assert.are.equal(99, #at_99)
+    assert.is_nil(findPickup(at_99, removed_a))
+    assert.is_nil(findPickup(at_99, removed_b))
+
+    for tick = 913, 917 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(99, #sim:snapshot().pickups)
+    end
+    assert.are.equal(918, sim:step())
+    local at_100 = sim:snapshot().pickups
+    assert.are.equal(100, #at_100)
+    assert.is_nil(findPickup(at_100, removed_a))
+    assert.is_nil(findPickup(at_100, removed_b))
   end)
 
   it("坐标按距边界 3 m 的区间均匀映射，快照可观察类型、位置与所属池", function()
@@ -191,7 +359,16 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
     local function run(seed)
       local sim = Core.Simulation.new({ seed = seed })
       stepFor(sim, Config.TICK_RATE * 2)
-      return sim:snapshot().pickups
+      -- luassert 的深比较按 next 读原始键，只读代理表本体为空表；
+      -- 展开为普通表，确保相同/不同断言比较真实字段而非恒等的空外壳。
+      local proxies = sim:snapshot().pickups
+      local items = {}
+      for i = 1, #proxies do
+        local item = {}
+        for k, v in pairs(proxies[i]) do item[k] = v end
+        items[i] = item
+      end
+      return items
     end
 
     local first = run(FIXED_SEED)

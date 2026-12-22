@@ -9,7 +9,6 @@ local TICK_RATE = Config.TICK_RATE
 local EMPTY = ReadOnly.wrap({})
 
 ---@class ClientArenaInterpolationBuffer
----@field _tick_rate number
 ---@field _local_account_id string?
 ---@field _prev table?
 ---@field _curr table?
@@ -504,7 +503,6 @@ function Interpolation.new(options)
   sample_backing.pickups = ReadOnly.wrap(pickups_backing)
   sample_backing.revive_waiting = ReadOnly.wrap(revive_backing)
   return setmetatable({
-    _tick_rate = options.tick_rate or TICK_RATE,
     _local_account_id = options.local_account_id,
     _prev = nil,
     _curr = nil,
@@ -568,7 +566,7 @@ function Interpolation:advance(delta_seconds)
     return render_tick
   end
   render_tick = clamp(
-    render_tick + delta_seconds * self._tick_rate,
+    render_tick + delta_seconds * TICK_RATE,
     render_tick,
     current.tick
   )

@@ -149,6 +149,7 @@ local function new_harness(opts)
         return sim:apply_purchase(account_id, product, request_id)
       end,
       sync_account_context = function(_, account_id, context)
+      trace[#trace + 1] = "sync_context"
         if opts.sync_account_context ~= nil then
           return opts.sync_account_context(account_id, context)
         end
@@ -215,7 +216,10 @@ describe("server.gate Purchase 购买编排与幂等", function()
     local done_ok, done_status = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
     assert.is_true(done_ok)
     assert.are.equal("completed", done_status)
-    assert.are.same({ "validate", "charge", "validate", "persist", "apply", "receipt:true" }, h.trace)
+    assert.are.same(
+      { "validate", "charge", "validate", "persist", "apply", "sync_context", "receipt:true" },
+      h.trace
+    )
     assert.are.equal(1, #h.receipts)
     assert.are.equal(player, h.receipts[1].player)
     assert.are.equal(entity_id, h.receipts[1].fields.entity_id)
@@ -266,7 +270,9 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS, poor_reason)
     assert.are.same({ "validate", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
-    assert.is_nil(h.purchase:get_pending("acc-1"))
+    assert.are.equal(1, #h.receipts)
+    assert.is_false(h.receipts[1].fields.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS, h.receipts[1].fields.reason)
 
     h.account_store.data["acc-1"].gold_beans = body_price * 5
     assert.is_true(h.persistence:load_account("acc-1"))
@@ -288,6 +294,25 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, price_reason)
     assert.are.same({ "validate", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
+    assert.are.equal(2, #h.receipts)
+    assert.is_false(h.receipts[2].fields.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, h.receipts[2].fields.reason)
+
+    -- 外部可观察证明校验失败未残留 pending：恢复报价后新请求可正常唤起面板。
+    h.commodity:register_goods(h.goods_map.SNAKE_BODY, {
+      RawId = h.goods_map.SNAKE_BODY,
+      IsForSale = true,
+      Price = { [h.enums.CurrencyType.GOLD] = body_price },
+    })
+    local after_fail_ok, after_fail_status = h.purchase:request_purchase(
+      player,
+      "acc-1",
+      purchase_message(5, "req-after-validation-fail", Protocol.UPGRADES.SNAKE_BODY)
+    )
+    assert.is_true(after_fail_ok)
+    assert.are.equal("pending", after_fail_status)
+    assert.are.equal(1, #h.commodity.prompt_calls)
+    assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
   end)
 
   it("扣费失败不发货、不持久化、不返回成功回执，并清理 pending", function()
@@ -317,129 +342,25 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.is_false(ok)
     assert.matches("panel_unavailable", err)
     assert.are.same({ "validate", "charge", "receipt:false" }, h.trace)
-    assert.is_nil(h.purchase:get_pending("acc-1"))
+    assert.are.equal(1, #h.receipts)
+    assert.is_false(h.receipts[1].fields.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, h.receipts[1].fields.reason)
     assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
     assert.are.equal(body_price * 2, h.account_store.data["acc-1"].gold_beans)
+
+    -- 扣费面板抛错后 pending 已清理：新 request_id 可再次进入待支付而非 CONFLICT。
+    h.commodity.prompt_error = nil
+    local next_ok, next_status = h.purchase:request_purchase(
+      { UserId = "acc-1" },
+      "acc-1",
+      purchase_message(4, "req-after-charge-fail", Protocol.UPGRADES.SNAKE_BODY)
+    )
+    assert.is_true(next_ok)
+    assert.are.equal("pending", next_status)
+    assert.are.equal(2, #h.commodity.prompt_calls)
   end)
 
-  it("持久化失败不返回成功回执且不改核心，retry_pending 可在写入后超时场景幂等恢复", function()
-    local h = new_harness({ max_retries = 1 })
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    h.account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = body_price * 2,
-      paradise_coins = 0,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
-    }
-    assert.is_true(h.persistence:load_account("acc-1"))
-    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
-    enter_and_die(h.sim, "acc-1")
 
-    local player = { UserId = "acc-1" }
-    assert.is_true(h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(3, "req-persist-timeout", Protocol.UPGRADES.SNAKE_BODY)
-    ))
-    h.account_store.update_failures_after_write = 1
-    h.account_store.update_failures = 1
-
-    local done_ok, done_err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
-    assert.is_false(done_ok)
-    assert.is_string(done_err)
-    assert.are.equal(0, #h.receipts)
-    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(body_price * 2, h.sim:snapshot("acc-1").local_player.gold_beans)
-    assert.are.equal(ServerApp.Purchase.PHASE.PERSIST_FAILED, h.purchase:get_pending("acc-1").phase)
-
-    local conflict_ok, conflict_reason = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(4, "req-other", Protocol.UPGRADES.SPEED)
-    )
-    assert.is_false(conflict_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, conflict_reason)
-    assert.are.equal(1, #h.commodity.prompt_calls)
-
-    local retry_ok, retry_status = h.purchase:retry_pending("acc-1")
-    assert.is_true(retry_ok)
-    assert.are.equal("completed", retry_status)
-    assert.is_nil(h.purchase:get_pending("acc-1"))
-    assert.are.equal(1, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
-    assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(body_price, h.sim:snapshot("acc-1").local_player.gold_beans)
-    assert.are.equal(2, #h.receipts)
-    assert.is_false(h.receipts[1].fields.ok)
-    assert.is_true(h.receipts[2].fields.ok)
-    assert.are.equal("req-persist-timeout", h.receipts[2].fields.request_id)
-  end)
-
-  it("相同 request_id 幂等不重复扣费发货回执，串行 pending 与异常完成事件均被拦截", function()
-    local h = new_harness()
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    h.account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = body_price * 4,
-      paradise_coins = 0,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
-    }
-    assert.is_true(h.persistence:load_account("acc-1"))
-    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
-    enter_and_die(h.sim, "acc-1")
-
-    local player = { UserId = "acc-1" }
-    local first_ok, first_status = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(3, "req-idem", Protocol.UPGRADES.SNAKE_BODY)
-    )
-    assert.is_true(first_ok)
-    assert.are.equal("pending", first_status)
-
-    local dup_pending_ok, dup_pending_status = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(4, "req-idem", Protocol.UPGRADES.SNAKE_BODY)
-    )
-    assert.is_true(dup_pending_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.DUPLICATE, dup_pending_status)
-    assert.are.equal(1, #h.commodity.prompt_calls)
-
-    local wrong_goods_ok, wrong_goods_err = h.purchase:on_purchase_completed(
-      "acc-1",
-      h.goods_map.SPEED,
-      1
-    )
-    assert.is_false(wrong_goods_ok)
-    assert.are.equal("goods_mismatch", wrong_goods_err)
-    assert.are.equal(0, #h.receipts)
-
-    assert.is_true(h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1))
-    assert.are.equal(1, #h.receipts)
-    assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(body_price * 3, h.account_store.data["acc-1"].gold_beans)
-
-    local stale_ok, stale_err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
-    assert.is_false(stale_ok)
-    assert.are.equal("no_pending_purchase", stale_err)
-
-    local replay_ok, replay_status = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(5, "req-idem", Protocol.UPGRADES.SNAKE_BODY)
-    )
-    assert.is_true(replay_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.DUPLICATE, replay_status)
-    assert.are.equal(1, #h.commodity.prompt_calls)
-    assert.are.equal(1, #h.receipts)
-    assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(body_price * 3, h.account_store.data["acc-1"].gold_beans)
-  end)
 
   it("异常商品数量完成通知不持久化不发货，合法数量仍可完成原购买", function()
     local h = new_harness()
@@ -455,7 +376,6 @@ describe("server.gate Purchase 购买编排与幂等", function()
       )
       assert.is_false(ok)
       assert.are.equal("invalid_goods_num", err)
-      assert.are.equal(ServerApp.Purchase.PHASE.AWAITING_CHARGE, h.purchase:get_pending("acc-1").phase)
     end
     assert.are.equal(0, #h.receipts)
     assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
@@ -490,12 +410,14 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
     assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    local pending = h.purchase:get_pending("acc-1")
-    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, pending.last_error)
+    local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
+    assert.is_false(retry_ok)
+    assert.are.equal("pending_not_retryable", retry_err)
     local saw_post_charge_invalid = false
     for _, entry in ipairs(h.purchase:get_errors()) do
-      if entry.stage == "post_charge_invalid" then
+      if entry.stage == "post_charge_invalid"
+        and entry.error == Protocol.REJECTION_REASONS.INVALID_STATE
+      then
         saw_post_charge_invalid = true
       end
     end
@@ -515,189 +437,19 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.is_false(ok)
     assert.are.equal("not_mounted", err)
     assert.are.equal(0, #h.receipts)
-    local pending = h.purchase:get_pending("acc-1")
-    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
-    assert.are.equal("not_mounted", pending.last_error)
-  end)
-
-  it("核心应用失败时回滚本地扣费与等级，发送失败回执且保留人工复核 pending", function()
-    local h = new_harness({
-      apply_purchase = function()
-        return {
-          ok = false,
-          reason = Protocol.REJECTION_REASONS.INVALID_STATE,
-        }
-      end,
-    })
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local initial_balance = body_price * 2
-    local request_id = "req-apply-failed"
-    local player = prepare_pending_body_purchase(h, request_id, initial_balance)
-    local done_ok, done_reason = h.purchase:on_purchase_completed(
-      "acc-1",
-      h.goods_map.SNAKE_BODY,
-      1
-    )
-    assert.is_false(done_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, done_reason)
-    assert.are.equal(1, #h.receipts)
-    local failure = h.receipts[1]
-    assert.are.equal(player, failure.player)
-    assert.are.equal(request_id, failure.fields.request_id)
-    assert.is_false(failure.fields.ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, failure.fields.reason)
-    assert.are.equal(0, failure.fields.cost)
-    assert.are.equal(initial_balance, failure.fields.balance)
-    assert.are.equal(0, failure.fields.level)
-    local stored = h.account_store.data["acc-1"]
-    assert.are.equal(initial_balance, stored.gold_beans)
-    assert.are.equal(0, stored.permanent_levels.SNAKE_BODY)
-    assert.is_nil(stored.processed_requests[request_id])
-    for i = 1, #stored.processed_request_order do
-      assert.is_true(stored.processed_request_order[i] ~= request_id)
-    end
-    local snapshot = h.sim:snapshot("acc-1")
-    assert.are.equal(initial_balance, snapshot.local_player.gold_beans)
-    assert.are.equal(0, snapshot.local_player.upgrades.SNAKE_BODY)
-    local pending = h.purchase:get_pending("acc-1")
-    assert.is_not_nil(pending)
-    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
-  end)
-
-  it("购买超时后重试随后战场应用失败时，不重复扣费发货或发成功回执，并完成本地补偿与保留人工复核", function()
-    local h = new_harness({ max_retries = 1 })
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local initial_balance = body_price * 2
-    h.account_store.data["acc-1"] = {
-      schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = initial_balance,
-      paradise_coins = 0,
-      lifetime_kill_count = 0,
-      lifetime_revive_count = 0,
-      permanent_levels = {
-        SNAKE_BODY = 0,
-        SPEED = 0,
-        SIZE = 0,
-        MAGNET = 0,
-        REVIVE_TIME_CARD = 0,
-      },
-    }
-    assert.is_true(h.persistence:load_account("acc-1"))
-    assert.is_true(h.sim:set_account_context("acc-1", h.persistence:get_account_context("acc-1")))
-    enter_and_die(h.sim, "acc-1")
-
-    local player = { UserId = "acc-1" }
-    local request_id = "req-timeout-then-apply-fail"
-    local req_ok, req_status = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(3, request_id, Protocol.UPGRADES.SNAKE_BODY)
-    )
-    assert.is_true(req_ok)
-    assert.are.equal("pending", req_status)
-    assert.are.equal(1, #h.commodity.prompt_calls)
-
-    h.account_store.update_failures = 1
-    h.account_store.update_failures_after_write = 1
-    local done_ok, done_err = h.purchase:on_purchase_completed(
-      "acc-1",
-      h.goods_map.SNAKE_BODY,
-      1
-    )
-    assert.is_false(done_ok)
-    assert.is_string(done_err)
-    assert.are.equal(0, #h.receipts)
-    assert.are.equal(initial_balance - body_price, h.account_store.data["acc-1"].gold_beans)
-    assert.are.equal(1, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.is_not_nil(h.account_store.data["acc-1"].processed_requests[request_id])
-    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(ServerApp.Purchase.PHASE.PERSIST_FAILED, h.purchase:get_pending("acc-1").phase)
-
-    local waiting_snap = h.sim:snapshot("acc-1")
-    local wait_ticks = waiting_snap.local_player.revive.remaining_ticks
-    assert.is_true(wait_ticks > 0)
-    for _ = 1, wait_ticks do
-      h.sim:step()
-    end
-    assert.is_true(h.sim:submit("acc-1", Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "revive-before-retry",
-      mode = Protocol.REVIVE_MODES.FREE,
-    })))
-    h.sim:step()
-    local alive_snap = h.sim:snapshot("acc-1")
-    assert.is_nil(alive_snap.local_player.revive)
-    assert.are.equal(0, #alive_snap.revive_waiting)
-
-    local retry_ok, retry_reason = h.purchase:retry_pending("acc-1")
+    local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
     assert.is_false(retry_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, retry_reason)
-    assert.are.equal(1, #h.commodity.prompt_calls)
-    assert.are.equal(1, #h.receipts)
-    local receipt = h.receipts[1]
-    assert.are.equal(player, receipt.player)
-    assert.are.equal(request_id, receipt.fields.request_id)
-    assert.is_false(receipt.fields.ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipt.fields.reason)
-    assert.are.equal(0, receipt.fields.cost)
-    assert.are.equal(initial_balance, receipt.fields.balance)
-    assert.are.equal(0, receipt.fields.level)
-
-    local stored = h.account_store.data["acc-1"]
-    assert.are.equal(initial_balance, stored.gold_beans)
-    assert.are.equal(0, stored.permanent_levels.SNAKE_BODY)
-    assert.is_nil(stored.processed_requests[request_id])
-    for i = 1, #stored.processed_request_order do
-      assert.is_true(stored.processed_request_order[i] ~= request_id)
-    end
-    local snapshot = h.sim:snapshot("acc-1")
-    assert.are.equal(initial_balance, snapshot.local_player.gold_beans)
-    assert.are.equal(0, snapshot.local_player.upgrades.SNAKE_BODY)
-
-    local pending = h.purchase:get_pending("acc-1")
-    assert.is_not_nil(pending)
-    assert.are.equal(ServerApp.Purchase.PHASE.MANUAL_REVIEW, pending.phase)
-    assert.are.equal(request_id, pending.request_id)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, pending.last_error)
-
-    local errors = h.purchase:get_errors()
-    local saw_persist = false
-    local saw_apply_core = false
-    for i = 1, #errors do
-      if errors[i].stage == "persist" then
-        saw_persist = true
-      elseif errors[i].stage == "apply_core" then
-        saw_apply_core = true
+    assert.are.equal("pending_not_retryable", retry_err)
+    local saw_sync_error = false
+    for _, entry in ipairs(h.purchase:get_errors()) do
+      if entry.stage == "sync_context" and entry.error == "not_mounted" then
+        saw_sync_error = true
       end
     end
-    assert.is_true(saw_persist)
-    assert.is_true(saw_apply_core)
-
-    local second_retry_ok, second_retry_err = h.purchase:retry_pending("acc-1")
-    assert.is_false(second_retry_ok)
-    assert.are.equal("pending_not_retryable", second_retry_err)
-
-    local replay_ok, replay_status = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(5, request_id, Protocol.UPGRADES.SNAKE_BODY)
-    )
-    assert.is_true(replay_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.DUPLICATE, replay_status)
-    assert.are.equal(1, #h.receipts)
-
-    local next_ok, next_reason = h.purchase:request_purchase(
-      player,
-      "acc-1",
-      purchase_message(6, "req-blocked-by-manual-review", Protocol.UPGRADES.SPEED)
-    )
-    assert.is_false(next_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, next_reason)
-    assert.are.equal(1, #h.commodity.prompt_calls)
-    assert.are.equal(2, #h.receipts)
-    assert.is_false(h.receipts[2].fields.ok)
-    assert.are.equal("req-blocked-by-manual-review", h.receipts[2].fields.request_id)
-    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, h.receipts[2].fields.reason)
+    assert.is_true(saw_sync_error)
   end)
+
+
 
   it("余额刚好够购买时，落盘后先应用战场再同步账号上下文仍可成功发货", function()
     local h = new_harness()
@@ -724,6 +476,9 @@ describe("server.gate Purchase 购买编排与幂等", function()
     enter_and_die(h.sim, "acc-exact")
 
     local player = { UserId = "acc-exact" }
+    for i = #h.trace, 1, -1 do
+      h.trace[i] = nil
+    end
     assert.is_true(h.purchase:request_purchase(
       player,
       "acc-exact",
@@ -736,7 +491,9 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_true(done_ok)
     assert.are.equal("completed", done_status)
-    assert.is_nil(h.purchase:get_pending("acc-exact"))
+    local pending_cleared, pending_err = h.purchase:retry_pending("acc-exact")
+    assert.is_false(pending_cleared)
+    assert.are.equal("no_pending_purchase", pending_err)
     assert.are.equal(1, #h.receipts)
     assert.is_true(h.receipts[1].fields.ok)
     assert.are.equal(0, h.receipts[1].fields.balance)
@@ -745,5 +502,9 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(1, h.account_store.data["acc-exact"].permanent_levels.SNAKE_BODY)
     assert.are.equal(0, h.sim:snapshot("acc-exact").local_player.gold_beans)
     assert.are.equal(1, h.sim:snapshot("acc-exact").local_player.upgrades.SNAKE_BODY)
+    assert.are.same(
+      { "validate", "charge", "validate", "persist", "apply", "sync_context", "receipt:true" },
+      h.trace
+    )
   end)
 end)

@@ -189,15 +189,13 @@ function RevivePanel.new(factory, options)
   end
   local on_revive = nil
   local on_purchase = nil
-  local model = nil
   if type(options) == "table" then
     on_revive = options.on_revive
     on_purchase = options.on_purchase
-    model = options.model
   end
   return setmetatable({
     _factory = factory,
-    _model = model or ReviveModel.new(),
+    _model = ReviveModel.new(),
     _on_revive = on_revive,
     _on_purchase = on_purchase,
     _initialized = false,
@@ -384,6 +382,7 @@ function RevivePanel:Init()
       parent = card,
       image = Tokens.ASSET.ROUND_RECT,
       color = Tokens.COLOR.BTN_GOLD,
+      disable_color = Tokens.COLOR.BTN_DISABLED,
       text_color = Tokens.COLOR.BTN_GOLD_TEXT,
       text = row.label,
       font_size = Tokens.FONT_SIZE.BUTTON,
@@ -488,6 +487,7 @@ function RevivePanel:Init()
       parent = shop_card,
       image = Tokens.ASSET.ROUND_RECT,
       color = Tokens.COLOR.BTN_BLUE,
+      disable_color = Tokens.COLOR.BTN_DISABLED,
       text_color = Tokens.COLOR.BTN_BLUE_TEXT,
       text = ReviveConfig.STATUS_BUY,
       font_size = Tokens.FONT_SIZE.BUTTON,

@@ -127,14 +127,12 @@ function ColorPanel.new(factory, options)
     error("ColorPanel.new 需要注入提供 create_label/create_image/create_button 的 UI 工厂", 2)
   end
   local on_select = nil
-  local model = nil
   if type(options) == "table" then
     on_select = options.on_select
-    model = options.model
   end
   return setmetatable({
     _factory = factory,
-    _model = model or ColorModel.new(options),
+    _model = ColorModel.new(options),
     _on_select = on_select,
     _initialized = false,
     _frame = Layout.new_frame(),

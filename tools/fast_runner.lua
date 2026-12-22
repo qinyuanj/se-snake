@@ -275,127 +275,72 @@ local function collect_file_deps(file_path)
   return deps, dirs, tracker.file_uncacheable[file_path] == true
 end
 
-local function deep_equal(a, b, seen)
-  if a == b then return true end
-  if type(a) ~= "table" or type(b) ~= "table" then return false end
-  seen = seen or {}
-  if seen[a] == b then return true end
-  seen[a] = b
-  local n = 0
-  for k, v in pairs(a) do
-    n = n + 1
-    if not deep_equal(v, b[k], seen) then return false end
-  end
-  local m = 0
-  for _ in pairs(b) do m = m + 1 end
-  return n == m
+-- 与 busted 2.3.0 core.lua 的 failure 对象和 bindfenv('error') 机制保持一致：
+-- luassert 断言失败抛出带 __type = "failure" 与 __tostring 的表，而非普通字符串错误。
+local failure_mt = {
+  __index = {},
+  __tostring = function(e) return tostring(e.message) end,
+  __type = "failure",
+}
+local failure_mt_no_string = {
+  __index = {},
+  __type = "failure",
+}
+
+local function has_tostring(obj)
+  return type(obj) == "string" or (debug.getmetatable(obj) or {}).__tostring
 end
 
-local function fmt_val(v)
-  if type(v) == "string" then return string.format("%q", v) end
-  return tostring(v)
+local function fail(msg, level)
+  local raw_level = (type(level) ~= "number" or level <= 0) and level or nil
+  local err_level = level or 1
+  local _, emsg = pcall(error, msg, raw_level or err_level + 2)
+  local e = { message = emsg }
+  setmetatable(e, has_tostring(msg) and failure_mt or failure_mt_no_string)
+  error(e, raw_level or err_level + 1)
 end
 
-local function fail_assert(msg, default_msg)
-  error(msg ~= nil and (tostring(msg) .. " (" .. default_msg .. ")") or default_msg, 3)
+local function get_env(f)
+  local name, value
+  local up = 0
+  repeat
+    up = up + 1
+    name, value = debug.getupvalue(f, up)
+  until name == "_ENV" or name == nil
+  return name and value or _G
 end
 
-local function make_assert()
-  local raw_assert = assert
-  local A = {}
+local function set_env(f, t)
+  local name
+  local up = 0
+  repeat
+    up = up + 1
+    name = debug.getupvalue(f, up)
+  until name == "_ENV" or name == nil
+  if name then
+    debug.upvaluejoin(f, up, function() return name end, 1)
+    debug.setupvalue(f, up, t)
+  end
+end
 
-  A.are = {
-    equal = function(expected, actual, msg)
-      if expected ~= actual then
-        fail_assert(msg, "expected equal: " .. fmt_val(expected) .. ", got: " .. fmt_val(actual))
-      end
-    end,
-    same = function(expected, actual, msg)
-      if not deep_equal(expected, actual) then
-        fail_assert(msg, "expected same: " .. fmt_val(expected) .. ", got: " .. fmt_val(actual))
-      end
-    end,
-  }
-  A.same = A.are.same
-  A.equal = A.are.equal
+local function bind_error(callable, value)
+  local env = {}
+  local f = (debug.getmetatable(callable) or {}).__call or callable
+  setmetatable(env, { __index = get_env(f) })
+  env.error = value
+  set_env(f, env)
+end
 
-  A.are_not = {
-    equal = function(expected, actual, msg)
-      if expected == actual then
-        fail_assert(msg, "expected not equal: " .. fmt_val(actual))
-      end
-    end,
-    same = function(expected, actual, msg)
-      if deep_equal(expected, actual) then
-        fail_assert(msg, "expected not same")
-      end
-    end,
-  }
+local luassert = require("luassert")
+bind_error(luassert, fail)
+bind_error(luassert.is_true, fail)
 
-  A.is_true = function(v, msg)
-    if v ~= true then fail_assert(msg, "expected true, got: " .. fmt_val(v)) end
+local function errortype(obj)
+  local mt = type(obj) == "table" and debug.getmetatable(obj) or nil
+  if mt == failure_mt or mt == failure_mt_no_string then
+    return "failure"
   end
-  A.is_false = function(v, msg)
-    if v ~= false then fail_assert(msg, "expected false, got: " .. fmt_val(v)) end
-  end
-  A.is_nil = function(v, msg)
-    if v ~= nil then fail_assert(msg, "expected nil, got: " .. fmt_val(v)) end
-  end
-  A.is_not_nil = function(v, msg)
-    if v == nil then fail_assert(msg, "expected not nil") end
-  end
-  A.is_truthy = function(v, msg)
-    if not v then fail_assert(msg, "expected truthy, got: " .. fmt_val(v)) end
-  end
-  A.is_falsy = function(v, msg)
-    if v then fail_assert(msg, "expected falsy, got: " .. fmt_val(v)) end
-  end
-  A.is_boolean = function(v, msg)
-    if type(v) ~= "boolean" then fail_assert(msg, "expected boolean, got: " .. type(v)) end
-  end
-  A.is_number = function(v, msg)
-    if type(v) ~= "number" then fail_assert(msg, "expected number, got: " .. type(v)) end
-  end
-  A.is_string = function(v, msg)
-    if type(v) ~= "string" then fail_assert(msg, "expected string, got: " .. type(v)) end
-  end
-  A.is_table = function(v, msg)
-    if type(v) ~= "table" then fail_assert(msg, "expected table, got: " .. type(v)) end
-  end
-  A.is_function = function(v, msg)
-    if type(v) ~= "function" then fail_assert(msg, "expected function, got: " .. type(v)) end
-  end
-  A.is_near = function(expected, actual, tol, msg)
-    if type(expected) ~= "number" or type(actual) ~= "number" or type(tol) ~= "number"
-      or expected ~= expected or actual ~= actual or tol ~= tol
-      or math.abs(expected - actual) > tol
-    then
-      fail_assert(msg, string.format("expected %s near %s (tol %s)", fmt_val(actual), fmt_val(expected), fmt_val(tol)))
-    end
-  end
-  A.matches = function(pattern, actual, init, plain, msg)
-    if type(actual) ~= "string" or not string.find(actual, pattern, init, plain) then
-      fail_assert(msg, string.format("expected %s to match %s", fmt_val(actual), fmt_val(pattern)))
-    end
-  end
-  A.has_error = function(fn, expected)
-    local ok, err = pcall(fn)
-    if ok then
-      fail_assert(nil, "expected function to error, but it succeeded")
-    end
-    if expected ~= nil then
-      local es = tostring(err)
-      if type(expected) == "string" and not es:find(expected, 1, true) and not es:find(expected) then
-        fail_assert(nil, string.format("error %q did not match %q", es, expected))
-      end
-    end
-  end
-
-  return setmetatable(A, {
-    __call = function(_, cond, ...)
-      return raw_assert(cond, ...)
-    end,
-  })
+  return "error"
 end
 
 local function parse_args(argv)
@@ -528,6 +473,8 @@ if helper_path then
   hf()
 end
 
+_G.assert = luassert
+
 local roots = (#opts.targets > 0) and opts.targets or (task.ROOT or {})
 local files = {}
 for _, r in ipairs(roots) do
@@ -544,7 +491,6 @@ local fail_reports = {}
 local file_reports = {}
 
 local current_suite = nil
-_G.assert = make_assert()
 
 local function define_describe(name, fn)
   local s = {
@@ -594,54 +540,84 @@ local function collect_hooks(suite, field, out)
   for i = 1, #suite[field] do out[#out + 1] = suite[field][i] end
 end
 
+local function run_protected(fn)
+  local trace
+  local ok, err = xpcall(fn, function(e)
+    trace = debug.traceback("", 2)
+    return e
+  end)
+  return ok, err, trace
+end
+
+local function report_hook_error(file_path, name, hook_kind, err, trace)
+  errors_cnt = errors_cnt + 1
+  fail_reports[#fail_reports + 1] = string.format(
+    "Error -> %s\n%s (%s)\n%s\n%s",
+    file_path,
+    name,
+    hook_kind,
+    tostring(err),
+    trace or ""
+  )
+end
+
 local function run_suite(suite, prefix, file_path)
   local full_prefix = prefix == "" and suite.name or (prefix .. " " .. suite.name)
+  local setup_ok = true
   for i = 1, #suite.setup do
-    local ok, err = xpcall(suite.setup[i], debug.traceback)
+    local ok, err, trace = run_protected(suite.setup[i])
     if not ok then
-      errors_cnt = errors_cnt + 1
-      fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s (setup)\n%s", file_path, full_prefix, tostring(err))
-      return
+      setup_ok = false
+      report_hook_error(file_path, full_prefix, "setup", err, trace)
     end
   end
-  for i = 1, #suite.children do
-    local child = suite.children[i]
-    if child.kind == "describe" then
-      run_suite(child, full_prefix, file_path)
-    elseif child.kind == "pending" then
-      pending_cnt = pending_cnt + 1
-    else
-      local full_name = full_prefix == "" and child.name or (full_prefix .. " " .. child.name)
-      if matches_filters(full_name, opts.filters, opts.filter_outs) then
-        local befores, afters = {}, {}
-        collect_hooks(suite, "before_each", befores)
-        collect_hooks(suite, "after_each", afters)
-        local ok, err = true, nil
-        for bi = 1, #befores do
-          ok, err = xpcall(befores[bi], debug.traceback)
-          if not ok then break end
-        end
-        if ok then
-          ok, err = xpcall(child.fn, debug.traceback)
-        end
-        for ai = #afters, 1, -1 do
-          local aok, aerr = xpcall(afters[ai], debug.traceback)
-          if ok and not aok then ok, err = false, aerr end
-        end
-        if ok then
-          successes = successes + 1
-        else
-          failures = failures + 1
-          fail_reports[#fail_reports + 1] = string.format("Failure -> %s\n%s\n%s", file_path, full_name, tostring(err))
+  if setup_ok then
+    for i = 1, #suite.children do
+      local child = suite.children[i]
+      if child.kind == "describe" then
+        run_suite(child, full_prefix, file_path)
+      elseif child.kind == "pending" then
+        pending_cnt = pending_cnt + 1
+      else
+        local full_name = full_prefix == "" and child.name or (full_prefix .. " " .. child.name)
+        if matches_filters(full_name, opts.filters, opts.filter_outs) then
+          local befores, afters = {}, {}
+          collect_hooks(suite, "before_each", befores)
+          collect_hooks(suite, "after_each", afters)
+          local before_ok = true
+          for bi = 1, #befores do
+            local bok, berr, btrace = run_protected(befores[bi])
+            if not bok then
+              before_ok = false
+              report_hook_error(file_path, full_name, "before_each", berr, btrace)
+            end
+          end
+          if before_ok then
+            local ok, err, trace = run_protected(child.fn)
+            if ok then
+              successes = successes + 1
+            elseif errortype(err) == "failure" then
+              failures = failures + 1
+              fail_reports[#fail_reports + 1] = string.format("Failure -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
+            else
+              errors_cnt = errors_cnt + 1
+              fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
+            end
+          end
+          for ai = #afters, 1, -1 do
+            local aok, aerr, atrace = run_protected(afters[ai])
+            if not aok then
+              report_hook_error(file_path, full_name, "after_each", aerr, atrace)
+            end
+          end
         end
       end
     end
   end
   for i = #suite.teardown, 1, -1 do
-    local ok, err = xpcall(suite.teardown[i], debug.traceback)
+    local ok, err, trace = run_protected(suite.teardown[i])
     if not ok then
-      errors_cnt = errors_cnt + 1
-      fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s (teardown)\n%s", file_path, full_prefix, tostring(err))
+      report_hook_error(file_path, full_prefix, "teardown", err, trace)
     end
   end
 end

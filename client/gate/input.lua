@@ -28,10 +28,6 @@ local UPGRADE_SET = build_value_set(Protocol.UPGRADES)
 ---@class ClientInput
 ---@field _send (fun(message: table): boolean, string?)?
 ---@field _gate table
----@field _client_id string
----@field _tick_rate number
----@field _deadzone number
----@field _request_prefix string
 ---@field _tick integer
 ---@field _elapsed_ticks number
 ---@field _seq integer
@@ -77,33 +73,9 @@ function Input.new(options)
   if send ~= nil and type(send) ~= "function" then
     error("Input.new 的 send 必须是函数", 2)
   end
-  local tick_rate = options.tick_rate
-  if not is_finite_number(tick_rate) or tick_rate <= 0 then
-    tick_rate = Config.TICK_RATE
-  end
-  local deadzone = options.deadzone
-  if not is_finite_number(deadzone) or deadzone < 0 or deadzone >= 1 then
-    deadzone = DEFAULT_DEADZONE
-  end
-  local request_prefix = options.request_prefix
-  if type(request_prefix) ~= "string"
-    or #request_prefix < 1
-    or #request_prefix > 32
-    or not request_prefix:match(REQUEST_ID_PATTERN)
-  then
-    request_prefix = DEFAULT_REQUEST_PREFIX
-  end
-  local client_id = options.client_id
-  if not ((type(client_id) == "string" and #client_id > 0) or math.type(client_id) == "integer") then
-    client_id = DEFAULT_CLIENT_ID
-  end
   return setmetatable({
     _send = send,
-    _gate = options.gate or Protocol.CommandGate.new(),
-    _client_id = client_id,
-    _tick_rate = tick_rate,
-    _deadzone = deadzone,
-    _request_prefix = request_prefix,
+    _gate = Protocol.CommandGate.new(),
     _tick = 0,
     _elapsed_ticks = 0,
     _seq = 0,
@@ -142,14 +114,6 @@ local function valid_request_id(request_id)
     and #request_id >= 1
     and #request_id <= MAX_REQUEST_ID_BYTES
     and request_id:match(REQUEST_ID_PATTERN) ~= nil
-end
-
-function Input:tick()
-  return self._tick
-end
-
-function Input:pending_direction()
-  return self._pending_direction
 end
 
 function Input:flush_direction()
@@ -199,14 +163,14 @@ function Input:_submit_command(message_type, fields, request_tag, request_id)
       end
       fields.request_id = request_id
     else
-      fields.request_id = self._request_prefix .. "-" .. request_tag .. "-" .. tostring(seq)
+      fields.request_id = DEFAULT_REQUEST_PREFIX .. "-" .. request_tag .. "-" .. tostring(seq)
     end
   end
   local message, message_error = Protocol.new_message(message_type, seq, fields)
   if message == nil then
     return false, message_error
   end
-  local verdict = self._gate:check(self._client_id, message, self._tick)
+  local verdict = self._gate:check(DEFAULT_CLIENT_ID, message, self._tick)
   if verdict ~= Protocol.VERDICTS.ACCEPT then
     return false, verdict
   end
@@ -269,7 +233,7 @@ function Input:set_direction(direction_x, direction_y)
   local x = clamp(direction_x, -1, 1)
   local y = clamp(direction_y, -1, 1)
   local magnitude = math.sqrt(x * x + y * y)
-  if magnitude < self._deadzone then
+  if magnitude < DEFAULT_DEADZONE then
     x = 0
     y = 0
   elseif magnitude > 1 then
@@ -288,7 +252,7 @@ end
 
 function Input:advance(delta_seconds)
   if is_finite_number(delta_seconds) and delta_seconds > 0 then
-    self._elapsed_ticks = self._elapsed_ticks + delta_seconds * self._tick_rate
+    self._elapsed_ticks = self._elapsed_ticks + delta_seconds * Config.TICK_RATE
     local whole_ticks = math.floor(self._elapsed_ticks + TICK_EPSILON)
     if whole_ticks > 0 then
       self._tick = self._tick + whole_ticks

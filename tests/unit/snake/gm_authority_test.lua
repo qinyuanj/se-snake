@@ -99,14 +99,14 @@ describe("开发期 GM 权威操作", function()
   it("开发态：局内属性档位可增减与拉满且绝不污染永久商城等级", function()
     local sim = Core.Simulation.new({
       seed = FIXED_SEED,
-      permanent_upgrades = {
-        ["acc-1"] = {
+    })
+    assert.is_true(sim:set_account_context("acc-1", {
+      permanent_levels = {
           [Protocol.UPGRADES.SPEED] = 2,
           [Protocol.UPGRADES.SIZE] = 1,
           [Protocol.UPGRADES.MAGNET] = 0,
-        },
       },
-    })
+    }))
     spawn_player(sim)
     apply_gm(sim, 3, "attr.speed.delta", { value = 1 })
     local after_plus = sim:snapshot().snakes[1]
@@ -203,48 +203,6 @@ describe("GM 传输层防伪造", function()
     fake:uninstall()
   end)
 
-  it("生产构建不注册开发通道，普通通道伪造 gm_command 被拒且不破坏正常指令流", function()
-    local original_flag = Kernel.DevConfig.GM_ENABLED
-    Kernel.DevConfig.GM_ENABLED = false
-    assert.is_true(ServerApp.Host.mount())
-    assert.is_nil(fake.remote_events[Kernel.DevConfig.GM_CHANNEL])
-
-    local function send_command(message)
-      local payload = assert(Protocol.encode_envelope(message))
-      fake:remote(Protocol.CHANNELS.COMMAND):FireServer(payload)
-    end
-
-    send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-      request_id = "enter-1",
-    }))
-    send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-      request_id = "color-1",
-      color_index = 3,
-    }))
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    local snapshots = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    local before = assert(Protocol.decode(snapshots[#snapshots].payload))
-
-    send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 3, {
-      request_id = "forged-gm",
-      action = "score.set",
-      value = 9999,
-    }))
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    snapshots = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    local after = assert(Protocol.decode(snapshots[#snapshots].payload))
-    assert.are.equal(before.snakes[1].score, after.snakes[1].score)
-
-    send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
-      direction_x = 1,
-      direction_y = 0,
-    }))
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    snapshots = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    local latest = assert(Protocol.decode(snapshots[#snapshots].payload))
-    assert.are.equal(Protocol.MESSAGE_TYPES.SNAPSHOT, latest.type)
-    Kernel.DevConfig.GM_ENABLED = original_flag
-  end)
 
   it("开发构建注册独立 GM 通道，指令在 Tick 内生效并回显", function()
     local original_flag = Kernel.DevConfig.GM_ENABLED

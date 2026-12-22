@@ -15,8 +15,8 @@ local Tick = require("server.arena.tick")
 local Simulation = {}
 Simulation.__index = Simulation
 
--- 账号上下文（永久等级、余额、累计复活次数）跨退出重进保留；永久等级支持 options.permanent_upgrades 与 set_account_context 注入。
----@param options { seed: integer?, rng: SnakeRng?, permanent_upgrades: table<string, table>?, npc_enabled: boolean? }?
+-- 账号上下文（永久等级、余额、累计复活次数）由 set_account_context 注入，跨退出重进保留。
+---@param options { seed: integer?, rng: SnakeRng?, npc_enabled: boolean? }?
 ---@return SnakeSimulation
 function Simulation.new(options)
   options = options or {}
@@ -24,7 +24,6 @@ function Simulation.new(options)
     _state = State.new({
       seed = options.seed,
       rng = options.rng,
-      permanent_upgrades = options.permanent_upgrades,
       npc_enabled = options.npc_enabled,
     }),
     _commands = Commands.new(),
@@ -94,13 +93,6 @@ function Simulation:leave(account_id)
   return removed
 end
 
----@param account_id string
----@param levels table
----@return boolean, string?
-function Simulation:set_permanent_levels(account_id, levels)
-  return Accounts.set_permanent_levels(self._state, account_id, levels)
-end
-
 -- 注入账号级只读上下文：余额、累计复活次数与永久等级；已入房会话的快照立即反映注入值。
 ---@param account_id string
 ---@param context { gold_beans: integer?, paradise_coins: integer?, lifetime_revive_count: integer?, permanent_levels: table? }
@@ -135,12 +127,6 @@ end
 ---@return table[]
 function Simulation:drain_events()
   return Events.drain(self._events)
-end
-
----@param entity_id integer
----@return boolean
-function Simulation:remove_pickup(entity_id)
-  return self._state.pickups:remove(entity_id)
 end
 
 return Simulation

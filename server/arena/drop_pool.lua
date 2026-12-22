@@ -44,11 +44,6 @@ local function clamp(value, lower, upper)
   return value
 end
 
----@return integer
-function DropPool.lifetime_ticks()
-  return LIFETIME_TICKS
-end
-
 ---@param segment_count integer
 ---@param permanent_body_levels integer
 ---@return integer

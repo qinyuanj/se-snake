@@ -1,195 +1,35 @@
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local FakeRng = require("tests.support.fake_rng")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
-local Formulas = Kernel.Formulas
 
-local EPSILON = 1e-9
-local SPAWN_TICK = 1
-local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
-local NATURAL_SPAWN_INTERVAL_TICKS = assert(math.tointeger(
-  Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
-))
-local BASE_STEP_M = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+local EPSILON = Helpers.EPSILON
+local SPAWN_TICK = Helpers.SPAWN_TICK
+local SPAWN_PROTECTION_TICKS = Helpers.SPAWN_PROTECTION_TICKS
+local NATURAL_SPAWN_INTERVAL_TICKS = Helpers.NATURAL_SPAWN_INTERVAL_TICKS
+local BASE_STEP_M = Helpers.BASE_STEP_M
 local SLASH_EFFECT_TICKS = assert(math.tointeger(
   Config.SKILLS.Scalpel.SLASH_EFFECT_DURATION_S * Config.TICK_RATE
 ))
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SPAWN_MIN_X_M = -HALF_WIDTH_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MAX_X_M = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MIN_Y_M = -HALF_HEIGHT_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MAX_Y_M = HALF_HEIGHT_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local NATURAL_MARGIN_M = Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MIN_X_M = -HALF_WIDTH_M + NATURAL_MARGIN_M
-local NATURAL_MAX_X_M = HALF_WIDTH_M - NATURAL_MARGIN_M
-local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + NATURAL_MARGIN_M
-local NATURAL_MAX_Y_M = HALF_HEIGHT_M - NATURAL_MARGIN_M
 
-local FOOD1_ROLL = 1
 local SCALPEL_ROLL = 881
 local GOLDEN_BELL_ROLL = 901
+local FOOD1_ROLL = Helpers.FOOD1_ROLL
 
-local function unit_for_heading(heading_rad)
-  return (heading_rad + math.pi) / (math.pi * 2)
-end
-
-local function unit_for_spawn_x(x_m)
-  return (x_m - SPAWN_MIN_X_M) / (SPAWN_MAX_X_M - SPAWN_MIN_X_M)
-end
-
-local function unit_for_spawn_y(y_m)
-  return (y_m - SPAWN_MIN_Y_M) / (SPAWN_MAX_Y_M - SPAWN_MIN_Y_M)
-end
-
-local function unit_for_natural_x(x_m)
-  return (x_m - NATURAL_MIN_X_M) / (NATURAL_MAX_X_M - NATURAL_MIN_X_M)
-end
-
-local function unit_for_natural_y(y_m)
-  return (y_m - NATURAL_MIN_Y_M) / (NATURAL_MAX_Y_M - NATURAL_MIN_Y_M)
-end
-
-local function snake_position_after_moves(spawn, moves)
-  return spawn.x_m + math.cos(spawn.heading_rad) * BASE_STEP_M * moves,
-    spawn.y_m + math.sin(spawn.heading_rad) * BASE_STEP_M * moves
-end
-
--- 自然刷新第 index 次发生在 index * 6 tick，蛇头在下一 tick 吸附阶段已前进 index * 6 - 1 步。
-local function natural_spawn_point(spawn, spawn_index)
-  return snake_position_after_moves(
-    spawn,
-    spawn_index * NATURAL_SPAWN_INTERVAL_TICKS - 1
-  )
-end
-
-local function build_rng(spawns, feed_specs)
-  local units = {}
-  for i = 1, #spawns do
-    local spawn = spawns[i]
-    units[#units + 1] = unit_for_heading(spawn.heading_rad)
-    units[#units + 1] = unit_for_spawn_x(spawn.x_m)
-    units[#units + 1] = unit_for_spawn_y(spawn.y_m)
-  end
-  local int_values = {}
-  for i = 1, #feed_specs do
-    local feed = feed_specs[i]
-    int_values[i] = feed.roll
-    if feed.at_spawn ~= nil then
-      local x_m, y_m = natural_spawn_point(feed.at_spawn, i)
-      units[#units + 1] = unit_for_natural_x(x_m)
-      units[#units + 1] = unit_for_natural_y(y_m)
-    else
-      units[#units + 1] = unit_for_natural_x(feed.x_m)
-      units[#units + 1] = unit_for_natural_y(feed.y_m)
-    end
-  end
-  return FakeRng.new({
-    int_values = int_values,
-    int_default = FOOD1_ROLL,
-    unit_values = units,
-    unit_default = 0.99,
-  })
-end
+local build_rng = Helpers.build_rng
+local step_to = Helpers.step_to
+local find_snake = Helpers.find_snake
+local drop_pickups = Helpers.drops_in_snapshot
+local submit_cast = Helpers.submit_cast
+local round_trip_events = Helpers.round_trip_events
+local round_trip_snapshot = Helpers.round_trip_snapshot
 
 local function submit_spawns(sim, accounts, permanent_levels)
-  if permanent_levels ~= nil then
-    for i = 1, #accounts do
-      local account_id = accounts[i]
-      local levels = permanent_levels[account_id]
-      if levels ~= nil then
-        assert.is_true(sim:set_permanent_levels(account_id, levels))
-      end
-    end
-  end
-  for i = 1, #accounts do
-    local account_id = accounts[i]
-    assert.is_true(sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-        request_id = account_id .. ":enter",
-      }),
-      SPAWN_TICK
-    ))
-    assert.is_true(sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = account_id .. ":color",
-        color_index = i + 1,
-      }),
-      SPAWN_TICK
-    ))
-  end
+  Helpers.submit_spawns(sim, accounts, permanent_levels, SPAWN_TICK)
   assert.are.equal(SPAWN_TICK, sim:step())
   sim:drain_events()
-end
-
-local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
-end
-
-local function find_snake(snapshot, account_id)
-  for i = 1, #snapshot.snakes do
-    if snapshot.snakes[i].account_id == account_id then
-      return snapshot.snakes[i]
-    end
-  end
-  return nil
-end
-
-local function drop_pickups(snapshot)
-  local result = {}
-  for i = 1, #snapshot.pickups do
-    local pickup = snapshot.pickups[i]
-    if pickup.pool == Protocol.PICKUP_POOLS.DROP then
-      result[#result + 1] = pickup
-    end
-  end
-  return result
-end
-
-local function submit_cast(sim, account_id, seq, skill, tick)
-  assert.is_true(sim:submit(
-    account_id,
-    Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
-      request_id = account_id .. ":cast:" .. tostring(tick),
-      skill = skill,
-    }),
-    tick
-  ))
-end
-
-local function encode_events(events)
-  local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 1, {
-    events = events,
-  })
-  local wire, encode_err = Protocol.encode(message)
-  assert.is_string(wire, tostring(encode_err))
-  local decoded, decode_err = Protocol.decode(wire)
-  assert.is_nil(decode_err, tostring(decode_err))
-  return decoded.events
-end
-
-local function encode_snapshot(snapshot, seq)
-  local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
-    tick = snapshot.tick,
-    snakes = snapshot.snakes,
-    pickups = snapshot.pickups,
-    placed = snapshot.placed,
-    projectiles = snapshot.projectiles,
-    effects = snapshot.effects,
-    revive_waiting = snapshot.revive_waiting,
-  })
-  local wire, encode_err = Protocol.encode(message)
-  assert.is_string(wire, tostring(encode_err))
-  local decoded, decode_err = Protocol.decode(wire)
-  assert.is_nil(decode_err, tostring(decode_err))
-  return decoded
 end
 
 describe("server.arena 公开门面：Scalpel 手术刀", function()
@@ -205,8 +45,6 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
     local holding = find_snake(sim:snapshot(), "acc-caster")
     assert.are.equal(Protocol.SKILLS.SCALPEL, holding.held_skill)
-    assert.is_true(Core.Skills.can_cast(holding, Protocol.SKILLS.SCALPEL))
-    assert.is_false(Core.Skills.can_cast(holding, Protocol.SKILLS.GOLDEN_BELL))
     sim:drain_events()
 
     local cast_tick = NATURAL_SPAWN_INTERVAL_TICKS + 2
@@ -245,9 +83,9 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       width_m = Config.SKILLS.Scalpel.WIDTH_M,
       duration_ticks = SLASH_EFFECT_TICKS,
     }, events[1])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.effects)
     assert.are.equal(Protocol.EFFECT_KINDS.SCALPEL_SLASH, encoded_snapshot.effects[1].kind)
     assert.are.equal(SLASH_EFFECT_TICKS, encoded_snapshot.effects[1].remaining_ticks)
@@ -366,8 +204,8 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       x_m = drop.x_m,
       y_m = drop.y_m,
     }, events[5])
-    assert.are.same(events, encode_events(events))
-    assert.are.equal(1, #encode_snapshot(snapshot, 1).effects)
+    assert.are.same(events, round_trip_events(events))
+    assert.are.equal(1, #round_trip_snapshot(snapshot, 1).effects)
   end)
 
   it("矩形外（超宽、超长、背后）的敌方蛇头不被斩中", function()
@@ -492,8 +330,8 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       x_m = drops[2].x_m,
       y_m = drops[2].y_m,
     }, events[4])
-    assert.are.same(events, encode_events(events))
-    local encoded = encode_snapshot(snapshot, 1)
+    assert.are.same(events, round_trip_events(events))
+    local encoded = round_trip_snapshot(snapshot, 1)
     assert.are.equal(2, #drop_pickups(encoded))
   end)
 
@@ -618,20 +456,37 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
       x_m = drops[5].x_m,
       y_m = drops[5].y_m,
     }, events[10])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
   end)
 
   it("GoldenBell 目标整次斩击无效：不击杀、不切段、不扣分、不掉落", function()
+    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS + 1
+    local moves_before_cast = cast_tick - SPAWN_TICK - 1
     local caster_spawn = { x_m = -80, y_m = 0, heading_rad = 0 }
+    local caster_at_cast_x = caster_spawn.x_m + BASE_STEP_M * moves_before_cast
     local target_spawn = { x_m = -73.5, y_m = 0, heading_rad = 0 }
-    local rng = build_rng({ caster_spawn, target_spawn }, {
+    -- 仅蛇身入矩形的金钟罩目标：从 +Y 向下进场，cast_tick-1 时蛇头到 y=-2.5（矩形外），第 2/3 节位于 y=-0.5/+0.5（矩形内）。
+    local body_guard_spawn = {
+      x_m = caster_at_cast_x + 8.5,
+      y_m = -2.5 + BASE_STEP_M * moves_before_cast,
+      heading_rad = -math.pi / 2,
+    }
+    -- 同矩形内无保护敌方对照组，证明本次斩击真实有效且致命。
+    local control_spawn = {
+      x_m = caster_at_cast_x + 1.5,
+      y_m = -0.5 - BASE_STEP_M * moves_before_cast,
+      heading_rad = math.pi / 2,
+    }
+    local rng = build_rng({ caster_spawn, target_spawn, body_guard_spawn, control_spawn }, {
       { roll = GOLDEN_BELL_ROLL, at_spawn = target_spawn },
       { roll = SCALPEL_ROLL, at_spawn = caster_spawn },
+      { roll = GOLDEN_BELL_ROLL, at_spawn = body_guard_spawn },
     })
     local sim = Core.Simulation.new({ rng = rng })
-    local accounts = { "acc-caster", "acc-target" }
+    local accounts = { "acc-caster", "acc-target", "acc-body-guard", "acc-control" }
     submit_spawns(sim, accounts, {
       ["acc-target"] = { SNAKE_BODY = 2 },
+      ["acc-body-guard"] = { SNAKE_BODY = 2 },
     })
 
     step_to(sim, 7)
@@ -647,17 +502,35 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     )
     sim:drain_events()
 
-    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
+    step_to(sim, 19)
+    assert.are.equal(
+      Protocol.SKILLS.GOLDEN_BELL,
+      find_snake(sim:snapshot(), "acc-body-guard").held_skill
+    )
+    sim:drain_events()
+    submit_cast(sim, "acc-body-guard", 3, Protocol.SKILLS.GOLDEN_BELL, 20)
+    step_to(sim, 20)
+    assert.is_true(
+      find_snake(sim:snapshot(), "acc-body-guard").buffs.golden_bell_ticks > 0
+    )
+    sim:drain_events()
+
     step_to(sim, cast_tick - 1)
     local before = sim:snapshot()
     local caster_before = find_snake(before, "acc-caster")
     local target_before = find_snake(before, "acc-target")
+    local body_guard_before = find_snake(before, "acc-body-guard")
+    local control_before = find_snake(before, "acc-control")
     assert.are.equal(Protocol.SKILLS.SCALPEL, caster_before.held_skill)
     assert.are.equal(30, target_before.score)
     assert.are.equal(3, #target_before.segments)
     assert.is_true(target_before.buffs.golden_bell_ticks > 0)
-    assert.is_true(Core.Collision.is_invulnerable(target_before))
     assert.is_true(target_before.x_m - caster_before.x_m < Config.SKILLS.Scalpel.LENGTH_M)
+    assert.is_true(body_guard_before.buffs.golden_bell_ticks > 0)
+    assert.is_true(math.abs(body_guard_before.y_m - caster_before.y_m) > Config.SKILLS.Scalpel.WIDTH_M / 2)
+    assert.is_true(math.abs(body_guard_before.segments[3].y_m - caster_before.y_m) <= Config.SKILLS.Scalpel.WIDTH_M / 2)
+    assert.are.equal(0, control_before.buffs.protection_ticks)
+    assert.are.equal(0, control_before.buffs.golden_bell_ticks)
     sim:drain_events()
 
     submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
@@ -666,45 +539,76 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     local snapshot = sim:snapshot()
     local caster = find_snake(snapshot, "acc-caster")
     local target = find_snake(snapshot, "acc-target")
+    local body_guard = find_snake(snapshot, "acc-body-guard")
     assert.is_not_nil(caster)
     assert.is_not_nil(target)
+    assert.is_not_nil(body_guard)
+    assert.is_nil(find_snake(snapshot, "acc-control"))
     assert.is_nil(caster.held_skill)
     assert.are.equal(0, target.buffs.protection_ticks)
     assert.is_true(target.buffs.golden_bell_ticks > 0)
     assert.are.equal(30, target.score)
     assert.are.equal(3, #target.segments)
-    assert.are.same({}, drop_pickups(snapshot))
-    assert.are.same({}, snapshot.revive_waiting)
+    assert.are.equal(30, body_guard.score)
+    assert.are.equal(3, #body_guard.segments)
+    assert.are.equal(1, #drop_pickups(snapshot))
+    assert.are.equal(1, #snapshot.revive_waiting)
     assert.are.equal(1, #snapshot.effects)
 
     local events = sim:drain_events()
-    assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[2].event_type)
+    assert.are.equal(control_before.entity_id, events[2].entity_id)
   end)
 
   it("出生保护目标整次斩击无效：不击杀、不切段、不扣分、不掉落", function()
+    local protected_spawn_tick = SPAWN_TICK + 3
+    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS + 1
+    local caster_moves = cast_tick - SPAWN_TICK - 1
+    local prot_moves = cast_tick - protected_spawn_tick - 1
     local caster_spawn = { x_m = -80, y_m = 0, heading_rad = 0 }
-    local target_spawn = { x_m = -73.5, y_m = 0, heading_rad = 0 }
-    local rng = build_rng({ caster_spawn, target_spawn }, {
+    local caster_at_cast_x = caster_spawn.x_m + BASE_STEP_M * caster_moves
+    local control_spawn = {
+      x_m = caster_at_cast_x + 1.5,
+      y_m = -0.5 - BASE_STEP_M * caster_moves,
+      heading_rad = math.pi / 2,
+    }
+    local target_spawn = {
+      x_m = caster_at_cast_x + 6.5 - BASE_STEP_M * prot_moves,
+      y_m = 0,
+      heading_rad = 0,
+    }
+    -- 仅蛇身入矩形的保护目标：从 +Y 向下进场，cast_tick-1 时蛇头到 y=-2.5（矩形外），第 2/3 节位于 y=-0.5/+0.5（矩形内）。
+    local body_prot_spawn = {
+      x_m = caster_at_cast_x + 8.5,
+      y_m = -2.5 + BASE_STEP_M * prot_moves,
+      heading_rad = -math.pi / 2,
+    }
+    local rng = build_rng({ caster_spawn, control_spawn, target_spawn, body_prot_spawn }, {
       { roll = SCALPEL_ROLL, at_spawn = caster_spawn },
     })
     local sim = Core.Simulation.new({ rng = rng })
-    local accounts = { "acc-caster", "acc-target" }
-    submit_spawns(sim, accounts, {
+    submit_spawns(sim, { "acc-caster", "acc-control" })
+    Helpers.submit_spawns(sim, { "acc-target", "acc-body-prot" }, {
       ["acc-target"] = { SNAKE_BODY = 2 },
-    })
+      ["acc-body-prot"] = { SNAKE_BODY = 2 },
+    }, protected_spawn_tick)
 
-    local cast_tick = 14
     step_to(sim, cast_tick - 1)
     local before = sim:snapshot()
     local caster_before = find_snake(before, "acc-caster")
     local target_before = find_snake(before, "acc-target")
+    local body_prot_before = find_snake(before, "acc-body-prot")
+    local control_before = find_snake(before, "acc-control")
     assert.are.equal(Protocol.SKILLS.SCALPEL, caster_before.held_skill)
     assert.are.equal(30, target_before.score)
     assert.are.equal(3, #target_before.segments)
     assert.is_true(target_before.buffs.protection_ticks > 0)
-    assert.is_true(Core.Collision.is_invulnerable(target_before))
     assert.is_true(target_before.x_m - caster_before.x_m < Config.SKILLS.Scalpel.LENGTH_M)
+    assert.is_true(body_prot_before.buffs.protection_ticks > 0)
+    assert.is_true(math.abs(body_prot_before.y_m - caster_before.y_m) > Config.SKILLS.Scalpel.WIDTH_M / 2)
+    assert.is_true(math.abs(body_prot_before.segments[3].y_m - caster_before.y_m) <= Config.SKILLS.Scalpel.WIDTH_M / 2)
+    assert.are.equal(0, control_before.buffs.protection_ticks)
     sim:drain_events()
 
     submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
@@ -713,66 +617,96 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     local snapshot = sim:snapshot()
     local caster = find_snake(snapshot, "acc-caster")
     local target = find_snake(snapshot, "acc-target")
+    local body_prot = find_snake(snapshot, "acc-body-prot")
     assert.is_not_nil(caster)
     assert.is_not_nil(target)
+    assert.is_not_nil(body_prot)
+    assert.is_nil(find_snake(snapshot, "acc-control"))
     assert.is_nil(caster.held_skill)
     assert.are.equal(30, target.score)
     assert.are.equal(3, #target.segments)
+    assert.are.equal(30, body_prot.score)
+    assert.are.equal(3, #body_prot.segments)
     assert.is_true(target.buffs.protection_ticks > 0)
-    assert.are.same({}, drop_pickups(snapshot))
-    assert.are.same({}, snapshot.revive_waiting)
+    assert.are.equal(1, #drop_pickups(snapshot))
+    assert.are.equal(1, #snapshot.revive_waiting)
     assert.are.equal(1, #snapshot.effects)
 
     local events = sim:drain_events()
-    assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[2].event_type)
+    assert.are.equal(control_before.entity_id, events[2].entity_id)
   end)
 
   it("斩击几何随当前朝向旋转", function()
-    local heading_rad = math.pi / 2
-    local caster_spawn = { x_m = 0, y_m = -80, heading_rad = heading_rad }
-    local front_spawn = { x_m = 0, y_m = -73.5, heading_rad = heading_rad }
-    local side_spawn = { x_m = 8, y_m = -73.5, heading_rad = heading_rad }
-    local far_spawn = { x_m = 0, y_m = -64, heading_rad = heading_rad }
+    -- 释放者出生朝向为 0（+X），拾取手术刀后经 direction_input 动态转向至 +Y 再施放。
+    local caster_spawn = { x_m = -20, y_m = -40, heading_rad = 0 }
+    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS + 1
+    -- 先用同一出生与转向序列预算出释放前第 cast_tick-1 拍释放者的精确坐标与朝向。
+    local probe = Core.Simulation.new({
+      rng = build_rng({ caster_spawn }, { { roll = SCALPEL_ROLL, at_spawn = caster_spawn } }),
+    })
+    submit_spawns(probe, { "acc-caster" })
+    step_to(probe, NATURAL_SPAWN_INTERVAL_TICKS + 1)
+    assert.is_true(probe:submit("acc-caster", Helpers.direction_message(3, 0, 1), NATURAL_SPAWN_INTERVAL_TICKS + 2))
+    step_to(probe, cast_tick - 1)
+    local expected_caster = find_snake(probe:snapshot(), "acc-caster")
+    assert.is_near(math.pi / 2, expected_caster.heading_rad, EPSILON)
+
+    local moves_before_cast = cast_tick - SPAWN_TICK - 1
+    -- 新朝向 +Y 正前方 6 m（应被斩杀）、原出生朝向 +X 正前方 6 m（应存活）、紧贴新矩形侧边外 1.05 m（应存活）。
+    local front_spawn = {
+      x_m = expected_caster.x_m - BASE_STEP_M * moves_before_cast,
+      y_m = expected_caster.y_m + 6.0,
+      heading_rad = 0,
+    }
+    local old_front_spawn = {
+      x_m = expected_caster.x_m + 6.0 + BASE_STEP_M * moves_before_cast,
+      y_m = expected_caster.y_m,
+      heading_rad = math.pi,
+    }
+    local tight_side_spawn = {
+      x_m = expected_caster.x_m + 1.05,
+      y_m = expected_caster.y_m + 6.0 + BASE_STEP_M * moves_before_cast,
+      heading_rad = -math.pi / 2,
+    }
     local rng = build_rng(
-      { caster_spawn, front_spawn, side_spawn, far_spawn },
+      { caster_spawn, front_spawn, old_front_spawn, tight_side_spawn },
       { { roll = SCALPEL_ROLL, at_spawn = caster_spawn } }
     )
     local sim = Core.Simulation.new({ rng = rng })
-    local accounts = { "acc-caster", "acc-front", "acc-side", "acc-far" }
+    local accounts = { "acc-caster", "acc-front", "acc-old-front", "acc-tight-side" }
     submit_spawns(sim, accounts)
 
-    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
+    step_to(sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
+    assert.is_true(sim:submit("acc-caster", Helpers.direction_message(3, 0, 1), NATURAL_SPAWN_INTERVAL_TICKS + 2))
     step_to(sim, cast_tick - 1)
     local before = sim:snapshot()
     local caster_before = find_snake(before, "acc-caster")
     local front_before = find_snake(before, "acc-front")
-    local side_before = find_snake(before, "acc-side")
+    local old_front_before = find_snake(before, "acc-old-front")
+    local tight_side_before = find_snake(before, "acc-tight-side")
     assert.are.equal(Protocol.SKILLS.SCALPEL, caster_before.held_skill)
-    local dir_x_m = math.cos(heading_rad)
-    local dir_y_m = math.sin(heading_rad)
-    local front_dx_m = front_before.x_m - caster_before.x_m
-    local front_dy_m = front_before.y_m - caster_before.y_m
-    assert.is_near(6.5, front_dx_m * dir_x_m + front_dy_m * dir_y_m, EPSILON)
-    assert.is_near(0, math.abs(front_dy_m * dir_x_m - front_dx_m * dir_y_m), EPSILON)
-    local side_dx_m = side_before.x_m - caster_before.x_m
-    local side_dy_m = side_before.y_m - caster_before.y_m
-    assert.is_near(6.5, side_dx_m * dir_x_m + side_dy_m * dir_y_m, EPSILON)
-    assert.is_near(8, math.abs(side_dy_m * dir_x_m - side_dx_m * dir_y_m), EPSILON)
+    assert.is_near(math.pi / 2, caster_before.heading_rad, EPSILON)
+    assert.is_near(6.0, front_before.y_m - caster_before.y_m, EPSILON)
+    assert.is_near(0, front_before.x_m - caster_before.x_m, EPSILON)
+    assert.is_near(6.0, old_front_before.x_m - caster_before.x_m, EPSILON)
+    assert.is_near(1.05, tight_side_before.x_m - caster_before.x_m, EPSILON)
     sim:drain_events()
 
-    submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
+    submit_cast(sim, "acc-caster", 4, Protocol.SKILLS.SCALPEL, cast_tick)
     assert.are.equal(cast_tick, sim:step())
 
     local snapshot = sim:snapshot()
     assert.is_not_nil(find_snake(snapshot, "acc-caster"))
     assert.is_nil(find_snake(snapshot, "acc-front"))
-    assert.is_not_nil(find_snake(snapshot, "acc-side"))
-    assert.is_not_nil(find_snake(snapshot, "acc-far"))
+    assert.is_not_nil(find_snake(snapshot, "acc-old-front"))
+    assert.is_not_nil(find_snake(snapshot, "acc-tight-side"))
     assert.are.equal(1, #drop_pickups(snapshot))
     local events = sim:drain_events()
     assert.are.equal(5, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)
+    assert.is_near(math.pi / 2, events[1].heading_rad, EPSILON)
     assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[2].event_type)
     assert.are.equal(front_before.entity_id, events[2].entity_id)
     assert.are.equal(Protocol.DEATH_CAUSES.SCALPEL, events[2].cause)
@@ -780,35 +714,78 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
   end)
 
   it("矩形长宽边界按闭区间判定", function()
-    local caster_spawn = { x_m = -80, y_m = 0, heading_rad = 0 }
-    local boundary_spawn = { x_m = -70.01, y_m = 1.0, heading_rad = 0 }
-    local rng = build_rng({ caster_spawn, boundary_spawn }, {
-      { roll = SCALPEL_ROLL, at_spawn = caster_spawn },
-    })
-    local sim = Core.Simulation.new({ rng = rng })
-    local accounts = { "acc-caster", "acc-boundary" }
-    submit_spawns(sim, accounts)
-
+    -- 逐边界验证闭区间 [0, 10.0] × [-1.0, +1.0] 精确端点命中及紧贴外侧未命中（附正控与死亡归因防空转）。
+    -- 在出生保护于前一拍 timers 阶段归零后的首拍立即施放，避免起点边界点在前一拍发生头碰头碰撞。
     local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_to(sim, cast_tick - 1)
-    local before = sim:snapshot()
-    local caster_before = find_snake(before, "acc-caster")
-    local boundary_before = find_snake(before, "acc-boundary")
-    assert.are.equal(Protocol.SKILLS.SCALPEL, caster_before.held_skill)
-    assert.is_near(9.99, boundary_before.x_m - caster_before.x_m, 1e-6)
-    assert.is_near(1.0, boundary_before.y_m - caster_before.y_m, 1e-6)
-    sim:drain_events()
+    local moves_before_cast = cast_tick - SPAWN_TICK - 1
+    local caster_spawn = { x_m = -4, y_m = 0, heading_rad = 0 }
+    -- 实测释放者前 moves_before_cast 步后的精确浮点坐标，避免 1/3 累加漂移将 10.0 推到 10.0 + 1e-14。
+    local probe_sim = Core.Simulation.new({
+      rng = build_rng({ caster_spawn }, { { roll = SCALPEL_ROLL, at_spawn = caster_spawn } }),
+    })
+    submit_spawns(probe_sim, { "acc-caster" })
+    step_to(probe_sim, cast_tick - 1)
+    local caster_at_cast_x = find_snake(probe_sim:snapshot(), "acc-caster").x_m
+    local cases = {
+      { name = "起点上侧边", forward = 0.0, lateral = 0.5, hit = true, heading_rad = -math.pi / 2 },
+      { name = "起点下侧边", forward = 0.0, lateral = -0.5, hit = true, heading_rad = math.pi / 2 },
+      { name = "远端上角点", forward = 10.0, lateral = 1.0, hit = true, parallel = true },
+      { name = "远端下角点", forward = 10.0, lateral = -1.0, hit = true, parallel = true },
+      { name = "起点后外侧", forward = -0.02, lateral = 0.95, hit = false, heading_rad = math.pi / 6 },
+      { name = "远端前外侧", forward = 10.02, lateral = 0.0, hit = false, heading_rad = math.pi },
+      { name = "上侧边外侧", forward = 7.0, lateral = 1.02, hit = false, parallel = true },
+      { name = "下侧边外侧", forward = 7.0, lateral = -1.02, hit = false, parallel = true },
+    }
+    for _, case in ipairs(cases) do
+      local probe_spawn
+      if case.parallel then
+        probe_spawn = {
+          x_m = caster_spawn.x_m + case.forward,
+          y_m = case.lateral,
+          heading_rad = 0,
+        }
+      else
+        local heading_rad = case.heading_rad
+        probe_spawn = {
+          x_m = caster_at_cast_x + case.forward - math.cos(heading_rad) * BASE_STEP_M * moves_before_cast,
+          y_m = case.lateral - math.sin(heading_rad) * BASE_STEP_M * moves_before_cast,
+          heading_rad = heading_rad,
+        }
+      end
+      local control_heading = case.lateral >= 0 and math.pi / 2 or -math.pi / 2
+      local control_spawn = {
+        x_m = caster_at_cast_x + 3.0,
+        y_m = 0 - math.sin(control_heading) * BASE_STEP_M * moves_before_cast,
+        heading_rad = control_heading,
+      }
+      local spawns = case.hit and { caster_spawn, probe_spawn } or { caster_spawn, probe_spawn, control_spawn }
+      local accounts = case.hit and { "acc-caster", "acc-probe" } or { "acc-caster", "acc-probe", "acc-control" }
+      local sim = Core.Simulation.new({
+        rng = build_rng(spawns, { { roll = SCALPEL_ROLL, at_spawn = caster_spawn } }),
+      })
+      submit_spawns(sim, accounts)
+      step_to(sim, cast_tick - 1)
+      local before = sim:snapshot()
+      local caster_before = find_snake(before, "acc-caster")
+      local probe_before = find_snake(before, "acc-probe")
+      assert.is_near(case.forward, probe_before.x_m - caster_before.x_m, 1e-6, case.name)
+      assert.is_near(case.lateral, probe_before.y_m - caster_before.y_m, 1e-6, case.name)
+      sim:drain_events()
 
-    submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
-    assert.are.equal(cast_tick, sim:step())
-
-    local snapshot = sim:snapshot()
-    assert.is_nil(find_snake(snapshot, "acc-boundary"))
-    assert.are.equal(1, #drop_pickups(snapshot))
-    local events = sim:drain_events()
-    assert.are.equal(5, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[2].event_type)
-    assert.are.equal(boundary_before.entity_id, events[2].entity_id)
+      submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
+      assert.are.equal(cast_tick, sim:step())
+      local after = sim:snapshot()
+      local events = sim:drain_events()
+      assert.is_not_nil(find_snake(after, "acc-caster"), case.name .. " 释放者应存活")
+      if case.hit then
+        assert.is_nil(find_snake(after, "acc-probe"), case.name .. " 应命中")
+        assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[2].event_type, case.name .. " 应由手术刀斩杀")
+        assert.are.equal(probe_before.entity_id, events[2].entity_id, case.name)
+      else
+        assert.is_not_nil(find_snake(after, "acc-probe"), case.name .. " 不应命中")
+        assert.is_nil(find_snake(after, "acc-control"), case.name .. " 正控目标应被斩杀")
+      end
+    end
   end)
 
   it("单次斩击按每条受击蛇分别结算爆头击杀与切段", function()
@@ -887,6 +864,6 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[6].event_type)
     assert.are.equal(Protocol.EVENT_TYPES.DROP, events[7].event_type)
     assert.are.equal(headshot_before.entity_id, events[7].source_entity_id)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
   end)
 end)

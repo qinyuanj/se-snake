@@ -2,6 +2,7 @@
 local lfs = require("lfs")
 local json = require("dkjson")
 local sha256 = require("tools.sha256")
+local lua_literal = require("tools.lua_literal")
 
 local textCache = {}
 local luaScanCache = {}
@@ -145,16 +146,12 @@ local function scan_lua(src)
   return res
 end
 
-local function strip_comments_only(src)
-  return scan_lua(src).noComments
-end
-
 local function skip_lua_space(src, position)
   local _, last = src:find("^[ \t\r\n]*", position)
   return last + 1
 end
 
-local decode_short_string
+local decode_short_string = lua_literal.decode_short_string
 
 local function read_static_string_literal(src, position)
   local first = src:byte(position)
@@ -187,71 +184,6 @@ local function read_static_string_literal(src, position)
   return nil, position
 end
 
-decode_short_string = function(raw)
-  local simple = {
-    a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v",
-    ["\\"] = "\\", ['"'] = '"', ["'"] = "'",
-  }
-  local out = {}
-  local i = 1
-  while i <= #raw do
-    local current = raw:byte(i)
-    if current ~= BYTE_BACKSLASH then
-      out[#out + 1] = raw:sub(i, i)
-      i = i + 1
-    else
-      local escape = raw:sub(i + 1, i + 1)
-      local mapped = simple[escape]
-      if mapped ~= nil then
-        out[#out + 1] = mapped
-        i = i + 2
-      elseif escape == "z" then
-        i = i + 2
-        while i <= #raw and raw:sub(i, i):match("%s") do
-          i = i + 1
-        end
-      elseif escape == "x" then
-        local hex = raw:sub(i + 2, i + 3)
-        if not hex:match("^%x%x$") then
-          return nil
-        end
-        out[#out + 1] = string.char(tonumber(hex, 16))
-        i = i + 4
-      elseif escape == "u" and raw:sub(i + 2, i + 2) == "{" then
-        local close = raw:find("}", i + 3, true)
-        local hex = close and raw:sub(i + 3, close - 1) or ""
-        local codepoint = hex:match("^%x+$") and tonumber(hex, 16) or nil
-        if codepoint == nil or codepoint > 0x10FFFF or (codepoint >= 0xD800 and codepoint <= 0xDFFF) then
-          return nil
-        end
-        local ok, char = pcall(utf8.char, codepoint)
-        if not ok then
-          return nil
-        end
-        out[#out + 1] = char
-        i = close + 1
-      elseif escape == "\n" then
-        out[#out + 1] = "\n"
-        i = i + 2
-      elseif escape == "\r" then
-        out[#out + 1] = "\n"
-        i = raw:sub(i + 2, i + 2) == "\n" and i + 3 or i + 2
-      elseif escape:match("^%d$") then
-        local digits = raw:sub(i + 1):match("^%d%d?%d?")
-        local value = tonumber(digits, 10)
-        if value == nil or value > 255 then
-          return nil
-        end
-        out[#out + 1] = string.char(value)
-        i = i + 1 + #digits
-      else
-        return nil
-      end
-    end
-  end
-  return table.concat(out)
-end
-
 local function find_static_requires(src)
   local scanned = scan_lua(src)
   local code = scanned.code
@@ -265,7 +197,14 @@ local function find_static_requires(src)
     end
     local before = first > 1 and code:sub(first - 1, first - 1) or ""
     local after = code:sub(last + 1, last + 1)
-    if before:match("[%w_%.]") == nil and after:match("[%w_]") == nil then
+    local is_global_require = false
+    if before == "." then
+      local prefix = code:sub(1, first - 1)
+      local owner_start, owner = prefix:match("()([%a_][%w_]*)%s*%.$")
+      is_global_require = owner == "_G"
+        and (owner_start == 1 or prefix:sub(owner_start - 1, owner_start - 1):match("[%w_%.]") == nil)
+    end
+    if (before:match("[%w_%.]") == nil or is_global_require) and after:match("[%w_]") == nil then
       local literal_position = skip_lua_space(no_comments, last + 1)
       local parenthesized = code:sub(literal_position, literal_position) == "("
       if parenthesized then
@@ -276,7 +215,8 @@ local function find_static_requires(src)
         local trailing = skip_lua_space(no_comments, next_position)
         local static_call = true
         if parenthesized then
-          static_call = no_comments:sub(trailing, trailing) == ")"
+          local delimiter = no_comments:sub(trailing, trailing)
+          static_call = delimiter == ")" or delimiter == ","
         end
         if static_call then
           requires[#requires + 1] = module_name
@@ -351,7 +291,7 @@ local function find_engine_type_userdata_violations(path, src)
   local violations = {}
   for start_pos, end_pos in code:gmatch("()type%s*%b()%s*[~=]=?()") do
     local before = start_pos > 1 and code:sub(start_pos - 1, start_pos - 1) or ""
-    local lit_pos = skip_lua_space(no_comments, end_pos + 1)
+    local lit_pos = skip_lua_space(no_comments, end_pos)
     local literal = read_static_string_literal(no_comments, lit_pos)
     if before:match("[%w_%.:]") == nil and literal == "userdata" then
       violations[#violations + 1] = path .. ": 禁止以 type(...) 与 \"userdata\" 比较过滤引擎对象"
@@ -452,6 +392,36 @@ local function collect_runtime_lua_files()
   return files
 end
 
+local LUACHECK_REQUIRED_EXCLUDES = { "**/packages/**", "server/_trigger/**" }
+
+local function find_luacheck_config_violations(src)
+  local violations = {}
+  local env = { files = {} }
+  local chunk, load_err = load(src, "@.luacheckrc", "t", env)
+  if not chunk then
+    return { ".luacheckrc: 配置语法错误: " .. tostring(load_err) }
+  end
+  local ok, run_err = pcall(chunk)
+  if not ok then
+    return { ".luacheckrc: 沙箱执行失败: " .. tostring(run_err) }
+  end
+  if env.std ~= "lua54" then
+    violations[#violations + 1] = ".luacheckrc: std 必须为 lua54"
+  end
+  local excluded = {}
+  if type(env.exclude_files) == "table" then
+    for _, pattern in ipairs(env.exclude_files) do
+      if type(pattern) == "string" then excluded[pattern] = true end
+    end
+  end
+  for _, pattern in ipairs(LUACHECK_REQUIRED_EXCLUDES) do
+    if not excluded[pattern] then
+      violations[#violations + 1] = ".luacheckrc: exclude_files 缺 " .. pattern
+    end
+  end
+  return violations
+end
+
 local function is_comment_directive(raw)
   local trimmed = raw:gsub("^%s+", "")
   return trimmed:match("^%-%-%-+%s*@") ~= nil
@@ -533,62 +503,110 @@ local UI_REFLOW_ADAPT_TOKENS = {
   { token = "Adaptive", label = "声明式适配字段 Adaptive" },
 }
 
-local function find_function_body(code, function_name)
-  local patterns = {
-    "function%s+[%w_%.]+%s*[:%.]%s*" .. function_name .. "%s*%(",
-    "[%w_%.]+%s*[:%.]%s*" .. function_name .. "%s*=%s*function%s*%(",
-  }
-  local paren_start = nil
-  for _, pattern in ipairs(patterns) do
-    local match_end = select(2, code:find(pattern))
-    if match_end ~= nil then
-      paren_start = match_end
-      break
-    end
-  end
-  if paren_start == nil then
-    return nil
-  end
-
+local function find_matching_paren(code, open_position)
   local depth = 0
-  local body_start = nil
-  local i = paren_start
-  while i <= #code do
+  for i = open_position, #code do
     local ch = code:sub(i, i)
     if ch == "(" then
       depth = depth + 1
     elseif ch == ")" then
       depth = depth - 1
-      if depth == 0 then
-        body_start = i + 1
-        break
-      end
+      if depth == 0 then return i end
     end
-    i = i + 1
   end
-  if body_start == nil then
-    return nil
-  end
+  return nil
+end
 
-  depth = 1
+local function find_block_end(code, body_start)
+  local depth = 1
   local pos = body_start
   while pos <= #code do
     local s, e = code:find("[%a_][%w_]*", pos)
-    if not s then
-      return nil
-    end
+    if not s then return nil end
     local word = code:sub(s, e)
+    -- Lua 的 for/while 块由 do 开块、end 闭块；计 do 可覆盖循环与裸 do 且不重复计数。
     if word == "function" or word == "if" or word == "repeat" or word == "do" then
       depth = depth + 1
     elseif word == "end" or word == "until" then
       depth = depth - 1
-      if depth == 0 then
-        return code:sub(body_start, s - 1)
-      end
+      if depth == 0 then return s end
     end
     pos = e + 1
   end
   return nil
+end
+
+local function collect_named_functions(code)
+  local definitions = {}
+  local seen_open = {}
+  local patterns = {
+    "function%s+([%a_][%w_%.:]*)%s*%(",
+    "([%a_][%w_%.]*)%s*=%s*function%s*%(",
+  }
+  local function add(full_name, open_paren)
+    if seen_open[open_paren] then return end
+    local close_paren = find_matching_paren(code, open_paren)
+    local block_end = close_paren and find_block_end(code, close_paren + 1)
+    if block_end then
+      seen_open[open_paren] = true
+      local short_name = full_name:match("([^%.:]+)$")
+      definitions[#definitions + 1] = {
+        name = short_name,
+        is_method = full_name:find(":", 1, true) ~= nil,
+        is_qualified = full_name:find("[%.:]") ~= nil,
+        body = code:sub(close_paren + 1, block_end - 1),
+      }
+    end
+  end
+  for _, pattern in ipairs(patterns) do
+    local position = 1
+    while true do
+      local s, e, name = code:find(pattern, position)
+      if not s then break end
+      add(name, e)
+      position = e + 1
+    end
+  end
+  return definitions
+end
+
+local function index_callable_helpers(definitions)
+  local by_name = { method = {}, func = {} }
+  for _, def in ipairs(definitions) do
+    local bucket = def.is_method and by_name.method or by_name.func
+    bucket[def.name] = bucket[def.name] or {}
+    bucket[def.name][#bucket[def.name] + 1] = def
+  end
+  return by_name
+end
+
+local function find_lifecycle_function(definitions, function_name)
+  for _, def in ipairs(definitions) do
+    if def.name == function_name and def.is_qualified then return def end
+  end
+  return nil
+end
+
+local function reachable_function_bodies(root_def, by_name)
+  local queue = { root_def }
+  local seen = { [root_def] = true }
+  local index = 1
+  while index <= #queue do
+    local current = queue[index]
+    index = index + 1
+    for callee in current.body:gmatch("([%a_][%w_%.:]*)%s*%(") do
+      local short_name = callee:match("([^%.:]+)$")
+      local is_method_call = callee:find(":", 1, true) ~= nil
+      local candidates = (is_method_call and by_name.method or by_name.func)[short_name]
+      for _, candidate in ipairs(candidates or {}) do
+        if not seen[candidate] then
+          seen[candidate] = true
+          queue[#queue + 1] = candidate
+        end
+      end
+    end
+  end
+  return queue
 end
 
 local function find_ui_reflow_violations(path, src)
@@ -600,13 +618,15 @@ local function find_ui_reflow_violations(path, src)
     end
   end
 
-  local init_body = find_function_body(code, "Init")
-  if init_body == nil then
+  local definitions = collect_named_functions(code)
+  local by_name = index_callable_helpers(definitions)
+  local init_def = find_lifecycle_function(definitions, "Init")
+  if init_def == nil then
     violations[#violations + 1] = path .. ": 缺少 Init 生命周期函数"
   else
     local creates_node = false
     for _, pattern in ipairs(UI_REFLOW_CREATION_PATTERNS) do
-      if init_body:find(pattern) then
+      if init_def.body:find(pattern) then
         creates_node = true
         break
       end
@@ -616,22 +636,24 @@ local function find_ui_reflow_violations(path, src)
     end
   end
 
-  local function_names = { "Update", "Relayout" }
-  for _, function_name in ipairs(function_names) do
-    local body = find_function_body(code, function_name)
-    if body == nil then
+  for _, function_name in ipairs({ "Update", "Relayout" }) do
+    local root_def = find_lifecycle_function(definitions, function_name)
+    if root_def == nil then
       violations[#violations + 1] = path .. ": 缺少 " .. function_name .. " 生命周期函数"
     else
-      for _, item in ipairs(UI_REFLOW_FORBIDDEN_CALLS) do
-        if body:find(item.pattern) then
-          violations[#violations + 1] = path .. ": " .. function_name .. " 禁止 " .. item.label
+      for _, reachable in ipairs(reachable_function_bodies(root_def, by_name)) do
+        local body = reachable.body
+        for _, item in ipairs(UI_REFLOW_FORBIDDEN_CALLS) do
+          if body:find(item.pattern) then
+            violations[#violations + 1] = path .. ": " .. function_name .. " 禁止 " .. item.label
+          end
         end
-      end
-      if body:find("{", 1, true) then
-        violations[#violations + 1] = path .. ": " .. function_name .. " 禁止热路径临时表"
-      end
-      if body:find("..", 1, true) then
-        violations[#violations + 1] = path .. ": " .. function_name .. " 禁止热路径字符串拼接"
+        if body:find("{", 1, true) then
+          violations[#violations + 1] = path .. ": " .. function_name .. " 禁止热路径临时表"
+        end
+        if body:find("..", 1, true) then
+          violations[#violations + 1] = path .. ": " .. function_name .. " 禁止热路径字符串拼接"
+        end
       end
     end
   end
@@ -822,6 +844,28 @@ local FORBIDDEN_MODULE_EDGES = {
   ["client.arena_view->client.arena_panels"] = true,
 }
 
+-- 过渡白名单：以下支撑层夹具仍直接构造内部状态，待支撑层门面收敛后逐条删除。
+-- 只放行已核实的精确文件与模块集合；文件内新增其他深 require 或任何白名单外文件深 require 均立即报错。
+local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
+  ["tests/support/full_room.lua"] = {
+    reason = "满房性能夹具经公开 Simulation 建房，仅保留满载掉落、放置物与 NPC 压测装配所需的最小内部依赖。",
+    modules = {
+      ["server.arena.spawn"] = true,
+      ["server.arena.skills"] = true,
+      ["server.arena.drop_pool"] = true,
+      ["server.arena.npc_ai"] = true,
+    },
+  },
+  ["tests/support/server_gate_harness.lua"] = {
+    reason = "服务端门 harness 直接替换持久化与交易内部模块，待门测试门面收敛后移除。",
+    modules = {
+      ["server.gate.persistence"] = true,
+      ["server.gate.purchase"] = true,
+      ["server.gate.transactions"] = true,
+    },
+  },
+}
+
 -- 深模块边界：跨目录只能经 api.lua 门面；禁止 server<->client 与 common 反向依赖；文件级与模块级零环。
 local function check_module_boundaries(edges, module_of)
   local violations = {}
@@ -834,40 +878,42 @@ local function check_module_boundaries(edges, module_of)
 
   for _, e in ipairs(edges) do
     local src, dst = e.src, e.dst
-    local sm = module_of[src]
-    local dm = module_of[dst]
+    local sm = e.src_module or module_of[src]
+    local dm = e.dst_module or module_of[dst]
     if sm and dm then
       ensure_node(fileNodesSet, fileAdj, src)
       ensure_node(fileNodesSet, fileAdj, dst)
       fileAdj[src][#fileAdj[src] + 1] = dst
 
-      ensure_node(modNodesSet, modAdj, sm)
-      ensure_node(modNodesSet, modAdj, dm)
+      if not e.file_only then
+        ensure_node(modNodesSet, modAdj, sm)
+        ensure_node(modNodesSet, modAdj, dm)
 
-      if sm ~= dm then
-        if dst ~= dm .. ".api" then
-          violations[#violations + 1] = string.format(
-            "facade_bypass: %s -> %s (must require %s.api)", src, dst, dm
-          )
-        end
-        local sr, dr = realm_of(sm), realm_of(dm)
-        local forbidden_realm = (sr == "server" and dr == "client")
-          or (sr == "client" and dr == "server")
-          or (sr == "common" and dr ~= "common")
-        if forbidden_realm then
-          violations[#violations + 1] = string.format(
-            "forbidden_realm: %s (%s) -> %s (%s)", src, sm, dst, dm
-          )
-        end
-        local mkey = sm .. "->" .. dm
-        if FORBIDDEN_MODULE_EDGES[mkey] then
-          violations[#violations + 1] = string.format(
-            "forbidden_direction: %s (%s) -> %s (%s)", src, sm, dst, dm
-          )
-        end
-        if not modEdgeSeen[mkey] then
-          modEdgeSeen[mkey] = true
-          modAdj[sm][#modAdj[sm] + 1] = dm
+        if sm ~= dm then
+          if not e.facade_exempt and dst ~= dm .. ".api" then
+            violations[#violations + 1] = string.format(
+              "facade_bypass: %s -> %s (must require %s.api)", src, dst, dm
+            )
+          end
+          local sr, dr = realm_of(sm), realm_of(dm)
+          local forbidden_realm = (sr == "server" and dr == "client")
+            or (sr == "client" and dr == "server")
+            or (sr == "common" and dr ~= "common")
+          if forbidden_realm then
+            violations[#violations + 1] = string.format(
+              "forbidden_realm: %s (%s) -> %s (%s)", src, sm, dst, dm
+            )
+          end
+          local mkey = sm .. "->" .. dm
+          if FORBIDDEN_MODULE_EDGES[mkey] then
+            violations[#violations + 1] = string.format(
+              "forbidden_direction: %s (%s) -> %s (%s)", src, sm, dst, dm
+            )
+          end
+          if not modEdgeSeen[mkey] then
+            modEdgeSeen[mkey] = true
+            modAdj[sm][#modAdj[sm] + 1] = dm
+          end
         end
       end
     end
@@ -885,6 +931,45 @@ local function check_module_boundaries(edges, module_of)
   end
   table.sort(violations)
   return violations
+end
+
+local function resolve_target_module(module_name, module_of, module_prefixes)
+  if module_of[module_name] then return module_of[module_name] end
+  for _, mod_name in ipairs(module_prefixes) do
+    if module_name == mod_name or module_name:sub(1, #mod_name + 1) == mod_name .. "." then
+      return mod_name
+    end
+  end
+  return nil
+end
+
+local function collect_module_require_edges(
+  sources, module_of, module_prefixes, support_allowlist, support_targets
+)
+  local edges = {}
+  for _, item in ipairs(sources) do
+    local src_key = item.path:gsub("%.lua$", ""):gsub("/", ".")
+    local whitelist_entry = support_allowlist and support_allowlist[item.path]
+    local allowed_modules = whitelist_entry and whitelist_entry.modules
+    for _, raw_dst in ipairs(find_static_requires(item.src)) do
+      local dst = raw_dst:gsub("/", ".")
+      local is_support_target = support_targets ~= nil and support_targets[dst] == true
+      local target_module = is_support_target and dst
+        or resolve_target_module(dst, module_of, module_prefixes)
+      if target_module then
+        edges[#edges + 1] = {
+          src = src_key,
+          dst = dst,
+          src_module = item.src_module or src_key,
+          dst_module = target_module,
+          file_only = is_support_target,
+          facade_exempt = not is_support_target
+            and allowed_modules ~= nil and allowed_modules[dst] == true,
+        }
+      end
+    end
+  end
+  return edges
 end
 
 describe("repo mechanical contracts", function()
@@ -949,9 +1034,27 @@ describe("repo mechanical contracts", function()
     end
 
     local luacheckrc = read_text(".luacheckrc")
-    assert.is_not_nil(luacheckrc:find('std = "lua54"', 1, true))
-    assert.is_not_nil(luacheckrc:find('"**/packages/**"', 1, true))
-    assert.is_not_nil(luacheckrc:find('"server/_trigger/**"', 1, true))
+    local luacheck_violations = find_luacheck_config_violations(luacheckrc)
+    assert.are.same({}, luacheck_violations, table.concat(luacheck_violations, "\n"))
+
+    local clean_luacheck = table.concat({
+      "-- std = 'lua51' 注释不得干扰",
+      'std="lua54"',
+      "exclude_files = {",
+      '  "tmp/**", "**/packages/**",',
+      '  "server/_trigger/**", -- 必需排除项',
+      "}",
+    }, "\n")
+    assert.are.same({}, find_luacheck_config_violations(clean_luacheck))
+    for _, bad_luacheck in ipairs({
+      'std = "lua53"\nexclude_files = { "**/packages/**", "server/_trigger/**" }',
+      'std = "lua54"\nexclude_files = { "**/packages/**" }',
+      'std = "lua54"\nexclude_files = { "server/_trigger/**" }',
+      '-- std = "lua54"\nexclude_files = { "**/packages/**", "server/_trigger/**" }',
+      'std = "lua54"\nexclude_files = {',
+    }) do
+      assert.is_true(#find_luacheck_config_violations(bad_luacheck) > 0, bad_luacheck)
+    end
   end)
 
   it("spoke 供应链契约：35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
@@ -1013,34 +1116,193 @@ describe("repo mechanical contracts", function()
       assert.is_truthy(leakedClientSibling[1]:find("spoke.api", 1, true))
     end
 
-    local deep = find_spoke_reference_violations("server/gate/host.lua",
-      'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
-    assert.are.equal(1, #deep)
-    assert.is_truthy(deep[1]:find("深层引用", 1, true))
-
-    local deepClient = find_spoke_reference_violations("client/gate/bootstrap.lua",
-      'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
-    assert.are.equal(1, #deepClient)
-    assert.is_truthy(deepClient[1]:find("深层引用", 1, true))
-
-    local commented_spoke = "require -- 实参前注释\n (\n --[[ 括号内注释 ]] 'common.packages.spoke.api'\n)"
-    local escaped_spoke = [=[require("common\x2epackages\x2espoke.api")]=]
-    local field_spoke = "require 'common.packages.spoke.api'.epoch"
-    for _, source in ipairs({ commented_spoke, escaped_spoke, field_spoke }) do
-      assert.are.equal(1, #find_spoke_reference_violations("server/gate/runtime.lua", source))
-      assert.are.same({}, find_spoke_reference_violations("server/gate/host.lua", source))
-      assert.are.same({}, find_spoke_reference_violations("client/gate/bootstrap.lua", source))
+    for _, importer in ipairs({ "server/gate/host.lua", "client/gate/bootstrap.lua" }) do
+      local deep = find_spoke_reference_violations(importer,
+        'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
+      assert.are.equal(1, #deep)
+      assert.is_truthy(deep[1]:find("深层引用", 1, true))
     end
-    local escaped_slash_deep = [=[require("common\x2fpackages\x2fspoke\x2fruntime\x2fepoch")]=]
-    local deep_hits = find_spoke_reference_violations("server/gate/host.lua", escaped_slash_deep)
-    assert.are.equal(1, #deep_hits)
-    assert.is_truthy(deep_hits[1]:find("深层引用", 1, true))
-    assert.are.same({}, find_spoke_reference_violations("server/gate/runtime.lua", [==[
-      local data = "require('common.packages.spoke.api')"
-      local block = [=[require("common.packages.spoke.api")]=]
-      -- require("common.packages.spoke.api")
-      return data, block
-    ]==]))
+
+    local slashDeep = find_spoke_reference_violations("server/gate/host.lua",
+      [=[local s = require("common\x2fpackages\x2fspoke\x2fruntime\x2fepoch")]=])
+    assert.are.equal(1, #slashDeep)
+    assert.is_truthy(slashDeep[1]:find("深层引用", 1, true), slashDeep[1])
+    assert.is_truthy(slashDeep[1]:find("common.packages.spoke.runtime.epoch", 1, true), slashDeep[1])
+  end)
+
+  it("短字符串解码共用实现处理合法转义并拒绝畸形输入", function()
+    assert.are.equal("A\x41\n\46", decode_short_string("\\x41\\x41\\n\\046"))
+    assert.are.equal("中", decode_short_string("\\u{4e2d}"))
+    assert.are.equal("ab", decode_short_string("a\\z \t\n b"))
+    assert.is_nil(decode_short_string("\\xG1"))
+    assert.is_nil(decode_short_string("\\256"))
+    assert.is_nil(decode_short_string("\\u{D800}"))
+    assert.is_nil(decode_short_string("\\q"))
+    assert.is_nil(decode_short_string("abc\\"))
+  end)
+
+  it("显式 _G.require 参与跨端、门面与环诊断而 obj.require 不成边", function()
+    local sample = table.concat({
+      'local a = _G.require("server.arena.api")',
+      'local b = _G.require ("client.gate.inner")',
+      'local c = obj.require("server.arena.inner")',
+      'local d = factory.require("server.gate.inner")',
+    }, "\n")
+    assert.are.same({ "server.arena.api", "client.gate.inner" }, find_static_requires(sample))
+
+    local module_of = {
+      ["server.alpha.api"] = "server.alpha",
+      ["server.alpha.inner"] = "server.alpha",
+      ["server.beta.api"] = "server.beta",
+      ["server.beta.inner"] = "server.beta",
+      ["client.gamma.api"] = "client.gamma",
+    }
+    local prefixes = { "server.alpha", "server.beta", "client.gamma" }
+
+    local realm_edges = collect_module_require_edges({
+      { path = "server/alpha/probe.lua", src = '_G.require("client.gamma.api")', src_module = "server.alpha.inner" },
+      { path = "server/alpha/other.lua", src = 'obj.require("client.gamma.inner")', src_module = "server.alpha.inner" },
+    }, module_of, prefixes)
+    local realm_violations = check_module_boundaries(realm_edges, module_of)
+    assert.are.equal(1, #realm_violations)
+    assert.is_truthy(realm_violations[1]:find("forbidden_realm:", 1, true))
+
+    local facade_edges = collect_module_require_edges({
+      { path = "server/alpha/probe.lua", src = '_G.require("server.beta.inner")', src_module = "server.alpha.inner" },
+    }, module_of, prefixes)
+    local facade_violations = check_module_boundaries(facade_edges, module_of)
+    assert.is_true(#facade_violations >= 1)
+    assert.is_truthy(facade_violations[1]:find("facade_bypass:", 1, true))
+
+    local cycle_edges = collect_module_require_edges({
+      { path = "server/alpha/api.lua", src = '_G.require("server.beta.api")', src_module = "server.alpha" },
+      { path = "server/beta/api.lua", src = '_G.require("server.alpha.api")', src_module = "server.beta" },
+    }, module_of, prefixes)
+    local cycle_violations = check_module_boundaries(cycle_edges, module_of)
+    local found_module_cycle = false
+    for _, message in ipairs(cycle_violations) do
+      if message:find("module_cycle:", 1, true) then
+        found_module_cycle = true
+      end
+    end
+    assert.is_true(found_module_cycle)
+
+    local unit_hits = find_unit_facade_violations(
+      "tests/unit/snake/probe_test.lua",
+      'local deep = _G.require("server.arena.state")'
+    )
+    assert.are.equal(1, #unit_hits)
+  end)
+
+  it("竞技场门面不再暴露仅供测试的规则与状态后门", function()
+    local arena = require("server.arena.api")
+    local exports = {}
+    for key in pairs(arena) do
+      exports[#exports + 1] = key
+    end
+    table.sort(exports)
+    assert.are.same({ "PHASES", "Simulation" }, exports)
+    for _, method in ipairs({ "set_permanent_levels", "remove_pickup" }) do
+      assert.is_nil(arena.Simulation[method], method)
+    end
+    local options = setmetatable({}, {
+      __index = function(_, key)
+        assert.are_not.equal("permanent_upgrades", key)
+      end,
+    })
+    assert.is_table(arena.Simulation.new(options))
+    assert.is_nil(require("server.arena.events").build)
+    assert.is_nil(require("server.arena.attributes").segment_collision_radius_m)
+    assert.is_nil(require("server.arena.collision").head_on_body_contact)
+    assert.is_nil(require("server.arena.drop_pool").lifetime_ticks)
+    local accounts = require("server.arena.accounts")
+    assert.is_nil(accounts.from_permanent_upgrades)
+    assert.is_nil(accounts.set_permanent_levels)
+    local ai_exports = {}
+    for key in pairs(require("server.arena.npc_ai")) do
+      ai_exports[#ai_exports + 1] = key
+    end
+    table.sort(ai_exports)
+    assert.are.same({ "initialize_pending", "step" }, ai_exports)
+  end)
+
+  it("客户端与布局公开模块不暴露已拆除的手工步进和分配包装", function()
+    local client_app = require("client.gate.api")
+    local ui_kit = require("client.arena_panels.api")
+    assert.is_nil(client_app.Bootstrap.advance)
+    assert.is_nil(ui_kit.Layout.compute)
+    assert.is_function(client_app.Bootstrap.view)
+    assert.is_function(client_app.Bootstrap.input)
+    assert.is_function(ui_kit.Layout.compute_into)
+    assert.is_function(ui_kit.Layout.new_frame)
+    assert.is_table(client_app.Input)
+
+    local client_exports = {}
+    for key in pairs(client_app) do
+      client_exports[#client_exports + 1] = key
+    end
+    table.sort(client_exports)
+    assert.are.same({ "Bootstrap", "Input" }, client_exports)
+
+    assert.is_nil(client_app.Bootstrap.StaticScope)
+    assert.is_nil(require("server.gate.api").Host.StaticScope)
+
+    local ui_exports = {}
+    for key in pairs(ui_kit) do
+      ui_exports[#ui_exports + 1] = key
+    end
+    table.sort(ui_exports)
+    assert.are.same({
+      "ColorPanel", "GmPanel", "HudPanel", "Layout",
+      "LayoutUtil", "LeaderboardPanel", "RevivePanel", "Tokens",
+    }, ui_exports)
+    assert.is_nil(ui_kit.HudModel)
+    assert.is_nil(ui_kit.ReviveModel)
+    assert.is_nil(ui_kit.GmConfig)
+
+    local layout_util_exports = {}
+    for key in pairs(ui_kit.LayoutUtil) do
+      layout_util_exports[#layout_util_exports + 1] = key
+    end
+    table.sort(layout_util_exports)
+    assert.are.same({ "round4", "scaled_font", "valid_resolution" }, layout_util_exports)
+    assert.is_nil(ui_kit.LayoutUtil.round)
+    assert.is_nil(ui_kit.LayoutUtil.floor4)
+
+    local forbidden_input_options = {
+      gate = true, client_id = true, tick_rate = true, deadzone = true, request_prefix = true,
+    }
+    local input_options = setmetatable({ send = function() return true end }, {
+      __index = function(_, key)
+        assert.is_nil(forbidden_input_options[key], "Input.new 不应再读取构造覆盖选项: " .. tostring(key))
+        return nil
+      end,
+    })
+    local input = client_app.Input.new(input_options)
+    assert.is_nil(input.tick)
+    assert.is_nil(input.pending_direction)
+  end)
+
+  it("服务端 gate 内部模块不回流已拆除的测试导出与构造参数", function()
+    local persistence_module = require("server.gate.persistence")
+    assert.is_nil(persistence_module.new_default_record)
+    assert.is_nil(persistence_module.to_account_context)
+    assert.is_nil(persistence_module.get_account)
+
+    local persistence_options = setmetatable({}, {
+      __index = function(_, key)
+        assert.are_not.equal("backoff", key, "Persistence.new 不应再读取 backoff 选项")
+        return nil
+      end,
+    })
+    local persistence = persistence_module.new(persistence_options)
+    assert.is_nil(rawget(persistence, "_backoff"))
+    persistence:dispose()
+
+    local purchase_module = require("server.gate.purchase")
+    assert.is_nil(purchase_module.PHASE)
+    assert.is_nil(purchase_module.get_pending)
+    assert.is_nil(require("server.gate.runtime").encode_message)
   end)
 
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()
@@ -1052,7 +1314,6 @@ describe("repo mechanical contracts", function()
   it("单元测试门面准入正负例自测：放行门面与支撑层，拦截深引及白名单越权", function()
     local facade = 'local Core = require("server.arena.api")\n'
       .. 'local Layout = require("client.arena_panels.api")\n'
-      .. 'local Spoke = require("common.packages.spoke.api")\n'
     assert.are.same({}, find_unit_facade_violations("tests/unit/snake/probe_test.lua", facade))
     assert.are.same({}, find_unit_facade_violations(
       "tests/support/probe.lua",
@@ -1120,9 +1381,7 @@ describe("repo mechanical contracts", function()
       'local SpatialGrid = require("server.arena.spatial_grid")'
     )
     assert.are.equal(1, #wrongPath)
-  end)
 
-  it("单元测试门面白名单负例自测：禁止目录通配、非单测路径与缺失不变量说明", function()
     local violations = validate_unit_facade_whitelist({
       ["tests/unit/snake"] = {
         invariant = "目录路径不得作为豁免",
@@ -1139,7 +1398,7 @@ describe("repo mechanical contracts", function()
     assert.are.equal(4, #violations)
   end)
 
-  it("目录即深模块边界契约：三端业务源码零环、无跨端 require、无 init.lua、跨目录必经 api.lua", function()
+  it("目录即深模块边界契约：三端源码与 tests/support 零环、无跨端 require、无 init.lua、跨模块必经 api.lua", function()
     local files = collect_runtime_lua_files()
     local moduleDirs, dirSeen = {}, {}
     for _, path in ipairs(files) do
@@ -1180,19 +1439,29 @@ describe("repo mechanical contracts", function()
       end
     end
 
-    local edges = {}
+    local sources = {}
     for _, path in ipairs(files) do
       local src = path:gsub("%.lua$", ""):gsub("/", ".")
       assert.is_not_nil(moduleOf[src], "业务文件未归属任何模块: " .. path)
-      local code = strip_comments_only(read_text(path))
-      for dst in code:gmatch('require%s*%(?%s*["\']([^"\']+)["\']%s*%)?') do
-        if moduleOf[dst] then
-          edges[#edges + 1] = { src = src, dst = dst }
-        end
-      end
+      sources[#sources + 1] = { path = path, src = read_text(path), src_module = moduleOf[src] }
     end
+    local supportTargets = {}
+    for _, path in ipairs(list_lua_files_recursive("tests/support")) do
+      local src_key = path:gsub("%.lua$", ""):gsub("/", ".")
+      supportTargets[src_key] = true
+      sources[#sources + 1] = { path = path, src = read_text(path), src_module = src_key }
+    end
+    local modulePrefixes = {}
+    for _, dir in ipairs(moduleDirs) do modulePrefixes[#modulePrefixes + 1] = dir:gsub("/", ".") end
+    table.sort(modulePrefixes, function(a, b)
+      if #a ~= #b then return #a > #b end
+      return a < b
+    end)
+    local edges = collect_module_require_edges(
+      sources, moduleOf, modulePrefixes, SUPPORT_DEEP_REQUIRE_ALLOWLIST, supportTargets)
     assert.is_true(#edges > 0, "未提取到任何 require 边")
-    assert.are.same({}, check_module_boundaries(edges, moduleOf))
+    local violations = check_module_boundaries(edges, moduleOf)
+    assert.are.same({}, violations, table.concat(violations, "\n"))
   end)
 
   it("深模块边界契约负例自测：精准拦截循环依赖、绕过门面穿透与违规跨端方向", function()
@@ -1295,6 +1564,120 @@ describe("repo mechanical contracts", function()
     end
     assert.is_true(hasFileCycle, "应拦截文件级循环依赖")
     assert.is_true(hasModCycle, "应拦截模块级循环依赖")
+
+    for path, entry in pairs(SUPPORT_DEEP_REQUIRE_ALLOWLIST) do
+      assert.is_truthy(path:match("^tests/support/[^/]+%.lua$"), path)
+      assert.is_string(entry.reason)
+      assert.is_true(#entry.reason > 0)
+      for module_name in pairs(entry.modules) do
+        assert.is_nil(module_name:find("*", 1, true), module_name)
+      end
+    end
+
+    local fakeAllowlist = {
+      ["tests/support/legacy.lua"] = {
+        reason = "仅放行一个历史模块",
+        modules = { ["server.arena.state"] = true },
+      },
+    }
+    local sources = {
+      {
+        path = "tests/support/clean.lua",
+        src = table.concat({
+          '-- require("server.arena.state")',
+          'local text = "require(\'server.arena.spawn\')" -- 字符串中的假 require 不算',
+          'local facade = require --[[ 注释 ]] ( "server/arena/api" )',
+          'return facade, text',
+        }, "\n"),
+      },
+      {
+        path = "tests/support/new_probe.lua",
+        src = table.concat({
+          'local a = require("server/arena/state")',
+          'local b = require [[server.arena.spawn]]',
+          'local c = require("server.arena." .. suffix)',
+        }, "\n"),
+      },
+      {
+        path = "tests/support/legacy.lua",
+        src = 'require("server.arena.state")\nrequire("server.arena.revive")',
+      },
+    }
+    local fakeModuleOf = {
+      ["server.arena.api"] = "server.arena",
+      ["server.arena.state"] = "server.arena",
+      ["server.arena.spawn"] = "server.arena",
+      ["server.arena.revive"] = "server.arena",
+    }
+    local extracted = collect_module_require_edges(sources, fakeModuleOf, { "server.arena" }, fakeAllowlist)
+    assert.are.equal(5, #extracted)
+    local foundExemptEdge = false
+    for _, edge in ipairs(extracted) do
+      if edge.src == "tests.support.legacy" and edge.dst == "server.arena.state" then
+        foundExemptEdge = true
+        assert.is_true(edge.facade_exempt)
+      end
+    end
+    assert.is_true(foundExemptEdge, "白名单豁免只抑制深引诊断，不得丢弃环检查边")
+    local supportViolations = check_module_boundaries(extracted, {})
+    assert.are.equal(3, #supportViolations, table.concat(supportViolations, "\n"))
+    for _, message in ipairs(supportViolations) do
+      assert.is_truthy(message:find("facade_bypass:", 1, true), message)
+    end
+
+    local extraArgEdges = collect_module_require_edges({
+      {
+        path = "client/gate/probe.lua",
+        src_module = "client.gate",
+        src = table.concat({
+          'local A = require("server.arena.api", nil)',
+          'local B = require("server/arena/inner", 1, true)',
+          'local C = require("server.arena." .. suffix, nil)',
+        }, "\n"),
+      },
+    }, fakeModOf, { "server.arena", "client.gate" })
+    assert.are.equal(2, #extraArgEdges, "带额外实参的字面量 require 必须成边，动态拼接仍不成边")
+    local extraArgViolations = check_module_boundaries(extraArgEdges, fakeModOf)
+    local realmHits, bypassHits = 0, 0
+    for _, message in ipairs(extraArgViolations) do
+      if message:find("forbidden_realm:", 1, true) then realmHits = realmHits + 1 end
+      if message:find("facade_bypass:", 1, true) then bypassHits = bypassHits + 1 end
+    end
+    assert.are.equal(2, realmHits, table.concat(extraArgViolations, "\n"))
+    assert.are.equal(1, bypassHits, table.concat(extraArgViolations, "\n"))
+
+    local supportCycleSources = {
+      {
+        path = "tests/support/alpha.lua",
+        src_module = "tests.support.alpha",
+        src = 'return require("tests.support.beta")',
+      },
+      {
+        path = "tests/support/beta.lua",
+        src_module = "tests.support.beta",
+        src = 'return require("tests.support.alpha")',
+      },
+    }
+    local supportCycleTargets = {
+      ["tests.support.alpha"] = true,
+      ["tests.support.beta"] = true,
+    }
+    local supportCycleEdges = collect_module_require_edges(
+      supportCycleSources, {}, {}, nil, supportCycleTargets)
+    assert.are.equal(2, #supportCycleEdges)
+    local supportCycleViolations = check_module_boundaries(supportCycleEdges, {})
+    local hasSupportFileCycle = false
+    for _, message in ipairs(supportCycleViolations) do
+      if message:find("file_cycle:", 1, true)
+        and message:find("tests.support.alpha", 1, true)
+        and message:find("tests.support.beta", 1, true)
+      then
+        hasSupportFileCycle = true
+      end
+      assert.is_nil(message:find("facade_bypass:", 1, true), message)
+      assert.is_nil(message:find("module_cycle:", 1, true), message)
+    end
+    assert.is_true(hasSupportFileCycle, table.concat(supportCycleViolations, "\n"))
   end)
 
   it("SE 沙箱契约：三端运行时（排除 packages/ 与 _trigger/）禁止调用被裁剪的标准库", function()
@@ -1321,19 +1704,29 @@ describe("repo mechanical contracts", function()
   end)
 
   it("宿主适配类型契约负例自测：拦截正向反向比较，豁免注释、普通文本与 Lua 参数校验", function()
-    local badLua = table.concat({
-      [[if type(vec) == "userdata" then return vec end]],
-      [[if type(remote) ~= 'userdata' and type(f(x)) == "userdata" then return nil end]],
-      [[if "userdata" == type(vec) or 'userdata' ~= type(remote) then return nil end]],
-    }, string.char(10))
-    assert.are.equal(5, #find_engine_type_userdata_violations("client/gate/fixture.lua", badLua))
+    local badSamples = {
+      { src = [[if type(vec) == "userdata" then return vec end]], count = 1 },
+      { src = [[if type(vec)=="userdata" then return vec end]], count = 1 },
+      { src = [[if type(remote)~='userdata' and type(f(x)) == "userdata" then return nil end]], count = 2 },
+      { src = [[if "userdata" == type(vec) then return nil end]], count = 1 },
+      { src = [[if "userdata"==type(vec) then return nil end]], count = 1 },
+      { src = [[if 'userdata'~=type(remote) or type(remote) == 'userdata' then return nil end]], count = 2 },
+    }
+    for _, sample in ipairs(badSamples) do
+      local hits = find_engine_type_userdata_violations("client/gate/fixture.lua", sample.src)
+      assert.are.equal(sample.count, #hits, sample.src)
+      for _, hit in ipairs(hits) do
+        assert.is_truthy(hit:find("禁止以", 1, true), hit)
+        assert.is_truthy(hit:find("userdata", 1, true), hit)
+      end
+    end
 
     local cleanLua = table.concat({
       [[-- type(x) == "userdata" 注释中的写法不应误报]],
       [[local note = "type(x) == 'userdata'"]],
       [[local tag = "userdata"]],
       [[if tag == "userdata" then return true end]],
-      [[if type(options) ~= "table" or type(count) ~= "number" then return false end]],
+      [[if type(options)~="table" or "number"==type(count) then return false end]],
       "local longText = [=[ type(x) == \"userdata\" ]=]",
       "return note, tag, longText",
     }, string.char(10))
@@ -1498,5 +1891,93 @@ describe("repo mechanical contracts", function()
       "return M",
     }, "\n")
     assert.are.same({}, find_ui_reflow_violations("fixture.lua", cleanUi))
+
+    local loopHelperBadUi = table.concat({
+      "local M = {}",
+      "local function update_rows(panel)",
+      "  for i = 1, #panel.rows do",
+      "    panel.rows[i]:FindFirstChild('x')",
+      "  end",
+      "end",
+      "local function resize_rows(panel)",
+      "  local i = 0",
+      "  while i < 2 do",
+      "    i = i + 1",
+      "    panel.score:set_text(string.format('%d', i))",
+      "  end",
+      "end",
+      "function M:Init(factory)",
+      "  self.score = factory:create_label('score')",
+      "end",
+      "function M:Update()",
+      "  for i = 1, 2 do",
+      "    self.score:set_position(i, i)",
+      "  end",
+      "  update_rows(self)",
+      "  local after_loop = {}",
+      "  return after_loop",
+      "end",
+      "function M:Relayout(sw, sh)",
+      "  while sw > 0 do sw = sw - 1 end",
+      "  self:relayout_rows(sh)",
+      "end",
+      "function M:relayout_rows(sh)",
+      "  resize_rows(self, sh)",
+      "  local node = self.score:CreateImage('bad')",
+      "  return node",
+      "end",
+      "return M",
+    }, "\n")
+    local loopJoined = table.concat(find_ui_reflow_violations("fixture.lua", loopHelperBadUi), "\n")
+    assert.is_truthy(loopJoined:find("FindFirstChild", 1, true), loopJoined)
+    assert.is_truthy(loopJoined:find("string.format", 1, true), loopJoined)
+    assert.is_truthy(loopJoined:find("CreateImage", 1, true), loopJoined)
+    assert.is_truthy(loopJoined:find("临时表", 1, true), loopJoined)
+
+    local cleanLoopUi = table.concat({
+      "local M = {}",
+      "local function update_rows(panel, values)",
+      "  for i = 1, #values do panel.rows[i]:set_text(values[i]) end",
+      "end",
+      "local function resize_rows(panel, size)",
+      "  local i = 0",
+      "  while i < #panel.rows do",
+      "    i = i + 1",
+      "    panel.rows[i]:set_size(size, size)",
+      "  end",
+      "end",
+      "function M:Init(factory) self.score = factory:create_label('score') end",
+      "function M:Update(values) update_rows(self, values); return values end",
+      "function M:Relayout(sw, sh) resize_rows(self, sw + sh) end",
+      "return M",
+    }, "\n")
+    assert.are.same({}, find_ui_reflow_violations("fixture.lua", cleanLoopUi))
+
+    for _, declaration in ipairs({
+      "function M:Update(view)",
+      "function M.Update(view)",
+      "M.Update = function(view)",
+    }) do
+      local shadowedUi = table.concat({
+        "local M = {}",
+        "local function Update() return true end",
+        "local function Relayout() return true end",
+        "function M:Init(factory)",
+        "  self.score = factory:create_label('score')",
+        "end",
+        declaration,
+        "  local cache = {}",
+        "  return cache, view",
+        "end",
+        "function M:Relayout(sw, sh)",
+        "  self.score:set_position(sw, sh)",
+        "end",
+        "return M",
+      }, "\n")
+      local shadowJoined = table.concat(find_ui_reflow_violations("fixture.lua", shadowedUi), "\n")
+      assert.is_truthy(shadowJoined:find("Update 禁止热路径临时表", 1, true), declaration .. "\n" .. shadowJoined)
+      assert.is_nil(shadowJoined:find("缺少 Update", 1, true), shadowJoined)
+      assert.is_nil(shadowJoined:find("缺少 Relayout", 1, true), shadowJoined)
+    end
   end)
 end)

@@ -61,7 +61,6 @@ local EMPTY_BUFFS = {
 ---@field _debuff_backings table
 ---@field _protection_backing table
 ---@field _view table
----@field _local_account_id string?
 local HudModel = {}
 HudModel.__index = HudModel
 
@@ -78,7 +77,7 @@ local function score_text(value)
   return text
 end
 
-local function find_local_snake(source, local_account_id)
+local function find_local_snake(source)
   if type(source) ~= "table" then
     return nil
   end
@@ -87,13 +86,12 @@ local function find_local_snake(source, local_account_id)
     return nil
   end
   local local_entity_id = source.local_entity_id
+  local local_account_id = nil
   if local_entity_id == nil then
     local local_player = source.local_player
     if type(local_player) == "table" then
       local_entity_id = local_player.entity_id
-      if local_account_id == nil then
-        local_account_id = local_player.account_id
-      end
+      local_account_id = local_player.account_id
     end
   end
   if local_entity_id ~= nil then
@@ -151,13 +149,8 @@ local function write_mud_status(backing, active)
   backing.text = slowed and MUD_SLOWED_TEXT or MUD_CLEAR_TEXT
 end
 
----@param options table?
 ---@return ClientHudModel
-function HudModel.new(options)
-  local local_account_id = nil
-  if type(options) == "table" then
-    local_account_id = options.local_account_id
-  end
+function HudModel.new()
   local attribute_backing = {}
   local buff_backings = {
     speed_boots = {},
@@ -206,7 +199,6 @@ function HudModel.new(options)
     _debuff_backings = debuff_backings,
     _protection_backing = protection_backing,
     _view = ReadOnly.wrap(backing),
-    _local_account_id = local_account_id,
   }, HudModel)
 end
 
@@ -218,7 +210,7 @@ function HudModel:update(source)
   local buff_backings = self._buff_backings
   local debuff_backings = self._debuff_backings
   local protection_backing = self._protection_backing
-  local snake = find_local_snake(source, self._local_account_id)
+  local snake = find_local_snake(source)
   if snake == nil then
     backing.has_snake = false
     backing.score = 0

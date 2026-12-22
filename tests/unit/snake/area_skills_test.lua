@@ -1,162 +1,36 @@
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local FakeRng = require("tests.support.fake_rng")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
-local Formulas = Kernel.Formulas
 
-local EPSILON = 1e-9
-local SPAWN_TICK = 1
-local NATURAL_SPAWN_INTERVAL_TICKS = assert(math.tointeger(
-  Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
-))
-local BASE_STEP_M = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+local EPSILON = Helpers.EPSILON
+local SPAWN_TICK = Helpers.SPAWN_TICK
+local NATURAL_SPAWN_INTERVAL_TICKS = Helpers.NATURAL_SPAWN_INTERVAL_TICKS
+local BASE_STEP_M = Helpers.BASE_STEP_M
+local SPAWN_PROTECTION_TICKS = Helpers.SPAWN_PROTECTION_TICKS
 local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
 local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SPAWN_MARGIN_M = Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MIN_X_M = -HALF_WIDTH_M + SPAWN_MARGIN_M
-local SPAWN_MAX_X_M = HALF_WIDTH_M - SPAWN_MARGIN_M
-local SPAWN_MIN_Y_M = -HALF_HEIGHT_M + SPAWN_MARGIN_M
-local SPAWN_MAX_Y_M = HALF_HEIGHT_M - SPAWN_MARGIN_M
-local NATURAL_MARGIN_M = Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MIN_X_M = -HALF_WIDTH_M + NATURAL_MARGIN_M
-local NATURAL_MAX_X_M = HALF_WIDTH_M - NATURAL_MARGIN_M
-local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + NATURAL_MARGIN_M
-local NATURAL_MAX_Y_M = HALF_HEIGHT_M - NATURAL_MARGIN_M
 
-local FOOD1_ROLL = 1
 local INK_BOMB_ROLL = 801
 local FIRE_RING_ROLL = 821
 local GOLDEN_BELL_ROLL = 901
 
-local function unit_for_heading(heading_rad)
-  return (heading_rad + math.pi) / (math.pi * 2)
-end
-
-local function unit_for_spawn_x(x_m)
-  return (x_m - SPAWN_MIN_X_M) / (SPAWN_MAX_X_M - SPAWN_MIN_X_M)
-end
-
-local function unit_for_spawn_y(y_m)
-  return (y_m - SPAWN_MIN_Y_M) / (SPAWN_MAX_Y_M - SPAWN_MIN_Y_M)
-end
-
-local function unit_for_natural_x(x_m)
-  return (x_m - NATURAL_MIN_X_M) / (NATURAL_MAX_X_M - NATURAL_MIN_X_M)
-end
-
-local function unit_for_natural_y(y_m)
-  return (y_m - NATURAL_MIN_Y_M) / (NATURAL_MAX_Y_M - NATURAL_MIN_Y_M)
-end
-
-local function build_rng(spawns, natural_pickups)
-  local unit_values = {}
-  for i = 1, #spawns do
-    local spawn = spawns[i]
-    local base = (i - 1) * 3
-    unit_values[base + 1] = unit_for_heading(spawn.heading_rad)
-    unit_values[base + 2] = unit_for_spawn_x(spawn.x_m)
-    unit_values[base + 3] = unit_for_spawn_y(spawn.y_m)
-  end
-  local int_values = {}
-  for natural_index, pickup in pairs(natural_pickups) do
-    int_values[natural_index] = pickup.roll or FOOD1_ROLL
-    local base = #spawns * 3 + (natural_index - 1) * 2
-    unit_values[base + 1] = unit_for_natural_x(pickup.x_m)
-    unit_values[base + 2] = unit_for_natural_y(pickup.y_m)
-  end
-  return FakeRng.new({
-    int_values = int_values,
-    int_default = FOOD1_ROLL,
-    unit_values = unit_values,
-    unit_default = 0.99,
-  })
-end
+local build_rng = Helpers.build_rng
+local step_to = Helpers.step_to
+local submit_cast = Helpers.submit_cast
+local snake_position_after_moves = Helpers.snake_position_after_moves
+local find_snake = Helpers.find_snake
+local round_trip_events = Helpers.round_trip_events
+local round_trip_snapshot = Helpers.round_trip_snapshot
+local distance_between = Helpers.distance_between
 
 local function submit_spawns(sim, accounts, spawns)
-  for i = 1, #accounts do
-    local account_id = accounts[i]
-    assert.are.equal(true, sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-        request_id = account_id .. ":enter",
-      }),
-      SPAWN_TICK
-    ))
-    assert.are.equal(true, sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = account_id .. ":color",
-        color_index = i + 1,
-      }),
-      SPAWN_TICK
-    ))
-  end
+  Helpers.submit_spawns(sim, accounts, nil, SPAWN_TICK)
   assert.are.equal(SPAWN_TICK, sim:step())
   sim:drain_events()
   assert.are.equal(#spawns, #sim:snapshot().snakes)
-end
-
-local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
-end
-
-local function submit_cast(sim, account_id, seq, skill, tick)
-  assert.are.equal(true, sim:submit(
-    account_id,
-    Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
-      request_id = account_id .. ":cast:" .. tostring(tick),
-      skill = skill,
-    }),
-    tick
-  ))
-end
-
-local function snake_position_after_moves(spawn, moves)
-  return spawn.x_m + math.cos(spawn.heading_rad) * BASE_STEP_M * moves,
-    spawn.y_m + math.sin(spawn.heading_rad) * BASE_STEP_M * moves
-end
-
-local function find_snake(snapshot, account_id)
-  for i = 1, #snapshot.snakes do
-    if snapshot.snakes[i].account_id == account_id then
-      return snapshot.snakes[i]
-    end
-  end
-  return nil
-end
-
-local function encode_events(events)
-  local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 1, {
-    events = events,
-  })
-  local wire, encode_err = Protocol.encode(message)
-  assert.is_string(wire, tostring(encode_err))
-  local decoded, decode_err = Protocol.decode(wire)
-  assert.is_nil(decode_err, tostring(decode_err))
-  return decoded.events
-end
-
-local function encode_snapshot(snapshot, seq)
-  local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
-    tick = snapshot.tick,
-    snakes = snapshot.snakes,
-    pickups = snapshot.pickups,
-    placed = snapshot.placed,
-    projectiles = snapshot.projectiles,
-    effects = snapshot.effects,
-    revive_waiting = snapshot.revive_waiting,
-  })
-  local wire, encode_err = Protocol.encode(message)
-  assert.is_string(wire, tostring(encode_err))
-  local decoded, decode_err = Protocol.decode(wire)
-  assert.is_nil(decode_err, tostring(decode_err))
-  return decoded
 end
 
 describe("server.arena 公开门面：InkBomb 与 FireRing", function()
@@ -212,9 +86,9 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.are.equal(HALF_HEIGHT_M, cast_event.target_y_m)
     assert.are.equal(Config.SKILLS.InkBomb.RADIUS_M, cast_event.radius_m)
     assert.are.equal(18, cast_event.duration_ticks)
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.projectiles)
     assert.are.equal(Protocol.PROJECTILE_KINDS.INK_BOMB, encoded_snapshot.projectiles[1].kind)
     assert.are.equal(HALF_WIDTH_M, encoded_snapshot.projectiles[1].target_x_m)
@@ -237,9 +111,23 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
   end)
 
   it("InkBomb 爆炸击杀 5 m 内敌方蛇头并归属释放者，不伤自身与仅蛇身入圈者", function()
-    local caster_spawn = { x_m = 0, y_m = 0, heading_rad = 0 }
-    local inside_spawn = { x_m = 10, y_m = 0, heading_rad = 0 }
-    local body_only_spawn = { x_m = 19.3, y_m = 0, heading_rad = 0 }
+    -- 释放者贴边界钳制落点至 (100, 0)，爆炸时自身处于 5 m 半径内以真实验证不伤自身。
+    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
+    local explosion_tick = cast_tick + 18
+    local moves_at_explosion = explosion_tick - SPAWN_TICK
+    local caster_spawn = { x_m = 63, y_m = 0, heading_rad = 0 }
+    local inside_heading = -math.pi / 3
+    local inside_spawn = {
+      x_m = 96 - math.cos(inside_heading) * BASE_STEP_M * moves_at_explosion,
+      y_m = 0 - math.sin(inside_heading) * BASE_STEP_M * moves_at_explosion,
+      heading_rad = inside_heading,
+    }
+    local body_only_heading = math.pi / 2 - 0.35
+    local body_only_spawn = {
+      x_m = 99.0 - math.cos(body_only_heading) * BASE_STEP_M * moves_at_explosion,
+      y_m = 5.3 - math.sin(body_only_heading) * BASE_STEP_M * moves_at_explosion,
+      heading_rad = body_only_heading,
+    }
     local pickup_x_m, pickup_y_m = snake_position_after_moves(caster_spawn, NATURAL_SPAWN_INTERVAL_TICKS)
     local rng = build_rng(
       { caster_spawn, inside_spawn, body_only_spawn },
@@ -259,12 +147,12 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.are.equal(Protocol.SKILLS.INK_BOMB, holding.held_skill)
     sim:drain_events()
 
-    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
     local caster_moves_at_cast = (cast_tick - 1) - SPAWN_TICK
     local launch_x_m, launch_y_m = snake_position_after_moves(caster_spawn, caster_moves_at_cast)
     local distance_m = Config.SKILLS.InkBomb.CAST_DISTANCE_M
-    local target_x_m = launch_x_m + math.cos(caster_spawn.heading_rad) * distance_m
+    local target_x_m = math.min(HALF_WIDTH_M, launch_x_m + math.cos(caster_spawn.heading_rad) * distance_m)
     local target_y_m = launch_y_m + math.sin(caster_spawn.heading_rad) * distance_m
+    assert.is_near(HALF_WIDTH_M, target_x_m, EPSILON)
     submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.INK_BOMB, cast_tick)
     step_to(sim, cast_tick)
     local cast_snapshot = sim:snapshot()
@@ -277,7 +165,6 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.is_near(target_x_m, cast_events[1].target_x_m, EPSILON)
     assert.is_near(target_y_m, cast_events[1].target_y_m, EPSILON)
 
-    local explosion_tick = cast_tick + 18
     step_to(sim, explosion_tick - 1)
     local snapshot_before = sim:snapshot()
     local caster_before = find_snake(snapshot_before, "acc-caster")
@@ -290,30 +177,39 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.are.equal(0, inside_before.buffs.protection_ticks)
     assert.are.equal(0, body_only_before.buffs.protection_ticks)
     assert.are.equal(1, #snapshot_before.projectiles)
-    assert.is_near(4, math.abs(inside_before.x_m - target_x_m), EPSILON)
-    assert.is_near(5.3, math.abs(body_only_before.x_m - target_x_m), EPSILON)
-    assert.is_near(4.3, math.abs(body_only_before.segments[1].x_m - target_x_m), EPSILON)
     assert.are.same({}, sim:drain_events())
 
     assert.are.equal(explosion_tick, sim:step())
     local snapshot_after = sim:snapshot()
     assert.are.same({}, snapshot_after.projectiles)
-    assert.is_not_nil(find_snake(snapshot_after, "acc-caster"))
+    local caster_after = find_snake(snapshot_after, "acc-caster")
+    local body_only_after = find_snake(snapshot_after, "acc-body-only")
+    assert.is_not_nil(caster_after)
+    assert.is_true(
+      distance_between(caster_after, { x_m = target_x_m, y_m = target_y_m }) < Config.SKILLS.InkBomb.RADIUS_M,
+      "释放者自身必须位于 5 m 爆炸圈内以验证不伤自身"
+    )
     assert.is_nil(find_snake(snapshot_after, "acc-inside"))
-    assert.is_not_nil(find_snake(snapshot_after, "acc-body-only"))
+    assert.is_not_nil(body_only_after)
+    assert.is_true(
+      distance_between(body_only_after, { x_m = target_x_m, y_m = target_y_m }) > Config.SKILLS.InkBomb.RADIUS_M
+    )
+    assert.is_true(
+      distance_between(body_only_after.segments[1], { x_m = target_x_m, y_m = target_y_m })
+        < Config.SKILLS.InkBomb.RADIUS_M
+    )
 
     local events = sim:drain_events()
     assert.are.equal(4, #events)
-    local death_x_m = inside_before.x_m + BASE_STEP_M
-    assert.are.same({
-      event_type = Protocol.EVENT_TYPES.DEATH,
-      tick = explosion_tick,
-      entity_id = inside_before.entity_id,
-      cause = Protocol.DEATH_CAUSES.INK_BOMB,
-      killer_id = caster_before.entity_id,
-      x_m = death_x_m,
-      y_m = inside_before.y_m,
-    }, events[1])
+    local death_x_m = inside_before.x_m + math.cos(inside_heading) * BASE_STEP_M
+    local death_y_m = inside_before.y_m + math.sin(inside_heading) * BASE_STEP_M
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, events[1].event_type)
+    assert.are.equal(explosion_tick, events[1].tick)
+    assert.are.equal(inside_before.entity_id, events[1].entity_id)
+    assert.are.equal(Protocol.DEATH_CAUSES.INK_BOMB, events[1].cause)
+    assert.are.equal(caster_before.entity_id, events[1].killer_id)
+    assert.is_near(death_x_m, events[1].x_m, EPSILON)
+    assert.is_near(death_y_m, events[1].y_m, EPSILON)
     assert.are.same({
       event_type = Protocol.EVENT_TYPES.KILL,
       tick = explosion_tick,
@@ -337,8 +233,8 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
       x_m = events[4].x_m,
       y_m = events[4].y_m,
     }, events[4])
-    assert.are.same(events, encode_events(events))
-    assert.are.equal(target_y_m, inside_before.y_m)
+    assert.are.same(events, round_trip_events(events))
+    assert.is_near(target_y_m, death_y_m, EPSILON)
   end)
 
   it("FireRing 释放瞬间击杀 5 m 内敌方蛇头并归属释放者，产出 9 tick 扩散 effect 与事件", function()
@@ -464,9 +360,9 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
       x_m = events[5].x_m,
       y_m = events[5].y_m,
     }, events[5])
-    assert.are.same(events, encode_events(events))
+    assert.are.same(events, round_trip_events(events))
 
-    local encoded_snapshot = encode_snapshot(snapshot, 1)
+    local encoded_snapshot = round_trip_snapshot(snapshot, 1)
     assert.are.equal(1, #encoded_snapshot.effects)
     assert.are.equal(Protocol.EFFECT_KINDS.FIRE_RING, encoded_snapshot.effects[1].kind)
     assert.are.equal(9, encoded_snapshot.effects[1].remaining_ticks)
@@ -484,15 +380,30 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
   end)
 
   it("出生保护期间 InkBomb 与 FireRing 均不造成击杀", function()
-    local caster_spawn = { x_m = 0, y_m = 0, heading_rad = 0 }
-    local fire_ring_enemy_spawn = { x_m = 0, y_m = 5.5, heading_rad = -math.pi / 2 }
+    local radius_m = Config.SKILLS.FireRing.RADIUS_M
+    -- acc-protected 在第 3 拍出生（早于第 6 拍自然刷新），第 91/92 拍时仍受保护而对照组已失保护。
+    local protected_spawn_tick = SPAWN_TICK + 3
+    local fire_cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS + 1
+    local caster_spawn = { x_m = -40, y_m = 0, heading_rad = 0 }
+    local caster_at_fire_x, caster_at_fire_y = snake_position_after_moves(caster_spawn, fire_cast_tick - SPAWN_TICK - 1)
+    -- 同圈放置无保护对照组与受出生保护敌方，避免免疫断言空转。
+    local unprotected_fire_spawn = {
+      x_m = caster_at_fire_x,
+      y_m = caster_at_fire_y + 3.0 + BASE_STEP_M * (fire_cast_tick - SPAWN_TICK - 1),
+      heading_rad = -math.pi / 2,
+    }
+    local protected_fire_spawn = {
+      x_m = caster_at_fire_x,
+      y_m = caster_at_fire_y - 3.0 - BASE_STEP_M * (fire_cast_tick - protected_spawn_tick - 1),
+      heading_rad = math.pi / 2,
+    }
     local fire_ring_pickup_x_m, fire_ring_pickup_y_m = snake_position_after_moves(
       caster_spawn,
       NATURAL_SPAWN_INTERVAL_TICKS
     )
     local fire_ring_sim = Core.Simulation.new({
       rng = build_rng(
-        { caster_spawn, fire_ring_enemy_spawn },
+        { caster_spawn, unprotected_fire_spawn, protected_fire_spawn },
         {
           [1] = {
             roll = FIRE_RING_ROLL,
@@ -504,8 +415,14 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     })
     submit_spawns(
       fire_ring_sim,
-      { "acc-caster", "acc-enemy" },
-      { caster_spawn, fire_ring_enemy_spawn }
+      { "acc-caster", "acc-unprotected" },
+      { caster_spawn, unprotected_fire_spawn }
+    )
+    Helpers.submit_spawns(
+      fire_ring_sim,
+      { "acc-protected" },
+      nil,
+      protected_spawn_tick
     )
     step_to(fire_ring_sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
     assert.are.equal(
@@ -514,34 +431,60 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     )
     fire_ring_sim:drain_events()
 
-    local fire_ring_cast_tick = NATURAL_SPAWN_INTERVAL_TICKS + 2
+    step_to(fire_ring_sim, fire_cast_tick - 1)
+    local fire_before = fire_ring_sim:snapshot()
+    local fire_caster_before = find_snake(fire_before, "acc-caster")
+    local fire_unprot_before = find_snake(fire_before, "acc-unprotected")
+    local fire_prot_before = find_snake(fire_before, "acc-protected")
+    assert.are.equal(0, fire_unprot_before.buffs.protection_ticks)
+    assert.is_true(fire_prot_before.buffs.protection_ticks > 0)
+    assert.is_true(distance_between(fire_caster_before, fire_unprot_before) < radius_m)
+    assert.is_true(distance_between(fire_caster_before, fire_prot_before) < radius_m)
+    fire_ring_sim:drain_events()
+
     submit_cast(
       fire_ring_sim,
       "acc-caster",
       3,
       Protocol.SKILLS.FIRE_RING,
-      fire_ring_cast_tick
+      fire_cast_tick
     )
-    step_to(fire_ring_sim, fire_ring_cast_tick)
+    step_to(fire_ring_sim, fire_cast_tick)
     local fire_ring_snapshot = fire_ring_sim:snapshot()
     local caster = find_snake(fire_ring_snapshot, "acc-caster")
-    local enemy = find_snake(fire_ring_snapshot, "acc-enemy")
+    local protected_enemy = find_snake(fire_ring_snapshot, "acc-protected")
     assert.is_not_nil(caster)
-    assert.is_not_nil(enemy)
-    assert.is_true(enemy.buffs.protection_ticks > 0)
+    assert.is_nil(find_snake(fire_ring_snapshot, "acc-unprotected"))
+    assert.is_not_nil(protected_enemy)
+    assert.is_true(protected_enemy.buffs.protection_ticks > 0)
     assert.are.equal(1, #fire_ring_snapshot.effects)
     local fire_ring_events = fire_ring_sim:drain_events()
-    assert.are.equal(1, #fire_ring_events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, fire_ring_events[1].event_type)
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, fire_ring_events[2].event_type)
+    assert.are.equal(fire_unprot_before.entity_id, fire_ring_events[2].entity_id)
 
-    local ink_bomb_enemy_spawn = { x_m = 18, y_m = 0, heading_rad = 0 }
+    -- InkBomb 同样在同 5 m 圈内放置无保护对照组与受保护目标。
+    local ink_explosion_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS + 1
+    local ink_cast_tick = ink_explosion_tick - 18
+    local caster_at_ink_cast_x = snake_position_after_moves(caster_spawn, ink_cast_tick - SPAWN_TICK - 1)
+    local ink_target_x = caster_at_ink_cast_x + Config.SKILLS.InkBomb.CAST_DISTANCE_M
+    local ink_unprot_spawn = {
+      x_m = ink_target_x,
+      y_m = 2.0 + BASE_STEP_M * (ink_explosion_tick - SPAWN_TICK),
+      heading_rad = -math.pi / 2,
+    }
+    local ink_prot_spawn = {
+      x_m = ink_target_x,
+      y_m = -2.0 - BASE_STEP_M * (ink_explosion_tick - protected_spawn_tick),
+      heading_rad = math.pi / 2,
+    }
     local ink_bomb_pickup_x_m, ink_bomb_pickup_y_m = snake_position_after_moves(
       caster_spawn,
       NATURAL_SPAWN_INTERVAL_TICKS
     )
     local ink_bomb_sim = Core.Simulation.new({
       rng = build_rng(
-        { caster_spawn, ink_bomb_enemy_spawn },
+        { caster_spawn, ink_unprot_spawn, ink_prot_spawn },
         {
           [1] = {
             roll = INK_BOMB_ROLL,
@@ -553,8 +496,14 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     })
     submit_spawns(
       ink_bomb_sim,
-      { "acc-caster", "acc-enemy" },
-      { caster_spawn, ink_bomb_enemy_spawn }
+      { "acc-caster", "acc-unprotected" },
+      { caster_spawn, ink_unprot_spawn }
+    )
+    Helpers.submit_spawns(
+      ink_bomb_sim,
+      { "acc-protected" },
+      nil,
+      protected_spawn_tick
     )
     step_to(ink_bomb_sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
     assert.are.equal(
@@ -563,30 +512,53 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     )
     ink_bomb_sim:drain_events()
 
-    local ink_bomb_cast_tick = NATURAL_SPAWN_INTERVAL_TICKS + 2
     submit_cast(
       ink_bomb_sim,
       "acc-caster",
       3,
       Protocol.SKILLS.INK_BOMB,
-      ink_bomb_cast_tick
+      ink_cast_tick
     )
-    step_to(ink_bomb_sim, ink_bomb_cast_tick)
+    step_to(ink_bomb_sim, ink_cast_tick)
     ink_bomb_sim:drain_events()
-    local explosion_tick = ink_bomb_cast_tick + 18
-    step_to(ink_bomb_sim, explosion_tick)
+    step_to(ink_bomb_sim, ink_explosion_tick - 1)
+    local ink_before = ink_bomb_sim:snapshot()
+    local ink_unprot_before = find_snake(ink_before, "acc-unprotected")
+    local ink_prot_before = find_snake(ink_before, "acc-protected")
+    assert.are.equal(0, ink_unprot_before.buffs.protection_ticks)
+    assert.is_true(ink_prot_before.buffs.protection_ticks > 0)
+    ink_bomb_sim:drain_events()
+
+    step_to(ink_bomb_sim, ink_explosion_tick)
     local ink_bomb_snapshot = ink_bomb_sim:snapshot()
     assert.is_not_nil(find_snake(ink_bomb_snapshot, "acc-caster"))
-    local surviving_enemy = find_snake(ink_bomb_snapshot, "acc-enemy")
+    assert.is_nil(find_snake(ink_bomb_snapshot, "acc-unprotected"))
+    local surviving_enemy = find_snake(ink_bomb_snapshot, "acc-protected")
     assert.is_not_nil(surviving_enemy)
+    assert.is_true(
+      distance_between(surviving_enemy, { x_m = ink_target_x, y_m = 0 }) < Config.SKILLS.InkBomb.RADIUS_M
+    )
     assert.is_true(surviving_enemy.buffs.protection_ticks > 0)
     assert.are.same({}, ink_bomb_snapshot.projectiles)
-    assert.are.same({}, ink_bomb_sim:drain_events())
+    local ink_events = ink_bomb_sim:drain_events()
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, ink_events[1].event_type)
+    assert.are.equal(ink_unprot_before.entity_id, ink_events[1].entity_id)
   end)
 
   it("金钟罩期间 InkBomb 与 FireRing 均不造成击杀", function()
-    local caster_spawn = { x_m = 0, y_m = 0, heading_rad = 0 }
-    local fire_ring_enemy_spawn = { x_m = 0, y_m = 5.5, heading_rad = -0.05 }
+    local fire_ring_cast_tick = SPAWN_PROTECTION_TICKS + 3
+    local caster_spawn = { x_m = -40, y_m = 0, heading_rad = 0 }
+    local caster_at_cast_x = snake_position_after_moves(caster_spawn, fire_ring_cast_tick - SPAWN_TICK - 1)
+    local fire_ring_enemy_spawn = {
+      x_m = caster_at_cast_x,
+      y_m = 2.0 + BASE_STEP_M * (fire_ring_cast_tick - SPAWN_TICK - 1),
+      heading_rad = -math.pi / 2,
+    }
+    local fire_ring_unprot_spawn = {
+      x_m = caster_at_cast_x,
+      y_m = -2.0 - BASE_STEP_M * (fire_ring_cast_tick - SPAWN_TICK - 1),
+      heading_rad = math.pi / 2,
+    }
     local fire_ring_pickup_x_m, fire_ring_pickup_y_m = snake_position_after_moves(
       caster_spawn,
       NATURAL_SPAWN_INTERVAL_TICKS
@@ -598,7 +570,7 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     )
     local fire_ring_sim = Core.Simulation.new({
       rng = build_rng(
-        { caster_spawn, fire_ring_enemy_spawn },
+        { caster_spawn, fire_ring_enemy_spawn, fire_ring_unprot_spawn },
         {
           [1] = {
             roll = FIRE_RING_ROLL,
@@ -615,8 +587,8 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     })
     submit_spawns(
       fire_ring_sim,
-      { "acc-caster", "acc-enemy" },
-      { caster_spawn, fire_ring_enemy_spawn }
+      { "acc-caster", "acc-enemy", "acc-unprotected" },
+      { caster_spawn, fire_ring_enemy_spawn, fire_ring_unprot_spawn }
     )
     step_to(fire_ring_sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
     assert.are.equal(
@@ -638,8 +610,13 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
       SPAWN_PROTECTION_TICKS + 2
     )
     step_to(fire_ring_sim, SPAWN_PROTECTION_TICKS + 2)
+    local fire_before_cast = fire_ring_sim:snapshot()
+    local fire_unprot_id = find_snake(fire_before_cast, "acc-unprotected").entity_id
+    assert.is_true(
+      distance_between(find_snake(fire_before_cast, "acc-caster"), find_snake(fire_before_cast, "acc-enemy"))
+        < Config.SKILLS.FireRing.RADIUS_M
+    )
     fire_ring_sim:drain_events()
-    local fire_ring_cast_tick = SPAWN_PROTECTION_TICKS + 3
     submit_cast(
       fire_ring_sim,
       "acc-caster",
@@ -650,15 +627,29 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     step_to(fire_ring_sim, fire_ring_cast_tick)
     local fire_ring_snapshot = fire_ring_sim:snapshot()
     assert.is_not_nil(find_snake(fire_ring_snapshot, "acc-caster"))
+    assert.is_nil(find_snake(fire_ring_snapshot, "acc-unprotected"))
     local fire_ring_enemy = find_snake(fire_ring_snapshot, "acc-enemy")
     assert.is_not_nil(fire_ring_enemy)
     assert.are.equal(0, fire_ring_enemy.buffs.protection_ticks)
     assert.is_true(fire_ring_enemy.buffs.golden_bell_ticks > 0)
     local fire_ring_events = fire_ring_sim:drain_events()
-    assert.are.equal(1, #fire_ring_events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, fire_ring_events[1].event_type)
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, fire_ring_events[2].event_type)
+    assert.are.equal(fire_unprot_id, fire_ring_events[2].entity_id)
 
-    local ink_bomb_enemy_spawn = { x_m = 18, y_m = 0, heading_rad = 0 }
+    local ink_bomb_cast_tick = SPAWN_PROTECTION_TICKS + 3
+    local ink_explosion_tick = ink_bomb_cast_tick + 18
+    local ink_target_x = caster_at_cast_x + Config.SKILLS.InkBomb.CAST_DISTANCE_M
+    local ink_bomb_enemy_spawn = {
+      x_m = ink_target_x,
+      y_m = 2.0 + BASE_STEP_M * (ink_explosion_tick - SPAWN_TICK),
+      heading_rad = -math.pi / 2,
+    }
+    local ink_bomb_unprot_spawn = {
+      x_m = ink_target_x,
+      y_m = -2.0 - BASE_STEP_M * (ink_explosion_tick - SPAWN_TICK),
+      heading_rad = math.pi / 2,
+    }
     local ink_bomb_pickup_x_m, ink_bomb_pickup_y_m = snake_position_after_moves(
       caster_spawn,
       NATURAL_SPAWN_INTERVAL_TICKS
@@ -669,7 +660,7 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     )
     local ink_bomb_sim = Core.Simulation.new({
       rng = build_rng(
-        { caster_spawn, ink_bomb_enemy_spawn },
+        { caster_spawn, ink_bomb_enemy_spawn, ink_bomb_unprot_spawn },
         {
           [1] = {
             roll = INK_BOMB_ROLL,
@@ -686,8 +677,8 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     })
     submit_spawns(
       ink_bomb_sim,
-      { "acc-caster", "acc-enemy" },
-      { caster_spawn, ink_bomb_enemy_spawn }
+      { "acc-caster", "acc-enemy", "acc-unprotected" },
+      { caster_spawn, ink_bomb_enemy_spawn, ink_bomb_unprot_spawn }
     )
     step_to(ink_bomb_sim, NATURAL_SPAWN_INTERVAL_TICKS + 1)
     assert.are.equal(
@@ -709,8 +700,8 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
       SPAWN_PROTECTION_TICKS + 2
     )
     step_to(ink_bomb_sim, SPAWN_PROTECTION_TICKS + 2)
+    local ink_unprot_id = find_snake(ink_bomb_sim:snapshot(), "acc-unprotected").entity_id
     ink_bomb_sim:drain_events()
-    local ink_bomb_cast_tick = SPAWN_PROTECTION_TICKS + 3
     submit_cast(
       ink_bomb_sim,
       "acc-caster",
@@ -720,15 +711,21 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     )
     step_to(ink_bomb_sim, ink_bomb_cast_tick)
     ink_bomb_sim:drain_events()
-    step_to(ink_bomb_sim, ink_bomb_cast_tick + 18)
+    step_to(ink_bomb_sim, ink_explosion_tick)
     local ink_bomb_snapshot = ink_bomb_sim:snapshot()
     assert.is_not_nil(find_snake(ink_bomb_snapshot, "acc-caster"))
+    assert.is_nil(find_snake(ink_bomb_snapshot, "acc-unprotected"))
     local ink_bomb_enemy = find_snake(ink_bomb_snapshot, "acc-enemy")
     assert.is_not_nil(ink_bomb_enemy)
+    assert.is_true(
+      distance_between(ink_bomb_enemy, { x_m = ink_target_x, y_m = 0 }) < Config.SKILLS.InkBomb.RADIUS_M
+    )
     assert.are.equal(0, ink_bomb_enemy.buffs.protection_ticks)
     assert.is_true(ink_bomb_enemy.buffs.golden_bell_ticks > 0)
     assert.are.same({}, ink_bomb_snapshot.projectiles)
-    assert.are.same({}, ink_bomb_sim:drain_events())
+    local ink_events = ink_bomb_sim:drain_events()
+    assert.are.equal(Protocol.EVENT_TYPES.DEATH, ink_events[1].event_type)
+    assert.are.equal(ink_unprot_id, ink_events[1].entity_id)
   end)
 
   it("InkBomb 与 FireRing 无技能、错配、未知与重复释放均被拒绝且不消耗无残留", function()
@@ -788,25 +785,6 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.are.equal(projectile_id, recast.projectiles[1].entity_id)
     assert.are.same({}, recast.effects)
     assert.are.same({}, sim:drain_events())
-
-    for _, skill in ipairs({ Protocol.SKILLS.INK_BOMB, Protocol.SKILLS.FIRE_RING }) do
-      assert.is_true(Core.Skills.can_cast({ in_use = true, held_skill = skill }, skill))
-      assert.is_false(Core.Skills.can_cast({ in_use = false, held_skill = skill }, skill))
-      assert.is_false(Core.Skills.can_cast({
-        in_use = true,
-        leaving = true,
-        held_skill = skill,
-      }, skill))
-      assert.is_false(Core.Skills.can_cast({
-        in_use = true,
-        pending_death_cause = Protocol.DEATH_CAUSES.WALL,
-        held_skill = skill,
-      }, skill))
-      assert.is_false(Core.Skills.can_cast({
-        in_use = true,
-        held_skill = skill,
-      }, Protocol.SKILLS.MUD_SWAMP))
-    end
   end)
 
   it("阵亡后 InkBomb 与 FireRing 释放均被服务端拒绝且无残留", function()

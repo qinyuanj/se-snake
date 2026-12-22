@@ -6,14 +6,21 @@ local TICK_S = 1 / Kernel.Config.TICK_RATE
 
 local function new_capturing_input()
   local sent = {}
-  local input
-  input = assert(ClientApp.Input, "client.gate.api 应公开 Input 模块").new({
+  local current_tick = 0
+  local input = assert(ClientApp.Input, "client.gate.api 应公开 Input 模块").new({
     send = function(message)
-      sent[#sent + 1] = { message = message, tick = input:tick() }
+      sent[#sent + 1] = { message = message, tick = current_tick }
       return true
     end,
   })
-  return input, sent
+  local function advance(delta_seconds)
+    local first_appended = #sent + 1
+    current_tick = input:advance(delta_seconds)
+    for i = first_appended, #sent do
+      sent[i].tick = current_tick
+    end
+  end
+  return input, sent, advance
 end
 
 local function assert_legal_commands(sent)
@@ -29,13 +36,13 @@ local function assert_legal_commands(sent)
     local decoded = assert(Protocol.decode(wire))
     assert.are.equal(message.type, decoded.type)
     assert.are.equal(message.seq, decoded.seq)
-    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", message, entry.tick))
+    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("local_client", message, entry.tick))
   end
 end
 
 describe("client.gate Input 输入采集与节流", function()
   it("采集摇杆方向并归一化到单位圆，死区归零，非法值不上报", function()
-    local input, sent = new_capturing_input()
+    local input, sent, advance = new_capturing_input()
 
     assert.is_true(input:set_direction(1, 1))
     assert.are.equal(1, #sent)
@@ -50,18 +57,22 @@ describe("client.gate Input 输入采集与节流", function()
     assert.are.equal(1, sent[2].message.direction_x)
     assert.are.equal(0, sent[2].message.direction_y)
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     assert.is_true(input:set_direction(0.5, 0))
     assert.are.equal(0.5, sent[3].message.direction_x)
     assert.are.equal(0, sent[3].message.direction_y)
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     assert.is_true(input:set_direction(0.01, 0.02))
     assert.are.equal(0, sent[4].message.direction_x)
     assert.are.equal(0, sent[4].message.direction_y)
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     local ok, err = input:set_direction(0 / 0, 0)
+    assert.is_false(ok)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+
+    ok, err = input:set_direction(math.huge, 0)
     assert.is_false(ok)
     assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
     assert.are.equal(4, #sent)
@@ -70,7 +81,7 @@ describe("client.gate Input 输入采集与节流", function()
   end)
 
   it("方向变化按协议限频节流并合并到最新意图，无变化不重复上报", function()
-    local input, sent = new_capturing_input()
+    local input, sent, advance = new_capturing_input()
     assert.is_true(input:set_direction(1, 0))
     assert.is_true(input:set_direction(0, 1))
     assert.are.equal(2, #sent)
@@ -78,20 +89,20 @@ describe("client.gate Input 输入采集与节流", function()
     local ok, err = input:set_direction(-1, 0)
     assert.is_false(ok)
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
-    assert.is_true(input:pending_direction())
+    assert.are.equal(2, #sent)
+    assert.are.equal(1, sent[2].message.direction_y)
 
     ok, err = input:set_direction(0, -1)
     assert.is_false(ok)
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
     assert.are.equal(2, #sent)
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     assert.are.equal(3, #sent)
     assert.are.equal(0, sent[3].message.direction_x)
     assert.are.equal(-1, sent[3].message.direction_y)
-    assert.is_false(input:pending_direction())
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     assert.are.equal(3, #sent)
 
     ok, err = input:set_direction(0, -1)
@@ -99,15 +110,15 @@ describe("client.gate Input 输入采集与节流", function()
     assert.are.equal(ClientApp.Input.REASONS.UNCHANGED, err)
     assert.are.equal(3, #sent)
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     assert.is_true(input:set_direction(1, 0))
     assert.are.equal(4, #sent)
 
     assert_legal_commands(sent)
   end)
 
-  it("技能输入按协议限频生成带幂等请求 ID 的合法指令", function()
-    local input, sent = new_capturing_input()
+  it("技能与非方向指令按字段约束和独立限频桶生成合法协议消息", function()
+    local input, sent, advance = new_capturing_input()
     local ok, err, message = input:cast_skill("InkBomb")
     assert.is_true(ok)
     assert.is_nil(err)
@@ -131,12 +142,14 @@ describe("client.gate Input 输入采集与节流", function()
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
     assert.are.equal(3, #sent)
 
-    input:advance(5 * TICK_S)
+    -- 技能默认桶容量 3、每 6 tick 补充 1 次：耗尽后累计 5 tick 仍拒绝，第 6 tick 第一条才放行。
+    assert.are.equal(6, Protocol.RATE_LIMITS[Protocol.MESSAGE_TYPES.CAST_SKILL].refill_ticks)
+    advance(5 * TICK_S)
     ok, err = input:cast_skill("GoldenBell")
     assert.is_false(ok)
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
 
-    input:advance(TICK_S)
+    advance(TICK_S)
     ok, err, message = input:cast_skill("GoldenBell")
     assert.is_true(ok)
     assert.is_nil(err)
@@ -150,48 +163,46 @@ describe("client.gate Input 输入采集与节流", function()
       request_ids[request_id] = true
     end
     assert_legal_commands(sent)
-  end)
 
-  it("进房、选色、复活与购买输入只生成合法协议指令", function()
-    local input, sent = new_capturing_input()
+    local other_input, other_sent = new_capturing_input()
 
-    local ok, err, message = input:enter_room()
-    assert.is_true(ok)
-    assert.is_nil(err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.ENTER_ROOM, message.type)
-    assert.is_string(message.request_id)
+    local other_ok, other_err, other_message = other_input:enter_room()
+    assert.is_true(other_ok)
+    assert.is_nil(other_err)
+    assert.are.equal(Protocol.MESSAGE_TYPES.ENTER_ROOM, other_message.type)
+    assert.is_string(other_message.request_id)
 
-    ok, err, message = input:select_color(12)
-    assert.is_true(ok)
-    assert.is_nil(err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.SELECT_COLOR, message.type)
-    assert.are.equal(12, message.color_index)
+    other_ok, other_err, other_message = other_input:select_color(12)
+    assert.is_true(other_ok)
+    assert.is_nil(other_err)
+    assert.are.equal(Protocol.MESSAGE_TYPES.SELECT_COLOR, other_message.type)
+    assert.are.equal(12, other_message.color_index)
 
-    ok, err = input:select_color(13)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    other_ok, other_err = other_input:select_color(13)
+    assert.is_false(other_ok)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, other_err)
 
-    ok, err, message = input:choose_revive("keep_revive")
-    assert.is_true(ok)
-    assert.is_nil(err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, message.type)
-    assert.are.equal("keep_revive", message.mode)
+    other_ok, other_err, other_message = other_input:choose_revive("keep_revive")
+    assert.is_true(other_ok)
+    assert.is_nil(other_err)
+    assert.are.equal(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, other_message.type)
+    assert.are.equal("keep_revive", other_message.mode)
 
-    ok, err = input:choose_revive("bad_mode")
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    other_ok, other_err = other_input:choose_revive("bad_mode")
+    assert.is_false(other_ok)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, other_err)
 
-    ok, err, message = input:purchase_request("SNAKE_BODY")
-    assert.is_true(ok)
-    assert.is_nil(err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, message.type)
-    assert.are.equal("SNAKE_BODY", message.product)
+    other_ok, other_err, other_message = other_input:purchase_request("SNAKE_BODY")
+    assert.is_true(other_ok)
+    assert.is_nil(other_err)
+    assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, other_message.type)
+    assert.are.equal("SNAKE_BODY", other_message.product)
 
-    ok, err = input:purchase_request("BAD_PRODUCT")
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
+    other_ok, other_err = other_input:purchase_request("BAD_PRODUCT")
+    assert.is_false(other_ok)
+    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, other_err)
 
-    assert.are.equal(4, #sent)
-    assert_legal_commands(sent)
+    assert.are.equal(4, #other_sent)
+    assert_legal_commands(other_sent)
   end)
 end)

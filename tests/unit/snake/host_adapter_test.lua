@@ -160,16 +160,20 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(18, snapshots[#snapshots].tick)
   end)
 
-  it("mount 与 dispose 幂等并释放定时器与网络订阅", function()
+  it("mount 与 dispose 幂等并释放全部定时器、网络与商品完成订阅", function()
     local snapshot_count = 0
     fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent:Connect(function()
       snapshot_count = snapshot_count + 1
     end)
 
+    assert.is_nil(fake.game:GetService("OrderedDataStoreService"))
     assert.is_true(ServerApp.Host.mount())
     assert.is_true(ServerApp.Host.mount())
     assert.are.equal(1, fake.heartbeat:listener_count())
     assert.are.equal(1, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+    assert.are.equal(1, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
+    assert.are.equal(1, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(1, fake.players_service.PlayerRemoving:listener_count())
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.are.equal(1, snapshot_count)
 
@@ -177,11 +181,15 @@ describe("server.gate Host 宿主适配", function()
     assert.is_true(ServerApp.Host.dispose())
     assert.are.equal(0, fake.heartbeat:listener_count())
     assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+    assert.are.equal(0, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count())
     fake:advance_time(FIXED_STEP_S * Kernel.Config.TICK_RATE)
     assert.are.equal(1, snapshot_count)
 
     assert.is_true(ServerApp.Host.mount())
     assert.are.equal(1, fake.heartbeat:listener_count())
+    assert.are.equal(1, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.are.equal(2, snapshot_count)
     local outbound = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
@@ -596,26 +604,14 @@ describe("server.gate Host 宿主适配", function()
     assert.is_not_nil(find_snake_by_account(snap3, "acc-2"))
   end)
 
-  it("购买分流不占用普通指令序列，拒绝远程 GM，且离场清理后重入不受旧序列污染", function()
+  it("购买分流不占用普通指令序列，且同账号离场重入不受旧序列污染", function()
     local account_store = fake:account_store()
     account_store.data["acc-1"] = make_account_record(100, 100, nil, 0, 0)
 
-    local events = {}
     local shop_receipts = {}
-    local revive_receipts = {}
-    fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(envelope)
-      events[#events + 1] = assert(Protocol.decode_payload(envelope))
-    end)
     fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(envelope)
       local outbound = fake:outbound(Protocol.CHANNELS.SHOP)
       shop_receipts[#shop_receipts + 1] = {
-        player = outbound[#outbound].player,
-        message = assert(Protocol.decode_payload(envelope)),
-      }
-    end)
-    fake:remote(Protocol.CHANNELS.REVIVE).OnClientEvent:Connect(function(envelope)
-      local outbound = fake:outbound(Protocol.CHANNELS.REVIVE)
-      revive_receipts[#revive_receipts + 1] = {
         player = outbound[#outbound].player,
         message = assert(Protocol.decode_payload(envelope)),
       }
@@ -638,16 +634,8 @@ describe("server.gate Host 宿主适配", function()
 
     local before_turn_snap = assert(latest_snapshot_for(fake, player1))
     local snake_before = assert(find_snake_by_account(before_turn_snap, "acc-1"))
-    local event_count_before_gm = #events
 
-    send_command_as(fake, player1, Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 3, {
-      request_id = "remote-gm-rejected",
-      action = "ping",
-      text = "blocked",
-    }))
-    fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(event_count_before_gm, #events)
-
+    -- 高 seq 购买请求走购买通道但不推进普通指令序列：后续 seq=3 的方向指令仍被接收。
     send_command_as(fake, player1, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 50, {
       request_id = "split-buy-high-seq",
       product = Protocol.UPGRADES.SNAKE_BODY,
@@ -670,6 +658,7 @@ describe("server.gate Host 宿主适配", function()
     local snake_after = assert(find_snake_by_account(after_turn_snap, "acc-1"))
     assert.are_not.equal(snake_before.heading_rad, snake_after.heading_rad)
 
+    -- 低于普通指令当前 seq 的购买请求也不被普通序列闸口吞掉，仍投递到购买处理器。
     send_command_as(fake, player1, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 1, {
       request_id = "split-buy-low-seq",
       product = Protocol.UPGRADES.SPEED,
@@ -677,40 +666,20 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(2, #shop_receipts)
     assert.are.equal("split-buy-low-seq", shop_receipts[2].message.request_id)
 
-    player1:GetCustomEventSignal(Kernel.Config.EVENTS.GM):Fire({
-      action = "ping",
-      text = "host-gm-ok",
-    })
-    send_command_as(fake, player1, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "after-gm-revive",
-      mode = Protocol.REVIVE_MODES.FREE,
-    }))
-    fake:advance_time(FIXED_STEP_S)
-    -- 生产构建下 GM 自定义事件被忽略：不产出事件，也不影响随后的正常复活指令。
-    assert.are.equal(event_count_before_gm, #events)
-    assert.are.equal(1, #revive_receipts)
-    assert.are.equal(player1, revive_receipts[1].player)
-    assert.are.equal("after-gm-revive", revive_receipts[1].message.request_id)
-
-    local p1_snapshot_count_before_leave = 0
-    local snap_outbound = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    for i = 1, #snap_outbound do
-      if snap_outbound[i].player == player1 then
-        p1_snapshot_count_before_leave = p1_snapshot_count_before_leave + 1
+    local function count_snapshots_for(target)
+      local count = 0
+      local outbound = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+      for i = 1, #outbound do
+        if outbound[i].player == target then
+          count = count + 1
+        end
       end
+      return count
     end
-
+    local count_before_leave = count_snapshots_for(player1)
     fake:remove_player(player1)
     fake:advance_time(SNAPSHOT_STEP_S)
-
-    local p1_snapshot_count_after_leave = 0
-    snap_outbound = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    for i = 1, #snap_outbound do
-      if snap_outbound[i].player == player1 then
-        p1_snapshot_count_after_leave = p1_snapshot_count_after_leave + 1
-      end
-    end
-    assert.are.equal(p1_snapshot_count_before_leave, p1_snapshot_count_after_leave)
+    assert.are.equal(count_before_leave, count_snapshots_for(player1))
     local after_leave_full = assert(latest_snapshot_for(fake, observer))
     assert.is_nil(find_snake_by_account(after_leave_full, "acc-1"))
 

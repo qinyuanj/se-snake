@@ -1,4 +1,3 @@
-local cli = require("tools.cli")
 local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
 local seam = require("tools.seam")
@@ -24,25 +23,36 @@ local function run_cli(args)
 end
 
 describe("CLI", function()
-  it("公开命令封闭为有序 10 个子命令且每项都有模块与摘要", function()
-    local names = {}
-    for _, command in ipairs(cli.commands) do
-      names[#names + 1] = command.name
-      assert.is_string(command.mod)
-      assert.is_string(command.summary)
-    end
-    assert.are.equal(10, #names)
-    assert.are.same(EXPECTED_COMMANDS, names)
-  end)
-
   it("顶层帮助列出全部命令，缺省与 -h 都退出 0", function()
     for _, args in ipairs({ {}, { "--help" }, { "-h" } }) do
       local code, out = run_cli(args)
       assert.are.equal(0, code, out)
       assert.matches("用法", out)
-      for _, name in ipairs(EXPECTED_COMMANDS) do
-        assert.is_truthy(out:find(name, 1, true), "顶层帮助缺少 " .. name)
+      local names = {}
+      local command_lines = {}
+      local in_commands = false
+      local saw_exit_header = false
+      for line in out:gmatch("[^\n]+") do
+        if line:find("子命令：", 1, true) then
+          in_commands = true
+        elseif in_commands and line:match("^退出码[:：]") then
+          saw_exit_header = true
+          break
+        elseif in_commands then
+          command_lines[#command_lines + 1] = line
+        end
       end
+      assert.is_true(saw_exit_header, "帮助缺少「退出码」章节头")
+      while #command_lines > 0 and command_lines[#command_lines]:match("^%s*$") do
+        table.remove(command_lines)
+      end
+      for _, line in ipairs(command_lines) do
+        local name, summary = line:match("^  ([%w%-]+)%s+(%S.*)$")
+        assert.is_not_nil(name, "子命令章节存在无法解析的行: " .. line)
+        assert.is_not_nil(summary, "子命令摘要为空: " .. line)
+        names[#names + 1] = name
+      end
+      assert.are.same(EXPECTED_COMMANDS, names)
     end
   end)
 

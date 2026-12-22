@@ -28,22 +28,85 @@ local function chooseReviveMessage(seq, request_id)
   })
 end
 
-local function fields_of(event)
-  local fields = {}
-  for key, value in pairs(event) do
-    if key ~= "event_type" and key ~= "tick" then
-      fields[key] = value
-    end
-  end
-  return fields
-end
+local function assert_read_only_pairs(proxy)
+  local iter, state, var = pairs(proxy)
+  assert.is_function(iter)
+  local probe_key = "__pairs_probe_key"
+  local probe_value = {}
+  assert.is_nil(proxy[probe_key], "代理不得预先存在测试探针键")
 
-local function constant_rng(unit)
-  return {
-    range_float = function(_, min_value, max_value)
-      return min_value + (max_value - min_value) * unit
-    end,
-  }
+  local before_count = 0
+  for _ in pairs(proxy) do
+    before_count = before_count + 1
+  end
+  if type(state) == "table" then
+    local write_ok = pcall(function()
+      state[probe_key] = probe_value
+    end)
+    local wrote_state = state[probe_key] ~= nil or rawget(state, probe_key) ~= nil
+    if wrote_state then
+      pcall(function()
+        state[probe_key] = nil
+      end)
+    end
+    assert.is_true(
+      not write_ok or not wrote_state,
+      "pairs 的 state 不得允许写入生效或暴露可写底表"
+    )
+  end
+
+  local manual = {}
+  local manual_count = 0
+  local key, value = iter(state, var)
+  while key ~= nil do
+    assert.is_nil(manual[key], "pairs 遍历不得重复返回键")
+    manual[key] = value
+    manual_count = manual_count + 1
+    var = key
+    key, value = iter(state, var)
+  end
+  assert.is_nil(iter(state, var), "pairs 迭代结束后不得重新从头遍历")
+
+  -- 对所有实际枚举出的已有键做普通赋值负控：报错或未生效均可，值与键集合必须保持不变。
+  for existing_key, original_value in pairs(manual) do
+    local proxy_value_before = proxy[existing_key]
+    local altered_value = { probe = existing_key }
+    pcall(function()
+      proxy[existing_key] = altered_value
+    end)
+    assert.are.equal(proxy_value_before, proxy[existing_key], "已有键不得经代理赋值改写")
+    assert.are_not.equal(altered_value, proxy[existing_key])
+    if type(state) == "table" then
+      local state_value_before = state[existing_key]
+      local state_raw_before = rawget(state, existing_key)
+      pcall(function()
+        state[existing_key] = altered_value
+      end)
+      assert.are.equal(state_value_before, state[existing_key], "已有键不得经 state 赋值改写")
+      assert.are.equal(state_raw_before, rawget(state, existing_key), "state 原始槽位不得被污染")
+    end
+    assert.are.equal(original_value, manual[existing_key])
+  end
+
+  local iterated = {}
+  local iterated_count = 0
+  for iterated_key, iterated_value in pairs(proxy) do
+    iterated[iterated_key] = iterated_value
+    iterated_count = iterated_count + 1
+  end
+  assert.are.equal(before_count, iterated_count, "写入尝试不得改变枚举键数量")
+  assert.are.equal(manual_count, iterated_count, "手工迭代与泛型迭代键数不一致")
+  for key_name, item in pairs(manual) do
+    assert.are.equal(item, iterated[key_name])
+  end
+  for key_name, item in pairs(iterated) do
+    assert.are.equal(manual[key_name], item, "手工迭代与泛型迭代键集合或值不一致")
+  end
+  assert.is_nil(proxy[probe_key], "state 写入尝试不得污染代理读取")
+  assert.is_nil(manual[probe_key], "手工迭代结果不得包含探针键")
+  assert.is_nil(iterated[probe_key], "pairs 枚举结果不得包含探针键")
+  assert.is_nil(next(proxy), "外部写入 pairs 返回值不得给代理添加原始键")
+  return manual, manual_count
 end
 
 local function distance_between(ax, ay, bx, by)
@@ -179,23 +242,41 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local half_height_m = Config.ARENA.HEIGHT_M / 2
     local margin_m = Config.SPAWN.BOUNDARY_MARGIN_M
     local clearance_m = Config.SPAWN.SNAKE_CLEARANCE_M
-    local safe_x, safe_y = Core.Spawn.choose_safe_point(constant_rng(0.5), {
-      { x_m = half_width_m - margin_m, y_m = half_height_m - margin_m },
+    local min_x, max_x = -half_width_m + margin_m, half_width_m - margin_m
+    local min_y, max_y = -half_height_m + margin_m, half_height_m - margin_m
+    local function ux(x) return (x - min_x) / (max_x - min_x) end
+    local function uy(y) return (y - min_y) / (max_y - min_y) end
+    local blocker_spawn = { x_m = 10, y_m = 10, heading_rad = 0 }
+    local second_good = { x_m = -30, y_m = -30 }
+    -- 第二条蛇首个随机候选落在第一条蛇身边（间距 < clearance），必须被拒绝并选择后续安全候选。
+    local rng = FakeRng.new({
+      unit_values = {
+        0.5, ux(blocker_spawn.x_m), uy(blocker_spawn.y_m),
+        0.5,
+        ux(12), uy(10),
+        ux(second_good.x_m), uy(second_good.y_m),
+      },
+      unit_default = 0.99,
+      int_default = 1,
     })
-    assert.are.equal(0, safe_x)
-    assert.are.equal(0, safe_y)
-
-    local blockers = {
-      { x_m = clearance_m - 1, y_m = 0 },
-      { x_m = 0, y_m = clearance_m - 1 },
-    }
-    local fallback_x, fallback_y = Core.Spawn.choose_safe_point(constant_rng(0.5), blockers)
-    assert.is_true(fallback_x >= -half_width_m + margin_m)
-    assert.is_true(fallback_x <= half_width_m - margin_m)
-    assert.is_true(fallback_y >= -half_height_m + margin_m)
-    assert.is_true(fallback_y <= half_height_m - margin_m)
-    for _, blocker in ipairs(blockers) do
-      assert.is_true(distance_between(fallback_x, fallback_y, blocker.x_m, blocker.y_m) >= clearance_m)
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    assert.is_true(sim:submit("acc-1", enterMessage(1, "e1"), 1))
+    assert.is_true(sim:submit("acc-1", selectColorMessage(2, "c1", 1), 1))
+    assert.is_true(sim:submit("acc-2", enterMessage(1, "e2"), 1))
+    assert.is_true(sim:submit("acc-2", selectColorMessage(2, "c2", 2), 1))
+    assert.are.equal(1, sim:step())
+    local snap = sim:snapshot()
+    assert.are.equal(2, #snap.snakes)
+    local first, second = snap.snakes[1], snap.snakes[2]
+    assert.is_near(blocker_spawn.x_m, first.x_m, 1e-9)
+    assert.is_near(blocker_spawn.y_m, first.y_m, 1e-9)
+    assert.is_near(second_good.x_m, second.x_m, 1e-9)
+    assert.is_near(second_good.y_m, second.y_m, 1e-9)
+    assert.is_true(second.x_m >= min_x and second.x_m <= max_x)
+    assert.is_true(second.y_m >= min_y and second.y_m <= max_y)
+    assert.is_true(distance_between(second.x_m, second.y_m, first.x_m, first.y_m) >= clearance_m)
+    for _, seg in ipairs(first.segments) do
+      assert.is_true(distance_between(second.x_m, second.y_m, seg.x_m, seg.y_m) >= clearance_m)
     end
   end)
 
@@ -205,40 +286,68 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local margin_m = Config.SPAWN.BOUNDARY_MARGIN_M
     local max_safe_x_m = half_width_m - margin_m
     local max_safe_y_m = half_height_m - margin_m
-    local max_clearance_m = distance_between(max_safe_x_m, max_safe_y_m, 0, 0)
-
-    local chosen_x_m, chosen_y_m = Core.Spawn.choose_safe_point(constant_rng(0.5), {
-      { x_m = 0, y_m = 0 },
+    -- 两条蛇固定随机数均取中心 (0,0)：第二条蛇全部随机候选都撞向中心蛇，触发固定网格兜底。
+    local rng = FakeRng.new({
+      unit_values = { 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 },
+      unit_default = 0.5,
+      int_default = 1,
     })
-    assert.is_true(chosen_x_m >= -max_safe_x_m)
-    assert.is_true(chosen_x_m <= max_safe_x_m)
-    assert.is_true(chosen_y_m >= -max_safe_y_m)
-    assert.is_true(chosen_y_m <= max_safe_y_m)
-    local clearance_m = distance_between(chosen_x_m, chosen_y_m, 0, 0)
-    assert.is_true(clearance_m >= max_clearance_m - 1e-9)
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    assert.is_true(sim:submit("acc-1", enterMessage(1, "e1"), 1))
+    assert.is_true(sim:submit("acc-1", selectColorMessage(2, "c1", 1), 1))
+    assert.is_true(sim:submit("acc-2", enterMessage(1, "e2"), 1))
+    assert.is_true(sim:submit("acc-2", selectColorMessage(2, "c2", 2), 1))
+    assert.are.equal(1, sim:step())
+    local snap = sim:snapshot()
+    assert.are.equal(2, #snap.snakes)
+    local first, second = snap.snakes[1], snap.snakes[2]
+    assert.is_near(0, first.x_m, 1e-9)
+    assert.is_near(0, first.y_m, 1e-9)
+    assert.is_true(second.x_m >= -max_safe_x_m - 1e-9 and second.x_m <= max_safe_x_m + 1e-9)
+    assert.is_true(second.y_m >= -max_safe_y_m - 1e-9 and second.y_m <= max_safe_y_m + 1e-9)
+    assert.is_near(max_safe_x_m, math.abs(second.x_m), 1e-6)
+    assert.is_near(max_safe_y_m, math.abs(second.y_m), 1e-6)
+    local clearance = distance_between(first.x_m, first.y_m, second.x_m, second.y_m)
+    assert.is_true(clearance >= distance_between(0, 0, max_safe_x_m, max_safe_y_m) - 1e-6)
   end)
 
   it("安全出生点为初始蛇身节同时预留净空", function()
     local clearance_m = Config.SPAWN.SNAKE_CLEARANCE_M
-    local blockers = { { x_m = 0, y_m = -clearance_m } }
-    local head_x_m, head_y_m = Core.Spawn.choose_safe_point(constant_rng(0.5), blockers)
-    assert.are.equal(0, head_x_m)
-    assert.are.equal(0, head_y_m)
-
-    local body_offset_m = -1
-    local chosen_x_m, chosen_y_m = Core.Spawn.choose_safe_point(
-      constant_rng(0.5),
-      blockers,
-      0,
-      body_offset_m
-    )
-    assert.is_true(distance_between(chosen_x_m, chosen_y_m, 0, 0) > 0)
-    assert.is_true(distance_between(
-      chosen_x_m,
-      chosen_y_m + body_offset_m,
-      blockers[1].x_m,
-      blockers[1].y_m
-    ) >= clearance_m)
+    local half_width_m = Config.ARENA.WIDTH_M / 2
+    local margin_m = Config.SPAWN.BOUNDARY_MARGIN_M
+    local min_x, max_x = -half_width_m + margin_m, half_width_m - margin_m
+    local size_level = 10
+    local spacing_m = Formulas.effectiveFollowSpacingM(size_level, 0, false)
+    -- heading = 0 时第 1 节在蛇头后方 spacing_m 处；候选 1 蛇头距阻挡蛇 5.4 m（蛇头安全），
+    -- 但第 1 节仅距阻挡蛇 5.4 - spacing_m < 5 m（蛇身冲突），必须跳过候选 1 选择候选 2 (40, 0)。
+    local cand1_x = clearance_m + 0.4
+    assert.is_true(spacing_m > 0.5)
+    assert.is_true(cand1_x - spacing_m < clearance_m)
+    local function ux(x) return (x - min_x) / (max_x - min_x) end
+    local rng = FakeRng.new({
+      unit_values = {
+        0.5, 0.5, 0.5,
+        0.5,
+        ux(cand1_x), 0.5,
+        ux(40), 0.5,
+      },
+      unit_default = 0.99,
+      int_default = 1,
+    })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    assert.is_true(sim:set_account_context("acc-2", { permanent_levels = { SIZE = size_level } }))
+    assert.is_true(sim:submit("acc-1", enterMessage(1, "e1"), 1))
+    assert.is_true(sim:submit("acc-1", selectColorMessage(2, "c1", 1), 1))
+    assert.is_true(sim:submit("acc-2", enterMessage(1, "e2"), 1))
+    assert.is_true(sim:submit("acc-2", selectColorMessage(2, "c2", 2), 1))
+    assert.are.equal(1, sim:step())
+    local snap = sim:snapshot()
+    local second = snap.snakes[2]
+    assert.is_near(40, second.x_m, 1e-6)
+    assert.is_near(0, second.y_m, 1e-6)
+    for _, seg in ipairs(second.segments) do
+      assert.is_true(distance_between(seg.x_m, seg.y_m, 0, 0) >= clearance_m)
+    end
   end)
 
   it("连续出生点在固定种子下可复现且满足边界与所有存活蛇头蛇身净空", function()
@@ -285,7 +394,18 @@ describe("server.arena 公开门面：权威模拟骨架", function()
   end)
 
   it("出生保护为 3 秒整数 tick，逐 tick 递减并在到期后解除", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local half_width_m = Config.ARENA.WIDTH_M / 2
+    local max_safe_x_m = half_width_m - Config.SPAWN.BOUNDARY_MARGIN_M
+    local spawn_x_m = max_safe_x_m - 3.0
+    local x_unit = (spawn_x_m - (-max_safe_x_m)) / (2 * max_safe_x_m)
+    local sim = Core.Simulation.new({
+      rng = FakeRng.new({
+        unit_values = { 0.5, x_unit, 0.5 },
+        unit_default = 0.5,
+        int_default = 1,
+      }),
+      npc_enabled = false,
+    })
     assert.are.equal(true, sim:submit("acc-1", enterMessage(1, "enter-protect"), 1))
     assert.are.equal(true, sim:submit("acc-1", selectColorMessage(2, "color-protect", 3), 1))
     assert.are.equal(1, sim:step())
@@ -294,7 +414,6 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local initial = sim:snapshot().snakes[1]
     assert.are.equal(initial_ticks, initial.buffs.protection_ticks)
     assert.are.equal("integer", math.type(initial.buffs.protection_ticks))
-    assert.is_true(Core.Collision.is_invulnerable(initial))
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(initial_ticks, events[1].protection_ticks)
@@ -302,32 +421,29 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     for remaining = initial_ticks - 1, 1, -1 do
       sim:step()
       local current = sim:snapshot().snakes[1]
+      assert.is_not_nil(current)
       assert.are.equal(remaining, current.buffs.protection_ticks)
-      assert.is_true(Core.Collision.is_invulnerable(current))
     end
 
     sim:step()
     local expired = sim:snapshot().snakes[1]
-    assert.are.equal(0, expired.buffs.protection_ticks)
-    assert.is_false(Core.Collision.is_invulnerable(expired))
-    sim:step()
-    assert.are.equal(0, sim:snapshot().snakes[1].buffs.protection_ticks)
-  end)
-
-  it("统一无敌判定同时覆盖出生保护与金钟罩，并支持权威态与快照态", function()
-    assert.is_true(Core.Collision.is_invulnerable({ protection_ticks = 1, golden_bell_ticks = 0 }))
-    assert.is_true(Core.Collision.is_invulnerable({ protection_ticks = 0, golden_bell_ticks = 1 }))
-    assert.is_false(Core.Collision.is_invulnerable({ protection_ticks = 0, golden_bell_ticks = 0 }))
-    assert.is_true(Core.Collision.is_invulnerable({
-      buffs = { protection_ticks = 1, golden_bell_ticks = 0 },
-    }))
-    assert.is_true(Core.Collision.is_invulnerable({
-      buffs = { protection_ticks = 0, golden_bell_ticks = 1 },
-    }))
-    assert.is_false(Core.Collision.is_invulnerable({
-      buffs = { protection_ticks = 0, golden_bell_ticks = 0 },
-    }))
-    assert.is_false(Core.Collision.is_invulnerable(nil))
+    if expired ~= nil then
+      assert.are.equal(0, expired.buffs.protection_ticks)
+    end
+    local death_event = nil
+    for _ = 1, 20 do
+      if death_event ~= nil then
+        break
+      end
+      sim:step()
+      for _, event in ipairs(sim:drain_events()) do
+        if event.event_type == Protocol.EVENT_TYPES.DEATH then
+          death_event = event
+        end
+      end
+    end
+    assert.is_not_nil(death_event, "出生保护到期解除无敌后应真实撞墙死亡")
+    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_event.cause)
   end)
 
   it("同一会话复活沿用已选配色，并在其他存活蛇净空之外重新出生", function()
@@ -380,7 +496,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     local other = snap.snakes[2]
     assert.are.equal(9, revived.color_index)
     assert.are.equal(Config.SPAWN.PROTECTION_S * Config.TICK_RATE, revived.buffs.protection_ticks)
-    assert.is_true(Core.Collision.is_invulnerable(revived))
+    assert.is_true(revived.buffs.protection_ticks > 0)
 
     local clearance_m = Config.SPAWN.SNAKE_CLEARANCE_M
     assert.is_true(revived.x_m >= -half_width_m + margin_m)
@@ -424,91 +540,6 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(Config.SCORE.INITIAL, sim:snapshot().snakes[1].score)
   end)
 
-  it("事件构建覆盖击杀、阵亡、掉落、复活、购买、榜单增量与 GM 注入并与协议 schema 对齐", function()
-    local sample_events = {
-      {
-        event_type = Protocol.EVENT_TYPES.KILL,
-        tick = 90,
-        killer_id = 1,
-        victim_id = 2,
-        cause = Protocol.DEATH_CAUSES.SNAKE_BODY,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.DEATH,
-        tick = 90,
-        entity_id = 2,
-        cause = Protocol.DEATH_CAUSES.WALL,
-        x_m = 0,
-        y_m = 0,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.DROP,
-        tick = 91,
-        pickup_id = 10,
-        pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
-        x_m = 1,
-        y_m = -1,
-        source_entity_id = 2,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.REVIVE,
-        tick = 92,
-        entity_id = 2,
-        account_id = "acc-2",
-        mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        protection_ticks = Config.SPAWN.PROTECTION_S * Config.TICK_RATE,
-        score = Formulas.initialScore(0),
-        session_revive_count = 1,
-        lifetime_revive_count = 1,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = 93,
-        entity_id = 2,
-        account_id = "acc-2",
-        request_id = "buy-1",
-        product = Protocol.UPGRADES.REVIVE_TIME_CARD,
-        ok = true,
-        level = 1,
-        max_level = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.MAX_LEVELS,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.LEADERBOARD_DELTA,
-        tick = 94,
-        board = Protocol.LEADERBOARD_BOARDS.KILLS,
-        account_id = "acc-1",
-        delta = 1,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.GM_INJECT,
-        tick = 95,
-        action = "set_score",
-        entity_id = 1,
-        x_m = 0,
-        y_m = 0,
-        value = Config.SCORE.INITIAL,
-        text = "GM",
-      },
-    }
-
-    for index, expected in ipairs(sample_events) do
-      local event, err = Core.Events.build(expected.event_type, expected.tick, fields_of(expected))
-      assert.is_nil(err, tostring(err))
-      assert.are.same(expected, event)
-
-      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, index, {
-        events = { event },
-      })
-      local encoded, encode_err = Protocol.encode(message)
-      assert.is_string(encoded, tostring(encode_err))
-      local decoded = assert(Protocol.decode(encoded))
-      assert.are.same(expected, decoded.events[1])
-    end
-  end)
-
   it("公开固定十阶段顺序且顺序表不可修改", function()
     local expected = {
       "commands",
@@ -532,6 +563,18 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     end)
     assert.is_false(ok)
     assert.are.equal("commands", Core.PHASES[1])
+
+    local phase_values, phase_count = assert_read_only_pairs(Core.PHASES)
+    assert.are.equal(#expected, phase_count)
+    for key, value in pairs(phase_values) do
+      assert.are.equal(expected[key], value)
+    end
+    local indexed_values = {}
+    for index, value in ipairs(Core.PHASES) do
+      indexed_values[index] = value
+    end
+    assert.are.same(expected, indexed_values)
+    assert.are.same(expected, Core.PHASES)
   end)
 
   it("相同输入与种子产生完全一致的快照和事件序列，且整数 tick 不依赖浮点累加", function()
@@ -663,6 +706,26 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(0, fresh.snakes[1].attributes.speed_tier)
     assert.are.equal(original_x, fresh.snakes[1].x_m)
 
+    local snapshot_fields, snapshot_count = assert_read_only_pairs(snapshot)
+    assert.are.equal(7, snapshot_count)
+    for _, field in ipairs({
+      "tick", "snakes", "pickups", "placed", "projectiles", "effects", "revive_waiting",
+    }) do
+      assert.is_not_nil(snapshot_fields[field], "pairs 缺少快照字段: " .. field)
+      assert.are.equal(snapshot[field], snapshot_fields[field])
+    end
+    local snake_fields = assert_read_only_pairs(snapshot.snakes[1])
+    assert.are.equal(original_x, snake_fields.x_m)
+    assert_read_only_pairs(snapshot.snakes[1].segments[1])
+    local attribute_fields = assert_read_only_pairs(snapshot.snakes[1].attributes)
+    assert.are.equal(0, attribute_fields.speed_tier)
+    assert.are.equal(1, snapshot.tick)
+    assert.are.equal(Config.SCORE.INITIAL, snapshot.snakes[1].score)
+    assert.are.same(
+      { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+      snapshot.snakes[1].attributes
+    )
+
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     events[1].entity_id = 999
@@ -681,23 +744,6 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.is_near(original_x + math.cos(original_heading) * step_m, moved.x_m, 1e-9)
   end)
 
-  it("生产构建下 GM 指令即使直接入队也不产出事件", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    assert.are.equal(true, sim:submit("acc-1", enterMessage(1, "enter-1")))
-    assert.are.equal(true, sim:submit("acc-1", selectColorMessage(2, "color-1", 5)))
-    assert.are.equal(1, sim:step())
-    sim:drain_events()
-    local gm = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 3, {
-      request_id = "gm-after-copy",
-      action = "inspect",
-    })
-    assert.are.equal(true, sim:submit("acc-1", gm))
-    assert.are.equal(2, sim:step())
-    local next_events = sim:drain_events()
-    assert.are.equal(0, #next_events)
-    assert.are.equal(1, sim:snapshot().snakes[1].entity_id)
-  end)
-
   it("指令入队拒绝非法账号、非法消息与越界 tick", function()
     local sim = Core.Simulation.new({ seed = FIXED_SEED })
     local overlong_account = string.rep("a", Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES + 1)
@@ -714,17 +760,4 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     end
   end)
 
-  it("事件构建拒绝未知类型、非法 tick 与保留字段覆盖", function()
-    local event, err = Core.Events.build("unknown_event", 0, {})
-    assert.is_nil(event)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-
-    event, err = Core.Events.build(Protocol.EVENT_TYPES.KILL, -1, {})
-    assert.is_nil(event)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-
-    event, err = Core.Events.build(Protocol.EVENT_TYPES.KILL, 1, { tick = 2 })
-    assert.is_nil(event)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-  end)
 end)

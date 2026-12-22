@@ -7,6 +7,7 @@
 local UiKit = require("client.arena_panels.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeUiFactory = require("tests.support.fake_ui_factory")
+local LuaLiteral = require("tools.lua_literal")
 
 -- 七档画幅：六档横屏（含超宽与矮屏）+ 一档竖屏。
 local VIEWPORTS = {
@@ -27,6 +28,9 @@ local PANEL_FILES = {
   "client/arena_panels/gm_panel.lua",
 }
 
+-- 独立字面量清单：GM 五个 Tab 的 ID 契约来自 ADR-0004，不从被测面板读取 GmConfig 自证。
+local GM_TAB_IDS = { "attr", "body", "skill", "immortal", "quick" }
+
 local function read_text(path)
   local file = assert(io.open(path, "rb"))
   local content = file:read("*a")
@@ -41,6 +45,182 @@ local function file_exists(path)
   end
   file:close()
   return true
+end
+
+-- 源码里的非法短字符串转义不吞成原文，交由后续 token 断言显式失败。
+local decode_short_string = LuaLiteral.decode_short_string
+
+---轻量 Lua 词法 token 化：剔除注释，字符串字面量解码后与代码 token 分离，避免裸文本 grep 误报/漏报。
+---@param src string
+---@return table[]
+local function lex_lua_tokens(src)
+  local tokens = {}
+  local i = 1
+  local n = #src
+  while i <= n do
+    local ch = src:sub(i, i)
+    if ch:match("%s") then
+      i = i + 1
+    elseif ch == "-" and src:sub(i + 1, i + 1) == "-" then
+      local eq = src:sub(i):match("^%-%-%[(=*)%[")
+      if eq ~= nil then
+        local close = "]" .. eq .. "]"
+        local _, e = src:find(close, i + 4 + #eq, true)
+        i = e and (e + 1) or (n + 1)
+      else
+        local nl = src:find("\n", i, true)
+        i = nl or (n + 1)
+      end
+    elseif ch == '"' or ch == "'" then
+      local j = i + 1
+      while j <= n do
+        local current = src:sub(j, j)
+        if current == "\\" then
+          j = j + 2
+        elseif current == ch then
+          break
+        else
+          j = j + 1
+        end
+      end
+      local raw = src:sub(i + 1, j - 1)
+      tokens[#tokens + 1] = { kind = "string", value = decode_short_string(raw) }
+      i = j + 1
+    elseif ch == "[" then
+      local eq = src:sub(i):match("^%[(=*)%[")
+      if eq ~= nil then
+        local close = "]" .. eq .. "]"
+        local s, e = src:find(close, i + 2 + #eq, true)
+        local body = s and src:sub(i + 2 + #eq, s - 1) or src:sub(i + 2 + #eq)
+        if body:sub(1, 1) == "\n" then
+          body = body:sub(2)
+        end
+        tokens[#tokens + 1] = { kind = "string", value = body }
+        i = e and (e + 1) or (n + 1)
+      else
+        tokens[#tokens + 1] = { kind = "symbol", value = "[" }
+        i = i + 1
+      end
+    elseif ch:match("[%a_]") then
+      local word = src:sub(i):match("^[%a_][%w_]*")
+      tokens[#tokens + 1] = { kind = "name", value = word }
+      i = i + #word
+    else
+      local pair = src:sub(i, i + 1)
+      if pair == ".." then
+        if src:sub(i, i + 2) == "..." then
+          tokens[#tokens + 1] = { kind = "symbol", value = "..." }
+          i = i + 3
+        else
+          tokens[#tokens + 1] = { kind = "symbol", value = ".." }
+          i = i + 2
+        end
+      else
+        tokens[#tokens + 1] = { kind = "symbol", value = ch }
+        i = i + 1
+      end
+    end
+  end
+  return tokens
+end
+
+---读取连续的静态字符串拼接（如 "official" .. "://..."），返回拼接结果与下一个 token 下标。
+---@param tokens table[]
+---@param start_index integer
+---@return string
+---@return integer
+local function read_static_string_chain(tokens, start_index)
+  local parts = { tokens[start_index].value }
+  local next_index = start_index + 1
+  while tokens[next_index] ~= nil
+    and tokens[next_index].kind == "symbol"
+    and tokens[next_index].value == ".."
+    and tokens[next_index + 1] ~= nil
+    and tokens[next_index + 1].kind == "string" do
+    parts[#parts + 1] = tokens[next_index + 1].value
+    next_index = next_index + 2
+  end
+  return table.concat(parts), next_index
+end
+
+local function is_symbol(token, value)
+  return token ~= nil and token.kind == "symbol" and token.value == value
+end
+
+local function is_name(token, value)
+  return token ~= nil and token.kind == "name" and token.value == value
+end
+
+---面板静态主题/类名守卫：按 token 结构识别 Color.New 调用、EUIFrame 类与未登记 URI，忽略注释与普通文案。
+---@param path string
+---@param src string
+---@param asset_meta table
+---@return string[]
+local function find_panel_theme_violations(path, src, asset_meta)
+  local tokens = lex_lua_tokens(src)
+  local violations = {}
+  local i = 1
+  while i <= #tokens do
+    local token = tokens[i]
+    if token.kind == "string" then
+      local value, next_index = read_static_string_chain(tokens, i)
+      if value == "EUIFrame" then
+        violations[#violations + 1] = path .. ": 非法类名 EUIFrame"
+      end
+      for uri in value:gmatch("official://[%w/%.]+") do
+        uri = uri:gsub("%.+$", "")
+        if asset_meta[uri] == nil then
+          violations[#violations + 1] = path .. ": 未核验资产 " .. uri
+        end
+      end
+      i = next_index
+    else
+      if is_name(token, "Color") then
+        local dot_new = is_symbol(tokens[i + 1], ".") and is_name(tokens[i + 2], "New")
+        local index_new = is_symbol(tokens[i + 1], "[")
+          and tokens[i + 2] ~= nil
+          and tokens[i + 2].kind == "string"
+          and tokens[i + 2].value == "New"
+          and is_symbol(tokens[i + 3], "]")
+        if dot_new or index_new then
+          violations[#violations + 1] = path .. ": 裸 Color.New"
+        end
+      elseif is_name(token, "EUIFrame") then
+        violations[#violations + 1] = path .. ": 非法类名 EUIFrame"
+      end
+      i = i + 1
+    end
+  end
+  return violations
+end
+
+---spoke 引用守卫：只检查代码中 require 的静态模块名，注释与字符串内容提及 spoke 不算引用。
+---@param path string
+---@param src string
+---@return string[]
+local function find_spoke_reference_violations(path, src)
+  local tokens = lex_lua_tokens(src)
+  local violations = {}
+  for i, token in ipairs(tokens) do
+    if is_name(token, "require") then
+      local prev = tokens[i - 1]
+      local is_field = is_symbol(prev, ".") or is_symbol(prev, ":")
+      if not is_field then
+        local arg_index = i + 1
+        if is_symbol(tokens[arg_index], "(") then
+          arg_index = arg_index + 1
+        end
+        local arg = tokens[arg_index]
+        if arg ~= nil and arg.kind == "string" then
+          local module_name = read_static_string_chain(tokens, arg_index)
+          if module_name:find("spoke", 1, true) then
+            violations[#violations + 1] = path .. ": 禁止引用 spoke"
+          end
+        end
+      end
+    end
+  end
+  return violations
 end
 
 local function overlaps(left, right)
@@ -317,22 +497,70 @@ end
 describe("全态 UI 几何与 Token 守卫", function()
   it("面板层零裸 Color.New、零未核验资源 URI、零 EUIFrame", function()
     local violations = {}
-    local tokens = UiKit.Tokens
     for _, path in ipairs(PANEL_FILES) do
       local src = read_text(path)
-      if src:find("Color%.New", 1) then
-        violations[#violations + 1] = path .. ": 裸 Color.New"
-      end
-      if src:find("EUIFrame", 1, true) then
-        violations[#violations + 1] = path .. ": 非法类名 EUIFrame"
-      end
-      for uri in src:gmatch("official://[%w/%.]+") do
-        if tokens.ASSET_META[uri] == nil then
-          violations[#violations + 1] = path .. ": 未核验资产 " .. uri
-        end
+      for _, message in ipairs(find_panel_theme_violations(path, src, UiKit.Tokens.ASSET_META)) do
+        violations[#violations + 1] = message
       end
     end
     assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("UI 静态契约负例自测：拦截变形调用、拼接/转义资源与隐藏引用且不误报注释字符串", function()
+    local asset_meta = UiKit.Tokens.ASSET_META
+    local color_bad = table.concat({
+      "local a = Color . New(1, 2, 3, 4)",
+      'local b = Color["New"](1, 2, 3, 4)',
+      "local c = _G.Color.New(1, 2, 3, 4)",
+    }, "\n")
+    local color_hits = 0
+    for _, message in ipairs(find_panel_theme_violations("fixture_color.lua", color_bad, asset_meta)) do
+      if message:find("Color.New", 1, true) then
+        color_hits = color_hits + 1
+      end
+    end
+    assert.are.equal(3, color_hits, "三种 Color.New 调用结构均应被拦截")
+
+    local frame_bad = [=[
+local a = World:CreateUnit("EUI" .. "Frame", {})
+local b = "\x45UIFrame"
+]=]
+    local frame_hits = 0
+    for _, message in ipairs(find_panel_theme_violations("fixture_frame.lua", frame_bad, asset_meta)) do
+      if message:find("EUIFrame", 1, true) then
+        frame_hits = frame_hits + 1
+      end
+    end
+    assert.are.equal(2, frame_hits, "拼接与转义构造的 EUIFrame 均应被拦截")
+
+    local uri_bad = [=[
+local a = node:set_image("official\x3a//image/99999")
+local b = "official" .. "://image/99998"
+]=]
+    local uri_violations = find_panel_theme_violations("fixture_uri.lua", uri_bad, asset_meta)
+    local uri_text = table.concat(uri_violations, "\n")
+    assert.is_truthy(uri_text:find("99999", 1, true), uri_text)
+    assert.is_truthy(uri_text:find("99998", 1, true), uri_text)
+
+    local spoke_bad = [=[local S = require("common.packages.s\x70oke.api")]=]
+    assert.are.equal(1, #find_spoke_reference_violations("fixture_spoke.lua", spoke_bad))
+    assert.are.equal(1, #find_spoke_reference_violations(
+      "fixture_spoke_concat.lua",
+      [=[local S = require("common.packages." .. "spoke.api")]=]
+    ))
+
+    local clean = table.concat({
+      "-- Color . New() EUIFrame require('common.packages.spoke.api') official://image/99999",
+      "--[[ 注释里的 Color.New、EUIFrame 与 spoke 字样都不是调用 ]]",
+      'local note = "Color.New 与 EUIFrame 字样与 spoke 文本"',
+      'local page_note = "EUIFrame 只是说明文案"',
+      "local texture_token = Tokens.ASSET.ROUND_RECT",
+      "node:set_image(texture_token)",
+      'local label_handle = factory:create_label("score_value", { text = note })',
+      "return page_note, label_handle",
+    }, "\n")
+    assert.are.same({}, find_panel_theme_violations("clean.lua", clean, asset_meta))
+    assert.are.same({}, find_spoke_reference_violations("clean.lua", clean))
   end)
 
   it("Token 表满足 4px 栅格、受控字阶、单调递增 Z 层与安全九宫格", function()
@@ -400,21 +628,21 @@ describe("全态 UI 几何与 Token 守卫", function()
       gm:Update(full_hud_snapshot())
       gm:collapse()
       factory.nodes.gm_toggle:simulate_click()
-      for _, tab in ipairs(UiKit.GmConfig.TABS) do
-        factory.nodes["gm_tab_" .. tab.id]:simulate_click()
+      for _, tab_id in ipairs(GM_TAB_IDS) do
+        factory.nodes["gm_tab_" .. tab_id]:simulate_click()
         local violations, visible_nodes = inspect_visible(factory.order, sw, sh)
         assert.is_true(
           #visible_nodes > 0,
-          "GM " .. tab.id .. " " .. sw .. "x" .. sh .. " 没有任何可见节点"
+          "GM " .. tab_id .. " " .. sw .. "x" .. sh .. " 没有任何可见节点"
         )
-        assert_no_violations(violations, "GM " .. tab.id .. " " .. sw .. "x" .. sh)
+        assert_no_violations(violations, "GM " .. tab_id .. " " .. sw .. "x" .. sh)
         assert_no_violations(
           inspect_overlaps(visible_nodes),
-          "GM " .. tab.id .. " 重叠 " .. sw .. "x" .. sh
+          "GM " .. tab_id .. " 重叠 " .. sw .. "x" .. sh
         )
         local active_pages = 0
-        for _, other in ipairs(UiKit.GmConfig.TABS) do
-          local page = factory.nodes["gm_page_" .. other.id]
+        for _, other_id in ipairs(GM_TAB_IDS) do
+          local page = factory.nodes["gm_page_" .. other_id]
           if page ~= nil and page:is_effectively_visible() then
             active_pages = active_pages + 1
           end
@@ -422,16 +650,47 @@ describe("全态 UI 几何与 Token 守卫", function()
         assert.are.equal(
           1,
           active_pages,
-          "GM " .. tab.id .. " " .. sw .. "x" .. sh .. " 同时可见多个 Tab 页"
+          "GM " .. tab_id .. " " .. sw .. "x" .. sh .. " 同时可见多个 Tab 页"
         )
       end
     end
   end)
 
   it("布局计算覆盖七档视口，各热区零越界且互不重叠", function()
+    local frame = UiKit.Layout.new_frame()
+    local expected_key_geometry = {
+      ["1920x1080"] = {
+        scale = 1,
+        modal_top = 204,
+        hud_card = { x = 48, y = 204, w = 264, h = 196 },
+        joystick = { x = 48, y = 896, w = 160, h = 160 },
+      },
+      ["2402x1080"] = {
+        scale = 1,
+        modal_top = 204,
+        hud_card = { x = 108, y = 204, w = 264, h = 196 },
+        joystick = { x = 108, y = 884, w = 160, h = 160 },
+      },
+      ["720x1280"] = {
+        scale = 0.55,
+        modal_top = 236,
+        hud_card = { x = 20, y = 236, w = 144, h = 112 },
+        joystick = { x = 20, y = 1148, w = 120, h = 120 },
+      },
+    }
     for _, viewport in ipairs(VIEWPORTS) do
-      local frame = UiKit.Layout.compute(viewport[1], viewport[2])
-      assert.is_not_nil(frame)
+      assert.is_true(UiKit.Layout.compute_into(viewport[1], viewport[2], frame))
+      local expected = expected_key_geometry[viewport[1] .. "x" .. viewport[2]]
+      if expected ~= nil then
+        assert.are.equal(expected.scale, frame.scale)
+        assert.are.equal(expected.modal_top, frame.modal_top)
+        assert.are.same(expected.hud_card, {
+          x = frame.hud_card.x, y = frame.hud_card.y, w = frame.hud_card.w, h = frame.hud_card.h,
+        })
+        assert.are.same(expected.joystick, {
+          x = frame.joystick.x, y = frame.joystick.y, w = frame.joystick.w, h = frame.joystick.h,
+        })
+      end
       for _, key in ipairs({
         "hud_card", "hud_status", "hud_skill", "leaderboard_toggle",
         "joystick", "skill_button", "gm_drawer", "gm_toggle",
@@ -500,9 +759,9 @@ describe("全态 UI 几何与 Token 守卫", function()
     assert.is_not_nil(dir)
     for filename in dir:lines() do
       local path = "client/arena_panels/" .. filename
-      local src = read_text(path)
-      if src:find("spoke", 1, true) then
-        error(path .. ": 禁止引用 spoke")
+      local violations = find_spoke_reference_violations(path, read_text(path))
+      if #violations > 0 then
+        error(table.concat(violations, "\n"))
       end
     end
     dir:close()

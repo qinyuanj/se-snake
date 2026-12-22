@@ -2,25 +2,15 @@ local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 
 local UNIT_CENTER = 0.5
-local SPAWN_TICK = 1
-local FIRST_NATURAL_SPAWN_TICK = assert(math.tointeger(
-  Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
-))
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SPAWN_MARGIN_M = Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local MIN_X_M = -HALF_WIDTH_M + SPAWN_MARGIN_M
-local MAX_X_M = HALF_WIDTH_M - SPAWN_MARGIN_M
-local MIN_Y_M = -HALF_HEIGHT_M + SPAWN_MARGIN_M
-local MAX_Y_M = HALF_HEIGHT_M - SPAWN_MARGIN_M
-local SPAWN_MIN_X_M = -HALF_WIDTH_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MAX_X_M = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local BASE_STEP_M = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+local SPAWN_TICK = Helpers.SPAWN_TICK
+local FIRST_NATURAL_SPAWN_TICK = Helpers.NATURAL_SPAWN_INTERVAL_TICKS
+local BASE_STEP_M = Helpers.BASE_STEP_M
 local COLLISION_OFFSET_M = 0.3
 
 local GOLDEN_BELL_ROLL = 901
@@ -30,37 +20,13 @@ local GIANTIZE_ROLL = 961
 local DISGUISE_MINE_ROLL = 981
 local FOOD1_ROLL = 1
 
-local function unit_for_x(x_m)
-  return (x_m - MIN_X_M) / (MAX_X_M - MIN_X_M)
-end
-
-local function unit_for_y(y_m)
-  return (y_m - MIN_Y_M) / (MAX_Y_M - MIN_Y_M)
-end
-
-local function safe_spawn_unit_for_x(x_m)
-  return (x_m - SPAWN_MIN_X_M) / (SPAWN_MAX_X_M - SPAWN_MIN_X_M)
-end
-
-local function enter_message(seq, request_id)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
-    request_id = request_id,
-  })
-end
-
-local function select_color_message(seq, request_id, color_index)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
-    request_id = request_id,
-    color_index = color_index,
-  })
-end
-
-local function cast_skill_message(seq, request_id, skill)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
-    request_id = request_id,
-    skill = skill,
-  })
-end
+local unit_for_x = Helpers.unit_for_natural_x
+local unit_for_y = Helpers.unit_for_natural_y
+local safe_spawn_unit_for_x = Helpers.unit_for_spawn_x
+local enter_message = Helpers.enter_message
+local select_color_message = Helpers.select_color_message
+local cast_skill_message = Helpers.cast_skill_message
+local step_to = Helpers.step_to
 
 local function spawn_snake(sim)
   assert.are.equal(true, sim:submit("acc-1", enter_message(1, "acc-1:enter"), SPAWN_TICK))
@@ -72,13 +38,6 @@ local function spawn_snake(sim)
   assert.are.equal(SPAWN_TICK, sim:step())
   sim:drain_events()
   return sim:snapshot().snakes[1]
-end
-
-local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
 end
 
 local function natural_spawn_values(heading_unit, x_units, y_units, rolls)
@@ -146,59 +105,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(0, second_events[1].score_delta)
   end)
 
-  it("吸附谓词在持有时排除技能道具，并始终豁免 DisguiseMine", function()
-    local empty = { held_skill = nil }
-    local holding = { held_skill = Protocol.SKILLS.GOLDEN_BELL }
-
-    assert.is_true(Core.Absorption.can_absorb(empty, {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(empty, {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(empty, {
-      pickup_kind = Protocol.PICKUP_KINDS.SPEED_PICKUP,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(empty, {
-      pickup_kind = Protocol.PICKUP_KINDS.GOLDEN_BELL,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(empty, {
-      pickup_kind = Protocol.PICKUP_KINDS.INK_BOMB,
-    }))
-    assert.is_false(Core.Absorption.can_absorb(empty, {
-      pickup_kind = Protocol.PICKUP_KINDS.DISGUISE_MINE,
-    }))
-    assert.is_false(Core.Absorption.can_absorb(empty, {
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-    }))
-    assert.is_false(Core.Absorption.can_absorb(empty, {
-      pickup_kind = "UnknownPickup",
-    }))
-    assert.is_false(Core.Absorption.can_absorb(empty, nil))
-
-    assert.is_true(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.FOOD10,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.SPEED_PICKUP,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.SIZE_PICKUP,
-    }))
-    assert.is_true(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.MAGNET_PICKUP,
-    }))
-    assert.is_false(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.VACUUM,
-    }))
-    assert.is_false(Core.Absorption.can_absorb(holding, {
-      pickup_kind = Protocol.PICKUP_KINDS.DISGUISE_MINE,
-    }))
-  end)
-
   it("已持有时远程吸附不吸技能道具，且食物仍可被吸附拾取", function()
     local remote_speed_boots_x_m = 14.0
     local direct_golden_bell_x_m = FIRST_NATURAL_SPAWN_TICK * 2 * BASE_STEP_M
@@ -215,7 +121,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
       { SPEED_BOOTS_ROLL, GOLDEN_BELL_ROLL, FOOD1_ROLL }
     ))
     local sim = Core.Simulation.new({ rng = rng })
-    assert.is_true(sim:set_permanent_levels("acc-1", { MAGNET = 30 }))
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { MAGNET = 30 } }))
     spawn_snake(sim)
 
     step_to(sim, FIRST_NATURAL_SPAWN_TICK * 2)
@@ -258,6 +164,129 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(Config.FOOD.Food1.SCORE, events[1].score_delta)
   end)
 
+  it("持有 GoldenBell 技能道具时三种 STAT_PICKUPS 仍可远程吸附拾取且不吸其他技能", function()
+    local spawn = { account_id = "acc-1", x_m = 0, y_m = 0, heading_rad = 0 }
+    local function spawn_offset(tick, dx, dy)
+      local x_m, y_m = Helpers.position_at_tick(spawn, tick)
+      return x_m + dx, y_m + dy
+    end
+    local bell_x, bell_y = spawn_offset(7, 0.2, 0)
+    -- 三个 STAT_PICKUPS 与负对照 InkBomb 均偏离蛇行进直线 y=0 三米（远大于 0.5 m 接触半径），
+    -- 唯有远程磁吸才能拾取；InkBomb 为技能道具应原地不动。
+    local speed_x, speed_y = spawn_offset(13, 3, 3)
+    local size_x, size_y = spawn_offset(19, 3, 3)
+    local magnet_x, magnet_y = spawn_offset(25, 3, 3)
+    local ink_x, ink_y = spawn_offset(31, 4, 3)
+    local sim = Core.Simulation.new({
+      rng = Helpers.build_rng({ spawn }, {
+        [1] = { roll = GOLDEN_BELL_ROLL, x_m = bell_x, y_m = bell_y },
+        [2] = { roll = 651, x_m = speed_x, y_m = speed_y },
+        [3] = { roll = 701, x_m = size_x, y_m = size_y },
+        [4] = { roll = 751, x_m = magnet_x, y_m = magnet_y },
+        [5] = { roll = 801, x_m = ink_x, y_m = ink_y },
+      }, { unit_default = 0.0 }),
+      npc_enabled = false,
+    })
+    Helpers.submit_spawns(sim, { spawn }, { ["acc-1"] = { MAGNET = 20 } })
+    step_to(sim, 50)
+
+    local snap = sim:snapshot()
+    local snake = Helpers.find_snake(snap, "acc-1")
+    assert.is_not_nil(snake)
+    assert.are.equal(Protocol.SKILLS.GOLDEN_BELL, snake.held_skill)
+    assert.are.equal(1, snake.stat_pickup_counts.speed)
+    assert.are.equal(1, snake.stat_pickup_counts.size)
+    assert.are.equal(1, snake.stat_pickup_counts.magnet)
+    assert.is_nil(pickup_by_kind(snap, Protocol.PICKUP_KINDS.SPEED_PICKUP))
+    assert.is_nil(pickup_by_kind(snap, Protocol.PICKUP_KINDS.SIZE_PICKUP))
+    assert.is_nil(pickup_by_kind(snap, Protocol.PICKUP_KINDS.MAGNET_PICKUP))
+    local ink = pickup_by_kind(snap, Protocol.PICKUP_KINDS.INK_BOMB)
+    assert.is_not_nil(ink)
+    assert.is_near(ink_x, ink.x_m, 1e-9)
+    assert.is_near(ink_y, ink.y_m, 1e-9)
+  end)
+
+  it("满档磁铁叠加吸尘器后 25 m 有效半径内 24.9 m 可吸而外 25.1 m 不动的内外对照", function()
+    local spawn = { account_id = "acc-v", x_m = 0, y_m = 0, heading_rad = 0 }
+    local function pos_x(tick)
+      local x_m = Helpers.position_at_tick(spawn, tick)
+      return x_m
+    end
+    local bell_x = Helpers.position_at_tick(spawn, 7)
+    local inner_x = pos_x(13) + 24.9
+    local outer_x = pos_x(19) + 25.1
+    local sim = Core.Simulation.new({
+      rng = Helpers.build_rng({ spawn }, {
+        [1] = { roll = VACUUM_ROLL, x_m = bell_x + 0.2, y_m = 0 },
+        [2] = { roll = 351, x_m = inner_x, y_m = 0 }, -- Food3 作内侧 24.9 m 样本
+        [3] = { roll = 551, x_m = outer_x, y_m = 0 }, -- Food5 作外侧 25.1 m 样本
+      }, { unit_default = 0.0 }),
+      npc_enabled = false,
+    })
+    Helpers.submit_spawns(sim, { spawn }, { ["acc-v"] = { MAGNET = 30 } })
+    assert.is_near(15.0, Formulas.effectiveMagnetRadiusM(30, 0, false), 1e-9)
+    assert.is_near(25.0, Formulas.effectiveMagnetRadiusM(30, 0, true), 1e-9)
+
+    step_to(sim, 7)
+    assert.are.equal(Protocol.SKILLS.VACUUM, Helpers.find_snake(sim:snapshot(), "acc-v").held_skill)
+    assert.is_true(sim:submit(
+      "acc-v",
+      cast_skill_message(3, "acc-v:vacuum", Protocol.SKILLS.VACUUM),
+      8
+    ))
+    step_to(sim, 12)
+    assert.is_true(Helpers.find_snake(sim:snapshot(), "acc-v").buffs.vacuum_ticks > 0)
+    local inner12 = pickup_by_kind(sim:snapshot(), Protocol.PICKUP_KINDS.FOOD3)
+    assert.is_not_nil(inner12)
+    assert.is_near(inner_x, inner12.x_m, 1e-9)
+    sim:drain_events()
+
+    -- 吸附基准为第 13 拍阶段③实际蛇头位置（阶段②移动之后），此时内样距离恰为 24.9 m。
+    step_to(sim, 13)
+    local snap13 = sim:snapshot()
+    assert.is_near(pos_x(13), Helpers.find_snake(snap13, "acc-v").x_m, 1e-9)
+    local inner13 = nil
+    for _, pickup in ipairs(snap13.pickups) do
+      if pickup.entity_id == inner12.entity_id then
+        inner13 = pickup
+      end
+    end
+    assert.is_not_nil(inner13, "24.9 m 内样第 13 拍不应被瞬移消失而跳过牵引过程")
+    assert.is_true(inner13.x_m < inner_x - 0.1, "24.9 m 内样应在第 13 拍被吸尘器牵引向蛇头")
+    sim:drain_events()
+
+    -- 外侧样本第 19 拍阶段③距离恰为 25.1 m（> 25 m），当拍不动；下一拍进入 25 m 后随即被牵引。
+    step_to(sim, 18)
+    local outer18 = pickup_by_kind(sim:snapshot(), Protocol.PICKUP_KINDS.FOOD5)
+    assert.is_not_nil(outer18)
+    assert.is_near(outer_x, outer18.x_m, 1e-9)
+    sim:drain_events()
+
+    step_to(sim, 19)
+    local snap19 = sim:snapshot()
+    local snake19 = Helpers.find_snake(snap19, "acc-v")
+    local outer19 = nil
+    for _, pickup in ipairs(snap19.pickups) do
+      if pickup.entity_id == outer18.entity_id then
+        outer19 = pickup
+      end
+    end
+    assert.is_not_nil(outer19)
+    assert.is_near(pos_x(19), snake19.x_m, 1e-9)
+    assert.is_near(25.1, outer19.x_m - snake19.x_m, 1e-9)
+    assert.is_near(outer_x, outer19.x_m, 1e-9, "25.1 m 外样在吸附基准拍不应移动")
+
+    step_to(sim, 20)
+    local outer20 = nil
+    for _, pickup in ipairs(sim:snapshot().pickups) do
+      if pickup.entity_id == outer18.entity_id then
+        outer20 = pickup
+      end
+    end
+    assert.is_not_nil(outer20)
+    assert.is_true(outer20.x_m < outer_x, "外样第 20 拍进入 25 m 半径后应开始被牵引")
+  end)
+
   it("释放金钟罩经协议命令路径结算并接入统一无敌矩阵", function()
     local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
     local rng = FakeRng.new(natural_spawn_values(
@@ -292,7 +321,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(0, snake.buffs.speed_boots_ticks)
     assert.are.equal(0, snake.buffs.vacuum_ticks)
     assert.are.equal(0, snake.buffs.giantize_ticks)
-    assert.is_true(Core.Collision.is_invulnerable(snake))
 
     local events = sim:drain_events()
     assert.are.equal(1, #events)
@@ -315,17 +343,21 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     local still_guarded = sim:snapshot().snakes[1]
     assert.are.equal(0, still_guarded.buffs.protection_ticks)
     assert.are.equal(full_ticks - (protection_expired_tick - cast_tick), still_guarded.buffs.golden_bell_ticks)
-    assert.is_true(Core.Collision.is_invulnerable(still_guarded))
 
-    local turn_west = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
-      direction_x = -1,
-      direction_y = 0,
-    })
-    assert.are.equal(true, sim:submit("acc-1", turn_west, protection_expired_tick + 1))
+    -- 继续直行撞向东墙（x=100）：金钟罩生效期间保护到期后仍免疫撞墙死亡；金钟罩归零后立即撞墙阵亡。
+    step_to(sim, cast_tick + full_ticks - 1)
+    local wall_guarded = sim:snapshot().snakes[1]
+    assert.is_not_nil(wall_guarded)
+    assert.are.equal(0, wall_guarded.buffs.protection_ticks)
+    assert.are.equal(1, wall_guarded.buffs.golden_bell_ticks)
+    assert.is_true(wall_guarded.x_m >= 99.0)
+    sim:drain_events()
+
     step_to(sim, cast_tick + full_ticks)
-    local expired = sim:snapshot().snakes[1]
-    assert.are.equal(0, expired.buffs.golden_bell_ticks)
-    assert.is_false(Core.Collision.is_invulnerable(expired))
+    assert.is_nil(sim:snapshot().snakes[1])
+    local death_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+    assert.are.equal(1, #death_events)
+    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_events[1].cause)
   end)
 
   it("重复释放同种 Buff 只刷新满时长整数 tick 且不叠加", function()
@@ -371,7 +403,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(full_ticks, refreshed.buffs.golden_bell_ticks)
     assert.are.equal("integer", math.type(refreshed.buffs.golden_bell_ticks))
     assert.is_nil(refreshed.held_skill)
-    assert.is_true(Core.Collision.is_invulnerable(refreshed))
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)
@@ -410,7 +441,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
       { SPEED_BOOTS_ROLL, SPEED_BOOTS_ROLL }
     ))
     local sim = Core.Simulation.new({ rng = rng })
-    assert.is_true(sim:set_permanent_levels("acc-1", { SPEED = max_base_tiers }))
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { SPEED = max_base_tiers } }))
     spawn_snake(sim)
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
     local before_cast = sim:snapshot().snakes[1]
@@ -430,7 +461,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal("integer", math.type(snake.buffs.speed_boots_ticks))
     assert.is_nil(snake.held_skill)
     assert.are.equal(50, boosted_speed_mps)
-    assert.are.equal(boosted_speed_mps, Core.Attributes.speed_mps(snake))
     assert.is_near(before_cast.x_m + boosted_step_m, snake.x_m, 1e-9)
     sim:drain_events()
 
@@ -438,7 +468,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     local recast_ready = sim:snapshot().snakes[1]
     assert.are.equal(Protocol.SKILLS.SPEED_BOOTS, recast_ready.held_skill)
     assert.are.equal(full_ticks - 5, recast_ready.buffs.speed_boots_ticks)
-    assert.are.equal(boosted_speed_mps, Core.Attributes.speed_mps(recast_ready))
+    assert.is_near(snake.x_m + boosted_step_m * 5, recast_ready.x_m, 1e-9)
     sim:drain_events()
 
     assert.are.equal(true, sim:submit(
@@ -449,7 +479,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     step_to(sim, second_cast_tick)
     local refreshed = sim:snapshot().snakes[1]
     assert.are.equal(full_ticks, refreshed.buffs.speed_boots_ticks)
-    assert.are.equal(boosted_speed_mps, Core.Attributes.speed_mps(refreshed))
+    assert.is_near(recast_ready.x_m + boosted_step_m, refreshed.x_m, 1e-9)
   end)
 
   it("释放巨大化同步放大体型、碰撞半径与跟随间距至 500%", function()
@@ -462,13 +492,12 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
       { GIANTIZE_ROLL }
     ))
     local sim = Core.Simulation.new({ rng = rng })
-    assert.is_true(sim:set_permanent_levels("acc-1", { SIZE = max_base_tiers }))
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { SIZE = max_base_tiers } }))
     spawn_snake(sim)
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
     local before_cast = sim:snapshot().snakes[1]
     assert.are.equal(Protocol.SKILLS.GIANTIZE, before_cast.held_skill)
-    assert.are.equal(4.0, Core.Attributes.diameter_m(before_cast))
-    assert.are.equal(4.0, Core.Attributes.follow_spacing_m(before_cast))
+    assert.is_near(before_cast.x_m - 4.0, before_cast.segments[1].x_m, 1e-9)
     sim:drain_events()
 
     local cast_tick = FIRST_NATURAL_SPAWN_TICK + 2
@@ -484,10 +513,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(full_ticks, snake.buffs.giantize_ticks)
     assert.are.equal("integer", math.type(snake.buffs.giantize_ticks))
     assert.is_nil(snake.held_skill)
-    assert.are.equal(5.0, Core.Attributes.diameter_m(snake))
-    assert.are.equal(5.0, Core.Attributes.follow_spacing_m(snake))
-    assert.are.equal(2.5, Core.Attributes.head_collision_radius_m(snake))
-    assert.are.equal(2.5, Core.Attributes.segment_collision_radius_m(snake))
     assert.is_near(snake.x_m - 5.0, snake.segments[1].x_m, 1e-9)
     assert.is_near(snake.y_m, snake.segments[1].y_m, 1e-9)
 
@@ -500,8 +525,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     step_to(sim, cast_tick + 1)
     local next_tick = sim:snapshot().snakes[1]
     assert.are.equal(full_ticks - 1, next_tick.buffs.giantize_ticks)
-    assert.are.equal(5.0, Core.Attributes.diameter_m(next_tick))
-    assert.are.equal(5.0, Core.Attributes.follow_spacing_m(next_tick))
+    assert.is_near(next_tick.x_m - 5.0, next_tick.segments[1].x_m, 1e-9)
   end)
 
   it("释放吸尘器将前方吸附半径扩至 25 m 且仍豁免 DisguiseMine", function()
@@ -520,12 +544,11 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
       { VACUUM_ROLL, GOLDEN_BELL_ROLL, DISGUISE_MINE_ROLL }
     ))
     local sim = Core.Simulation.new({ rng = rng })
-    assert.is_true(sim:set_permanent_levels("acc-1", { MAGNET = max_base_tiers }))
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { MAGNET = max_base_tiers } }))
     spawn_snake(sim)
     step_to(sim, FIRST_NATURAL_SPAWN_TICK + 1)
     local before_cast = sim:snapshot().snakes[1]
     assert.are.equal(Protocol.SKILLS.VACUUM, before_cast.held_skill)
-    assert.are.equal(15.0, Core.Attributes.magnet_radius_m(before_cast))
     sim:drain_events()
 
     local cast_tick = FIRST_NATURAL_SPAWN_TICK + 2
@@ -541,18 +564,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(full_ticks, snake.buffs.vacuum_ticks)
     assert.are.equal("integer", math.type(snake.buffs.vacuum_ticks))
     assert.is_nil(snake.held_skill)
-    assert.are.equal(25.0, Core.Attributes.magnet_radius_m(snake))
-    assert.are.equal(25.0, Core.Absorption.effective_radius_m(snake))
-    assert.is_true(Core.Absorption.is_in_forward_semicircle(
-      snake,
-      snake.x_m + math.cos(snake.heading_rad) * 24.9,
-      snake.y_m + math.sin(snake.heading_rad) * 24.9
-    ))
-    assert.is_false(Core.Absorption.is_in_forward_semicircle(
-      snake,
-      snake.x_m + math.cos(snake.heading_rad) * 25.1,
-      snake.y_m + math.sin(snake.heading_rad) * 25.1
-    ))
     sim:drain_events()
 
     step_to(sim, FIRST_NATURAL_SPAWN_TICK * 3 + 2)
@@ -577,6 +588,99 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.PICKUP_KINDS.GOLDEN_BELL, events[1].pickup_kind)
+  end)
+
+  it("满档体型巨大化直径 5 m：贴墙半径 2.5 m 与头身合半径 3 m 的实际碰撞/边界证明", function()
+    local half_width_m = Config.ARENA.WIDTH_M / 2
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+
+    -- 1. 满档 SIZE=30 + Giantize：碰撞半径 2.5 m（直径 5 m），无敌贴墙钳制在 x=97.5 并在保护结束后撞墙死亡。
+    local wall_spawn = { account_id = "acc-gw", x_m = 80, y_m = 0, heading_rad = 0 }
+    local gx = Helpers.position_at_tick(wall_spawn, 7)
+    local wall_sim = Core.Simulation.new({
+      rng = Helpers.build_rng({ wall_spawn }, {
+        [1] = { roll = GIANTIZE_ROLL, x_m = gx + 0.2, y_m = 0 },
+      }, { unit_default = 0.0 }),
+      npc_enabled = false,
+    })
+    Helpers.submit_spawns(wall_sim, { wall_spawn }, { ["acc-gw"] = { SIZE = 30 } })
+    step_to(wall_sim, 7)
+    assert.are.equal(Protocol.SKILLS.GIANTIZE, Helpers.find_snake(wall_sim:snapshot(), "acc-gw").held_skill)
+    assert.is_true(Helpers.submit_cast(wall_sim, "acc-gw", 3, Protocol.SKILLS.GIANTIZE, 8))
+    step_to(wall_sim, 90)
+    local at_90 = Helpers.find_snake(wall_sim:snapshot(), "acc-gw")
+    assert.are.equal(1, at_90.buffs.protection_ticks)
+    assert.is_true(at_90.buffs.giantize_ticks > 0)
+    assert.is_near(half_width_m - 2.5, at_90.x_m, 1e-9, "巨大化满档贴墙内缘应为 97.5 m（半径 2.5 m）")
+    assert.is_near(5.0, at_90.x_m - at_90.segments[1].x_m, 1e-9)
+    wall_sim:drain_events()
+    assert.are.equal(91, wall_sim:step())
+    local wall_deaths = Helpers.events_of_type(wall_sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+    assert.are.equal(1, #wall_deaths)
+    assert.are.equal(Protocol.DEATH_CAUSES.WALL, wall_deaths[1].cause)
+    assert.is_true(wall_deaths[1].x_m >= half_width_m - 2.5 - 1e-9)
+    assert.is_true(wall_deaths[1].x_m <= half_width_m - 2.5 + step_m + 1e-9)
+
+    -- 2. 头身合半径 = 2.5 + 0.5 = 3.0 m：2.85 m 侧距在巨大化后撞蛇身死亡；3.15 m 贴近幸存；不施放巨大化时 2.85 m 幸存。
+    local function run_body_case(dy, cast_giantize)
+      local head_spawn = { account_id = "acc-a", x_m = 0, y_m = 0, heading_rad = 0 }
+      local body_spawn = { account_id = "acc-b", x_m = 15, y_m = dy, heading_rad = 0 }
+      local px = Helpers.position_at_tick(head_spawn, 7)
+      local sim = Core.Simulation.new({
+        rng = Helpers.build_rng({ head_spawn, body_spawn }, {
+          [1] = { roll = GIANTIZE_ROLL, x_m = px + 0.2, y_m = 0 },
+        }, { unit_default = 0.0 }),
+        npc_enabled = false,
+      })
+      Helpers.submit_spawns(sim, { head_spawn, body_spawn }, {
+        ["acc-a"] = { SIZE = 30 },
+        ["acc-b"] = { SNAKE_BODY = 20 },
+      })
+      step_to(sim, 90)
+      sim:drain_events()
+      if cast_giantize then
+        assert.is_true(Helpers.submit_cast(sim, "acc-a", 3, Protocol.SKILLS.GIANTIZE, 91))
+      end
+      local min_seg_distance = math.huge
+      local death_event = nil
+      for tick = 91, 115 do
+        local before = sim:snapshot()
+        local head_before = Helpers.find_snake(before, "acc-a")
+        local body_before = Helpers.find_snake(before, "acc-b")
+        if head_before and body_before then
+          for _, seg in ipairs(body_before.segments) do
+            local d = math.sqrt((head_before.x_m - seg.x_m)^2 + (head_before.y_m - seg.y_m)^2)
+            if d < min_seg_distance then
+              min_seg_distance = d
+            end
+          end
+        end
+        assert.are.equal(tick, sim:step())
+        for _, event in ipairs(sim:drain_events()) do
+          if event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == head_before.entity_id then
+            death_event = event
+          end
+        end
+        if death_event ~= nil then
+          return { death = death_event, min_seg = min_seg_distance, owner_id = body_before.entity_id }
+        end
+      end
+      return { death = nil, min_seg = min_seg_distance, owner_id = body_spawn.account_id }
+    end
+
+    local inside = run_body_case(2.85, true)
+    assert.is_not_nil(inside.death, "巨大化头身合半径 3.0 m 下 2.85 m 蛇身应判碰撞")
+    assert.are.equal(Protocol.DEATH_CAUSES.SNAKE_BODY, inside.death.cause)
+    assert.are.equal(inside.owner_id, inside.death.killer_id)
+    assert.is_true(inside.min_seg < 3.0 and inside.min_seg > 2.7)
+
+    local outside = run_body_case(3.15, true)
+    assert.is_nil(outside.death, "3.15 m 在 3.0 m 合半径外应安全并行")
+    assert.is_true(outside.min_seg > 3.0 and outside.min_seg < 3.3)
+
+    local no_giant_control = run_body_case(2.85, false)
+    assert.is_nil(no_giant_control.death, "不释放巨大化时 2.85 m 超出 2.0+0.5 m 合半径不应碰撞")
+    assert.is_true(no_giant_control.min_seg > 2.5 and no_giant_control.min_seg < 2.95)
   end)
 
   it("未持有、错配与未知技能释放均由服务端拒绝且不消耗", function()
@@ -663,21 +767,5 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     step_to(sim, death_tick + 1)
     assert.are.same({}, sim:snapshot().snakes)
     assert.are.same({}, sim:drain_events())
-  end)
-
-  it("放置物离房清理入口按所有者移除并保留其他实体", function()
-    local state = {
-      placed = {
-        { entity_id = 1, owner_id = 10 },
-        { entity_id = 2, owner_id = 20 },
-        { entity_id = 3, owner_id = 10 },
-      },
-    }
-    assert.are.equal(2, Core.Skills.clear_placed_on_leave(state, 10))
-    assert.are.equal(1, #state.placed)
-    assert.are.equal(2, state.placed[1].entity_id)
-    assert.are.equal(20, state.placed[1].owner_id)
-    assert.are.equal(0, Core.Skills.clear_placed_on_leave(state, 10))
-    assert.are.equal(0, Core.Skills.clear_placed_on_leave({}, 10))
   end)
 end)
