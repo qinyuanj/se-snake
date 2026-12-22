@@ -1,226 +1,60 @@
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local FakeRng = require("tests.support.fake_rng")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 
-local EPSILON = 1e-9
-local SPAWN_TICK = 1
-local NATURAL_SPAWN_INTERVAL_TICKS = assert(math.tointeger(
-  Config.TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
-))
-local BASE_STEP_M = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-local AUTO_TURRET_CONFIG = Config.SKILLS.AutoTurret
-local DURATION_TICKS = assert(math.tointeger(AUTO_TURRET_CONFIG.DURATION_S * Config.TICK_RATE))
-local SCORE_DAMAGE = assert(math.tointeger(AUTO_TURRET_CONFIG.SCORE_DAMAGE))
-local VICTIM_COOLDOWN_TICKS = assert(math.tointeger(
-  AUTO_TURRET_CONFIG.VICTIM_PICKUP_COOLDOWN_S * Config.TICK_RATE
-))
-local MAX_ACTIVE_COUNT = assert(math.tointeger(AUTO_TURRET_CONFIG.MAX_ACTIVE_COUNT))
-local DROP_LIFETIME_TICKS = assert(math.tointeger(Config.DROP_POOL.ITEM_LIFETIME_S * Config.TICK_RATE))
-local ATTACK_INTERVAL_HALF_TICKS = assert(math.tointeger(
-  AUTO_TURRET_CONFIG.ATTACK_INTERVAL_S * Config.TICK_RATE * 2
-))
-local SHORT_INTERVAL_TICKS = ATTACK_INTERVAL_HALF_TICKS // 2
-local LONG_INTERVAL_TICKS = SHORT_INTERVAL_TICKS + (ATTACK_INTERVAL_HALF_TICKS % 2)
-local SPAWN_PROTECTION_TICKS = assert(math.tointeger(Config.SPAWN.PROTECTION_S * Config.TICK_RATE))
+local EPSILON = Helpers.EPSILON
+local SPAWN_TICK = Helpers.SPAWN_TICK
+local NATURAL_SPAWN_INTERVAL_TICKS = Helpers.NATURAL_SPAWN_INTERVAL_TICKS
+local BASE_STEP_M = Helpers.BASE_STEP_M
+local DURATION_TICKS = 900
+local SCORE_DAMAGE = 10
+local VICTIM_COOLDOWN_TICKS = 30
+local MAX_ACTIVE_COUNT = 3
+local DROP_LIFETIME_TICKS = 1800
+-- 30 Hz 下 0.25 s = 7.5 tick，炮台节拍以整数 8 / 7 tick 严格交替。
+local LONG_INTERVAL_TICKS = 8
+local SHORT_INTERVAL_TICKS = 7
+local SPAWN_PROTECTION_TICKS = Helpers.SPAWN_PROTECTION_TICKS
 local INITIAL_SCORE = Config.SCORE.INITIAL
 local TWO_SEGMENT_SCORE = Formulas.initialScore(1)
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SPAWN_MARGIN_M = Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MIN_X_M = -HALF_WIDTH_M + SPAWN_MARGIN_M
-local SPAWN_MAX_X_M = HALF_WIDTH_M - SPAWN_MARGIN_M
-local SPAWN_MIN_Y_M = -HALF_HEIGHT_M + SPAWN_MARGIN_M
-local SPAWN_MAX_Y_M = HALF_HEIGHT_M - SPAWN_MARGIN_M
-local NATURAL_MARGIN_M = Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MIN_X_M = -HALF_WIDTH_M + NATURAL_MARGIN_M
-local NATURAL_MAX_X_M = HALF_WIDTH_M - NATURAL_MARGIN_M
-local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + NATURAL_MARGIN_M
-local NATURAL_MAX_Y_M = HALF_HEIGHT_M - NATURAL_MARGIN_M
 
-local FOOD1_ROLL = 1
 local AUTO_TURRET_ROLL = 861
 local GOLDEN_BELL_ROLL = 901
 
-local function unit_for_heading(heading_rad)
-  return (heading_rad + math.pi) / (math.pi * 2)
-end
-
-local function unit_for_spawn_x(x_m)
-  return (x_m - SPAWN_MIN_X_M) / (SPAWN_MAX_X_M - SPAWN_MIN_X_M)
-end
-
-local function unit_for_spawn_y(y_m)
-  return (y_m - SPAWN_MIN_Y_M) / (SPAWN_MAX_Y_M - SPAWN_MIN_Y_M)
-end
-
-local function unit_for_natural_x(x_m)
-  return (x_m - NATURAL_MIN_X_M) / (NATURAL_MAX_X_M - NATURAL_MIN_X_M)
-end
-
-local function unit_for_natural_y(y_m)
-  return (y_m - NATURAL_MIN_Y_M) / (NATURAL_MAX_Y_M - NATURAL_MIN_Y_M)
-end
-
-local function build_rng(spawns, natural_pickups)
-  local unit_values = {}
-  for i = 1, #spawns do
-    local spawn = spawns[i]
-    local base = (i - 1) * 3
-    unit_values[base + 1] = unit_for_heading(spawn.heading_rad)
-    unit_values[base + 2] = unit_for_spawn_x(spawn.x_m)
-    unit_values[base + 3] = unit_for_spawn_y(spawn.y_m)
-  end
-  local int_values = {}
-  for natural_index, pickup in pairs(natural_pickups) do
-    int_values[natural_index] = pickup.roll or FOOD1_ROLL
-    local base = #spawns * 3 + (natural_index - 1) * 2
-    unit_values[base + 1] = unit_for_natural_x(pickup.x_m)
-    unit_values[base + 2] = unit_for_natural_y(pickup.y_m)
-  end
-  return FakeRng.new({
-    int_values = int_values,
-    int_default = FOOD1_ROLL,
-    unit_values = unit_values,
-    unit_default = 0.99,
-  })
-end
+local build_rng = Helpers.build_rng
+local find_snake = Helpers.find_snake
+local drops_in_snapshot = Helpers.drops_in_snapshot
+local events_of_type = Helpers.events_of_type
+local encode_events = Helpers.encode_events
+local encode_snapshot = Helpers.encode_snapshot
+local position_at_tick = Helpers.position_at_tick
+local spawn_for_pickup_position = Helpers.spawn_for_pickup_position
+local spawn_for_position_at = Helpers.spawn_for_position_at
+local distance_between = Helpers.distance_between
 
 local function submit_spawns(sim, spawns, permanent_levels)
-  for i = 1, #spawns do
-    local spawn = spawns[i]
-    local account_id = spawn.account_id
-    if permanent_levels ~= nil and permanent_levels[account_id] ~= nil then
-      assert.is_true(sim:set_permanent_levels(account_id, permanent_levels[account_id]))
-    end
-    assert.are.equal(true, sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-        request_id = account_id .. ":enter",
-      }),
-      SPAWN_TICK
-    ))
-    assert.are.equal(true, sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = account_id .. ":color",
-        color_index = i + 1,
-      }),
-      SPAWN_TICK
-    ))
-  end
+  Helpers.submit_spawns(sim, spawns, permanent_levels, SPAWN_TICK)
   assert.are.equal(SPAWN_TICK, sim:step())
   sim:drain_events()
   assert.are.equal(#spawns, #sim:snapshot().snakes)
 end
 
 local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
-  assert.are.equal(target_tick, tick)
-end
-
-local function find_snake(snapshot, account_id)
-  for i = 1, #snapshot.snakes do
-    if snapshot.snakes[i].account_id == account_id then
-      return snapshot.snakes[i]
-    end
-  end
-  return nil
-end
-
-local function drops_in_snapshot(snapshot)
-  local drops = {}
-  for i = 1, #snapshot.pickups do
-    local pickup = snapshot.pickups[i]
-    if pickup.pool == Protocol.PICKUP_POOLS.DROP then
-      drops[#drops + 1] = pickup
-    end
-  end
-  return drops
-end
-
-local function events_of_type(events, event_type)
-  local result = {}
-  for i = 1, #events do
-    if events[i].event_type == event_type then
-      result[#result + 1] = events[i]
-    end
-  end
-  return result
-end
-
-local function encode_events(events)
-  local message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 1, {
-    events = events,
-  })
-  local wire, encode_err = Protocol.encode(message)
-  assert.is_string(wire, tostring(encode_err))
-  local decoded, decode_err = Protocol.decode(wire)
-  assert.is_nil(decode_err, tostring(decode_err))
-  return decoded.events
-end
-
-local function encode_snapshot(snapshot, seq)
-  local message = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
-    tick = snapshot.tick,
-    snakes = snapshot.snakes,
-    pickups = snapshot.pickups,
-    placed = snapshot.placed,
-    projectiles = snapshot.projectiles,
-    effects = snapshot.effects,
-    revive_waiting = snapshot.revive_waiting,
-  })
-  local wire, encode_err = Protocol.encode(message)
-  assert.is_string(wire, tostring(encode_err))
-  local decoded, decode_err = Protocol.decode(wire)
-  assert.is_nil(decode_err, tostring(decode_err))
-  return decoded
-end
-
-local function position_at_tick(spawn, tick)
-  local moves = 0
-  if tick > SPAWN_TICK then
-    moves = tick - SPAWN_TICK
-  end
-  return spawn.x_m + math.cos(spawn.heading_rad) * BASE_STEP_M * moves,
-    spawn.y_m + math.sin(spawn.heading_rad) * BASE_STEP_M * moves
-end
-
--- 自然刷新在 tick S 末生成、tick S+1 移动后拾取，tick S+2 指令阶段于该位置释放。
-local function spawn_for_pickup_position(account_id, pickup_x_m, pickup_y_m, heading_rad, natural_spawn_tick)
-  return {
-    account_id = account_id,
-    heading_rad = heading_rad,
-    x_m = pickup_x_m - math.cos(heading_rad) * BASE_STEP_M * natural_spawn_tick,
-    y_m = pickup_y_m - math.sin(heading_rad) * BASE_STEP_M * natural_spawn_tick,
-  }
-end
-
--- 敌人在指令结算后的 tick 位置 = 出生点 + (tick - 1) 步。
-local function spawn_for_position_at(account_id, x_m, y_m, heading_rad, tick)
-  local moves = tick - SPAWN_TICK
-  return {
-    account_id = account_id,
-    heading_rad = heading_rad,
-    x_m = x_m - math.cos(heading_rad) * BASE_STEP_M * moves,
-    y_m = y_m - math.sin(heading_rad) * BASE_STEP_M * moves,
-  }
+  assert.are.equal(target_tick, Helpers.step_to(sim, target_tick))
 end
 
 local function submit_cast(sim, account_id, seq, skill, tick)
-  assert.are.equal(true, sim:submit(
+  assert.are.equal(true, Helpers.submit_cast(
+    sim,
     account_id,
-    Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
-      request_id = account_id .. ":cast:" .. tostring(tick),
-      skill = skill,
-    }),
-    tick
+    seq,
+    skill,
+    tick,
+    account_id .. ":cast:" .. tostring(tick)
   ))
 end
 
@@ -229,20 +63,7 @@ local function steer_to(sim, account_id, target_x_m, target_y_m, tick)
   if snake == nil then
     return
   end
-  local dx_m = target_x_m - snake.x_m
-  local dy_m = target_y_m - snake.y_m
-  local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
-  if distance_m <= EPSILON then
-    return
-  end
-  assert.are.equal(true, sim:submit(
-    account_id,
-    Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, tick * 10, {
-      direction_x = dx_m / distance_m,
-      direction_y = dy_m / distance_m,
-    }),
-    tick
-  ))
+  Helpers.steer_to(sim, account_id, target_x_m, target_y_m, tick, tick * 10)
 end
 
 describe("server.arena 公开门面：AutoTurret 自动炮台", function()
@@ -319,12 +140,6 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.equal(turret.cooldown_ticks, encoded_turret.cooldown_ticks)
     assert.are.equal(turret.remaining_ticks, encoded_turret.remaining_ticks)
     assert.are.equal(turret.radius_m, encoded_turret.radius_m)
-
-    assert.is_true(Core.Skills.can_cast({
-      in_use = true,
-      held_skill = Protocol.SKILLS.AUTO_TURRET,
-    }, Protocol.SKILLS.AUTO_TURRET))
-    assert.are.equal(DURATION_TICKS, Core.Skills.duration_ticks(Protocol.SKILLS.AUTO_TURRET))
   end)
 
   it("AutoTurret 剩余 900 tick 逐拍递减，到期移除并产出 skill_expire 事件", function()
@@ -509,8 +324,10 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
       0,
       natural_spawn_tick
     )
-    local enemy_spawn = spawn_for_position_at("acc-head-only", -9.5, 2.0, 0, cast_tick)
-    local spawns = { caster_spawn, enemy_spawn }
+    -- 两名敌方蛇均仅蛇头在 10 m 攻击圈内（各自蛇身节在 10 m 圈外），acc-head-only 更近（9.32 m < 9.82 m）。
+    local enemy_spawn = spawn_for_position_at("acc-head-only", -9.1, 2.0, 0, cast_tick)
+    local far_enemy_spawn = spawn_for_position_at("acc-far-head", 9.5, -2.5, math.pi, cast_tick)
+    local spawns = { caster_spawn, enemy_spawn, far_enemy_spawn }
     local rng = build_rng(spawns, {
       [natural_index] = {
         roll = AUTO_TURRET_ROLL,
@@ -521,6 +338,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     local sim = Core.Simulation.new({ rng = rng })
     submit_spawns(sim, spawns, {
       ["acc-head-only"] = { SNAKE_BODY = 1 },
+      ["acc-far-head"] = { SNAKE_BODY = 1 },
     })
     step_to(sim, natural_spawn_tick + 1)
     sim:drain_events()
@@ -530,13 +348,17 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
 
     local snapshot = sim:snapshot()
     local enemy = find_snake(snapshot, "acc-head-only")
+    local far_enemy = find_snake(snapshot, "acc-far-head")
     assert.is_not_nil(enemy)
+    assert.is_not_nil(far_enemy)
     assert.are.equal(INITIAL_SCORE, enemy.score)
     assert.are.equal(1, #enemy.segments)
+    assert.are.equal(TWO_SEGMENT_SCORE, far_enemy.score)
+    assert.are.equal(2, #far_enemy.segments)
     local drops = drops_in_snapshot(snapshot)
     assert.are.equal(1, #drops)
     assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drops[1].pickup_kind)
-    assert.is_near(-9.5, drops[1].x_m, EPSILON)
+    assert.is_near(-9.1, drops[1].x_m, EPSILON)
     assert.is_near(2.0, drops[1].y_m, EPSILON)
     assert.are.equal(enemy.entity_id, drops[1].cooldown_entity_id)
 
@@ -545,7 +367,7 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     local hit_event = events[2]
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_HIT, hit_event.event_type)
     assert.are.equal(enemy.entity_id, hit_event.victim_id)
-    assert.is_near(-9.5, hit_event.x_m, EPSILON)
+    assert.is_near(-9.1, hit_event.x_m, EPSILON)
     assert.is_near(2.0, hit_event.y_m, EPSILON)
     assert.are.equal(-SCORE_DAMAGE, hit_event.score_delta)
     assert.are.same(events, encode_events(events))
@@ -564,7 +386,10 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
       0,
       natural_spawn_tick
     )
-    local rng = build_rng({ caster_spawn }, {
+    -- 同半径内加入更远敌方对照组，证明炮台真实开火且主动跳过距离更近的释放者自身。
+    local enemy_spawn = spawn_for_position_at("acc-enemy", 0, -6.0, math.pi / 2, cast_tick)
+    local spawns = { caster_spawn, enemy_spawn }
+    local rng = build_rng(spawns, {
       [natural_index] = {
         roll = AUTO_TURRET_ROLL,
         x_m = turret_x_m,
@@ -572,17 +397,16 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
       },
     })
     local sim = Core.Simulation.new({ rng = rng })
-    submit_spawns(sim, { caster_spawn }, {
+    submit_spawns(sim, spawns, {
       ["acc-caster"] = { SNAKE_BODY = 1 },
+      ["acc-enemy"] = { SNAKE_BODY = 5 },
     })
     step_to(sim, natural_spawn_tick + 1)
     sim:drain_events()
 
     submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.AUTO_TURRET, cast_tick)
     assert.are.equal(cast_tick, sim:step())
-    sim:drain_events()
-
-    local events = {}
+    local events = sim:drain_events()
     local tick = cast_tick
     while tick < cast_tick + 24 do
       tick = sim:step()
@@ -593,12 +417,17 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     end
     local snapshot = sim:snapshot()
     local caster = find_snake(snapshot, "acc-caster")
+    local enemy = find_snake(snapshot, "acc-enemy")
     assert.is_not_nil(caster)
+    assert.is_not_nil(enemy)
     assert.are.equal(TWO_SEGMENT_SCORE, caster.score)
     assert.are.equal(2, #caster.segments)
-    assert.are.equal(0, #events_of_type(events, Protocol.EVENT_TYPES.SKILL_HIT))
-    assert.are.equal(0, #events_of_type(events, Protocol.EVENT_TYPES.DROP))
-    assert.are.same({}, drops_in_snapshot(snapshot))
+    local hit_events = events_of_type(events, Protocol.EVENT_TYPES.SKILL_HIT)
+    assert.is_true(#hit_events >= 3)
+    for i = 1, #hit_events do
+      assert.are.equal(enemy.entity_id, hit_events[i].victim_id)
+    end
+    assert.are.equal(Formulas.initialScore(5) - #hit_events * SCORE_DAMAGE, enemy.score)
   end)
 
   it("按 0.25s 整数节拍交替 8/7 tick 连续攻击，并持续扣分与缩短蛇身", function()
@@ -637,16 +466,9 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.equal(cast_tick, sim:step())
 
     local hit_ticks = {}
-    local expected_hit_ticks = { cast_tick }
-    local expected_cooldowns = { LONG_INTERVAL_TICKS }
-    for i = 2, 7 do
-      expected_hit_ticks[i] = expected_hit_ticks[i - 1] + expected_cooldowns[i - 1]
-      if expected_cooldowns[i - 1] == LONG_INTERVAL_TICKS then
-        expected_cooldowns[i] = SHORT_INTERVAL_TICKS
-      else
-        expected_cooldowns[i] = LONG_INTERVAL_TICKS
-      end
-    end
+    -- 显式字面量锁定 0.25 s 交替 8 / 7 tick 攻击节拍，不复刻配置公式自证。
+    local expected_hit_ticks = { 104, 112, 119, 127, 134, 142, 149 }
+    local expected_cooldowns = { 8, 7, 8, 7, 8, 7, 8 }
     local hit_count = 0
 
     local function collect(tick)
@@ -815,21 +637,55 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     )
     sim:drain_events()
     submit_cast(sim, "acc-caster", 4, Protocol.SKILLS.AUTO_TURRET, turret_cast_tick)
-    step_to(sim, turret_cast_tick + 15)
+    -- 逐拍校验金钟罩目标留在 10 m 攻击圈内免疫扣分，同时炮台冷却按 8/7 节拍持续推进。
+    local expected_cycle = {
+      [104] = 8, [105] = 7, [106] = 6, [107] = 5, [108] = 4, [109] = 3, [110] = 2, [111] = 1,
+      [112] = 7, [113] = 6, [114] = 5, [115] = 4, [116] = 3, [117] = 2, [118] = 1, [119] = 8,
+    }
+    for tick = turret_cast_tick, turret_cast_tick + 15 do
+      if tick > turret_cast_tick then
+        steer_to(sim, "acc-victim", 0, 0, tick)
+      end
+      assert.are.equal(tick, sim:step())
+      local snap = sim:snapshot()
+      local victim_now = find_snake(snap, "acc-victim")
+      local turret_now = snap.placed[1]
+      assert.is_not_nil(victim_now)
+      assert.is_true(victim_now.buffs.golden_bell_ticks > 0)
+      assert.is_true(distance_between(victim_now, turret_now) < 10.0)
+      assert.are.equal(TWO_SEGMENT_SCORE, victim_now.score)
+      assert.are.equal(2, #victim_now.segments)
+      assert.are.equal(expected_cycle[tick], turret_now.cooldown_ticks)
+      local drained = sim:drain_events()
+      if tick == turret_cast_tick then
+        assert.are.equal(1, #drained)
+        assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, drained[1].event_type)
+      else
+        assert.are.equal(0, #events_of_type(drained, Protocol.EVENT_TYPES.SKILL_HIT))
+      end
+    end
+    assert.are.same({}, drops_in_snapshot(sim:snapshot()))
 
-    local snapshot = sim:snapshot()
-    local victim = find_snake(snapshot, "acc-victim")
-    assert.is_not_nil(victim)
-    assert.is_true(victim.buffs.golden_bell_ticks > 0)
-    assert.are.equal(TWO_SEGMENT_SCORE, victim.score)
-    assert.are.equal(2, #victim.segments)
-    assert.are.same({}, drops_in_snapshot(snapshot))
-    assert.are.equal(1, #snapshot.placed)
-    assert.are.equal("integer", math.type(snapshot.placed[1].cooldown_ticks))
-    local events = sim:drain_events()
-    assert.are.equal(1, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)
-    assert.are.equal(Protocol.SKILLS.AUTO_TURRET, events[1].skill)
+    -- 继续让目标留在圈内直至金钟罩到期（第 98 + 300 = 398 拍），验证到期后首个攻击节拍即恢复命中。
+    local golden_bell_expire_tick = golden_bell_spawn_tick + 2 + 300
+    local hit_after_expire = nil
+    for tick = turret_cast_tick + 16, golden_bell_expire_tick + 10 do
+      steer_to(sim, "acc-victim", 0, 0, tick)
+      assert.are.equal(tick, sim:step())
+      local drained = sim:drain_events()
+      local hits = events_of_type(drained, Protocol.EVENT_TYPES.SKILL_HIT)
+      if tick < golden_bell_expire_tick then
+        assert.are.equal(0, #hits)
+      elseif #hits > 0 then
+        hit_after_expire = hits[1]
+        break
+      end
+    end
+    assert.is_not_nil(hit_after_expire, "金钟罩到期后炮台应立即恢复命中")
+    local victim_after = find_snake(sim:snapshot(), "acc-victim")
+    assert.are.equal(0, victim_after.buffs.golden_bell_ticks)
+    assert.are.equal(INITIAL_SCORE, victim_after.score)
+    assert.are.equal(1, #victim_after.segments)
   end)
 
   it("命中扣至积分小于 10 立即死亡，走统一死亡、击杀归属与掉落结算", function()
@@ -1171,96 +1027,129 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     assert.are.same({}, events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DROP))
   end)
 
-  it("受击 Food10 对受害者保持 30 tick 冷却，期间其他蛇可拾取", function()
+  it("受击 Food10 对受害者保持 30 tick 冷却：冷却期贴近不可拾、其他蛇可拾、到期后受害者可拾", function()
     local cast_tick = 104
     local auto_turret_spawn_index = (cast_tick - 2) / NATURAL_SPAWN_INTERVAL_TICKS
-    local golden_bell_spawn_tick = 96
-    local golden_bell_spawn_index = golden_bell_spawn_tick / NATURAL_SPAWN_INTERVAL_TICKS
-    local caster_spawn = spawn_for_pickup_position(
-      "acc-caster",
-      0,
-      0,
-      0,
-      cast_tick - 2
-    )
-    local victim_spawn = spawn_for_position_at("acc-victim", -8.5, 0, 0, cast_tick)
-    local looter_tick104_y_m = -0.45 - BASE_STEP_M
-    local looter_spawn = spawn_for_position_at(
-      "acc-looter",
-      -9.5,
-      looter_tick104_y_m,
-      math.pi / 2,
-      cast_tick
-    )
-    local golden_bell_pickup_x_m, golden_bell_pickup_y_m = position_at_tick(
-      looter_spawn,
-      golden_bell_spawn_tick + 1
-    )
-    local spawns = { caster_spawn, victim_spawn, looter_spawn }
-    local rng = build_rng(spawns, {
-      [golden_bell_spawn_index] = {
-        roll = GOLDEN_BELL_ROLL,
-        x_m = golden_bell_pickup_x_m,
-        y_m = golden_bell_pickup_y_m,
-      },
-      [auto_turret_spawn_index] = {
-        roll = AUTO_TURRET_ROLL,
-        x_m = 0,
-        y_m = 0,
-      },
-    })
-    local sim = Core.Simulation.new({ rng = rng })
-    submit_spawns(sim, spawns, {
-      ["acc-victim"] = { SNAKE_BODY = 1 },
-    })
+    local caster_spawn = spawn_for_pickup_position("acc-caster", 0, 0, 0, cast_tick - 2)
+    -- 场景 A：受害者真实回到掉落物上验证 30 tick 冷却期不可拾取，冷却归零后立即拾取。
+    do
+      local victim_spawn = spawn_for_position_at("acc-victim", -8.5, 0, 0, cast_tick)
+      local spawns = { caster_spawn, victim_spawn }
+      local sim = Core.Simulation.new({
+        rng = build_rng(spawns, {
+          [auto_turret_spawn_index] = { roll = AUTO_TURRET_ROLL, x_m = 0, y_m = 0 },
+        }),
+      })
+      submit_spawns(sim, spawns, { ["acc-victim"] = { SNAKE_BODY = 1 } })
+      step_to(sim, cast_tick - 1)
+      sim:drain_events()
+      submit_cast(sim, "acc-caster", 4, Protocol.SKILLS.AUTO_TURRET, cast_tick)
+      assert.are.equal(cast_tick, sim:step())
 
-    step_to(sim, golden_bell_spawn_tick + 1)
-    assert.are.equal(
-      Protocol.SKILLS.GOLDEN_BELL,
-      find_snake(sim:snapshot(), "acc-looter").held_skill
-    )
-    sim:drain_events()
-    submit_cast(sim, "acc-looter", 3, Protocol.SKILLS.GOLDEN_BELL, golden_bell_spawn_tick + 2)
-    step_to(sim, golden_bell_spawn_tick + 2)
-    assert.is_true(find_snake(sim:snapshot(), "acc-looter").buffs.golden_bell_ticks > 0)
-    sim:drain_events()
+      local hit_snapshot = sim:snapshot()
+      local victim = find_snake(hit_snapshot, "acc-victim")
+      local hit_drops = drops_in_snapshot(hit_snapshot)
+      assert.are.equal(1, #hit_drops)
+      local drop_x_m, drop_y_m = hit_drops[1].x_m, hit_drops[1].y_m
+      assert.are.equal(victim.entity_id, hit_drops[1].cooldown_entity_id)
+      assert.are.equal(VICTIM_COOLDOWN_TICKS, hit_drops[1].cooldown_ticks)
+      sim:drain_events()
+      -- 释放者离房移除炮台，避免后续干扰对同一掉落物的冷却与拾取观察。
+      assert.is_true(sim:leave("acc-caster"))
+      sim:drain_events()
 
-    step_to(sim, cast_tick - 1)
-    assert.are.equal(
-      Protocol.SKILLS.AUTO_TURRET,
-      find_snake(sim:snapshot(), "acc-caster").held_skill
-    )
-    sim:drain_events()
-    submit_cast(sim, "acc-caster", 4, Protocol.SKILLS.AUTO_TURRET, cast_tick)
-    assert.are.equal(cast_tick, sim:step())
+      local close_blocked_ticks = 0
+      for tick = cast_tick + 1, cast_tick + VICTIM_COOLDOWN_TICKS - 1 do
+        steer_to(sim, "acc-victim", drop_x_m, drop_y_m, tick)
+        assert.are.equal(tick, sim:step())
+        local snap = sim:snapshot()
+        local victim_now = find_snake(snap, "acc-victim")
+        local drops_now = drops_in_snapshot(snap)
+        assert.are.equal(1, #drops_now)
+        assert.are.equal(cast_tick + VICTIM_COOLDOWN_TICKS - tick, drops_now[1].cooldown_ticks)
+        assert.are.equal(INITIAL_SCORE, victim_now.score)
+        if distance_between(victim_now, drops_now[1]) < 0.5 then
+          close_blocked_ticks = close_blocked_ticks + 1
+        end
+        sim:drain_events()
+      end
+      assert.is_true(close_blocked_ticks > 0, "冷却期内受害者应真实穿过掉落物且仍无法拾取")
 
-    local hit_snapshot = sim:snapshot()
-    local victim = find_snake(hit_snapshot, "acc-victim")
-    local looter = find_snake(hit_snapshot, "acc-looter")
-    assert.are.equal(INITIAL_SCORE, victim.score)
-    assert.are.equal(INITIAL_SCORE, looter.score)
-    local hit_drops = drops_in_snapshot(hit_snapshot)
-    assert.are.equal(1, #hit_drops)
-    local drop = hit_drops[1]
-    assert.is_near(-9.5, drop.x_m, EPSILON)
-    assert.is_near(0, drop.y_m, EPSILON)
-    assert.are.equal(victim.entity_id, drop.cooldown_entity_id)
-    assert.are.equal(VICTIM_COOLDOWN_TICKS, drop.cooldown_ticks)
-    sim:drain_events()
+      -- 冷却到期后受害者贴近掉落物立即拾取并恢复 20 分。
+      local picked_tick = nil
+      for tick = cast_tick + VICTIM_COOLDOWN_TICKS, cast_tick + VICTIM_COOLDOWN_TICKS + 45 do
+        steer_to(sim, "acc-victim", drop_x_m, drop_y_m, tick)
+        assert.are.equal(tick, sim:step())
+        local events = sim:drain_events()
+        local pickups = events_of_type(events, Protocol.EVENT_TYPES.PICKUP)
+        if #pickups > 0 then
+          picked_tick = tick
+          assert.are.equal(victim.entity_id, pickups[1].entity_id)
+          assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, pickups[1].pickup_kind)
+          break
+        end
+      end
+      assert.is_not_nil(picked_tick, "冷却到期后受害者应可拾取该 Food10")
+      assert.is_true(picked_tick >= cast_tick + VICTIM_COOLDOWN_TICKS)
+      local after_pick = sim:snapshot()
+      assert.are.equal(TWO_SEGMENT_SCORE, find_snake(after_pick, "acc-victim").score)
+      assert.are.same({}, drops_in_snapshot(after_pick))
+    end
 
-    assert.are.equal(cast_tick + 1, sim:step())
-    local after = sim:snapshot()
-    local victim_after = find_snake(after, "acc-victim")
-    local looter_after = find_snake(after, "acc-looter")
-    assert.are.equal(INITIAL_SCORE, victim_after.score)
-    assert.are.equal(TWO_SEGMENT_SCORE, looter_after.score)
-    assert.are.equal(2, #looter_after.segments)
-    assert.are.same({}, drops_in_snapshot(after))
-    local events = sim:drain_events()
-    assert.are.equal(1, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.PICKUP, events[1].event_type)
-    assert.are.equal(looter_after.entity_id, events[1].entity_id)
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, events[1].pickup_kind)
-    assert.are.equal(Config.FOOD.Food10.SCORE, events[1].score_delta)
+    -- 场景 B：冷却期内其他蛇可立即拾取该 Food10。
+    do
+      local golden_bell_spawn_tick = 96
+      local golden_bell_spawn_index = golden_bell_spawn_tick / NATURAL_SPAWN_INTERVAL_TICKS
+      local victim_spawn = spawn_for_position_at("acc-victim", -8.5, 0, 0, cast_tick)
+      local looter_tick104_y_m = -0.45 - BASE_STEP_M
+      local looter_spawn = spawn_for_position_at(
+        "acc-looter",
+        -9.5,
+        looter_tick104_y_m,
+        math.pi / 2,
+        cast_tick
+      )
+      local golden_bell_pickup_x_m, golden_bell_pickup_y_m = position_at_tick(
+        looter_spawn,
+        golden_bell_spawn_tick + 1
+      )
+      local spawns = { caster_spawn, victim_spawn, looter_spawn }
+      local sim = Core.Simulation.new({
+        rng = build_rng(spawns, {
+          [golden_bell_spawn_index] = {
+            roll = GOLDEN_BELL_ROLL,
+            x_m = golden_bell_pickup_x_m,
+            y_m = golden_bell_pickup_y_m,
+          },
+          [auto_turret_spawn_index] = { roll = AUTO_TURRET_ROLL, x_m = 0, y_m = 0 },
+        }),
+      })
+      submit_spawns(sim, spawns, { ["acc-victim"] = { SNAKE_BODY = 1 } })
+      step_to(sim, golden_bell_spawn_tick + 1)
+      sim:drain_events()
+      submit_cast(sim, "acc-looter", 3, Protocol.SKILLS.GOLDEN_BELL, golden_bell_spawn_tick + 2)
+      step_to(sim, golden_bell_spawn_tick + 2)
+      sim:drain_events()
+      step_to(sim, cast_tick - 1)
+      sim:drain_events()
+      submit_cast(sim, "acc-caster", 4, Protocol.SKILLS.AUTO_TURRET, cast_tick)
+      assert.are.equal(cast_tick, sim:step())
+      sim:drain_events()
+
+      assert.are.equal(cast_tick + 1, sim:step())
+      local after = sim:snapshot()
+      local victim_after = find_snake(after, "acc-victim")
+      local looter_after = find_snake(after, "acc-looter")
+      assert.are.equal(INITIAL_SCORE, victim_after.score)
+      assert.are.equal(TWO_SEGMENT_SCORE, looter_after.score)
+      assert.are.equal(2, #looter_after.segments)
+      assert.are.same({}, drops_in_snapshot(after))
+      local events = sim:drain_events()
+      assert.are.equal(1, #events)
+      assert.are.equal(Protocol.EVENT_TYPES.PICKUP, events[1].event_type)
+      assert.are.equal(looter_after.entity_id, events[1].entity_id)
+      assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, events[1].pickup_kind)
+      assert.are.equal(Config.FOOD.Food10.SCORE, events[1].score_delta)
+    end
   end)
 end)

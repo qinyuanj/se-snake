@@ -1,190 +1,54 @@
 local Core = require("server.arena.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local FakeRng = require("tests.support.fake_rng")
+local Helpers = require("tests.support.arena_test_helpers")
 
 local Config = Kernel.Config
-local Formulas = Kernel.Formulas
 
-local EPSILON = 1e-9
-local SPAWN_TICK = 1
-local TICK_RATE = Config.TICK_RATE
-local NATURAL_SPAWN_INTERVAL_TICKS = assert(math.tointeger(
-  TICK_RATE / Config.NATURAL_SPAWN_POOL.RATE_PER_S
-))
-local BASE_STEP_M = Formulas.effectiveSpeedMps(0, 0, false, false, false) / TICK_RATE
+local EPSILON = Helpers.EPSILON
+local SPAWN_TICK = Helpers.SPAWN_TICK
+local TICK_RATE = Helpers.TICK_RATE
+local NATURAL_SPAWN_INTERVAL_TICKS = Helpers.NATURAL_SPAWN_INTERVAL_TICKS
+local BASE_COLLISION_RADIUS_M = Config.SNAKE.BASE_COLLISION_RADIUS_M
+local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
+local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 local PLACE_BEHIND_M = Config.SKILLS.DisguiseMine.PLACE_BEHIND_M
 local DURATION_TICKS = assert(math.tointeger(
   Config.SKILLS.DisguiseMine.DURATION_S * TICK_RATE
 ))
 local DISGUISE_AS = Config.SKILLS.DisguiseMine.DISGUISE_AS
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SPAWN_MIN_X_M = -HALF_WIDTH_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MAX_X_M = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MIN_Y_M = -HALF_HEIGHT_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SPAWN_MAX_Y_M = HALF_HEIGHT_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local NATURAL_MARGIN_M = Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MIN_X_M = -HALF_WIDTH_M + NATURAL_MARGIN_M
-local NATURAL_MAX_X_M = HALF_WIDTH_M - NATURAL_MARGIN_M
-local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + NATURAL_MARGIN_M
-local NATURAL_MAX_Y_M = HALF_HEIGHT_M - NATURAL_MARGIN_M
 
-local FOOD1_ROLL = 1
+local FOOD1_ROLL = Helpers.FOOD1_ROLL
 local FOOD5_ROLL = 551
 local GOLDEN_BELL_ROLL = 901
 local VACUUM_ROLL = 921
 local DISGUISE_MINE_ROLL = 981
 
-local function unit_for_heading(heading_rad)
-  return (heading_rad + math.pi) / (math.pi * 2)
-end
-
-local function unit_for_spawn_x(x_m)
-  return (x_m - SPAWN_MIN_X_M) / (SPAWN_MAX_X_M - SPAWN_MIN_X_M)
-end
-
-local function unit_for_spawn_y(y_m)
-  return (y_m - SPAWN_MIN_Y_M) / (SPAWN_MAX_Y_M - SPAWN_MIN_Y_M)
-end
-
-local function unit_for_natural_x(x_m)
-  return (x_m - NATURAL_MIN_X_M) / (NATURAL_MAX_X_M - NATURAL_MIN_X_M)
-end
-
-local function unit_for_natural_y(y_m)
-  return (y_m - NATURAL_MIN_Y_M) / (NATURAL_MAX_Y_M - NATURAL_MIN_Y_M)
-end
-
-local function snake_position_after_moves(spawn, moves)
-  return spawn.x_m + math.cos(spawn.heading_rad) * BASE_STEP_M * moves,
-    spawn.y_m + math.sin(spawn.heading_rad) * BASE_STEP_M * moves
-end
-
-local function natural_spawn_point(spawn, spawn_index)
-  return snake_position_after_moves(
-    spawn,
-    spawn_index * NATURAL_SPAWN_INTERVAL_TICKS - 1
-  )
-end
-
-local function build_rng(spawns, feed_specs)
-  local units = {}
-  for i = 1, #spawns do
-    local spawn = spawns[i]
-    units[#units + 1] = unit_for_heading(spawn.heading_rad)
-    units[#units + 1] = unit_for_spawn_x(spawn.x_m)
-    units[#units + 1] = unit_for_spawn_y(spawn.y_m)
-  end
-  local int_values = {}
-  for i = 1, #feed_specs do
-    local feed = feed_specs[i]
-    int_values[i] = feed.roll
-    if feed.at_spawn ~= nil then
-      local x_m, y_m = natural_spawn_point(feed.at_spawn, i)
-      units[#units + 1] = unit_for_natural_x(x_m)
-      units[#units + 1] = unit_for_natural_y(y_m)
-    else
-      units[#units + 1] = unit_for_natural_x(feed.x_m)
-      units[#units + 1] = unit_for_natural_y(feed.y_m)
-    end
-  end
-  return FakeRng.new({
-    int_values = int_values,
-    int_default = FOOD1_ROLL,
-    unit_values = units,
-    unit_default = 0.99,
-  })
-end
+local build_rng = Helpers.build_rng
+local find_snake = Helpers.find_snake
+local encode_snapshot = Helpers.encode_snapshot
+local encode_events = Helpers.encode_events
+local direction_message = Helpers.direction_message
 
 local function submit_spawns(sim, accounts, permanent_levels)
-  if permanent_levels ~= nil then
-    for i = 1, #accounts do
-      local account_id = accounts[i]
-      local levels = permanent_levels[account_id]
-      if levels ~= nil then
-        assert.is_true(sim:set_permanent_levels(account_id, levels))
-      end
-    end
-  end
-  for i = 1, #accounts do
-    local account_id = accounts[i]
-    assert.is_true(sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-        request_id = account_id .. ":enter",
-      }),
-      SPAWN_TICK
-    ))
-    assert.is_true(sim:submit(
-      account_id,
-      Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = account_id .. ":color",
-        color_index = i + 1,
-      }),
-      SPAWN_TICK
-    ))
-  end
+  Helpers.submit_spawns(sim, accounts, permanent_levels, SPAWN_TICK)
   assert.are.equal(SPAWN_TICK, sim:step())
   sim:drain_events()
 end
 
 local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
-  assert.are.equal(target_tick, tick)
-end
-
-local function find_snake(snapshot, account_id)
-  for i = 1, #snapshot.snakes do
-    if snapshot.snakes[i].account_id == account_id then
-      return snapshot.snakes[i]
-    end
-  end
-  return nil
+  assert.are.equal(target_tick, Helpers.step_to(sim, target_tick))
 end
 
 local function submit_cast(sim, account_id, seq, skill, tick)
-  assert.is_true(sim:submit(
+  assert.is_true(Helpers.submit_cast(
+    sim,
     account_id,
-    Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, seq, {
-      request_id = account_id .. ":cast:" .. tostring(tick),
-      skill = skill,
-    }),
-    tick
+    seq,
+    skill,
+    tick,
+    account_id .. ":cast:" .. tostring(tick)
   ))
-end
-
-local function encode_snapshot(snapshot, seq)
-  local message = assert(Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
-    tick = snapshot.tick,
-    snakes = snapshot.snakes,
-    pickups = snapshot.pickups,
-    placed = snapshot.placed,
-    projectiles = snapshot.projectiles,
-    effects = snapshot.effects,
-    revive_waiting = snapshot.revive_waiting,
-  }))
-  local wire = assert(Protocol.encode(message))
-  return assert(Protocol.decode(wire))
-end
-
-local function encode_events(events, seq)
-  local wire = assert(Protocol.encode(assert(Protocol.new_message(
-    Protocol.MESSAGE_TYPES.EVENT,
-    seq or 1,
-    { events = events }
-  ))))
-  return assert(Protocol.decode(wire)).events
-end
-
-local function direction_message(seq, direction_x, direction_y)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, seq, {
-    direction_x = direction_x,
-    direction_y = direction_y,
-  })
 end
 
 local function orbit_to(sim, account_id, target_x_m, target_y_m, max_ticks, seq_base)
@@ -213,7 +77,7 @@ local function orbit_to(sim, account_id, target_x_m, target_y_m, max_ticks, seq_
     if snake ~= nil then
       local after_dx_m = target_x_m - snake.x_m
       local after_dy_m = target_y_m - snake.y_m
-      local radius_m = Core.Collision.effective_radius_m(snake)
+      local radius_m = BASE_COLLISION_RADIUS_M
       if after_dx_m * after_dx_m + after_dy_m * after_dy_m <= radius_m * radius_m then
         return snake
       end
@@ -397,7 +261,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     assert.is_not_nil(enemy_before)
     assert.are.equal(0, enemy_before.buffs.protection_ticks)
     assert.are.equal(1, #before_hit.placed)
-    assert.is_true(math.abs(enemy_before.x_m - mine.x_m) > Core.Collision.effective_radius_m(enemy_before))
+    assert.is_true(math.abs(enemy_before.x_m - mine.x_m) > BASE_COLLISION_RADIUS_M)
     sim:drain_events()
 
     step_to(sim, 96)
@@ -472,7 +336,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     assert.is_not_nil(crossed)
     local dx_m = crossed.x_m - mine.x_m
     local dy_m = crossed.y_m - mine.y_m
-    local radius_m = Core.Collision.effective_radius_m(crossed)
+    local radius_m = BASE_COLLISION_RADIUS_M
     assert.is_true(dx_m * dx_m + dy_m * dy_m <= radius_m * radius_m)
     assert.are.equal(1, #sim:snapshot().placed)
     assert.are.equal(mine.entity_id, sim:snapshot().placed[1].entity_id)
@@ -509,7 +373,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     local enemy_sweeping = find_snake(sim:snapshot(), "acc-enemy")
     assert.is_not_nil(enemy_sweeping)
     assert.are.equal(0, enemy_sweeping.buffs.protection_ticks)
-    assert.is_true(math.abs(enemy_sweeping.x_m - mine.x_m) > Core.Collision.effective_radius_m(enemy_sweeping))
+    assert.is_true(math.abs(enemy_sweeping.x_m - mine.x_m) > BASE_COLLISION_RADIUS_M)
     local segment_hit = false
     for i = 1, #enemy_sweeping.segments do
       local seg = enemy_sweeping.segments[i]
@@ -555,7 +419,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     assert.is_true(enemy_on_mine.buffs.golden_bell_ticks > 0)
     local dx_m = enemy_on_mine.x_m - mine.x_m
     local dy_m = enemy_on_mine.y_m - mine.y_m
-    local radius_m = Core.Collision.effective_radius_m(enemy_on_mine)
+    local radius_m = BASE_COLLISION_RADIUS_M
     assert.is_true(dx_m * dx_m + dy_m * dy_m <= radius_m * radius_m)
     assert.are.equal(1, #sim:snapshot().placed)
     assert.are.equal(mine.entity_id, sim:snapshot().placed[1].entity_id)
@@ -587,7 +451,6 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     step_to(sim, 48)
     local before_pull = sim:snapshot()
     local mine = before_pull.placed[1]
-    assert.is_false(Core.Absorption.can_absorb({ held_skill = nil }, mine))
     local food5 = nil
     for i = 1, #before_pull.pickups do
       if before_pull.pickups[i].pickup_kind == Protocol.PICKUP_KINDS.FOOD5 then
@@ -597,7 +460,9 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     assert.is_not_nil(food5)
     assert.is_near(0, food5.x_m, EPSILON)
     assert.is_near(0, mine.x_m, EPSILON)
-    assert.are.equal(25.0, Core.Absorption.effective_radius_m(find_snake(before_pull, "acc-enemy")))
+    local enemy_before_pull = find_snake(before_pull, "acc-enemy")
+    assert.is_true(enemy_before_pull.buffs.vacuum_ticks > 0)
+    assert.is_true(math.abs(food5.x_m - enemy_before_pull.x_m) <= 25.0)
 
     step_to(sim, 55)
     local during_pull = sim:snapshot()
@@ -751,21 +616,5 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
       assert.are.equal(1, #after_leave.placed)
       assert.are.equal(other_mine_id, after_leave.placed[1].entity_id)
     end
-  end)
-
-  it("can_cast 仅允许存活且持有 DisguiseMine 的蛇释放", function()
-    local skill = Protocol.SKILLS.DISGUISE_MINE
-    assert.is_true(Core.Skills.can_cast({ in_use = true, held_skill = skill }, skill))
-    assert.is_false(Core.Skills.can_cast({ in_use = false, held_skill = skill }, skill))
-    assert.is_false(Core.Skills.can_cast({ in_use = true, leaving = true, held_skill = skill }, skill))
-    assert.is_false(Core.Skills.can_cast({
-      in_use = true,
-      pending_death_cause = Protocol.DEATH_CAUSES.WALL,
-      held_skill = skill,
-    }, skill))
-    assert.is_false(Core.Skills.can_cast({
-      in_use = true,
-      held_skill = Protocol.SKILLS.GOLDEN_BELL,
-    }, skill))
   end)
 end)
