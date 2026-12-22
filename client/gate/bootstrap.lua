@@ -487,11 +487,7 @@ end
 ---@param callback fun()
 ---@return any?
 function EuiNodeAdapter:on_click(callback)
-  local on_clicked = self._node.OnClicked
-  if on_clicked ~= nil and on_clicked.Connect ~= nil then
-    return on_clicked:Connect(callback)
-  end
-  return nil
+  return safe_connect_client(self._node.OnClicked, callback)
 end
 
 EuiNodeAdapter.set_position = adapter_set_position
@@ -625,11 +621,7 @@ EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
 
 function EuiButtonAdapter:on_click(callback)
-  local on_clicked = self._node.OnClicked
-  if on_clicked ~= nil and on_clicked.Connect ~= nil then
-    return on_clicked:Connect(callback)
-  end
-  return nil
+  return safe_connect_client(self._node.OnClicked, callback)
 end
 
 ---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
@@ -1328,23 +1320,32 @@ function EuiUiFactory:create_button(name, options)
 end
 
 ---@return any?
+local function read_local_eui_manager(players)
+  local local_player = players.LocalPlayer
+  if local_player == nil then
+    return nil
+  end
+  local player_gui = local_player.PlayerGui
+  if player_gui == nil then
+    return nil
+  end
+  return player_gui.EuiManager
+end
+
+local function read_local_user_id(players)
+  local local_player = players.LocalPlayer
+  if local_player == nil then
+    return nil
+  end
+  return local_player.UserId
+end
+
 local function resolve_eui_manager()
   local players = get_game_service("Players")
   if players == nil then
     return nil
   end
-  ---@type any
-  local ok, manager = pcall(function()
-    local local_player = players.LocalPlayer
-    if local_player == nil then
-      return nil
-    end
-    local player_gui = local_player.PlayerGui
-    if player_gui == nil then
-      return nil
-    end
-    return player_gui.EuiManager
-  end)
+  local ok, manager = pcall(read_local_eui_manager, players)
   if not ok then
     return nil
   end
@@ -1357,13 +1358,7 @@ local function resolve_local_account_id()
   if players == nil then
     return nil
   end
-  local ok, user_id = pcall(function()
-    local local_player = players.LocalPlayer
-    if local_player == nil then
-      return nil
-    end
-    return local_player.UserId
-  end)
+  local ok, user_id = pcall(read_local_user_id, players)
   if not ok or user_id == nil then
     return nil
   end
@@ -1798,12 +1793,15 @@ local function create_skill_button(session)
   button:set_font_size(20)
   button:set_disabled(true)
   button:set_visible(true)
-  button:on_click(function()
+  local click_conn = button:on_click(function()
     if active_session ~= session or session.input == nil or session.held_skill == nil then
       return
     end
     session.input:cast_skill(session.held_skill)
   end)
+  if click_conn == nil then
+    return nil
+  end
   session.skill_button = button
   relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   return button
@@ -1836,13 +1834,16 @@ local function create_leaderboard_toggle(session)
   button:set_font_size(tokens.FONT_SIZE.BUTTON)
   button:set_disabled(false)
   button:set_visible(false)
-  button:on_click(function()
+  local click_conn = button:on_click(function()
     if active_session ~= session then
       return
     end
     session.leaderboard_visible = not session.leaderboard_visible
     sync_visible_panels(session)
   end)
+  if click_conn == nil then
+    return nil
+  end
   session.leaderboard_toggle = button
   relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   return button
@@ -1945,6 +1946,19 @@ local function run_mount_step(session, fn, arg)
 end
 
 ---@param session ClientBootstrapSession
+local function is_auto_mount_complete(session)
+  return session.hud_panel ~= nil
+    and session.color_panel ~= nil
+    and session.revive_panel ~= nil
+    and session.leaderboard_panel ~= nil
+    and session.joystick ~= nil
+    and session.skill_button ~= nil
+    and session.leaderboard_toggle ~= nil
+    and session.entity_renderer ~= nil
+    and (not dev_gm_enabled() or session.gm_panel ~= nil)
+end
+
+---@param session ClientBootstrapSession
 local function auto_mount_session(session)
   pcall(disable_unused_core_gui)
   if session.leaderboard_panel == nil then
@@ -1989,22 +2003,12 @@ local function auto_mount_session(session)
   end
   -- 面板在 Bootstrap.init 的首次重排之后才创建，必须再跑一次全量重排，
   -- 否则 GM 抽屉等后建面板永远停在 0x0 几何上。
+  local relayout_ok = true
   if valid_resolution(session.ui_layout.width) and valid_resolution(session.ui_layout.height) then
-    pcall(relayout_session_panels, session, session.ui_layout.width, session.ui_layout.height)
+    relayout_ok = pcall(relayout_session_panels, session, session.ui_layout.width, session.ui_layout.height)
   end
-  pcall(sync_visible_panels, session)
-end
-
----@param session ClientBootstrapSession
-local function is_ui_mount_complete(session)
-  return session.hud_panel ~= nil
-    and session.color_panel ~= nil
-    and session.revive_panel ~= nil
-    and session.leaderboard_panel ~= nil
-    and session.joystick ~= nil
-    and session.skill_button ~= nil
-    and session.leaderboard_toggle ~= nil
-    and (not dev_gm_enabled() or session.gm_panel ~= nil)
+  local sync_ok = pcall(sync_visible_panels, session)
+  return relayout_ok and sync_ok and is_auto_mount_complete(session)
 end
 
 ---@class ClientBootstrapConnection
@@ -2049,6 +2053,7 @@ end
 ---@field leaderboard_visible boolean
 ---@field auto_enter_room boolean
 ---@field auto_mount_ui boolean
+---@field auto_mount_done boolean
 ---@field ui_mount_retry_cooldown_s number
 ---@field enter_room_elapsed_s number
 ---@field frame_counter integer
@@ -2139,6 +2144,7 @@ local function cleanup_client_session(session)
   session.leaderboard_visible = false
   session.auto_enter_room = false
   session.auto_mount_ui = false
+  session.auto_mount_done = false
   session.ui_mount_retry_cooldown_s = 0
   session.enter_room_elapsed_s = 0
   session.camera_vectors = nil
@@ -2229,6 +2235,7 @@ function Bootstrap.init(options)
     leaderboard_visible = false,
     auto_enter_room = auto_mount,
     auto_mount_ui = auto_mount,
+    auto_mount_done = false,
     ui_mount_retry_cooldown_s = 0,
     enter_room_elapsed_s = 0,
     frame_counter = 0,
@@ -2237,14 +2244,15 @@ function Bootstrap.init(options)
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
     local remote = new_client_remote(channel_name)
-    if remote == nil
-      or remote.OnClientEvent == nil
-      or remote.OnClientEvent.Connect == nil
-    then
+    if remote == nil then
       cleanup_client_session(session)
       return false, "remote_event_unavailable"
     end
     session.inbound_remotes[#session.inbound_remotes + 1] = remote
+    if remote.OnClientEvent == nil or remote.OnClientEvent.Connect == nil then
+      cleanup_client_session(session)
+      return false, "remote_event_unavailable"
+    end
     local connection = safe_connect_client(remote.OnClientEvent, function(payload)
       if active_session ~= session then
         return
@@ -2297,10 +2305,11 @@ function Bootstrap.init(options)
         end
       end
     end
-    if session.auto_mount_ui and not is_ui_mount_complete(session) and resolve_eui_manager() ~= nil then
-      if session.ui_mount_retry_cooldown_s <= 0 then
-        auto_mount_session(session)
-        if is_ui_mount_complete(session) then
+    if session.auto_mount_ui and not session.auto_mount_done and session.ui_mount_retry_cooldown_s <= 0 then
+      if resolve_eui_manager() ~= nil then
+        local mount_ok = auto_mount_session(session)
+        session.auto_mount_done = mount_ok
+        if mount_ok then
           pcall(refresh_resolution, session, true)
         else
           session.ui_mount_retry_cooldown_s = UI_MOUNT_RETRY_INTERVAL_S
@@ -2343,8 +2352,13 @@ function Bootstrap.init(options)
   active_session = session
   pcall(refresh_resolution, session, true)
   if auto_mount then
-    pcall(auto_mount_session, session)
-    pcall(input.enter_room, input)
+    local mount_ok = auto_mount_session(session)
+    session.auto_mount_done = mount_ok
+    local enter_ok, enter_err = input:enter_room()
+    if not enter_ok then
+      Bootstrap.dispose()
+      return false, enter_err or "enter_room_failed"
+    end
   end
   return true
 end

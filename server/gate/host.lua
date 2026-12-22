@@ -186,6 +186,10 @@ local function safe_connect(signal, callback)
   return connection
 end
 
+local function read_lose_client_signal(player)
+  return player.LoseClient
+end
+
 ---@param session ServerHostSession
 ---@param signal any
 ---@param callback fun(...: any)
@@ -650,11 +654,10 @@ local function attach_player_connections(session, player, account_id)
     session.players[account_id] = player
   end
 
+  ---@type ServerHostConnection[]
   local player_connections = {}
-  local ok_lose, lose_client = pcall(function()
-    return player.LoseClient
-  end)
-  if ok_lose and lose_client ~= nil and lose_client.Connect ~= nil then
+  local ok_lose, lose_client = pcall(read_lose_client_signal, player)
+  if ok_lose and lose_client ~= nil then
     local connection = safe_connect(lose_client, function()
       if active_session ~= session then
         return
@@ -663,9 +666,18 @@ local function attach_player_connections(session, player, account_id)
         cleanup_session_player(session, account_id)
       end
     end)
-    if connection ~= nil then
-      player_connections[#player_connections + 1] = connection
+    if connection == nil then
+      for i = #player_connections, 1, -1 do
+        local partial = player_connections[i]
+        if partial ~= nil and partial.Disconnect ~= nil then
+          pcall(partial.Disconnect, partial)
+        end
+      end
+      session.players[account_id] = nil
+      remove_player_order(session, account_id)
+      return false
     end
+    player_connections[#player_connections + 1] = connection
   end
 
   ---@type any
@@ -983,6 +995,7 @@ function Host.mount()
   if dev_gm_enabled() then
     local gm_remote = new_remote_event(DEV_GM_CHANNEL)
     if gm_remote == nil or gm_remote.OnServerEvent == nil then
+      destroy_remote(gm_remote)
       dispose_server_session(session)
       return false, "remote_event_unavailable"
     end
@@ -994,7 +1007,9 @@ function Host.mount()
     if account_id == nil then
       return
     end
-    attach_player_connections(session, player, account_id)
+    if not attach_player_connections(session, player, account_id) then
+      error("player_connect_failed")
+    end
     local status = persistence:get_status(account_id)
     if should_load_account(status) then
       run_spawned(task_service, function()

@@ -400,12 +400,23 @@ describe("真实引擎宿主接入与入口启动", function()
     local first = enter_and_select(fake, 2)
     assert.are.equal(1, #first.revive_waiting + 1)
 
+    local out_before_leave = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+    local count_before_leave = #out_before_leave
+    local snap_before_leave = assert(Protocol.decode(out_before_leave[count_before_leave].payload))
+    local found_before_leave = false
+    for i = 1, #snap_before_leave.snakes do
+      if snap_before_leave.snakes[i].account_id == "acc-1" then
+        found_before_leave = true
+      end
+    end
+    assert.is_true(found_before_leave, "离场前快照应包含该玩家的蛇以证明样本有效")
+
     fake.local_player.LoseClient:Fire()
     fake:remove_player(fake.local_player)
 
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local after_leave_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    assert.is_true(#after_leave_out > 0)
+    assert.is_true(#after_leave_out > count_before_leave, "空房保留会话后心跳仍应产出新快照")
     local after_leave_snap = assert(Protocol.decode(after_leave_out[#after_leave_out].payload))
     for i = 1, #after_leave_snap.snakes do
       assert.are_not.equal("acc-1", after_leave_snap.snakes[i].account_id, "离场后空房快照不应再含已离场蛇")
@@ -427,6 +438,24 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(1, fake.heartbeat:listener_count())
     ServerApp.Host.dispose()
     assert.are.equal(0, fake.heartbeat:listener_count())
+  end)
+
+  it("首位玩家在入场前冷启动掉线后新玩家仍可正常入场", function()
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(fake.local_player)
+    -- 尚未发送任何入场/选色指令即掉线，房间变空但宿主不得销毁接入监听。
+    fake.local_player.LoseClient:Fire()
+    fake:remove_player(fake.local_player)
+    assert.are.equal(1, fake.heartbeat:listener_count())
+    assert.are.equal(1, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(0, fake.local_player.LoseClient:listener_count())
+
+    local next_player = fake:make_player("cold-late-joiner")
+    fake:set_player(next_player)
+    fake:add_player(next_player)
+    local snap = enter_and_select(fake, 8)
+    assert.is_not_nil(snap.local_player)
+    assert.are.equal("cold-late-joiner", snap.local_player.account_id)
   end)
 
   it("Host 接受引擎特有 Player 类型对象并把真实 UserId 规范为协议安全 token", function()
@@ -1332,7 +1361,18 @@ describe("真实引擎宿主接入与入口启动", function()
       fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Fire(player, select_env)
     end
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    assert.are.equal(1, fake.players_service.PlayerAdded:listener_count())
+    for _, player in ipairs({ p1, p2 }) do
+      local personal_snap = nil
+      local sent = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+      for i = 1, #sent do
+        if sent[i].player == player then
+          personal_snap = assert(Protocol.decode(sent[i].payload))
+        end
+      end
+      assert.is_not_nil(personal_snap, "字典中的在线玩家必须收到个人裁剪快照")
+      assert.is_not_nil(personal_snap.local_player, "字典中的在线玩家必须完成入场")
+      assert.are.equal(player.UserId, personal_snap.local_player.account_id)
+    end
   end)
 
   it("GetPlayers 数组超过 10 人时仍按数组原顺序接入", function()
@@ -1376,6 +1416,26 @@ describe("真实引擎宿主接入与入口启动", function()
     fake.task_service.Spawn = original_spawn
     assert.is_true(ServerApp.Host.mount())
     assert.are.equal(1, fake.heartbeat:listener_count())
+  end)
+
+  it("初始在线玩家 LoseClient:Connect 抛错时 Host.mount 回滚且重试成功", function()
+    fake.players_service:add_online(fake.local_player)
+    local lose_signal = fake.local_player.LoseClient
+    local original_connect = lose_signal.Connect
+    lose_signal.Connect = function()
+      error("simulated_lose_client_connect_failure")
+    end
+    local ok, err = ServerApp.Host.mount()
+    assert.is_false(ok)
+    assert.is_string(err)
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+
+    lose_signal.Connect = original_connect
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal(1, fake.heartbeat:listener_count())
+    assert.are.equal(1, lose_signal:listener_count())
   end)
 
   it("Host.mount 在 GetPlayers 抛错时干净回滚且再次调用可恢复", function()
@@ -1594,8 +1654,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ok, tostring(err))
     assert.is_not_nil(engine.camera.Focus)
     assert.is_true(math.abs(engine.camera.Focus.x - 12) < 5)
-    assert.is_true(destroyed_units > 0, "首次更新失败的 RenderUnit 必须立即销毁而非泄漏")
-    assert.is_true(destroyed_units <= #engine.render_units)
+    assert.is_true(#engine.render_units > 0)
+    assert.are.equal(#engine.render_units, destroyed_units, "首次更新失败句柄的全部 RenderUnit 必须销毁而非泄漏")
   end)
 
   it("渲染写入 Position 临时失败恢复后同坐标仍会重试写入", function()
@@ -1603,6 +1663,8 @@ describe("真实引擎宿主接入与入口启动", function()
     local raw_create = _G.World.CreateUnit
     local fail_position_writes = false
     local unit_proxies = {}
+    local recovered_position_writes = 0
+    local in_recovery = false
     _G.World.CreateUnit = function(world, unit_type, values)
       local unit = raw_create(world, unit_type, values)
       if unit_type == "RenderUnit" then
@@ -1615,6 +1677,9 @@ describe("真实引擎宿主接入与入口启动", function()
           __newindex = function(_, key, value)
             if key == "Position" and fail_position_writes then
               error("transient position failure")
+            end
+            if key == "Position" and in_recovery then
+              recovered_position_writes = recovered_position_writes + 1
             end
             backing[key] = value
           end,
@@ -1636,9 +1701,12 @@ describe("真实引擎宿主接入与入口启动", function()
     fail_position_writes = true
     ClientApp.Bootstrap.advance(1)
     fail_position_writes = false
+    in_recovery = true
     for _ = 1, 5 do
       ClientApp.Bootstrap.advance(0)
     end
+    in_recovery = false
+    assert.is_true(recovered_position_writes > 0, "临时 Position 写入失败恢复后必须重新触发 Position 宿主写入")
 
     local found_recovered = false
     for i = 1, #unit_proxies do
@@ -1747,9 +1815,8 @@ describe("真实引擎宿主接入与入口启动", function()
 
     -- 原会话内重试（无需手动 dispose/re-init）：恢复 Connect 后摇杆自动补挂且事件可用。
     _G.World.CreateUnit = raw_create
-    for _ = 1, 40 do
-      fake:advance_frame(1 / 30)
-    end
+    local JOYSTICK_RETRY_WAIT_S = 1.2 -- 秒：超过 1s 补挂冷却窗口确保重试已触发
+    fake:advance_frame(JOYSTICK_RETRY_WAIT_S)
     local active_joysticks = {}
     for i = 1, #engine.joysticks do
       if not engine.joysticks[i].removed_from_parent and not engine.joysticks[i].destroyed then
@@ -1794,9 +1861,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
     fake:advance_frame(1 / 30)
     local calls_after_first_attempt = create_calls
-    for _ = 1, 15 do
-      fake:advance_frame(1 / 30)
-    end
+    local HALF_COOLDOWN_S = 0.5 -- 秒：处于 1s 补挂冷却窗口内
+    fake:advance_frame(HALF_COOLDOWN_S)
     assert.are.equal(calls_after_first_attempt, create_calls, "首次补挂失败后冷却期内不得每帧重建节点")
   end)
 
@@ -1832,6 +1898,101 @@ describe("真实引擎宿主接入与入口启动", function()
       assert.is_true(created_remotes[i].remote_destroyed == true, "回滚必须销毁已创建的 RemoteEvent 实例")
     end
     assert_no_client_subscriptions(fake)
+  end)
+
+  it("Bootstrap.init 首发 enter_room 或 FrameUpdate:Connect 失败回滚且重试成功", function()
+    local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
+    local original_fire = command_remote.FireServer
+    command_remote.FireServer = function()
+      error("simulated_initial_enter_fire_failure")
+    end
+    local ok_enter, err_enter = ClientApp.Bootstrap.init({ auto_mount = true })
+    assert.is_false(ok_enter)
+    assert.is_string(err_enter)
+    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert_no_client_subscriptions(fake)
+    command_remote.FireServer = original_fire
+
+    local frame_signal = fake.run_service.FrameUpdate
+    local original_connect = frame_signal.Connect
+    frame_signal.Connect = function()
+      error("simulated_frame_connect_failure")
+    end
+    local ok_frame, err_frame = ClientApp.Bootstrap.init({ auto_mount = true })
+    assert.is_false(ok_frame)
+    assert.is_string(err_frame)
+    assert_no_client_subscriptions(fake)
+    frame_signal.Connect = original_connect
+
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    assert.is_not_nil(ClientApp.Bootstrap.projection())
+  end)
+
+  it("下行 RemoteEvent 缺 OnClientEvent 时回滚销毁该实例且重试成功", function()
+    local original_new = fake.RemoteEvent.New
+    local orphan_remote = { FireAllClients = function() end }
+    local destroyed = false
+    orphan_remote.Destroy = function()
+      destroyed = true
+    end
+    local used_orphan = false
+    fake.RemoteEvent.New = function(name)
+      if name == Protocol.CHANNELS.EVENT and not used_orphan then
+        used_orphan = true
+        return orphan_remote
+      end
+      return original_new(name)
+    end
+    local ok, err = ClientApp.Bootstrap.init({ auto_mount = true })
+    assert.is_false(ok)
+    assert.is_string(err)
+    assert.is_true(destroyed, "未通过信号校验的 RemoteEvent 实例同样必须回滚销毁")
+    fake.RemoteEvent.New = original_new
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+  end)
+
+  it("榜单按钮 OnClicked 缺失时不误判完成并在恢复后补挂可用按钮", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local raw_create = _G.World.CreateUnit
+    local inject_missing_click = true
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local node = raw_create(world, unit_type, values)
+      if type(node) == "table" and values and values.Name == "btn_toggle_leaderboard" and inject_missing_click then
+        node.OnClicked = nil
+      end
+      return node
+    end
+
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    local leader_titles = {}
+    for i = 1, #engine.nodes do
+      if engine.nodes[i].Name == "btn_toggle_leaderboard" then
+        leader_titles[#leader_titles + 1] = engine.nodes[i]
+      end
+    end
+    assert.is_true(#leader_titles >= 1)
+    assert.is_true(leader_titles[1].removed_from_parent or leader_titles[1].destroyed, "on_click 失败的半成品按钮节点应被回收")
+
+    inject_missing_click = false
+    fake:advance_frame(1.2)
+    local active_toggles = {}
+    for i = 1, #engine.nodes do
+      local node = engine.nodes[i]
+      if node.Name == "btn_toggle_leaderboard" and not node.removed_from_parent and not node.destroyed then
+        active_toggles[#active_toggles + 1] = node
+      end
+    end
+    assert.are.equal(1, #active_toggles)
+    active_toggles[1].OnClicked:Fire(fake.local_player)
+    local active_label = nil
+    for i = 1, #engine.nodes do
+      local node = engine.nodes[i]
+      if node.Name == "btn_toggle_leaderboard_text" and not node.removed_from_parent and not node.destroyed then
+        active_label = node
+      end
+    end
+    assert.are.equal("关闭榜单", assert(active_label).Text)
   end)
 
   it("FrameUpdate 收到 nil/NaN/inf delta_seconds 不抛错且不破坏入场重试计时", function()

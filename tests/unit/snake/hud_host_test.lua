@@ -43,6 +43,16 @@ local function install_fake_ui(fake, resolution)
           node[key] = value
         end
       end
+      -- 与 SE 真实 EUI 单元一致：默认自带点击与摇杆值变化信号。
+      local function signal_stub()
+        return {
+          Connect = function()
+            return { Disconnect = function() end }
+          end,
+        }
+      end
+      node.OnClicked = node.OnClicked or signal_stub()
+      node.OnValueChanged = node.OnValueChanged or signal_stub()
       node.Position = node.Position or { x = 0, y = 0 }
       node.Size = node.Size or { x = 0, y = 0 }
       ui.created[#ui.created + 1] = node
