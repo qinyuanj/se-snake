@@ -405,15 +405,20 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:remove_player(fake.local_player)
 
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    assert.are.equal(snapshot_count_before_remove, #out)
-    assert.are.equal(0, fake.heartbeat:listener_count())
-    assert.are.equal(
-      ServerApp.Persistence.STATUS.UNLOADED,
-      ServerApp.Host.get_account_status("acc-1")
-    )
+    assert.is_number(snapshot_count_before_remove)
+    -- 空房策略：保留宿主会话与玩家接入监听，仅回收离场玩家的连接，后续玩家无需重挂即可入场。
+    assert.are.equal(1, fake.heartbeat:listener_count())
+    assert.are.equal(1, fake.players_service.PlayerAdded:listener_count())
     assert.are.equal(0, fake.local_player.LoseClient:listener_count())
     assert.are.equal(0, fake.local_player:GetCustomEventSignal(Config.EVENTS.GM):listener_count())
+
+    local newcomer = fake:make_player("acc-new")
+    fake:set_player(newcomer)
+    fake:add_player(newcomer)
+    local snap = enter_and_select(fake, 5)
+    assert.is_not_nil(snap.local_player)
+    assert.are.equal("acc-new", snap.local_player.account_id)
+
     assert.is_true(ServerApp.Host.mount())
     assert.are.equal(1, fake.heartbeat:listener_count())
     ServerApp.Host.dispose()
@@ -1294,6 +1299,416 @@ describe("真实引擎宿主接入与入口启动", function()
     fake.local_player.PlayerGui = nil
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
     assert.is_not_nil(ClientApp.Bootstrap.projection())
+  end)
+
+  it("Players:GetPlayers 返回字典表时全部在线玩家正常接入", function()
+    local p1 = fake:make_player("dict-1")
+    local p2 = fake:make_player("dict-2")
+    fake.players_service:add_online(p1)
+    fake.players_service:add_online(p2)
+    fake.players_service.GetPlayers = function()
+      return { second_key = p2, first_key = p1 }
+    end
+
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal("loaded", ServerApp.Host.get_account_status(p1.UserId))
+    assert.are.equal("loaded", ServerApp.Host.get_account_status(p2.UserId))
+  end)
+
+  it("Host.mount 在 GetPlayers 抛错时干净回滚且再次调用可恢复", function()
+    local original_get_players = fake.players_service.GetPlayers
+    fake.players_service.GetPlayers = function()
+      error("simulated_offline_players")
+    end
+
+    local ok, err = ServerApp.Host.mount()
+    assert.is_false(ok)
+    assert.is_string(err)
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count())
+    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+    assert.are.equal(0, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
+
+    fake.players_service.GetPlayers = original_get_players
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal(1, fake.heartbeat:listener_count())
+  end)
+
+  it("Host.mount 在 RemoteEvent.New 抛错或缺失 OnServerEvent 时回滚且可重试", function()
+    local original_new = fake.RemoteEvent.New
+    local calls = 0
+    fake.RemoteEvent.New = function(name)
+      calls = calls + 1
+      if calls == 4 then
+        error("simulated_remote_new_failure")
+      end
+      return original_new(name)
+    end
+    assert.is_false(ServerApp.Host.mount())
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+
+    fake.RemoteEvent.New = function(name)
+      if name == Protocol.CHANNELS.COMMAND then
+        return { FireAllClients = function() end }
+      end
+      return original_new(name)
+    end
+    local ok = ServerApp.Host.mount()
+    assert.is_false(ok)
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+
+    fake.RemoteEvent.New = original_new
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal(1, fake.heartbeat:listener_count())
+  end)
+
+  it("Host.mount 在 GetDataStore 或信号 Connect 抛错时回滚已建连接且可重试", function()
+    local ds_service = fake.data_store_service
+    local original_get_store = ds_service.GetDataStore
+    ds_service.GetDataStore = function()
+      error("simulated_data_store_unready")
+    end
+    assert.is_false(ServerApp.Host.mount())
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+
+    ds_service.GetDataStore = original_get_store
+    local board_signal = fake.commodity_service.GoodsPurchaseCompleted
+    local original_connect = board_signal.Connect
+    board_signal.Connect = function()
+      error("simulated_connect_failure")
+    end
+    local ok, err = ServerApp.Host.mount()
+    assert.is_false(ok)
+    assert.is_string(err)
+    assert.are.equal(0, fake.heartbeat:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+    assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count())
+    assert.are.equal(0, fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:listener_count())
+
+    board_signal.Connect = original_connect
+    assert.is_true(ServerApp.Host.mount())
+    assert.are.equal(1, fake.heartbeat:listener_count())
+    fake:add_player(fake.local_player)
+    assert.is_not_nil(enter_and_select(fake, 3).local_player)
+  end)
+
+  local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq)
+    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
+      tick = (seq or 1) * 10,
+      snakes = {
+        {
+          entity_id = 7,
+          kind = Protocol.ENTITY_KINDS.PLAYER,
+          account_id = "acc-1",
+          color_index = 3,
+          x_m = x_m,
+          y_m = y_m,
+          heading_rad = 0,
+          score = 5,
+          held_skill = nil,
+          segments = {},
+          attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+          buffs = {
+            speed_boots_ticks = 0,
+            giantize_ticks = 0,
+            vacuum_ticks = 0,
+            golden_bell_ticks = 0,
+            protection_ticks = 0,
+            mud_slowed = false,
+          },
+          leaving = false,
+        },
+      },
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      revive_waiting = {},
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 0,
+        paradise_coins = 0,
+        lifetime_revive_count = 0,
+        session_revive_count = 0,
+        upgrades = {
+          SNAKE_BODY = 0,
+          SPEED = 0,
+          SIZE = 0,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 0,
+        },
+      },
+    })
+    if omit_local_player then
+      snapshot.local_player = nil
+    end
+    fake_host:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode_envelope(snapshot)))
+  end
+
+  it("只读 Vector3（__newindex 抛错）下渲染与相机同步不崩溃且写入正确坐标", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local function new_readonly_vector(x, y, z)
+      return setmetatable({}, {
+        __index = { x = x, y = y, z = z },
+        __newindex = function()
+          error("Vector3 component is read-only")
+        end,
+      })
+    end
+    _G.Vector3 = { New = new_readonly_vector }
+
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(fake.local_player)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    push_known_snake_snapshot(fake, 12, -8)
+
+    local ok, err = pcall(function()
+      for _ = 1, 60 do
+        fake:advance_frame(1 / 60)
+      end
+      assert.is_true(ClientApp.Bootstrap.advance(1 / 60))
+    end)
+    assert.is_true(ok, tostring(err))
+
+    local found_position = false
+    for i = 1, #engine.render_units do
+      local pos = engine.render_units[i].Position
+      if pos ~= nil and math.abs(pos.x - 12) < 1 and math.abs(pos.z + 8) < 1 then
+        found_position = true
+      end
+    end
+    assert.is_true(found_position, "只读 Vector3 回退构造后蛇渲染位置仍应来自快照坐标")
+    assert.is_not_nil(engine.camera.Focus)
+    assert.is_true(math.abs(engine.camera.Focus.x - 12) < 5, "相机 Focus.x 应由回退构造的新向量写入")
+    assert.is_true(math.abs(engine.camera.Focus.z + 8) < 5, "相机 Focus.z 应由回退构造的新向量写入")
+  end)
+
+  it("FrameUpdate 中单个同步步骤抛错不扩散且不影响后续相机同步", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local raw_create = _G.World.CreateUnit
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local unit = raw_create(world, unit_type, values)
+      if unit_type == "RenderUnit" then
+        local backing = {}
+        for k, v in pairs(unit) do
+          backing[k] = v
+        end
+        return setmetatable({}, {
+          __index = backing,
+          __newindex = function(_, key, value)
+            if key == "Position" then
+              error("render position rejected")
+            end
+            backing[key] = value
+          end,
+        })
+      end
+      return unit
+    end
+
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(fake.local_player)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    push_known_snake_snapshot(fake, 12, -8)
+
+    local ok, err = pcall(function()
+      fake:advance_frame(1 / 60)
+    end)
+    assert.is_true(ok, tostring(err))
+    assert.is_not_nil(engine.camera.Focus)
+    assert.is_true(math.abs(engine.camera.Focus.x - 12) < 5)
+  end)
+
+  local function assert_no_client_subscriptions(fake_host)
+    assert.are.equal(0, fake_host.run_service.FrameUpdate:listener_count())
+    for channel_name, remote in pairs(fake_host.remote_events) do
+      if channel_name ~= Protocol.CHANNELS.COMMAND then
+        assert.are.equal(0, remote.OnClientEvent:listener_count(), channel_name)
+      end
+    end
+  end
+
+  it("Bootstrap.init 在 RemoteEvent.New 或 OnClientEvent 订阅抛错时干净回滚且重试可成功", function()
+    local original_new = fake.RemoteEvent.New
+    local calls = 0
+    fake.RemoteEvent.New = function(name)
+      calls = calls + 1
+      if calls == 3 then
+        error("simulated_client_remote_new_failure")
+      end
+      return original_new(name)
+    end
+    local ok, err = ClientApp.Bootstrap.init({ local_account_id = "acc-1" })
+    assert.is_false(ok)
+    assert.is_string(err)
+    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert_no_client_subscriptions(fake)
+
+    fake.RemoteEvent.New = original_new
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    ClientApp.Bootstrap.dispose()
+
+    local event_remote = fake:remote(Protocol.CHANNELS.EVENT)
+    local signal = event_remote.OnClientEvent
+    local original_connect = signal.Connect
+    signal.Connect = function()
+      error("simulated_on_client_connect_failure")
+    end
+    local ok2, err2 = ClientApp.Bootstrap.init({ local_account_id = "acc-1" })
+    assert.is_false(ok2)
+    assert.is_string(err2)
+    assert.is_nil(ClientApp.Bootstrap.projection())
+    assert_no_client_subscriptions(fake)
+
+    fake.RemoteEvent.New = function(name)
+      if name == Protocol.CHANNELS.EVENT then
+        return { OnClientEvent = {} }
+      end
+      return original_new(name)
+    end
+    local ok3 = ClientApp.Bootstrap.init({ local_account_id = "acc-1" })
+    assert.is_false(ok3)
+    assert_no_client_subscriptions(fake)
+
+    fake.RemoteEvent.New = original_new
+    signal.Connect = original_connect
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    assert.is_not_nil(ClientApp.Bootstrap.projection())
+  end)
+
+  it("Bootstrap.init 在 auto_mount 子步骤抛错时隔离失败且不留下僵尸会话", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local raw_create = _G.World.CreateUnit
+    local joystick_calls = 0
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local node = raw_create(world, unit_type, values)
+      if unit_type == "EUIJoystick" then
+        joystick_calls = joystick_calls + 1
+        if joystick_calls == 1 then
+          node.OnValueChanged = {
+            Connect = function()
+              error("simulated_joystick_connect_failure")
+            end,
+          }
+        end
+      end
+      return node
+    end
+
+    local ok, mounted, mount_err = pcall(ClientApp.Bootstrap.init, { auto_mount = true })
+    assert.is_true(ok, tostring(mounted))
+    assert.is_true(mounted, tostring(mount_err))
+    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_not_nil(find_node(engine, "color_title"))
+    assert.is_not_nil(find_node(engine, "btn_cast_skill"))
+    assert.is_not_nil(find_node(engine, "btn_toggle_leaderboard"))
+
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert_no_client_subscriptions(fake)
+    _G.World.CreateUnit = raw_create
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    assert.is_not_nil(find_node(engine, "joystick_move"))
+  end)
+
+  it("FrameUpdate 收到 nil/NaN/inf delta_seconds 不抛错且不破坏入场重试计时", function()
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
+    local sent_count = 0
+    local original_fire = command_remote.FireServer
+    command_remote.FireServer = function(remote, payload)
+      sent_count = sent_count + 1
+      return original_fire(remote, payload)
+    end
+    local baseline = sent_count
+
+    fake:advance_frame(nil)
+    fake:advance_frame(0 / 0)
+    fake:advance_frame(math.huge)
+    fake:advance_frame(-math.huge)
+    assert.are.equal(baseline, sent_count, "非法 delta_seconds 不得推进入场重试计时")
+
+    fake:advance_frame(0.7)
+    assert.is_true(sent_count > baseline, "异常帧之后正常帧仍应继续触发入场重试")
+  end)
+
+  it("FireServer 抛错时 Bootstrap.send 与 enter_room 返回失败而不向上抛错", function()
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
+    command_remote.FireServer = function()
+      error("simulated_network_down")
+    end
+    local input = assert(ClientApp.Bootstrap.input())
+    local ok, err = input:enter_room()
+    assert.is_false(ok)
+    assert.is_string(err)
+    local send_ok = ClientApp.Bootstrap.send(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 9, {
+      request_id = "send-after-net-down",
+    }))
+    assert.is_false(send_ok)
+  end)
+
+  it("冷启动 LocalPlayer/PlayerGui/EuiManager 延迟就绪后自动补解析账号并补挂全部 UI 与摇杆", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local local_player = fake.local_player
+    local player_gui = local_player.PlayerGui
+    local eui_manager = player_gui.EuiManager
+    fake.players_service.LocalPlayer = nil
+    local_player.PlayerGui = nil
+
+    assert.is_true(ServerApp.Host.mount())
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    assert.is_not_nil(ClientApp.Bootstrap.projection())
+    assert.is_nil(find_node(engine, "color_title"))
+    assert.are.equal(0, #engine.joysticks)
+
+    fake:advance_frame(1 / 60)
+    push_known_snake_snapshot(fake, 12, -8, true)
+    fake:advance_frame(1 / 60)
+    local projection = assert(ClientApp.Bootstrap.projection())
+    assert.is_nil(projection:view().local_entity_id, "LocalPlayer 未就绪时本地账号未知")
+
+    -- 第一阶段：仅 LocalPlayer 就绪，PlayerGui 未就绪，不应报错也不应提前建出面板。
+    fake.players_service.LocalPlayer = local_player
+    fake:advance_frame(1 / 60)
+    assert.is_nil(find_node(engine, "color_title"))
+    push_known_snake_snapshot(fake, 12, -8, true, 2)
+    fake:advance_frame(1 / 60)
+    assert.are.equal(7, projection:view().local_entity_id, "LocalPlayer 就绪后应补解析 local_account_id 并驱动插值归属")
+
+    -- 第二阶段：PlayerGui 就绪但 EuiManager 尚未挂载，继续等待。
+    local_player.PlayerGui = { EuiManager = nil }
+    fake:advance_frame(1 / 60)
+    assert.is_nil(find_node(engine, "color_title"))
+
+    -- 第三阶段：EuiManager 就绪后一帧内幂等补挂全部 UI 与摇杆。
+    local_player.PlayerGui.EuiManager = eui_manager
+    fake:advance_frame(1 / 60)
+    assert.is_not_nil(find_node(engine, "color_title"))
+    assert.is_not_nil(find_node(engine, "stat_score_caption"))
+    assert.is_not_nil(find_node(engine, "revive_countdown_caption"))
+    assert.is_not_nil(find_node(engine, "leaderboard_title"))
+    assert.is_not_nil(find_node(engine, "btn_cast_skill"))
+    assert.is_not_nil(find_node(engine, "btn_toggle_leaderboard"))
+    assert.are.equal(1, #engine.joysticks)
+    assert.is_true(engine.joysticks[1].Size.x > 0)
+
+    local node_count_after_mount = #engine.nodes
+    for _ = 1, 60 do
+      fake:advance_frame(1 / 60)
+    end
+    assert.are.equal(node_count_after_mount, #engine.nodes, "补挂完成后持续帧推进不得重复创建 UI 节点")
+    assert.are.equal(1, #engine.joysticks)
+    assert.is_not_nil(player_gui)
   end)
 
 end)

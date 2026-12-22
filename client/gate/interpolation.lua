@@ -570,6 +570,17 @@ function Interpolation:advance(delta_seconds)
   return render_tick
 end
 
+---@param account_id string?
+function Interpolation:set_local_account_id(account_id)
+  self._local_account_id = account_id
+  if self._prev ~= nil then
+    self._prev.local_account_id = account_id
+  end
+  if self._curr ~= nil then
+    self._curr.local_account_id = account_id
+  end
+end
+
 function Interpolation:latest_seq()
   local current = self._curr
   if current == nil then

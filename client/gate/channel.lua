@@ -104,6 +104,9 @@ function Channel:send(remote, message)
   if remote == nil then
     return false, "remote_unavailable"
   end
+  if type(remote.FireServer) ~= "function" then
+    return false, "remote_unavailable"
+  end
   if type(message) ~= "table" then
     return false, Protocol.ERRORS.INVALID_PAYLOAD
   end
@@ -114,7 +117,10 @@ function Channel:send(remote, message)
   if envelope == nil then
     return false, encode_err
   end
-  remote:FireServer(envelope)
+  local ok, fire_err = pcall(remote.FireServer, remote, envelope)
+  if not ok then
+    return false, tostring(fire_err)
+  end
   return true
 end
 

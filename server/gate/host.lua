@@ -108,7 +108,6 @@ local Host = {
 ---@field outbound table<string, ServerHostRemoteEvent>
 ---@field connections ServerHostConnection[]
 ---@field gm_seq integer
----@field had_player boolean
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -166,11 +165,38 @@ local function disconnect_all(session)
   local connections = session.connections
   for i = #connections, 1, -1 do
     local connection = connections[i]
-    if connection ~= nil then
-      connection:Disconnect()
+    if connection ~= nil and connection.Disconnect ~= nil then
+      pcall(connection.Disconnect, connection)
     end
   end
   session.connections = {}
+end
+
+---@param signal any
+---@param callback fun(...: any)
+---@return any?
+local function safe_connect(signal, callback)
+  if signal == nil or signal.Connect == nil then
+    return nil
+  end
+  local ok, connection = pcall(signal.Connect, signal, callback)
+  if not ok or connection == nil then
+    return nil
+  end
+  return connection
+end
+
+---@param session ServerHostSession
+---@param signal any
+---@param callback fun(...: any)
+---@return boolean
+local function track_connect(session, signal, callback)
+  local connection = safe_connect(signal, callback)
+  if connection == nil then
+    return false
+  end
+  session.connections[#session.connections + 1] = connection
+  return true
 end
 
 ---@param task_service table?
@@ -399,8 +425,8 @@ local function detach_player_connections(session, account_id)
   if connections ~= nil then
     for i = #connections, 1, -1 do
       local connection = connections[i]
-      if connection ~= nil then
-        connection:Disconnect()
+      if connection ~= nil and connection.Disconnect ~= nil then
+        pcall(connection.Disconnect, connection)
       end
     end
   end
@@ -420,8 +446,7 @@ end
 
 ---@param session ServerHostSession
 ---@param account_id string
----@param recycle_if_empty boolean?
-local function cleanup_session_player(session, account_id, recycle_if_empty)
+local function cleanup_session_player(session, account_id)
   detach_player_connections(session, account_id)
   session.players[account_id] = nil
   remove_player_order(session, account_id)
@@ -431,13 +456,35 @@ local function cleanup_session_player(session, account_id, recycle_if_empty)
   if session.purchase ~= nil then
     session.purchase:cancel_pending(account_id)
   end
-  if recycle_if_empty == true
-    and active_session == session
-    and session.had_player
-    and #session.player_order == 0
-  then
-    Host.dispose()
+end
+
+---@param session ServerHostSession
+local function dispose_server_session(session)
+  local order = session.player_order
+  while order ~= nil and #order > 0 do
+    cleanup_session_player(session, order[#order])
   end
+  for account_id in pairs(session.player_connections) do
+    detach_player_connections(session, account_id)
+  end
+  disconnect_all(session)
+  session.players = {}
+  session.player_order = {}
+  session.player_connections = {}
+  session.outbound = {}
+  session.command_remote = nil
+  session.gm_remote = nil
+  if session.purchase ~= nil then
+    pcall(session.purchase.dispose, session.purchase)
+  end
+  if session.persistence ~= nil then
+    pcall(session.persistence.dispose, session.persistence)
+  end
+  if session.runtime ~= nil then
+    pcall(session.runtime.dispose, session.runtime)
+  end
+  session.task_service = nil
+  session.players_service = nil
 end
 
 ---@param payload any
@@ -581,20 +628,21 @@ local function attach_player_connections(session, player, account_id)
   if session.players[account_id] == nil then
     session.players[account_id] = player
     session.player_order[#session.player_order + 1] = account_id
-    session.had_player = true
   else
     session.players[account_id] = player
   end
 
   local player_connections = {}
-  local lose_client = player.LoseClient
-  if lose_client ~= nil and lose_client.Connect ~= nil then
-    local connection = lose_client:Connect(function()
+  local ok_lose, lose_client = pcall(function()
+    return player.LoseClient
+  end)
+  if ok_lose and lose_client ~= nil and lose_client.Connect ~= nil then
+    local connection = safe_connect(lose_client, function()
       if active_session ~= session then
         return
       end
       if session.players[account_id] == player then
-        cleanup_session_player(session, account_id, true)
+        cleanup_session_player(session, account_id)
       end
     end)
     if connection ~= nil then
@@ -611,7 +659,7 @@ local function attach_player_connections(session, player, account_id)
     end
   end
   if gm_signal ~= nil and gm_signal.Connect ~= nil then
-    local connection = gm_signal:Connect(function(payload)
+    local connection = safe_connect(gm_signal, function(payload)
       if active_session ~= session then
         return
       end
@@ -627,6 +675,40 @@ local function attach_player_connections(session, player, account_id)
 
   session.player_connections[account_id] = player_connections
   return true
+end
+
+---@param channel_name string
+---@return ServerHostRemoteEvent?
+local function new_remote_event(channel_name)
+  local ok, remote = pcall(RemoteEvent.New, channel_name)
+  if not ok or (type(remote) ~= "table" and type(remote) ~= "userdata") then
+    return nil
+  end
+  ---@cast remote ServerHostRemoteEvent
+  return remote
+end
+
+-- 兼容 GetPlayers 返回数组或字典：按键字符串排序后遍历，避免无序 pairs 决定入场顺序。
+---@param online_players any
+---@return any[]
+local function collect_online_players(online_players)
+  local result = {}
+  if type(online_players) ~= "table" then
+    return result
+  end
+  local entries = {}
+  for key, player in pairs(online_players) do
+    if player ~= nil then
+      entries[#entries + 1] = { sort_key = tostring(key), player = player }
+    end
+  end
+  table.sort(entries, function(left, right)
+    return left.sort_key < right.sort_key
+  end)
+  for i = 1, #entries do
+    result[i] = entries[i].player
+  end
+  return result
 end
 
 -- 宿主编排挂载入口：幂等创建模拟、定时驱动与网络通道，重复调用不重复订阅。
@@ -673,22 +755,36 @@ function Host.mount()
     return false, "commodity_service_unavailable"
   end
   ---@type ServerHostRemoteEvent?
-  local command_remote = RemoteEvent.New(Protocol.CHANNELS.COMMAND)
-  if command_remote == nil then
+  local command_remote = new_remote_event(Protocol.CHANNELS.COMMAND)
+  if command_remote == nil
+    or command_remote.OnServerEvent == nil
+    or command_remote.OnServerEvent.Connect == nil
+  then
     return false, "remote_event_unavailable"
   end
 
-  local account_store = data_store_service:GetDataStore(ACCOUNT_STORE_NAME, DEFAULT_STORE_SCOPE)
+  local account_ok, account_store = pcall(
+    data_store_service.GetDataStore,
+    data_store_service,
+    ACCOUNT_STORE_NAME,
+    DEFAULT_STORE_SCOPE
+  )
   -- SE 无独立 OrderedDataStoreService，有序存储必须从 DataStoreService:GetOrderedDataStore 获取。
-  local kills_store = data_store_service:GetOrderedDataStore(
+  local kills_ok, kills_store = pcall(
+    data_store_service.GetOrderedDataStore,
+    data_store_service,
     KILLS_BOARD_STORE_NAME,
     DEFAULT_STORE_SCOPE
   )
-  local revives_store = data_store_service:GetOrderedDataStore(
+  local revives_ok, revives_store = pcall(
+    data_store_service.GetOrderedDataStore,
+    data_store_service,
     REVIVES_BOARD_STORE_NAME,
     DEFAULT_STORE_SCOPE
   )
-  if account_store == nil or kills_store == nil or revives_store == nil then
+  if not account_ok or not kills_ok or not revives_ok
+    or account_store == nil or kills_store == nil or revives_store == nil
+  then
     return false, "data_store_unavailable"
   end
 
@@ -715,7 +811,6 @@ function Host.mount()
     outbound = {},
     connections = {},
     gm_seq = 0,
-    had_player = false,
   }
   local purchase = Purchase.new({
     persistence = persistence,
@@ -849,23 +944,25 @@ function Host.mount()
 
   for i = 1, #SERVER_TO_CLIENT_CHANNELS do
     local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
-    ---@type ServerHostRemoteEvent?
-    local remote = RemoteEvent.New(channel_name)
+    local remote = new_remote_event(channel_name)
     if remote == nil then
-      purchase:dispose()
-      persistence:dispose()
-      runtime:dispose()
+      dispose_server_session(session)
       return false, "remote_event_unavailable"
     end
     session.outbound[channel_name] = remote
   end
 
-  active_session = session
-
-  local function on_player_joined(player)
-    if active_session ~= session then
-      return
+  -- 开发期 GM 专用通道：仅开发构建创建；生产构建不存在该 RemoteEvent，玩家无法伪造 GM 指令。
+  if dev_gm_enabled() then
+    local gm_remote = new_remote_event(DEV_GM_CHANNEL)
+    if gm_remote == nil or gm_remote.OnServerEvent == nil then
+      dispose_server_session(session)
+      return false, "remote_event_unavailable"
     end
+    session.gm_remote = gm_remote
+  end
+
+  local function join_player(player)
     local account_id = resolve_account_id(player)
     if account_id == nil then
       return
@@ -879,67 +976,51 @@ function Host.mount()
     end
   end
 
-  local player_added_connection = players_service.PlayerAdded:Connect(on_player_joined)
-  session.connections[#session.connections + 1] = player_added_connection
-  local player_removing_connection = players_service.PlayerRemoving:Connect(function(player)
+  local function on_player_joined(player)
     if active_session ~= session then
       return
     end
-    local account_id = resolve_account_id(player)
-    if account_id ~= nil and session.players[account_id] == player then
-      cleanup_session_player(session, account_id, true)
-    end
-  end)
-  session.connections[#session.connections + 1] = player_removing_connection
-
-  local online_players = players_service:GetPlayers()
-  if type(online_players) == "table" then
-    for i = 1, #online_players do
-      on_player_joined(online_players[i])
-    end
+    pcall(join_player, player)
   end
 
-  local command_connection = command_remote.OnServerEvent:Connect(function(player, payload)
-    if active_session ~= session then
-      return
-    end
-    local account_id = resolve_account_id(player)
-    if account_id == nil then
-      return
-    end
-    run_spawned(task_service, function()
+  local connected = track_connect(session, players_service.PlayerAdded, on_player_joined)
+    and track_connect(session, players_service.PlayerRemoving, function(player)
       if active_session ~= session then
         return
       end
-      attach_player_connections(session, player, account_id)
-      local status = persistence:get_status(account_id)
-      if status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED then
-        local load_ok, load_err = load_session_account(session, account_id)
-        if not load_ok then
-          return false, load_err
-        end
-        status = persistence:get_status(account_id)
+      local account_id = resolve_account_id(player)
+      if account_id ~= nil and session.players[account_id] == player then
+        cleanup_session_player(session, account_id)
       end
-      if status ~= Persistence.STATUS.LOADED then
-        return false, "account_loading"
-      end
-      return runtime:receive_wire(account_id, payload)
     end)
-  end)
-  session.connections[#session.connections + 1] = command_connection
-
-  -- 开发期 GM 专用通道：仅开发构建创建；生产构建不存在该 RemoteEvent，玩家无法伪造 GM 指令。
-  if dev_gm_enabled() then
-    ---@type ServerHostRemoteEvent?
-    local gm_remote = RemoteEvent.New(DEV_GM_CHANNEL)
-    if gm_remote == nil then
-      purchase:dispose()
-      persistence:dispose()
-      runtime:dispose()
-      return false, "remote_event_unavailable"
-    end
-    session.gm_remote = gm_remote
-    local gm_connection = gm_remote.OnServerEvent:Connect(function(player, payload)
+    and track_connect(session, command_remote.OnServerEvent, function(player, payload)
+      if active_session ~= session then
+        return
+      end
+      local account_id = resolve_account_id(player)
+      if account_id == nil then
+        return
+      end
+      run_spawned(task_service, function()
+        if active_session ~= session then
+          return
+        end
+        attach_player_connections(session, player, account_id)
+        local status = persistence:get_status(account_id)
+        if status == Persistence.STATUS.UNLOADED or status == Persistence.STATUS.LOAD_FAILED then
+          local load_ok, load_err = load_session_account(session, account_id)
+          if not load_ok then
+            return false, load_err
+          end
+          status = persistence:get_status(account_id)
+        end
+        if status ~= Persistence.STATUS.LOADED then
+          return false, "account_loading"
+        end
+        return runtime:receive_wire(account_id, payload)
+      end)
+    end)
+    and (session.gm_remote == nil or track_connect(session, session.gm_remote.OnServerEvent, function(player, payload)
       if active_session ~= session then
         return
       end
@@ -962,12 +1043,8 @@ function Host.mount()
         attach_player_connections(session, player, account_id)
         return submit_gm_payload(session, account_id, raw_fields)
       end)
-    end)
-    session.connections[#session.connections + 1] = gm_connection
-  end
-
-  local purchase_connection = commodity_service.GoodsPurchaseCompleted:Connect(
-    function(goods_id, goods_num, player)
+    end))
+    and track_connect(session, commodity_service.GoodsPurchaseCompleted, function(goods_id, goods_num, player)
       if active_session ~= session then
         return
       end
@@ -981,18 +1058,30 @@ function Host.mount()
         end
         return purchase:on_purchase_completed(account_id, goods_id, goods_num)
       end)
-    end
-  )
-  session.connections[#session.connections + 1] = purchase_connection
+    end)
+    and track_connect(session, run_service.Heartbeat, function(delta_seconds)
+      if active_session ~= session then
+        return
+      end
+      runtime:advance(delta_seconds)
+    end)
 
-  local heartbeat_connection = run_service.Heartbeat:Connect(function(delta_seconds)
-    if active_session ~= session then
-      return
-    end
-    runtime:advance(delta_seconds)
-  end)
-  session.connections[#session.connections + 1] = heartbeat_connection
+  if not connected then
+    dispose_server_session(session)
+    return false, "host_connect_failed"
+  end
 
+  local players_ok, online_players = pcall(players_service.GetPlayers, players_service)
+  if not players_ok then
+    dispose_server_session(session)
+    return false, "get_players_failed"
+  end
+  local initial_players = collect_online_players(online_players)
+  for i = 1, #initial_players do
+    pcall(join_player, initial_players[i])
+  end
+
+  active_session = session
   return true
 end
 
@@ -1004,27 +1093,7 @@ function Host.dispose()
     return true
   end
   active_session = nil
-  local order = session.player_order
-  while order ~= nil and #order > 0 do
-    cleanup_session_player(session, order[#order])
-  end
-  for account_id in pairs(session.player_connections) do
-    detach_player_connections(session, account_id)
-  end
-  disconnect_all(session)
-  session.players = {}
-  session.player_order = {}
-  session.player_connections = {}
-  session.outbound = {}
-  session.command_remote = nil
-  session.gm_remote = nil
-  session.task_service = nil
-  session.players_service = nil
-  if session.purchase ~= nil then
-    session.purchase:dispose()
-  end
-  session.persistence:dispose()
-  session.runtime:dispose()
+  dispose_server_session(session)
   return true
 end
 
