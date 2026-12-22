@@ -808,7 +808,7 @@ describe("server.arena 公开门面：NPC AI 攻击技能释放", function()
 end)
 
 describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
-  it("固定种子脚本化：当前目标被移除后在非决策拍立即重选最近目标", function()
+  local function replace_target_on_side(side)
     local rng = new_script_rng()
     local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
     spawn_observer(sim, rng)
@@ -840,8 +840,8 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     local to_a_11 = direction_angle(npc11.x_m, npc11.y_m, target_a_x_m, target_a_y_m)
     local dir_a_x = math.cos(to_a_11)
     local dir_a_y = math.sin(to_a_11)
-    local target_b_x_m = npc11.x_m - dir_a_y * 4
-    local target_b_y_m = npc11.y_m + dir_a_x * 4
+    local target_b_x_m = npc11.x_m - dir_a_y * 4 * side
+    local target_b_y_m = npc11.y_m + dir_a_x * 4 * side
     rng:push_int(FOOD1_ROLL)
     rng:push_float(unit_for_natural_x(target_b_x_m))
     rng:push_float(unit_for_natural_y(target_b_y_m))
@@ -878,12 +878,22 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     assert.is_false(is_decision_tick(15))
     local npc15 = assert(find_snake(sim:snapshot(), npc_id))
     local to_b_15 = direction_angle(npc15.x_m, npc15.y_m, target_b_x_m, target_b_y_m)
+    local desired_turn = angle_delta(npc14.heading_rad, to_b_14)
+    local turn_limit = math.rad(12)
+    assert.is_true(math.abs(desired_turn) > turn_limit)
+    assert.is_near(desired_turn > 0 and turn_limit or -turn_limit,
+      angle_delta(npc14.heading_rad, npc15.heading_rad), 1e-9)
     assert.is_true(
       math.abs(angle_delta(npc15.heading_rad, to_b_15))
         < math.abs(angle_delta(npc14.heading_rad, to_b_14)),
       "目标 A 被移除后应立即转向最近目标 B"
     )
     assert.is_not_nil(find_pickup(sim:snapshot(), target_b_id))
+  end
+
+  it("固定种子脚本化：当前目标被移除后在非决策拍立即重选最近目标", function()
+    replace_target_on_side(1)
+    replace_target_on_side(-1)
   end)
 
   it("固定种子脚本化：持有技能时跳过更近的 SkillPickup，改选合法食物目标", function()
@@ -909,8 +919,8 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
 
     step_to(sim, 11)
     local npc11 = assert(find_snake(sim:snapshot(), npc_id))
-    local gold_x_m = npc11.x_m - math.cos(npc11.heading_rad) * 1.5
-    local gold_y_m = npc11.y_m - math.sin(npc11.heading_rad) * 1.5
+    local gold_x_m = npc11.x_m + math.sin(npc11.heading_rad) * 3
+    local gold_y_m = npc11.y_m - math.cos(npc11.heading_rad) * 3
     rng:push_int(901)
     rng:push_float(unit_for_natural_x(gold_x_m))
     rng:push_float(unit_for_natural_y(gold_y_m))
@@ -968,6 +978,9 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     assert.is_true(is_decision_tick(24))
     local npc24 = assert(find_snake(sim:snapshot(), npc_id))
     local to_food_24 = direction_angle(npc24.x_m, npc24.y_m, food_x_m, food_y_m)
+    local to_gold_24 = direction_angle(npc24.x_m, npc24.y_m, gold_x_m, gold_y_m)
+    assert.is_true(angle_delta(npc24.heading_rad, to_food_24) > 0)
+    assert.is_true(angle_delta(npc24.heading_rad, to_gold_24) < 0)
     assert.are.equal(25, sim:step())
     local npc25 = assert(find_snake(sim:snapshot(), npc_id))
     local to_food_25 = direction_angle(npc25.x_m, npc25.y_m, food_x_m, food_y_m)
@@ -982,24 +995,23 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
   end)
 
   it("固定种子脚本化：其他 NPC 将敌方 DisguiseMine 当作可追逐目标", function()
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
+    local function after_cast(roll)
+      local rng = new_script_rng()
+      local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
+      spawn_observer(sim, rng)
+      step_to(sim, 5)
+      local placer = assert(find_isolated_npc(sim:snapshot(), 20, 25))
+      rng:push_int(roll)
+      rng:push_float(unit_for_natural_x(placer.x_m + math.cos(placer.heading_rad) * BASE_STEP_M))
+      rng:push_float(unit_for_natural_y(placer.y_m + math.sin(placer.heading_rad) * BASE_STEP_M))
+      step_to(sim, 7)
+      local pickups = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+      assert.are.equal(1, #pickups)
+      assert.are.equal(placer.entity_id, pickups[1].entity_id)
+      return sim, placer.entity_id
+    end
 
-    local snapshot5 = sim:snapshot()
-    local placer = assert(find_isolated_npc(snapshot5, 20, 25))
-    local placer_id = placer.entity_id
-    local predicted_x_m = placer.x_m + math.cos(placer.heading_rad) * BASE_STEP_M
-    local predicted_y_m = placer.y_m + math.sin(placer.heading_rad) * BASE_STEP_M
-    rng:push_int(990)
-    rng:push_float(unit_for_natural_x(predicted_x_m))
-    rng:push_float(unit_for_natural_y(predicted_y_m))
-    assert.are.equal(6, sim:step())
-    assert.are.equal(7, sim:step())
-    local pickups = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
-    assert.are.equal(1, #pickups)
-    assert.are.equal(placer_id, pickups[1].entity_id)
+    local sim, placer_id = after_cast(990)
 
     local snapshot7 = sim:snapshot()
     local mine = nil
@@ -1045,9 +1057,13 @@ describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
     )
     step_to(sim, 15)
     local owner = assert(find_snake(sim:snapshot(), placer_id))
-    local own_mine_angle = direction_angle(owner.x_m, owner.y_m, mine.x_m, mine.y_m)
-    assert.is_true(math.abs(angle_delta(owner.heading_rad, own_mine_angle)) > 1.8,
-      "放置者不应掉头追逐自己的 DisguiseMine")
+    local control, control_id = after_cast(870)
+    assert.are.equal(Protocol.PLACED_KINDS.AUTO_TURRET, control:snapshot().placed[1].kind)
+    step_to(control, 15)
+    local control_owner = assert(find_snake(control:snapshot(), control_id))
+    assert.is_near(control_owner.heading_rad, owner.heading_rad, 1e-9, "放置者不应追逐自身地雷")
+    assert.is_near(control_owner.x_m, owner.x_m, 1e-9)
+    assert.is_near(control_owner.y_m, owner.y_m, 1e-9)
     local still_there = false
     for _, placed in ipairs(sim:snapshot().placed) do
       if placed.entity_id == mine.entity_id then
