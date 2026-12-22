@@ -49,6 +49,106 @@ describe("双端协议与安全编解码", function()
     }, Protocol.PLATFORM_LEADERBOARD_BOARDS.COINS)
   end)
 
+  it("十三种消息类型线名与公开常量、编码字节及原始报文解码一致", function()
+    local cases = {
+      {
+        key = "ENTER_ROOM", wire_type = "enter_room", seq = 1,
+        fields = { request_id = "lit-enter" },
+        expected = '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"lit-enter"}',
+      },
+      {
+        key = "SELECT_COLOR", wire_type = "select_color", seq = 2,
+        fields = { request_id = "lit-color", color_index = 3 },
+        expected = '{"version":2,"channel":"snake:command","type":"select_color","seq":2,"request_id":"lit-color","color_index":3}',
+      },
+      {
+        key = "DIRECTION_INPUT", wire_type = "direction_input", seq = 3,
+        fields = { direction_x = 0.25, direction_y = -0.75 },
+        expected = '{"version":2,"channel":"snake:command","type":"direction_input","seq":3,"direction_x":0.25,"direction_y":-0.75}',
+      },
+      {
+        key = "CAST_SKILL", wire_type = "cast_skill", seq = 4,
+        fields = { request_id = "lit-cast", skill = "InkBomb" },
+        expected = '{"version":2,"channel":"snake:command","type":"cast_skill","seq":4,"request_id":"lit-cast","skill":"InkBomb"}',
+      },
+      {
+        key = "CHOOSE_REVIVE", wire_type = "choose_revive", seq = 5,
+        fields = { request_id = "lit-revive", mode = "free" },
+        expected = '{"version":2,"channel":"snake:command","type":"choose_revive","seq":5,"request_id":"lit-revive","mode":"free"}',
+      },
+      {
+        key = "PURCHASE_REQUEST", wire_type = "purchase_request", seq = 6,
+        fields = { request_id = "lit-buy", product = "SNAKE_BODY" },
+        expected = '{"version":2,"channel":"snake:command","type":"purchase_request","seq":6,"request_id":"lit-buy","product":"SNAKE_BODY"}',
+      },
+      {
+        key = "GM_COMMAND", wire_type = "gm_command", seq = 7,
+        fields = { request_id = "lit-gm", action = "notify" },
+        expected = '{"version":2,"channel":"snake:command","type":"gm_command","seq":7,"request_id":"lit-gm","action":"notify"}',
+      },
+      {
+        key = "SNAPSHOT", wire_type = "snapshot", seq = 8,
+        fields = {
+          tick = 7, snakes = {}, pickups = {}, placed = {},
+          projectiles = {}, effects = {}, revive_waiting = {},
+        },
+        expected = '{"version":2,"channel":"snake:snapshot","type":"snapshot","seq":8,"tick":7,"snakes":[],"pickups":[],"placed":[],"projectiles":[],"effects":[],"revive_waiting":[]}',
+      },
+      {
+        key = "EVENT", wire_type = "event", seq = 9,
+        fields = {
+          events = {
+            { event_type = "kill", tick = 9, killer_id = 1, victim_id = 2, cause = "wall" },
+          },
+        },
+        expected = '{"version":2,"channel":"snake:event","type":"event","seq":9,"events":[{"event_type":"kill","tick":9,"killer_id":1,"victim_id":2,"cause":"wall"}]}',
+      },
+      {
+        key = "REVIVE_COUNTDOWN", wire_type = "revive_countdown", seq = 10,
+        fields = {
+          entity_id = 5, remaining_ticks = 10, total_ticks = 30, session_revive_count = 1,
+          available_modes = { "free" }, death_x_m = 0, death_y_m = 0,
+        },
+        expected = '{"version":2,"channel":"snake:revive","type":"revive_countdown","seq":10,"entity_id":5,"remaining_ticks":10,"total_ticks":30,"session_revive_count":1,"available_modes":["free"],"death_x_m":0,"death_y_m":0}',
+      },
+      {
+        key = "REVIVE_RESULT", wire_type = "revive_result", seq = 11,
+        fields = { request_id = "lit-rev-res", entity_id = 5, mode = "free", ok = true },
+        expected = '{"version":2,"channel":"snake:revive","type":"revive_result","seq":11,"request_id":"lit-rev-res","entity_id":5,"mode":"free","ok":true}',
+      },
+      {
+        key = "PURCHASE_RESULT", wire_type = "purchase_result", seq = 12,
+        fields = {
+          request_id = "lit-buy-res", entity_id = 5, product = "SPEED", ok = true,
+          level = 1, max_level = 10, cost = 20, currency = "gold_beans", balance = 80,
+        },
+        expected = '{"version":2,"channel":"snake:shop","type":"purchase_result","seq":12,"request_id":"lit-buy-res","entity_id":5,"product":"SPEED","ok":true,"level":1,"max_level":10,"cost":20,"currency":"gold_beans","balance":80}',
+      },
+      {
+        key = "LEADERBOARD", wire_type = "leaderboard", seq = 13,
+        fields = {
+          board = "revives", data_version = 3,
+          entries = {
+            { rank = 1, account_id = "acc-1", value = 9 },
+            { rank = 2, account_id = "acc-2", value = 4 },
+          },
+        },
+        expected = '{"version":2,"channel":"snake:leaderboard","type":"leaderboard","seq":13,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
+      },
+    }
+    for _, entry in ipairs(cases) do
+      local message_type = Protocol.MESSAGE_TYPES[entry.key]
+      assert.are.equal(entry.wire_type, message_type, entry.key)
+      local message = Protocol.new_message(message_type, entry.seq, entry.fields)
+      assert.is_table(message, entry.key)
+      assert.are.equal(entry.expected, encode_ok(message), entry.key)
+      local decoded = decode_ok(entry.expected)
+      assert.are.equal(entry.wire_type, decoded.type, entry.key)
+      assert.are.same(message, decoded, entry.key)
+      assert.are.equal(entry.expected, encode_ok(decoded), entry.key)
+    end
+  end)
+
   it("进房指令可编解码往返并保留版本、通道、序号与请求 ID", function()
     local message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 7, {
       request_id = "acc-1:req-7",
@@ -784,7 +884,20 @@ describe("双端协议与安全编解码", function()
       },
     })
     local normalized = round_trip(event)
+    assert.is_number(normalized.events[1].heading_rad)
     assert.is_near(-math.pi + 0.5, normalized.events[1].heading_rad, 1e-12)
+    assert.are.equal(
+      '{"version":2,"channel":"snake:event","type":"event","seq":1,"events":[{"event_type":"skill_cast","tick":1,"entity_id":1,"skill":"Scalpel","x_m":0,"y_m":0,"heading_rad":-2.641592653589793}]}',
+      encode_ok(event)
+    )
+
+    local raw_skill_cast = '{"version":2,"channel":"snake:event","type":"event","seq":2,'
+      .. '"events":[{"event_type":"skill_cast","tick":3,"entity_id":1,"skill":"Scalpel",'
+      .. '"x_m":0,"y_m":0,"heading_rad":4}]}'
+    local raw_decoded = decode_ok(raw_skill_cast)
+    local raw_heading = raw_decoded.events[1].heading_rad
+    assert.is_number(raw_heading)
+    assert.is_near(4 - 2 * math.pi, raw_heading, 1e-12)
 
     local nan = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 1, {
       direction_x = 0 / 0,
@@ -814,7 +927,6 @@ describe("双端协议与安全编解码", function()
       '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"\\u12"}',
       '{"version":NaN}',
       "[",
-      string.rep("[", Protocol.LIMITS.MAX_JSON_DEPTH + 5),
     }
     for _, payload in ipairs(malformed) do
       local ok, decoded, err = pcall(Protocol.decode, payload)
@@ -838,6 +950,57 @@ describe("双端协议与安全编解码", function()
     decoded, err = Protocol.decode('{"version":2e999}')
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.MALFORMED_WIRE, err)
+
+    local function depth_envelope(nesting)
+      return '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,'
+        .. '"request_id":"depth-ctrl","extra":'
+        .. string.rep("[", nesting) .. string.rep("]", nesting) .. "}"
+    end
+    local shallow, shallow_err = Protocol.decode(depth_envelope(Protocol.LIMITS.MAX_JSON_DEPTH))
+    assert.is_nil(shallow)
+    assert.are.equal(Protocol.ERRORS.UNKNOWN_FIELD, shallow_err)
+
+    local ok, deep, deep_err = pcall(
+      Protocol.decode, depth_envelope(Protocol.LIMITS.MAX_JSON_DEPTH + 1)
+    )
+    assert.is_true(ok)
+    assert.is_nil(deep)
+    assert.are.equal(Protocol.ERRORS.MALFORMED_WIRE, deep_err)
+  end)
+
+  it("GM 文本长度边界覆盖省略、1/128 字节正例与 0/129 字节负例", function()
+    local function gm_with_text(text, has_text)
+      local fields = {
+        request_id = "gm-text-limit",
+        action = "notify",
+        target_id = 2,
+      }
+      if has_text then
+        fields.text = text
+      end
+      return Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 1, fields)
+    end
+
+    local omitted = round_trip(gm_with_text(nil, false))
+    assert.is_nil(omitted.text)
+    for _, text in ipairs({ string.rep("a", 1), string.rep("a", 128), string.rep("中", 42) .. "ab" }) do
+      local decoded = round_trip(gm_with_text(text, true))
+      assert.are.equal(text, decoded.text)
+    end
+
+    for _, length in ipairs({ 0, 129 }) do
+      local message = gm_with_text(string.rep("a", length), true)
+      local encoded, encode_err = Protocol.encode(message)
+      assert.is_nil(encoded)
+      assert.are.equal(Protocol.ERRORS.INVALID_FIELD, encode_err)
+
+      local raw = '{"version":2,"channel":"snake:command","type":"gm_command","seq":1,'
+        .. '"request_id":"gm-text-limit","action":"notify","text":"'
+        .. string.rep("a", length) .. '"}'
+      local decoded, decode_err = Protocol.decode(raw)
+      assert.is_nil(decoded)
+      assert.are.equal(Protocol.ERRORS.INVALID_FIELD, decode_err)
+    end
   end)
 
   it("字符串字段的转义、中文与 Unicode 码点可安全往返", function()
@@ -1066,11 +1229,13 @@ describe("双端协议与安全编解码", function()
   it("公开协议常量表为隔离副本，外部修改不污染内部编解码与限频", function()
     local original_channel = Protocol.CHANNELS.COMMAND
     local original_max_entity = Protocol.LIMITS.MAX_ENTITY_ID
+    local original_max_seq = Protocol.LIMITS.MAX_SEQ
     local rate_key = Protocol.MESSAGE_TYPES.DIRECTION_INPUT
     local original_capacity = Protocol.RATE_LIMITS[rate_key].capacity
     local ok, failure = pcall(function()
       Protocol.CHANNELS.COMMAND = "hacked"
       Protocol.LIMITS.MAX_ENTITY_ID = 1
+      Protocol.LIMITS.MAX_SEQ = 1
       Protocol.RATE_LIMITS[rate_key].capacity = 99
 
       local enter = round_trip(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
@@ -1078,11 +1243,17 @@ describe("双端协议与安全编解码", function()
       }))
       assert.are.equal(original_channel, enter.channel)
 
-      local select = round_trip(Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      local gm = round_trip(Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 2, {
         request_id = "isolated-2",
-        color_index = 12,
+        action = "kill",
+        target_id = 2,
       }))
-      assert.are.equal(12, select.color_index)
+      assert.are.equal(2, gm.target_id)
+
+      local seq_two = round_trip(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 2, {
+        request_id = "isolated-seq-2",
+      }))
+      assert.are.equal(2, seq_two.seq)
 
       local gate = Protocol.CommandGate.new()
       assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("acc-1", Protocol.new_message(
@@ -1097,6 +1268,7 @@ describe("双端协议与安全编解码", function()
     end)
     Protocol.CHANNELS.COMMAND = original_channel
     Protocol.LIMITS.MAX_ENTITY_ID = original_max_entity
+    Protocol.LIMITS.MAX_SEQ = original_max_seq
     Protocol.RATE_LIMITS[rate_key].capacity = original_capacity
     assert.is_true(ok, tostring(failure))
   end)
@@ -1123,6 +1295,24 @@ describe("双端协议与安全编解码", function()
           request_id = "golden-enter-1",
         }),
         expected = '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"golden-enter-1"}',
+      },
+      {
+        message = Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 8, {
+          direction_x = 0.25,
+          direction_y = -0.75,
+        }),
+        expected = '{"version":2,"channel":"snake:command","type":"direction_input","seq":8,"direction_x":0.25,"direction_y":-0.75}',
+      },
+      {
+        message = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 9, {
+          board = "revives",
+          data_version = 3,
+          entries = {
+            { rank = 1, account_id = "acc-1", value = 9 },
+            { rank = 2, account_id = "acc-2", value = 4 },
+          },
+        }),
+        expected = '{"version":2,"channel":"snake:leaderboard","type":"leaderboard","seq":9,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
       },
       {
         message = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 2, {
