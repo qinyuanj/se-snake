@@ -83,7 +83,7 @@ end
 ---@return ClientBootstrapRemoteEvent?
 local function new_client_remote(channel_name)
   local ok, remote = pcall(RemoteEvent.New, channel_name)
-  if not ok or (type(remote) ~= "table" and type(remote) ~= "userdata") then
+  if not ok or remote == nil then
     return nil
   end
   ---@cast remote ClientBootstrapRemoteEvent
@@ -970,7 +970,7 @@ local function is_vector3_component_writable()
   probed_vector3_new = Vector3.New
   vector3_component_writable = false
   local vec = new_vector3(0, 0, 0)
-  if type(vec) == "table" or type(vec) == "userdata" then
+  if vec ~= nil then
     local ok, matched = pcall(function()
       vec.x = 1
       return vec.x == 1

@@ -341,6 +341,19 @@ local function append(lines, more)
   for _, line in ipairs(more or {}) do lines[#lines + 1] = line end
 end
 
+local function planned_realm_deletes(p)
+  local realms, out, seen = set_of(M.REALMS), {}, {}
+  for _, rel in ipairs(p.changes.delete or {}) do
+    local path = tostring(rel):gsub("\\", "/"):gsub("/+$", "")
+    local realm = path:match("^([^/]+)/")
+    if realm and realms[realm] and not seen[path] then
+      seen[path] = true
+      out[#out + 1] = path
+    end
+  end
+  return out
+end
+
 local function stop(status, lines, msg, extra)
   local res = extra or {}
   res.status = status
@@ -367,7 +380,11 @@ function M.apply(p, ctx, opts)
       .. " 项删除；请复核后同时提供 --allow-delete，当前未写入任何文件")
   end
 
-  local editor_opts = { allow_delete = allow_delete, realms = M.REALMS }
+  local editor_opts = {
+    allow_delete = allow_delete,
+    realms = M.REALMS,
+    expected_owned = planned_realm_deletes(p),
+  }
   if not p.clean then
     local pre = ctx.finalize.preflight(p.ws, editor_opts)
     if type(pre) ~= "table" then return stop("failed", lines, "编辑器预检返回值无效，未写入任何文件") end

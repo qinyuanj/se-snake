@@ -1,6 +1,10 @@
 local FakeWorld = {}
 
-function FakeWorld.install(fake)
+-- options.vector3_class_name 可选：设置后通过 FakeHost:tag_engine_type 标记生成的向量类名，
+-- 向量本身仍是可写 .x/.y/.z 的普通 table。
+function FakeWorld.install(fake, options)
+  options = options or {}
+  local vector3_class_name = options.vector3_class_name
   fake.enums.SkinSlotIndex = { ALL = 0, SLOT_1 = 1 }
   fake.enums.ModelColorIndex = { MODEL_COLOR_1 = 1 }
   local world = {
@@ -26,7 +30,11 @@ function FakeWorld.install(fake)
   _G.Vector3 = {
     New = function(x, y, z)
       world.vector3_calls = world.vector3_calls + 1
-      return { x = x, y = y, z = z }
+      local vec = { x = x, y = y, z = z }
+      if vector3_class_name ~= nil and fake ~= nil and fake.tag_engine_type ~= nil then
+        fake:tag_engine_type(vec, vector3_class_name)
+      end
+      return vec
     end,
   }
   _G.Color3 = {
@@ -56,6 +64,8 @@ function FakeWorld.install(fake)
         Scale = values.Scale,
         ModelVisible = values.ModelVisible,
         ModelAlpha = 1,
+        UseSkinList = false,
+        ModelColor1 = { r = 247, g = 161, b = 161 },
       }
       function unit:SetRenderMeshWithDefaultSkin(mesh_id)
         self.mesh_attempts[#self.mesh_attempts + 1] = mesh_id

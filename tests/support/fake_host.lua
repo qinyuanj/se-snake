@@ -77,6 +77,7 @@ function FakeHost.new()
     _prev_game = nil,
     _prev_remote_event = nil,
     _prev_enums = nil,
+    _engine_types = setmetatable({}, { __mode = "k" }),
   }, FakeHost)
 
   self.heartbeat = Signal.new()
@@ -215,6 +216,44 @@ end
 function FakeHost:set_player(player)
   self.local_player = player
   self.players_service.LocalPlayer = player
+end
+
+-- 用弱键标记宿主 fake 对象的引擎类名，不在 fake 对象表上写入任何标记字段。
+function FakeHost:tag_engine_type(value, class_name)
+  assert(value ~= nil, "tag_engine_type 需要非 nil 对象")
+  self._engine_types[value] = class_name
+  return value
+end
+
+-- 临时包装 _G.type 模拟 SE 引擎按类名返回类型；无论回调返回或抛错都恢复原 _G.type。
+-- 支持 with_engine_type(fn)（仅查弱键标记）或 with_engine_type(custom_fn, fn)。
+function FakeHost:with_engine_type(engine_type_fn, fn)
+  if fn == nil then
+    fn = engine_type_fn
+    engine_type_fn = nil
+  end
+  assert(type(fn) == "function", "with_engine_type 需要回调函数")
+  local original_type = _G.type
+  local engine_types = self._engine_types
+  _G.type = function(value)
+    if engine_type_fn ~= nil then
+      local custom = engine_type_fn(value, original_type)
+      if custom ~= nil then
+        return custom
+      end
+    end
+    local tagged = engine_types[value]
+    if tagged ~= nil then
+      return tagged
+    end
+    return original_type(value)
+  end
+  local results = table.pack(pcall(fn))
+  _G.type = original_type
+  if not results[1] then
+    error(results[2], 0)
+  end
+  return table.unpack(results, 2, results.n)
 end
 
 function FakeHost:advance_time(delta_seconds)

@@ -10,6 +10,7 @@ local EXPECTED_COMMANDS = {
   "sync",
   "docs",
   "editor",
+  "smoke",
   "screenshot",
   "emmylua",
   "git-hook-init",
@@ -23,14 +24,14 @@ local function run_cli(args)
 end
 
 describe("CLI", function()
-  it("公开命令封闭为有序 9 个子命令且每项都有模块与摘要", function()
+  it("公开命令封闭为有序 10 个子命令且每项都有模块与摘要", function()
     local names = {}
     for _, command in ipairs(cli.commands) do
       names[#names + 1] = command.name
       assert.is_string(command.mod)
       assert.is_string(command.summary)
     end
-    assert.are.equal(9, #names)
+    assert.are.equal(10, #names)
     assert.are.same(EXPECTED_COMMANDS, names)
   end)
 
@@ -45,7 +46,7 @@ describe("CLI", function()
     end
   end)
 
-  it("九个子命令 --help 都从真实入口退出 0 并打印用法", function()
+  it("十个子命令 --help 都从真实入口退出 0 并打印用法", function()
     for _, name in ipairs(EXPECTED_COMMANDS) do
       local code, out = run_cli({ name, "--help" })
       assert.are.equal(0, code, name .. ": " .. out)
