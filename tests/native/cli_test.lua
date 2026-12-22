@@ -9,6 +9,7 @@ local EXPECTED_COMMANDS = {
   "sync",
   "docs",
   "editor",
+  "smoke",
   "screenshot",
   "emmylua",
   "git-hook-init",
@@ -45,7 +46,7 @@ describe("CLI", function()
     end
   end)
 
-  it("九个子命令 --help 都从真实入口退出 0 并打印用法", function()
+  it("十个子命令 --help 都从真实入口退出 0 并打印用法", function()
     for _, name in ipairs(EXPECTED_COMMANDS) do
       local code, out = run_cli({ name, "--help" })
       assert.are.equal(0, code, name .. ": " .. out)

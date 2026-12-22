@@ -2,19 +2,24 @@
 -- 不为某张地图或某类启动失败做特殊分支；失败时只报告 status 摘要和通用下一步。
 local seam = require("tools.seam")
 local dkjson = require("dkjson")
+local workspace = require("tools.eggy_workspace")
 
 local M = {}
 
 function M.usage()
   return table.concat({
-    "用法: lua tools/cli.lua editor [open|status|stop] [选项]",
+    "用法: lua tools/cli.lua editor [open|status|stop|code-diff|code-push] [选项]",
     "",
     "  open              启动编辑器并打开地图（缺省动作）；已打开时直接返回",
     "  status            查看编辑器与地图是否就绪",
     "  stop <target>     停止实例，target 为 pid 或 http port",
+    "  code-diff         对宿主工作区执行 code diff --json",
+    "  code-push         对宿主工作区执行安全的 code push --json（不带 --delete，删除走 deploy）",
+    "  --workspace <路径> 指定宿主 LuaSource 工程绝对路径（优先于 EGGY_WORKSPACE 与 .eggy-workspace）",
     "  --map <id|目录>   指定地图；省略时取 map_ledger 中最近更新的 SE 地图",
     "  --wait <秒>       open 等待就绪的秒数，默认 120",
     "示例: lua tools/cli.lua editor open --map 6aab8e60ee615830184f4963",
+    "      lua tools/cli.lua editor code-diff",
   }, "\n") .. "\n"
 end
 
@@ -130,14 +135,69 @@ function M.stop(target)
   return 0
 end
 
-function M.main(args)
+local function resolve_code_workspace(override, repo_root)
+  local ws
+  if override ~= nil then
+    ws = tostring(override):match("^%s*(.-)%s*$")
+    if ws == "" then return nil, "--workspace 路径不能为空" end
+    ws = seam.normalize(ws)
+    if not seam.is_absolute(ws) then return nil, "--workspace 必须是绝对路径: " .. ws end
+  else
+    local root = seam.normalize(repo_root or seam.absolute(".") or ".")
+    if not root:match("^%a:/$") and root ~= "/" then root = root:gsub("/+$", "") end
+    local err
+    ws, err = workspace.resolve({ config_path = root .. "/" .. workspace.CONFIG_FILE })
+    if not ws then return nil, err end
+    ws = seam.normalize(ws)
+  end
+  if not ws:match("^%a:/$") and ws ~= "/" then ws = ws:gsub("/+$", "") end
+  local manifest = ws .. "/eggy.json"
+  if not seam.exists(manifest) or seam.is_dir(manifest) then
+    return nil, "宿主工作区缺少 eggy.json（或不是编辑器绑定的 Lua 工程）: " .. ws
+  end
+  return ws
+end
+
+local function run_code_command(subcommand, opts)
+  opts = opts or {}
+  local ws, ws_err = resolve_code_workspace(opts.workspace, opts.repo_root)
+  if not ws then
+    io.stderr:write("editor: " .. tostring(ws_err) .. "\n")
+    return 2
+  end
+  local exe, err = editor_cli()
+  if not exe then
+    io.stderr:write("editor: " .. tostring(err) .. "\n")
+    return 1
+  end
+  local code, out, err_out = seam.capture_split({
+    argv = { exe, "--json", "code", subcommand, "--workspace", ws },
+  })
+  if out and out ~= "" then
+    io.write(out)
+    if not out:match("\n$") then io.write("\n") end
+  end
+  if err_out and err_out ~= "" then io.stderr:write(err_out) end
+  return tonumber(code) or 1
+end
+
+function M.code_diff(opts) return run_code_command("diff", opts) end
+function M.code_push(opts) return run_code_command("push", opts) end
+
+function M.main(args, env)
   args = args or {}
-  local action, target, wait = "open", nil, 120
+  local action, target, wait, ws_override = "open", nil, 120, nil
   local i = 1
   while i <= #args do
     local a = args[i]
     if a == "--help" or a == "-h" then io.write(M.usage()); return 0
-    elseif a == "open" or a == "status" or a == "stop" then action = a
+    elseif a == "open" or a == "status" or a == "stop"
+      or a == "code-diff" or a == "code-push" then
+      action = a
+    elseif a == "--workspace" then
+      i = i + 1
+      if i > #args then io.stderr:write(M.usage()); return 2 end
+      ws_override = args[i]
     elseif a == "--map" then
       i = i + 1
       if i > #args then io.stderr:write(M.usage()); return 2 end
@@ -161,6 +221,10 @@ function M.main(args)
     return is_open(s) and 0 or 1
   elseif action == "stop" then
     return M.stop(target)
+  elseif action == "code-diff" then
+    return M.code_diff({ workspace = ws_override, repo_root = env and env.repo_root })
+  elseif action == "code-push" then
+    return M.code_push({ workspace = ws_override, repo_root = env and env.repo_root })
   end
   return M.open(target, wait)
 end

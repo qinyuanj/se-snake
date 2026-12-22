@@ -695,7 +695,7 @@ end
 ---@return ServerHostRemoteEvent?
 local function new_remote_event(channel_name)
   local ok, remote = pcall(RemoteEvent.New, channel_name)
-  if not ok or (type(remote) ~= "table" and type(remote) ~= "userdata") then
+  if not ok or remote == nil then
     return nil
   end
   ---@cast remote ServerHostRemoteEvent

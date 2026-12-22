@@ -17,16 +17,18 @@ local FACADE_MODULES = {
 }
 
 describe("bootstrap smoke", function()
-  it("八个公开 api.lua 门面与两端入口均可加载", function()
+  it("八个公开 api.lua 门面可加载，两端入口在无宿主环境下显式报错", function()
     for _, name in ipairs(FACADE_MODULES) do
       local ok, mod = pcall(require, name)
       assert.is_true(ok, name .. ": " .. tostring(mod))
       assert.is_table(mod, name)
     end
     local okServer, serverMain = pcall(require, "server.main")
-    assert.is_true(okServer, tostring(serverMain))
+    assert.is_false(okServer)
+    assert.matches("host_unavailable", tostring(serverMain), 1, true)
     local okClient, clientMain = pcall(require, "client.main")
-    assert.is_true(okClient, tostring(clientMain))
+    assert.is_false(okClient)
+    assert.matches("host_unavailable", tostring(clientMain), 1, true)
   end)
 
   it("common 内核与协议门面暴露约定配置", function()

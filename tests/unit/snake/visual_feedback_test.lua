@@ -812,10 +812,8 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal("official://mesh/59269", warning_unit.mesh_id)
     assert.are.same({ x = 40, y = 0.12, z = 0 }, warning_unit.Position)
     assert.are.same({ x = 20, y = 0.1, z = 20 }, warning_unit.Scale)
-    assert.are.equal(1, #warning_unit.color_calls)
-    assert.are.same({ r = 255, g = 72, b = 72 }, warning_unit.color_calls[1].color)
-    assert.are.equal(0, warning_unit.color_calls[1].slot)
-    assert.are.equal(1, warning_unit.color_calls[1].color_index)
+    assert.are.equal(0, #warning_unit.color_calls, "UseSkinList=false 时不得走槽位染色而漏掉 ModelColor1")
+    assert.are.same({ r = 255, g = 72, b = 72 }, warning_unit.ModelColor1)
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(2, 11, {
       projectiles = {
@@ -939,8 +937,8 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_not_nil(head_unit)
     assert.is_not_nil(shield_unit)
     assert.is_not_nil(mine_unit)
-    assert.are.same(ArenaViewApi.Config.PALETTE[snake.color_index].rgb, head_unit.color_calls[1].color)
-    assert.are.same(ArenaViewApi.Config.APPEARANCE.GoldenBellShield.color, shield_unit.color_calls[1].color)
+    assert.are.same(ArenaViewApi.Config.PALETTE[snake.color_index].rgb, head_unit.ModelColor1)
+    assert.are.same(ArenaViewApi.Config.APPEARANCE.GoldenBellShield.color, shield_unit.ModelColor1)
 
     snake.x_m = 6
     snake.y_m = 5

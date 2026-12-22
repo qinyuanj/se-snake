@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: 检出仓库
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 缓存固定 Lua 与 busted 工具链
         id: lua-cache
@@ -53,29 +55,49 @@ jobs:
           luarocks install dkjson 2.11-1
           luarocks install luacheck 1.2.0-1
 
-      - name: 配置 Lua 环境
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:RUNNER_TEMP "se-snake-hererocks"
-          $bin = Join-Path $dest "bin"
-          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          "LUA_PATH=$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "LUA_CPATH=$dest\lib\lua\5.4\?.dll;.\?.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: 缓存 EmmyLua 诊断器
+        id: emmylua-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/emmylua
+          key: emmylua-${{ runner.os }}-${{ runner.arch }}-0.25.1
 
-      - name: 检查 Lua 语法
+      - name: 安装 EmmyLua 诊断器
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $files = Get-ChildItem -Path client,common,server,tools,tests,data -Recurse -Filter *.lua
-          foreach ($file in $files) {
-            & luac -p $file.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Lua 语法检查失败: $($file.FullName)" }
+          $dest = Join-Path $env:RUNNER_TEMP "emmylua"
+          $exe = Join-Path $dest "emmylua_check.exe"
+          if (-not (Test-Path $exe)) {
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            $zip = Join-Path $env:RUNNER_TEMP "emmylua_check-0.25.1-win32-x64.zip"
+            curl.exe -L --fail --retry 3 -o $zip "https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/download/0.25.1/emmylua_check-win32-x64.zip"
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
           }
-          Write-Host "luac -p: $($files.Count) 个文件通过"
+          $bin = Split-Path -Parent (Get-ChildItem -Path $dest -Recurse -Filter emmylua_check.exe | Select-Object -First 1).FullName
+          $env:PATH = "$bin;$env:PATH"
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $bin "emmylua_check.exe") --version
 
-      - name: 运行 Luacheck 静态检查
-        run: luacheck . --no-color --codes
+      - name: 运行 EmmyLua 门禁
+        shell: pwsh
+        env:
+          LUA_HOME: ${{ runner.temp }}/se-snake-hererocks
+          LUA_PATH: ${{ runner.temp }}/se-snake-hererocks/share/lua/5.4/?.lua;${{ runner.temp }}/se-snake-hererocks/share/lua/5.4/?/init.lua;./?.lua;./?/init.lua
+          LUA_CPATH: ${{ runner.temp }}/se-snake-hererocks/lib/lua/5.4/?.dll;./?.dll
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:LUA_HOME\bin;$env:PATH"
+          lua tools/cli.lua emmylua
+
 
       - name: 运行完整测试
-        run: lua tools/cli.lua test full --compact
+        shell: pwsh
+        env:
+          LUA_HOME: ${{ runner.temp }}/se-snake-hererocks
+          LUA_PATH: ${{ runner.temp }}/se-snake-hererocks/share/lua/5.4/?.lua;${{ runner.temp }}/se-snake-hererocks/share/lua/5.4/?/init.lua;./?.lua;./?/init.lua
+          LUA_CPATH: ${{ runner.temp }}/se-snake-hererocks/lib/lua/5.4/?.dll;./?.dll
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:LUA_HOME\bin;$env:PATH"
+          lua tools/cli.lua test full --compact
