@@ -318,7 +318,7 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
     local found_drop = false
     for _, pickup in ipairs(snap.pickups) do
       if pickup.pool == Protocol.PICKUP_POOLS.DROP
-        and pickup.kind == Protocol.PICKUP_KINDS.FOOD_10
+        and pickup.pickup_kind == Protocol.PICKUP_KINDS.FOOD10
         and distance_sq(pickup.x_m, pickup.y_m, first_death.x_m, first_death.y_m) <= 9.0
       then
         found_drop = true

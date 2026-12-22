@@ -65,4 +65,23 @@ describe("测试执行器与 luassert 语义契约", function()
     end)
     assert.is_false(substring_ok, "错误消息仅子串包含时不应通过 has_error 精确匹配")
   end)
+
+  it("只读快照代理（__metatable=false 且无原始键）的 same 比较不被当成空表", function()
+    local function make_proxy(backing)
+      return setmetatable({}, {
+        __index = backing,
+        __len = function() return #backing end,
+        __pairs = function() return next, backing, nil end,
+        __metatable = false,
+      })
+    end
+    local one_item = make_proxy({ { id = 1, kind = "Food10" } })
+    local two_items = make_proxy({ { id = 1, kind = "Food10" }, { id = 2, kind = "Food3" } })
+    local one_copy = make_proxy({ { id = 1, kind = "Food10" } })
+
+    assert.is_false(pcall(function() assert.are.same({}, one_item) end))
+    assert.is_false(pcall(function() assert.are.same(one_item, two_items) end))
+    assert.are.same(one_item, one_copy)
+    assert.are.same({}, make_proxy({}))
+  end)
 end)
