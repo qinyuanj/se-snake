@@ -339,6 +339,25 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.has_error(function()
       resolved_view.latest_tick = 99
     end)
+    -- 只读迭代状态不得泄漏可写 backing；无论 state 形状如何，枚举后字段均不受污染。
+    local camera_iterator, camera_state = pairs(resolved_view.camera)
+    assert.is_function(camera_iterator)
+    if type(camera_state) == "table" then
+      assert.has_error(function()
+        camera_state.__pairs_probe = true
+      end)
+    end
+    assert.is_nil(resolved_view.camera.__pairs_probe)
+    assert.are.equal(12, resolved_view.camera.x_m)
+    local found_camera_x = false
+    for key, value in pairs(resolved_view.camera) do
+      assert.are_not.equal("__pairs_probe", key)
+      if key == "x_m" then
+        found_camera_x = true
+        assert.are.equal(12, value)
+      end
+    end
+    assert.is_true(found_camera_x)
 
     assert.is_true(arena_view:receive_message(make_snapshot(2, 3, {
       make_snake({ entity_id = 7, x_m = 13, y_m = -4, segments = { { x_m = 12, y_m = -4 } } }),

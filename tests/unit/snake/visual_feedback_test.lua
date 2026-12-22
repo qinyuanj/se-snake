@@ -973,6 +973,40 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(2, world.destroy_count)
   end)
 
+  it("Bootstrap 推进一个 tick 精确落在两快照插值中点并同步 World 相机", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local account_token = Kernel.AccountToken.encode("acc-1")
+    local start_snake = snapshot_snake(7, 0, 0, 3, 0, 0)
+    local end_snake = snapshot_snake(7, 2, 4, 3, 0, 0)
+    start_snake.account_id = account_token
+    end_snake.account_id = account_token
+
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(1, 10, { snakes = { start_snake } })
+    )))
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
+      snapshot_message(2, 12, { snakes = { end_snake } })
+    )))
+
+    local view = assert(ClientApp.Bootstrap.view())
+    assert.are.equal(10, view.render_tick)
+    assert.are.equal(0, view.snakes[1].x_m)
+    assert.are.equal(0, view.snakes[1].y_m)
+
+    assert.is_true(ClientApp.Bootstrap.advance(1 / 30))
+    view = assert(ClientApp.Bootstrap.view())
+    assert.are.equal(11, view.render_tick)
+    assert.is_near(1, view.snakes[1].x_m, 1e-9)
+    assert.is_near(2, view.snakes[1].y_m, 1e-9)
+    assert.is_near(1, view.camera.x_m, 1e-9)
+    assert.is_near(2, view.camera.y_m, 1e-9)
+    assert.is_not_nil(world.camera.Focus)
+    assert.is_near(1, world.camera.Focus.x, 1e-9)
+    assert.is_near(2, world.camera.Focus.z, 1e-9)
+  end)
+
   it("Bootstrap.dispose 释放实体流与技能表现流全部句柄且互不干扰", function()
     local world
     world, restore_world = FakeWorld.install(fake)

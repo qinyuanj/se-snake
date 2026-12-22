@@ -142,8 +142,9 @@ describe("client.gate Input 输入采集与节流", function()
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
     assert.are.equal(3, #sent)
 
-    local refill_ticks = Protocol.RATE_LIMITS[Protocol.MESSAGE_TYPES.CAST_SKILL].refill_ticks
-    advance((refill_ticks - 1) * TICK_S)
+    -- 技能默认桶容量 3、每 6 tick 补充 1 次：耗尽后累计 5 tick 仍拒绝，第 6 tick 第一条才放行。
+    assert.are.equal(6, Protocol.RATE_LIMITS[Protocol.MESSAGE_TYPES.CAST_SKILL].refill_ticks)
+    advance(5 * TICK_S)
     ok, err = input:cast_skill("GoldenBell")
     assert.is_false(ok)
     assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
