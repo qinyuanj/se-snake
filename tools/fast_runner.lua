@@ -541,9 +541,12 @@ local function collect_hooks(suite, field, out)
 end
 
 local function run_protected(fn)
-  return xpcall(fn, function(e)
-    return e, debug.traceback("", 2)
+  local trace
+  local ok, err = xpcall(fn, function(e)
+    trace = debug.traceback("", 2)
+    return e
   end)
+  return ok, err, trace
 end
 
 local function run_suite(suite, prefix, file_path)
