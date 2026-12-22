@@ -21,6 +21,7 @@ local TURRET_DURATION_TICKS = assert(math.tointeger(Config.SKILLS.AutoTurret.DUR
 local TURRET_ATTACK_TICKS = VisualConfig.TIMING.AutoTurretAttackTicks
 local GOLDEN_BELL_TICKS = assert(math.tointeger(Config.SKILLS.GoldenBell.DURATION_S * TICK_RATE))
 local SPAWN_PROTECTION_TICKS = assert(math.tointeger(Config.SPAWN.PROTECTION_S * TICK_RATE))
+local EMPTY = ReadOnly.wrap({})
 -- 墨汁炸弹爆炸为服务端瞬发判定，该时长仅控制客户端爆炸视觉淡出。
 local EXPLOSION_TICKS = VisualConfig.TIMING.InkBombExplosionTicks
 
@@ -950,8 +951,8 @@ function Model:_reconcile_snakes(snakes, generation)
   local formulas = Kernel.Formulas
   for i = 1, #snakes do
     local snake = snakes[i]
-    local buffs = snake.buffs or {}
-    local attributes = snake.attributes or {}
+    local buffs = snake.buffs or EMPTY
+    local attributes = snake.attributes or EMPTY
     local diameter_m = formulas.effectiveDiameterM(
       attributes.size_tier or 0,
       0,
@@ -1312,12 +1313,12 @@ function Model:apply_snapshot(snapshot)
   self._snapshot_gen = self._snapshot_gen + 1
   local generation = self._snapshot_gen
   self:_advance_transients(tick)
-  self:_reconcile_snakes(snapshot.snakes or {}, generation)
-  self:_reconcile_ink_bombs(tick, snapshot.projectiles or {}, generation)
-  self:_reconcile_mud_swamps(tick, snapshot.placed or {}, generation)
-  self:_reconcile_effects(tick, snapshot.effects or {}, generation)
-  self:_reconcile_turrets(tick, snapshot.placed or {}, generation)
-  self:_reconcile_mines(tick, snapshot.placed or {}, generation)
+  self:_reconcile_snakes(snapshot.snakes or EMPTY, generation)
+  self:_reconcile_ink_bombs(tick, snapshot.projectiles or EMPTY, generation)
+  self:_reconcile_mud_swamps(tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_effects(tick, snapshot.effects or EMPTY, generation)
+  self:_reconcile_turrets(tick, snapshot.placed or EMPTY, generation)
+  self:_reconcile_mines(tick, snapshot.placed or EMPTY, generation)
   self:_refresh_view()
   return true
 end
@@ -1331,7 +1332,7 @@ function Model:receive_message(message)
   if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
     return self:apply_snapshot(message)
   elseif message.type == Protocol.MESSAGE_TYPES.EVENT then
-    return self:apply_events(message.events or {})
+    return self:apply_events(message.events or EMPTY)
   end
   return false
 end
