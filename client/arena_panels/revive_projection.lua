@@ -64,7 +64,7 @@ function ReviveProjection:write(model, view)
   self.feedback:set(view.feedback_text)
   local pending_mode
   for index, permission in ipairs(self.modes) do
-    local row = MODE_ROWS[index]
+    local row = assert(MODE_ROWS[index])
     permission:set(model:allows_mode(row.id))
     if view.modes[index].pending then pending_mode = row.id end
   end
