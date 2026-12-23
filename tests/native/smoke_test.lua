@@ -26,13 +26,17 @@ local function make_fake(state)
       return nil
     end,
   })
+  local view_calls = 0
   local input_node = {}
   local bootstrap = {
     view = function()
+      view_calls = view_calls + 1
       if state.view_missing then return nil end
+      if view_calls <= (state.mount_failures or 0) then return nil end
       return view_node
     end,
     input = function()
+      if view_calls <= (state.mount_failures or 0) then return nil end
       if state.input_missing then return nil end
       return input_node
     end,
@@ -49,13 +53,22 @@ local function make_fake(state)
       calls.argv[#calls.argv + 1] = argv
       if has_arg(argv, "status") then
         calls.status = calls.status + 1
-        local value = state.statuses and state.statuses[calls.status]
+        local status_index = calls.status - (state.initial_status and 1 or 0)
+        local value = state.statuses and state.statuses[status_index]
         value = value or state.ready_status
           or { in_game_runtime = true, editor_state = "playing" }
         if calls.status == 1 and state.initial_status then value = state.initial_status end
         return 0, encode(value), ""
       end
       if has_arg(argv, "play") then
+        calls.play_argv = argv
+        if state.play_unknown then
+          return 1, encode({
+            ok = false,
+            outcome_certainty = "indeterminate",
+            error = { code = "OUTCOME_UNKNOWN", message = "Timeout waiting for response to get_status after 5s" },
+          }), ""
+        end
         return state.play_exit or 0, encode({ ok = state.play_exit == nil }), ""
       end
       if has_arg(argv, "exec") then
@@ -163,14 +176,25 @@ describe("实机试玩冒烟 smoke", function()
     for _, state in ipairs({ { view_missing = true }, { input_missing = true } }) do
       local deps, calls = make_fake(state)
       assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
-      assert_client_execs(calls, 1)
+      assert_client_execs(calls, 4)
       assert.are.equal(0, calls.trace_count)
-      assert.are.same({}, calls.sleeps)
+      assert.are.same({ 500, 500, 500 }, calls.sleeps)
       local logs = table.concat(calls.logs, "\n")
       assert.is_truthy(logs:find("客户端未挂载", 1, true), logs)
       assert.is_nil(logs:find("latest_tick", 1, true), logs)
       assert.is_nil(logs:find("log trace 检查通过", 1, true), logs)
     end
+  end)
+
+  it("进入 playing 后客户端延迟挂载时轮询等待至挂载完成再通过", function()
+    local deps, calls = make_fake({ mount_failures = 3, ticks = { 100, 130 } })
+    assert.are.equal(0, smoke.run(deps, { timeout = 5 }))
+    assert_client_execs(calls, 6)
+    assert.are.same({ 500, 500, 500, 1000 }, calls.sleeps)
+    assert.are.equal(1, calls.trace_count)
+    local logs = table.concat(calls.logs, "\n")
+    assert.is_truthy(logs:find("客户端挂载检查通过", 1, true), logs)
+    assert.is_truthy(logs:find("实机试玩冒烟通过", 1, true), logs)
   end)
 
   it("latest_tick 不增长时退出 1", function()
@@ -203,5 +227,57 @@ describe("实机试玩冒烟 smoke", function()
       ready_status = { in_game_runtime = true, editor_state = "loading" },
     })
     assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
+  end)
+
+  it("play restart 命令显式携带足够的 --timeout 预算", function()
+    local deps, calls = make_fake({})
+    assert.are.equal(0, smoke.run(deps, { timeout = 5 }))
+    assert.is_true(called_play(calls, "restart"))
+    assert.is_true(has_arg(calls.play_argv, "--timeout"))
+    local value
+    for i, v in ipairs(calls.play_argv) do
+      if v == "--timeout" then value = tonumber(calls.play_argv[i + 1]) end
+    end
+    assert.is_truthy(value and value >= 30, "play --timeout 应至少覆盖 15 秒 stop 预算")
+  end)
+
+  it("play restart 返回 OUTCOME_UNKNOWN 时轮询确认状态切换与新会话", function()
+    local deps, calls = make_fake({
+      initial_status = { in_game_runtime = true, editor_state = "playing", play_session = "old" },
+      play_unknown = true,
+      statuses = {
+        { in_game_runtime = true, editor_state = "playing", play_session = "old" },
+        { in_game_runtime = false, editor_state = "idle", play_session = "old" },
+        { in_game_runtime = true, editor_state = "playing", play_session = "new" },
+      },
+      ready_status = { in_game_runtime = true, editor_state = "playing", play_session = "new" },
+      ticks = { 10, 40 },
+    })
+    assert.are.equal(0, smoke.run(deps, { timeout = 5 }))
+    assert.are.equal(4, calls.status, "应依次观察到初始旧会话、轮询旧会话、idle、新会话")
+    local logs = table.concat(calls.logs, "\n")
+    assert.is_truthy(logs:find("实机试玩冒烟通过", 1, true), logs)
+  end)
+
+  it("play restart 返回 OUTCOME_UNKNOWN 且一直停在旧会话时退出 1", function()
+    local deps, calls = make_fake({
+      initial_status = { in_game_runtime = true, editor_state = "playing", play_session = "old" },
+      play_unknown = true,
+      ready_status = { in_game_runtime = true, editor_state = "playing", play_session = "old" },
+      ticks = { 10, 40 },
+    })
+    assert.are.equal(1, smoke.run(deps, { timeout = 3 }))
+    assert.are.equal(4, calls.status)
+    assert.are.equal(0, #calls.exec)
+    assert.are.equal(0, calls.trace_count)
+    local logs = table.concat(calls.logs, "\n")
+    assert.is_truthy(logs:find("仍在旧会话", 1, true), logs)
+  end)
+
+  it("play 命令确定性失败时直接退出 1", function()
+    local deps, calls = make_fake({ play_exit = 1 })
+    assert.are.equal(1, smoke.run(deps, { timeout = 5 }))
+    assert.are.equal(0, #calls.exec)
+    assert.are.equal(0, calls.trace_count)
   end)
 end)

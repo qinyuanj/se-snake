@@ -5,7 +5,9 @@ local seam = require("tools.seam")
 local M = {}
 
 M.POLL_INTERVAL_MS = 1000
+M.MOUNT_POLL_INTERVAL_MS = 500
 M.TICK_INTERVAL_MS = 1000
+M.PLAY_COMMAND_TIMEOUT_MIN_S = 30
 
 local MOUNT_CODE = "local B = require('client.gate.api').Bootstrap; return B.view() ~= nil and B.input() ~= nil"
 local TICK_CODE = "local v = require('client.gate.api').Bootstrap.view(); return v and v.latest_tick or nil"
@@ -15,7 +17,7 @@ function M.usage()
     "用法: lua tools/cli.lua smoke [--no-restart] [--timeout <秒>]",
     "",
     "  --no-restart    已在游戏运行时中则不重启，否则执行 play start；缺省在试玩中执行 play restart，未试玩执行 play start",
-    "  --timeout <秒>  等待进入 playing 的超时时间，默认 120 秒",
+    "  --timeout <秒>  等待进入 playing 与客户端挂载的单阶段超时时间，默认 120 秒",
     "",
     "检查项：客户端 Bootstrap.view/input 已挂载、latest_tick 持续增长、log trace 零错误。",
     "退出码：0 通过 / 1 检查失败 / 2 用法错误 / 3 editor-cli 不可用",
@@ -105,23 +107,33 @@ local function status_label(status)
     tostring(status.in_game_runtime), tostring(status.editor_state))
 end
 
-local function wait_until_playing(deps, exe, timeout_seconds)
+local function wait_until_playing(deps, exe, timeout_seconds, previous_session)
   local interval_ms = M.POLL_INTERVAL_MS
   local max_attempts = math.max(1, math.ceil(timeout_seconds * 1000 / interval_ms))
-  local started_at = os.clock()
+  local require_transition = type(previous_session) == "string" and previous_session ~= ""
+  local saw_transition = not require_transition
   local last_detail = "尚未查询到状态"
   for attempt = 1, max_attempts do
     local status, err = query_status(deps, exe)
     if status then
       last_detail = status_label(status)
-      if status.in_game_runtime == true and status.editor_state == "playing" then
+      if not saw_transition then
+        if not (status.in_game_runtime == true and status.editor_state == "playing")
+          or (status.play_session ~= nil and status.play_session ~= previous_session)
+        then
+          saw_transition = true
+        else
+          last_detail = status_label(status) .. "（仍在旧会话）"
+        end
+      end
+      if saw_transition and status.in_game_runtime == true and status.editor_state == "playing" then
         deps.log("试玩已进入 playing 状态")
         return true
       end
     else
       last_detail = err
     end
-    if attempt < max_attempts and (os.clock() - started_at) < timeout_seconds then
+    if attempt < max_attempts then
       deps.sleep(interval_ms)
     end
   end
@@ -140,6 +152,26 @@ local function exec_client(deps, exe, code_text)
     return nil, "客户端 exec 未同步求值（execution_mode=" .. tostring(result.execution_mode) .. "）"
   end
   return result.result
+end
+
+local function wait_until_mounted(deps, exe, timeout_seconds)
+  local interval_ms = M.MOUNT_POLL_INTERVAL_MS
+  local max_attempts = math.max(1, math.ceil(timeout_seconds * 1000 / interval_ms))
+  local last_err
+  for attempt = 1, max_attempts do
+    local mounted, mount_err = exec_client(deps, exe, MOUNT_CODE)
+    if mounted == true then
+      deps.log("客户端挂载检查通过（view 与 input 均非 nil）")
+      return true
+    end
+    last_err = mount_err or mounted
+    if attempt < max_attempts then
+      deps.sleep(interval_ms)
+    end
+  end
+  deps.log(string.format("失败：客户端未挂载（Bootstrap.view 或 Bootstrap.input 为 nil，等待 %g 秒后仍不可用）：%s",
+    timeout_seconds, tostring(last_err or false)))
+  return false
 end
 
 local function sample_tick(deps, exe)
@@ -194,26 +226,32 @@ function M.run(deps, opts)
   local in_runtime = initial.in_game_runtime == true
   if opts.no_restart and in_runtime then
     deps.log("--no-restart：当前已在游戏运行时中，跳过重启（" .. status_label(initial) .. "）")
+    if not wait_until_playing(deps, exe, timeout_seconds, nil) then return 1 end
   else
     local action = in_runtime and "restart" or "start"
-    local code, stdout, stderr = call_cli(deps, exe, { "play", action, "--json" })
+    local play_timeout = math.max(M.PLAY_COMMAND_TIMEOUT_MIN_S, math.ceil(timeout_seconds))
+    local code, stdout, stderr = call_cli(deps, exe,
+      { "play", action, "--json", "--timeout", tostring(play_timeout) })
     if code ~= 0 then
-      deps.log(string.format("失败：play %s 命令失败：%s", action,
-        failure_detail(code, stdout, stderr)))
-      return 1
+      local decoded = decode_json(stdout)
+      local is_unknown = type(decoded) == "table" and (
+        decoded.outcome_certainty == "indeterminate"
+        or (type(decoded.error) == "table" and decoded.error.code == "OUTCOME_UNKNOWN")
+      )
+      if not is_unknown then
+        deps.log(string.format("失败：play %s 命令失败：%s", action,
+          failure_detail(code, stdout, stderr)))
+        return 1
+      end
+      deps.log("play " .. action .. " 返回 OUTCOME_UNKNOWN，改为轮询状态核实实际结果")
     end
     deps.log("已执行 play " .. action)
+    if not wait_until_playing(deps, exe, timeout_seconds, in_runtime and initial.play_session or nil) then
+      return 1
+    end
   end
 
-  if not wait_until_playing(deps, exe, timeout_seconds) then return 1 end
-
-  local mounted, mount_err = exec_client(deps, exe, MOUNT_CODE)
-  if mounted ~= true then
-    deps.log("失败：客户端未挂载（Bootstrap.view 或 Bootstrap.input 为 nil）："
-      .. tostring(mount_err or mounted))
-    return 1
-  end
-  deps.log("客户端挂载检查通过（view 与 input 均非 nil）")
+  if not wait_until_mounted(deps, exe, timeout_seconds) then return 1 end
 
   local first_tick, first_err = sample_tick(deps, exe)
   if not first_tick then
