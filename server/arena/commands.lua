@@ -38,6 +38,13 @@ local function copy_message(message)
   return copy
 end
 
+local function is_pending_direction(entry, account_id, target_tick)
+  return entry ~= nil
+    and entry.account_id == account_id
+    and entry.tick == target_tick
+    and entry.message.type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT
+end
+
 local DEV_GM_GATE_OPTIONS = {
   limits = {
     [Protocol.MESSAGE_TYPES.GM_COMMAND] = {
@@ -85,6 +92,50 @@ function Commands:submit(account_id, message, target_tick, next_tick)
     or target_tick > Protocol.LIMITS.MAX_TICK
   then
     return false, "指令 tick 超出可排队范围"
+  end
+  if message.type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
+    local pending = self._pending
+    ---@type integer?
+    local first_index = nil
+    local last_is_release = false
+    for index = 1, self._count do
+      local entry = pending[index]
+      if entry ~= nil and is_pending_direction(entry, account_id, target_tick) then
+        if first_index == nil then
+          first_index = index
+        end
+        last_is_release = entry.message.direction_x == 0 and entry.message.direction_y == 0
+      end
+    end
+    if first_index ~= nil then
+      local is_release = message.direction_x == 0 and message.direction_y == 0
+      local first_entry = pending[first_index]
+      if is_release and last_is_release then
+        return true
+      end
+      if not is_release and first_entry ~= nil then
+        local first_message = first_entry.message
+        first_message.direction_x = message.direction_x
+        first_message.direction_y = message.direction_y
+        local write_index = 0
+        for read_index = 1, self._count do
+          local entry = pending[read_index]
+          local remove = read_index ~= first_index
+            and is_pending_direction(entry, account_id, target_tick)
+          if not remove then
+            write_index = write_index + 1
+            if write_index ~= read_index then
+              pending[write_index] = entry
+              pending[read_index] = nil
+            end
+          else
+            pending[read_index] = nil
+          end
+        end
+        self._count = write_index
+        return true
+      end
+    end
   end
   self._count = self._count + 1
   self._pending[self._count] = {
@@ -258,7 +309,8 @@ function Commands:_apply(state, events, entry, tick)
       Movement.set_direction_input(
         snake,
         entry.message.direction_x,
-        entry.message.direction_y
+        entry.message.direction_y,
+        tick
       )
     end
   elseif message_type == Protocol.MESSAGE_TYPES.CAST_SKILL then

@@ -182,6 +182,107 @@ describe("蛇体移动与操控：公开快照行为", function()
     end
   end)
 
+  it("同一 tick 内短促推杆后松手仍执行一次转向再保持新朝向", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local born = spawn_snake(sim, "acc-1")
+    local initial_heading = born.heading_rad
+    local target_heading = normalize_angle(initial_heading + math.pi / 2)
+    local target_x = math.cos(target_heading)
+    local target_y = math.sin(target_heading)
+
+    assert.are.equal(true, sim:submit("acc-1", direction_message(3, target_x, target_y), 2))
+    assert.are.equal(true, sim:submit("acc-1", direction_message(4, 0, 0), 2))
+
+    local max_turn_rad = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / Config.TICK_RATE
+    assert.are.equal(2, sim:step())
+    local after_flick = sim:snapshot().snakes[1]
+    assert.is_near(
+      max_turn_rad,
+      normalize_angle(after_flick.heading_rad - initial_heading),
+      EPSILON,
+      "同 tick 松手不得抵消本拍已到达的方向输入"
+    )
+
+    for _ = 1, 4 do
+      local previous_heading = after_flick.heading_rad
+      sim:step()
+      after_flick = sim:snapshot().snakes[1]
+      assert.is_near(0, normalize_angle(after_flick.heading_rad - previous_heading), EPSILON)
+    end
+  end)
+
+  it("同 tick 方向突发只保留最终方向且不饿死中间夹带的其他指令", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    spawn_snake(sim, "acc-1")
+    local mid_revive = assert(Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+      request_id = "burst-mid-revive",
+      mode = "free",
+    }))
+    local diagonal = math.sqrt(0.5)
+
+    assert.is_true(sim:submit("acc-1", direction_message(3, diagonal, diagonal), 2))
+    assert.is_true(sim:submit("acc-1", mid_revive, 2))
+    assert.is_true(sim:submit("acc-1", direction_message(5, 0, 1), 2))
+    assert.is_true(sim:submit("acc-1", direction_message(6, -1, 0), 2))
+
+    assert.are.equal(2, sim:step())
+    local results = sim:drain_command_results()
+    assert.are.equal(1, #results)
+    assert.are.equal("burst-mid-revive", results[1].request_id)
+
+    for _ = 1, 30 do
+      sim:step()
+    end
+    local after = sim:snapshot().snakes[1]
+    assert.is_near(math.pi, normalize_angle(after.heading_rad), EPSILON)
+  end)
+
+  it("同 tick 连续拨杆后松手按最终拨杆方向转一次再直行", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local born = spawn_snake(sim, "acc-1")
+    local diagonal = math.sqrt(0.5)
+    local target_heading = math.pi
+
+    assert.is_true(sim:submit("acc-1", direction_message(3, diagonal, diagonal), 2))
+    assert.is_true(sim:submit("acc-1", direction_message(4, 0, 1), 2))
+    assert.is_true(sim:submit("acc-1", direction_message(5, -1, 0), 2))
+    assert.is_true(sim:submit("acc-1", direction_message(6, 0, 0), 2))
+
+    local max_turn_rad = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / Config.TICK_RATE
+    local turn_delta = normalize_angle(target_heading - born.heading_rad)
+    local expected_first_turn = math.max(-max_turn_rad, math.min(max_turn_rad, turn_delta))
+    assert.are.equal(2, sim:step())
+    local after_burst = sim:snapshot().snakes[1]
+    assert.is_near(expected_first_turn, normalize_angle(after_burst.heading_rad - born.heading_rad), EPSILON)
+
+    for _ = 1, 5 do
+      local previous_heading = after_burst.heading_rad
+      sim:step()
+      after_burst = sim:snapshot().snakes[1]
+      assert.is_near(0, normalize_angle(after_burst.heading_rad - previous_heading), EPSILON)
+    end
+  end)
+
+  it("同 tick 推杆松手后再次推杆取消松手并持续转向新方向", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    local born = spawn_snake(sim, "acc-1")
+    local target_heading = normalize_angle(born.heading_rad + math.pi / 2)
+
+    assert.is_true(sim:submit("acc-1", direction_message(3, 0, -1), 2))
+    assert.is_true(sim:submit("acc-1", direction_message(4, 0, 0), 2))
+    assert.is_true(sim:submit(
+      "acc-1",
+      direction_message(5, math.cos(target_heading), math.sin(target_heading)),
+      2
+    ))
+
+    for _ = 1, 15 do
+      sim:step()
+    end
+    local after = sim:snapshot().snakes[1]
+    assert.is_near(0, normalize_angle(after.heading_rad - target_heading), EPSILON)
+  end)
+
   it("蛇身节沿蛇头历史路径按当前间距跟随而不抄近路", function()
     local sim = Core.Simulation.new({ seed = FIXED_SEED })
     local born = spawn_snake(sim, "acc-1")
@@ -448,5 +549,63 @@ describe("蛇体移动与操控：宿主适配链路", function()
     end
     local after_many_ticks = snapshots[#snapshots].snakes[1]
     assert.is_near(0, normalize_angle(target_heading_rad - after_many_ticks.heading_rad), wire_epsilon)
+  end)
+
+  it("宿主卡顿积攒三次拨杆后客户端按住最终方向不补发也能转到最终方向", function()
+    local head_history = {}
+    fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent:Connect(function(wire)
+      local message = assert(Protocol.decode(wire))
+      for _, snake in ipairs(message.snakes or {}) do
+        if snake.account_id == "acc-1" then
+          head_history[#head_history + 1] = { x = snake.x_m, y = snake.y_m }
+        end
+      end
+    end)
+    assert.is_true(ServerApp.Host.mount())
+    local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
+    local input = ClientApp.Input.new({
+      send = function(message)
+        command_remote:FireServer(assert(Protocol.encode(message)))
+        return true
+      end,
+    })
+    local fixed_step_s = 1 / Config.TICK_RATE
+    local function lockstep(ticks)
+      for _ = 1, ticks do
+        input:advance(fixed_step_s)
+        fake:advance_time(fixed_step_s)
+      end
+    end
+
+    assert.is_true(input:enter_room())
+    lockstep(3)
+    assert.is_true(input:select_color(7))
+    lockstep(6)
+    assert.is_true(input:set_direction(1, 0))
+    lockstep(15)
+    assert.is_true(#head_history >= 2)
+
+    local diagonal = math.sqrt(0.5)
+    local plan = { { diagonal, diagonal }, { 0, 1 }, { -1, 0 } }
+    for _, dir in ipairs(plan) do
+      input:advance(fixed_step_s)
+      assert.is_true(input:set_direction(dir[1], dir[2]))
+    end
+    fake:advance_time(fixed_step_s * #plan)
+
+    local before_hold = #head_history
+    for _ = 1, 30 do
+      input:advance(fixed_step_s)
+      assert.is_false(input:set_direction(-1, 0))
+      fake:advance_time(fixed_step_s)
+    end
+    assert.is_true(#head_history >= before_hold + 4)
+
+    local last = head_history[#head_history]
+    local previous = head_history[#head_history - 3]
+    local dx = last.x - previous.x
+    local dy = last.y - previous.y
+    assert.is_true(math.sqrt(dx * dx + dy * dy) > 1)
+    assert.is_near(math.pi, normalize_angle(math.atan(dy, dx)), 1e-6)
   end)
 end)

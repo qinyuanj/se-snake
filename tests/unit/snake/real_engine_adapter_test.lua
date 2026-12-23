@@ -747,7 +747,7 @@ describe("真实引擎宿主接入与入口启动", function()
     })
     local direction = last_direction()
     assert.is_not_nil(direction)
-    assert.is_true(math.abs(direction.direction_x - 1) < 1e-6)
+    assert.is_true(math.abs(direction.direction_x + 1) < 1e-6, "默认相机右拖必须映射到屏幕右侧对应的世界 -X")
     assert.is_true(math.abs(direction.direction_y) < 1e-6)
 
     fake:advance_frame(FIXED_STEP_S)
@@ -760,6 +760,54 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(direction)
     assert.is_true(math.abs(direction.direction_x) < 1e-6)
     assert.is_true(math.abs(direction.direction_y + 1) < 1e-6, "向上拖动必须映射到世界 -z（逻辑 y_m 负向）")
+
+    fake:advance_frame(FIXED_STEP_S)
+    engine.camera.CFrame = {
+      RightVector = { x = 0, y = 0, z = -1 },
+      LookVector = { x = -0.8, y = -0.6, z = 0 },
+    }
+    fire_engine_touch(joystick.OnTouchMoved, {
+      BeganPosition = { x = cx, y = cy },
+      MovedPosition = { x = cx + radius, y = cy },
+      TouchID = 7,
+    })
+    direction = last_direction()
+    assert.is_not_nil(direction)
+    assert.is_true(math.abs(direction.direction_x) < 1e-6)
+    assert.is_true(math.abs(direction.direction_y + 1) < 1e-6, "旋转相机下右拖必须沿 RightVector 的世界 Z 分量")
+
+    fake:advance_frame(FIXED_STEP_S)
+    engine.camera.CFrame = {
+      RightVector = { x = 0, y = 0, z = -1 },
+      LookVector = { x = -0.8, y = -0.6, z = 0 },
+    }
+    fire_engine_touch(joystick.OnTouchMoved, {
+      BeganPosition = { x = cx, y = cy },
+      MovedPosition = { x = cx, y = cy + radius },
+      TouchID = 7,
+    })
+    direction = last_direction()
+    assert.is_not_nil(direction)
+    assert.is_true(math.abs(direction.direction_x + 1) < 1e-6, "旋转相机下上拖必须沿水平 LookVector 的世界 X 分量")
+    assert.is_true(math.abs(direction.direction_y) < 1e-6)
+
+    fake:advance_frame(FIXED_STEP_S)
+    for i = #sent, 1, -1 do
+      sent[i] = nil
+    end
+    engine.camera.CFrame = {
+      RightVector = { x = math.huge, y = 0, z = 0 },
+      LookVector = { x = 0, y = -0.8, z = -0.6 },
+    }
+    fire_engine_touch(joystick.OnTouchMoved, {
+      BeganPosition = { x = cx, y = cy },
+      MovedPosition = { x = cx, y = cy + radius },
+      TouchID = 7,
+    })
+    direction = last_direction()
+    assert.is_not_nil(direction, "非有限相机基向量不得吞掉摇杆输入")
+    assert.is_true(math.abs(direction.direction_x) < 1e-6, "非有限相机基向量应回退默认方向映射")
+    assert.is_true(math.abs(direction.direction_y + 1) < 1e-6)
 
     fake:advance_frame(FIXED_STEP_S)
     fire_engine_touch(joystick.OnTouchEnded, {
