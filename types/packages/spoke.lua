@@ -56,6 +56,7 @@
 ---@field name string
 ---@field is_detached boolean
 ---@field fault any
+---@field has_pending fun(self: SpokeTreeInstance): boolean
 ---@field flush fun(self: SpokeTreeInstance)
 ---@field tick fun(self: SpokeTreeInstance)
 ---@field dispose fun(self: SpokeTreeInstance)
@@ -95,6 +96,7 @@ function M.SpokeTree.spawn(...) end
 function M.SpokeTree.spawn_eager(...) end
 ---@param ... any
 ---@return SpokeTreeInstance
+---@return any? fault
 function M.SpokeTree.spawn_manual(...) end
 
 M.Dock = {}

@@ -35,6 +35,14 @@ local function snapshot_message(seq, tick)
   })
 end
 
+local function event_message(seq)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, seq, {
+    events = {
+      { event_type = Protocol.EVENT_TYPES.GM_INJECT, tick = 1, action = "inspect" },
+    },
+  })
+end
+
 local function enter_room_message(seq, request_id)
   return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
     request_id = request_id,
@@ -126,19 +134,7 @@ describe("client.gate Bootstrap 消息通道", function()
     assert.are.equal(5, messages[1].tick)
     assert.are.equal(1, after_error)
 
-    local event_wire = assert(Protocol.encode(Protocol.new_message(
-      Protocol.MESSAGE_TYPES.EVENT,
-      2,
-      {
-        events = {
-          {
-            event_type = Protocol.EVENT_TYPES.GM_INJECT,
-            tick = 1,
-            action = "inspect",
-          },
-        },
-      }
-    )))
+    local event_wire = assert(Protocol.encode(event_message(2)))
     fake:remote(Protocol.CHANNELS.EVENT):FireAllClients(event_wire)
     assert.are.equal(2, #messages)
     assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, messages[2].type)
@@ -188,6 +184,143 @@ describe("client.gate Bootstrap 消息通道", function()
     ok, err = ClientApp.Bootstrap.send(enter_room_message(4, "after-dispose"))
     assert.is_false(ok)
     assert.are.equal("not_initialized", err)
+  end)
+
+  it("初始帧订阅失败后按接入顺序逆序释放远端和连接", function()
+    local acquired, released = {}, {}
+    local new_remote = fake.RemoteEvent.New
+    fake.RemoteEvent.New = function(name)
+      local remote = new_remote(name)
+      acquired[#acquired + 1] = name
+      remote.Destroy = function()
+        released[#released + 1] = name
+      end
+      local signal = remote.OnClientEvent
+      local connect = signal.Connect
+      signal.Connect = function(self, callback)
+        local connection = connect(self, callback)
+        local disconnect = connection.Disconnect
+        acquired[#acquired + 1] = name .. "订阅"
+        connection.Disconnect = function(owner)
+          released[#released + 1] = name .. "订阅"
+          disconnect(owner)
+        end
+        return connection
+      end
+      return remote
+    end
+    local connect_frame = fake.frame_update.Connect
+    fake.frame_update.Connect = function()
+      error("帧订阅失败")
+    end
+
+    local ok, err = ClientApp.Bootstrap.init()
+    assert.is_false(ok)
+    assert.are.equal("frame_update_unavailable", err)
+    assert.is_nil(ClientApp.Bootstrap.view())
+    assert.are.equal(1 + 2 * #SERVER_TO_CLIENT_CHANNELS, #acquired)
+    assert.are.equal(#acquired, #released)
+    for index, resource in ipairs(acquired) do
+      assert.are.equal(resource, released[#released + 1 - index])
+    end
+    for _, channel in ipairs(SERVER_TO_CLIENT_CHANNELS) do
+      assert.are.equal(0, fake:remote(channel).OnClientEvent:listener_count())
+    end
+
+    fake.RemoteEvent.New = new_remote
+    fake.frame_update.Connect = connect_frame
+    assert.is_true(ClientApp.Bootstrap.init())
+    assert.are.equal(1, fake.frame_update:listener_count())
+  end)
+
+  it("旧快照被门禁丢弃且低序号事件榜单和回执仍按到达顺序分发", function()
+    assert.is_true(ClientApp.Bootstrap.init())
+    local received = {}
+    ClientApp.Bootstrap.on_message(function(message)
+      received[#received + 1] = message.type
+    end)
+    local function fire(message)
+      fake:remote(message.channel).OnClientEvent:Fire(assert(Protocol.encode(message)))
+    end
+
+    local types = Protocol.MESSAGE_TYPES
+    fire(snapshot_message(12, 120))
+    fire(snapshot_message(11, 121))
+    fire(event_message(1))
+    fire(Protocol.new_message(types.LEADERBOARD, 1, {
+      board = Protocol.LEADERBOARD_BOARDS.KILLS,
+      data_version = 1,
+      entries = {},
+    }))
+    fire(Protocol.new_message(types.PURCHASE_RESULT, 1, {
+      request_id = "buy-1",
+      entity_id = 7,
+      account_id = "acc-1",
+      product = Protocol.UPGRADES.REVIVE_TIME_CARD,
+      ok = true,
+      level = 1,
+      max_level = 12,
+      cost = 5,
+      currency = Protocol.CURRENCIES.GOLD_BEANS,
+      balance = 15,
+      revive_remaining_ticks = 30,
+    }))
+    fire(Protocol.new_message(types.REVIVE_RESULT, 1, {
+      request_id = "revive-1",
+      entity_id = 7,
+      account_id = "acc-1",
+      mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+      ok = true,
+    }))
+
+    assert.are.same({ types.SNAPSHOT, types.EVENT, types.LEADERBOARD, types.PURCHASE_RESULT, types.REVIVE_RESULT }, received)
+    assert.are.equal(120, ClientApp.Bootstrap.view().latest_tick)
+  end)
+
+  it("帧末按序排空重入下行且故障监听器不会中断后续消息", function()
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    local trace = {}
+    local snapshot = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    local event = fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent
+    local snapshot_wire = assert(Protocol.encode(snapshot_message(1, 30)))
+    local event_wire = assert(Protocol.encode(event_message(1)))
+    ClientApp.Bootstrap.on_message(function(message)
+      if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
+        trace[#trace + 1] = "快照开始"
+        event:Fire(event_wire)
+        fake:advance_frame(1 / 60)
+        trace[#trace + 1] = "快照结束"
+        error("监听器故障")
+      end
+      trace[#trace + 1] = "事件"
+    end)
+    fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Connect(function()
+      trace[#trace + 1] = "进房开始"
+      snapshot:Fire(snapshot_wire)
+      trace[#trace + 1] = "进房结束"
+    end)
+
+    fake:advance_frame(1)
+    assert.are.same({ "进房开始", "进房结束", "快照开始", "快照结束", "事件" }, trace)
+    fake:advance_frame(1 / 60)
+    assert.are.equal(5, #trace)
+  end)
+
+  it("零脏帧稳态堆增长不超过半 KB", function()
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+    local delta_seconds = 1 / 60
+    for _ = 1, 300 do
+      fake:advance_frame(delta_seconds)
+    end
+    collectgarbage("collect")
+    collectgarbage("stop")
+    local before_kb = collectgarbage("count")
+    for _ = 1, 1000 do
+      fake:advance_frame(delta_seconds)
+    end
+    local growth_kb = collectgarbage("count") - before_kb
+    collectgarbage("restart")
+    assert.is_true(growth_kb <= 0.5, string.format("1000 帧新增堆 %.3f KB", growth_kb))
   end)
 end)
 
