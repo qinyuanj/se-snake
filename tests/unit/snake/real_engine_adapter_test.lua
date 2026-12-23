@@ -2555,7 +2555,32 @@ describe("真实引擎宿主接入与入口启动", function()
 
     local cases = {
       {
+        name = "GetPlayers 属性读取抛错",
+        code = "players_unavailable",
+        arrange = function()
+          local original = fake.services.Players
+          fake.services.Players = setmetatable({}, { __index = function(_, key)
+            if key == "GetPlayers" then error("players property fault") end
+            return original[key]
+          end })
+          return function() fake.services.Players = original end
+        end,
+      },
+      {
+        name = "Task.Spawn 属性读取抛错",
+        code = "task_service_unavailable",
+        arrange = function()
+          local original = fake.services.Task
+          fake.services.Task = setmetatable({}, { __index = function(_, key)
+            if key == "Spawn" then error("task property fault") end
+            return original[key]
+          end })
+          return function() fake.services.Task = original end
+        end,
+      },
+      {
         name = "初始在线玩家读档 Task:Spawn 抛错",
+        code = "initial_player_join_failed",
         arrange = function()
           fake.players_service:add_online(fake.local_player)
           local original_spawn = fake.task_service.Spawn
@@ -2572,6 +2597,7 @@ describe("真实引擎宿主接入与入口启动", function()
       },
       {
         name = "初始在线玩家 LoseClient:Connect 抛错",
+        code = "initial_player_join_failed",
         arrange = function()
           fake.players_service:add_online(fake.local_player)
           local lose_signal = fake.local_player.LoseClient
@@ -2589,6 +2615,7 @@ describe("真实引擎宿主接入与入口启动", function()
       },
       {
         name = "GetPlayers 抛错",
+        code = "get_players_failed",
         arrange = function()
           local original_get_players = fake.players_service.GetPlayers
           fake.players_service.GetPlayers = function()
@@ -2601,6 +2628,7 @@ describe("真实引擎宿主接入与入口启动", function()
       },
       {
         name = "RemoteEvent.New 第 4 次抛错",
+        code = "remote_event_unavailable",
         arrange = function()
           local original_new = fake.RemoteEvent.New
           local calls = 0
@@ -2618,6 +2646,7 @@ describe("真实引擎宿主接入与入口启动", function()
       },
       {
         name = "RemoteEvent.New 返回缺失 OnServerEvent 的实例",
+        code = "remote_event_unavailable",
         arrange = function()
           local original_new = fake.RemoteEvent.New
           fake.RemoteEvent.New = function(name)
@@ -2633,6 +2662,7 @@ describe("真实引擎宿主接入与入口启动", function()
       },
       {
         name = "GetDataStore 抛错",
+        code = "data_store_unavailable",
         arrange = function()
           local ds_service = fake.data_store_service
           local original_get_store = ds_service.GetDataStore
@@ -2646,6 +2676,7 @@ describe("真实引擎宿主接入与入口启动", function()
       },
       {
         name = "GoodsPurchaseCompleted Connect 抛错",
+        code = "host_connect_failed",
         arrange = function()
           local board_signal = fake.commodity_service.GoodsPurchaseCompleted
           local original_connect = board_signal.Connect
@@ -2663,6 +2694,25 @@ describe("真实引擎宿主接入与入口启动", function()
       },
     }
 
+    for _, method in ipairs({ "FireClient", "FireAllClients" }) do
+      cases[#cases + 1] = {
+        name = method .. " 属性读取抛错",
+        code = "remote_event_unavailable",
+        arrange = function()
+          local remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+          local original = remote[method]
+          remote[method] = nil
+          setmetatable(remote, { __index = function(_, key)
+            if key == method then error("remote property fault") end
+          end })
+          return function()
+            setmetatable(remote, nil)
+            remote[method] = original
+          end
+        end,
+      }
+    end
+
     for index = 1, #cases do
       local case = cases[index]
       assert.is_true(ServerApp.Host.dispose())
@@ -2670,7 +2720,7 @@ describe("真实引擎宿主接入与入口启动", function()
       local restore = case.arrange()
       local ok, err = ServerApp.Host.mount()
       assert.is_false(ok, case.name)
-      assert.is_string(err, case.name)
+      assert.are.equal(case.code, err, case.name)
       assert_clean_rollback(case.name)
 
       restore()
