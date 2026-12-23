@@ -7,6 +7,8 @@ status: accepted
 se-snake 是蛋仔派对世界版百人贪吃蛇大战的地图 Lua 源码。仓库从空目录起步，本 ADR 一次定下四项难以回退的基础决定：三端分层与 `*/api.lua` 深模块边界、上游 `spoke` 纯核心包 a665942 的只读镜像、`.eggy-workspace` 与 dry-run 优先的 deploy/sync 安全契约，以及 Luacheck + 机械契约 + Judge 规约的质量门禁分工。
 
 > 路径迁移说明：三端模块目录已按 [ADR-0003](0003-module-directory-layout.md) 完成迁移，正文所列均为现行实现路径；本 ADR 的四项基础决策全部保持有效。
+>
+> Spoke 演进说明：只读镜像已按 [ADR-0005](0005-spoke-dual-track-and-import-whitelist.md) 整体升级至上游 `0538aeb`（35 个文件，清单见 `docs/spoke_vendor_manifest.json`）；正文 `a665942` 与“仅宿主入口与 `tests/` 可导入 `spoke.api`”为历史基线，现行 Spoke 导入白名单、双轨架构与 `0538aeb` 契约以 ADR-0005 为准。三端分层、深模块门面、部署安全契约与质量门禁分工不变。
 
 ## 三端分层与 `*/api.lua` 深模块边界
 

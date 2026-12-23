@@ -41,6 +41,7 @@ methods.__index = methods
 ---@field _tick_index integer
 ---@field _frame_depth integer
 ---@field _frame_handle Spoke.FrameHandle?
+---@field _tick_builder table?
 ---@field _reusable_handle Spoke.FrameHandle?
 ---@field _reusable_frame Spoke.Frame?
 ---@field _epoch_ports Spoke.Ports?
@@ -154,7 +155,9 @@ end
 local function run_tick(builder)
   local epoch = builder._owner
   if #epoch._attachments > epoch._tick_index then
+    builder._active = false
     epoch:_detach_from(epoch._tick_index)
+    builder._active = true
   end
   local tick_block = epoch._tick_block
   if tick_block then

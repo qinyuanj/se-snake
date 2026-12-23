@@ -52,6 +52,9 @@ local function truncate(dock, size)
   for index = #slots, size + 1, -1 do
     slots[index] = nil
   end
+  if size <= PackedTreeCoords.MAX_INDEX + 1 then
+    dock._overflow_warned = false
+  end
 end
 
 ---@param dock Spoke.DockInternal
@@ -128,6 +131,7 @@ function DockSlots.detach_all(dock)
     dock._slot_by_key[key] = nil
   end
   dock._live_count = 0
+  dock._overflow_warned = false
 end
 
 return DockSlots

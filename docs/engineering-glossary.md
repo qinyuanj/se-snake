@@ -77,19 +77,67 @@ _Avoid_: 组件、component、分模块
 _Avoid_: 入口文件、barrel
 
 **Spoke**：
-本仓以只读镜像引入的上游纯核心响应式原语库，提供 State、Memo 与 Epoch 等编排原语。
+本仓以只读镜像引入的上游纯核心响应式原语库，提供 Epoch、SpokeTree、Dock、State、Memo、Effect、Reaction、Phase 与 Trigger 等编排原语。
 _Avoid_: 框架、SDK
 
 **Spoke mirror / Spoke 镜像**：
-common/packages/spoke/ 下与上游提交逐字节一致的只读副本。
+common/packages/spoke/ 下与上游提交 0538aeb 逐字节一致的只读副本。
 _Avoid_: 拷贝仓、fork
 
 **Vendor manifest / 镜像清单**：
 docs/spoke_vendor_manifest.json，记录镜像每个文件的字节数与 SHA-256。
 _Avoid_: 校验表、checksum 清单
 
+**Dual-track runtime / 双轨架构**：
+高频数据面保持预分配缓冲直通、低频控制面经手动 SpokeTree 响应式编排的运行时分轨方式；见 ADR-0005。
+_Avoid_: 全栈响应式、混合调度
+
+**Hot data plane / 高频数据面**：
+服务端 30 Hz 权威模拟、网格与快照编码，以及客户端 60 Hz 插值、实体渲染同步与相机更新；禁止导入 Spoke 或逐实体建 State。
+_Avoid_: 热路径控制面、渲染状态层
+
+**Low-frequency control plane / 低频控制面**：
+宿主会话生命周期、玩家与 UI 槽位托管、面板派生及购买/档案/榜单等低频事务状态机；经手动 SpokeTree 编排且仅在存在待决更新时冲刷。
+_Avoid_: 业务数据面、逐拍逻辑
+
+**Spoke import whitelist / Spoke 导入白名单**：
+ADR-0005 授权的允许经 common.packages.spoke.api 公开门面导入的精确文件与目录范围；白名单外文件与任何深层内部模块引用都被机械门禁拦截。
+_Avoid_: 全局开放、目录通配豁免
+
+**SpokeTree / Spoke 树**：
+Spoke 的根 Ticker 与树入口；Manual 树由宿主显式调用 tick/flush 驱动，Auto 树由 SpokeRuntime 同步驱动。
+_Avoid_: 响应式框架、调度器实例
+
+**Manual tree / 手动树**：
+经 SpokeTree.spawn_manual 创建的 SpokeTree，只能在宿主回调出口按需 flush，禁止在数据面热路径无条件冲刷。
+_Avoid_: 自动树、后台树
+
+**Tick builder reuse / Tick builder 复用**：
+上游 0538aeb 按 Epoch 所有者在非嵌套 Tick 复用 builder 实例的契约；builder 在回调结束后封存，不得跨 Tick 持有引用，稍后请求 Tick 只捕获 ports。
+_Avoid_: builder 缓存、跨拍复用 builder
+
+**Reaction / 反应**：
+首轮不自动 arm 的 Effect，只在静态 Trigger 触发后首跑并建立动态依赖；纯动态 s:d 监听须改用 Effect 或显式绑定静态 boot Trigger。
+_Avoid_: 首跑副作用、动态监听 Effect
+
+**Trigger / 触发器**：
+Spoke 的静态订阅脉冲对象，用于显式唤醒 Reaction 或驱动依赖脉冲重跑，不承载值。
+_Avoid_: 状态源、信号值
+
+**Effect / 副作用**：
+挂载即首跑并在动态依赖变化时重跑的响应式计算单元，用于低频控制面的原地属性更新。
+_Avoid_: 回调表、监听器
+
+**Dock / 槽位容器**：
+按稳定键托管子 Epoch 的容器，每层打包坐标上限 256 个直接槽位；第 257 个起回退父链顺序并触发一次性告警，超 255 扇出须固定分片。
+_Avoid_: 无限容器、动态数组
+
+**rollback_on_error / 引导回滚选项**：
+SpokeTree 构造函数尾部 options 中的事务回滚开关；仅 true 时在 Init 失败后按 LIFO 回收 s:use 与 on_cleanup 并返回 tree, err。
+_Avoid_: 自动重试、静默回滚
+
 **StaticScope / 静态作用域**：
-只执行一次初始化块、随后释放闭包引用的作用域对象。
+已拆除的历史作用域对象，曾是只执行一次初始化块、随后释放闭包引用的公开导出。
 _Avoid_: 单例、全局作用域
 
 **Epoch / 纪元**：

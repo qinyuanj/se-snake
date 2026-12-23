@@ -57,16 +57,32 @@ function EpochFrame.run(epoch, phase, body, arg)
   if depth == 1 and reuse == nil then
     epoch._reusable_handle = frame
   end
+  local prev_frame_handle = epoch._frame_handle
   epoch._frame_handle = frame
-  local make_builder = epoch._make_tick_builder
   local builder
-  if phase == "Tick" and make_builder ~= nil then
-    builder = make_builder(epoch, frame)
+  if phase == "Tick" then
+    local reuse_builder = depth == 1 and epoch._tick_builder or nil
+    local make_builder = epoch._make_tick_builder
+    if make_builder ~= nil then
+      builder = make_builder(epoch, frame, reuse_builder)
+    elseif reuse_builder then
+      builder = reuse_builder
+      builder._frame_handle = frame
+      builder._active = true
+    else
+      builder = EpochBuilder.new(epoch, frame)
+    end
+    if depth == 1 then
+      epoch._tick_builder = builder
+    end
   else
     builder = EpochBuilder.new(epoch, frame)
   end
   local ok, result = xpcall(body, identity_error, builder, arg)
   builder._active = false
+  if depth > 1 then
+    epoch._frame_handle = prev_frame_handle
+  end
   if epoch._is_ticker and phase == "Tick" then
     epoch._is_ticking = false
   end
