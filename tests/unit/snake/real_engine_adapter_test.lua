@@ -2271,6 +2271,113 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal("42", totals.score_value_text)
   end)
 
+  it("受管按钮同色触摸零 Color 写入与构造，拒写后同值触摸补写", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local color_new_calls = 0
+    local new_color = _G.Color.New
+    _G.Color.New = function(red, green, blue, alpha)
+      color_new_calls = color_new_calls + 1
+      return new_color(red, green, blue, alpha)
+    end
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    local function observe_color(node, refuse_once)
+      local color = node.Color
+      local writes = 0
+      node.Color = nil
+      setmetatable(node, {
+        __index = function(_, field)
+          if field == "Color" then return color end
+        end,
+        __newindex = function(self, field, value)
+          if field ~= "Color" then
+            rawset(self, field, value)
+            return
+          end
+          writes = writes + 1
+          if refuse_once and writes == 1 then error("引擎拒绝染色") end
+          color = value
+        end,
+      })
+      return function() return writes end
+    end
+
+    local palette = UiTokens.COLOR
+    local function assert_color(rgba, node)
+      assert.are.same({ r = rgba[1], g = rgba[2], b = rgba[3], a = rgba[4] }, node.Color)
+    end
+
+    local select_button = assert(find_node(engine, "color_1_button"))
+    assert.is_true(select_button.TouchEnabled)
+    assert_color(palette.BTN_BLUE, select_button)
+    local select_writes = observe_color(select_button, true)
+    local before = color_new_calls
+    select_button.OnTouchBegan:Fire()
+    assert.are.equal(1, select_writes())
+    assert_color(palette.BTN_BLUE, select_button)
+    select_button.OnTouchBegan:Fire()
+    assert.are.equal(2, select_writes())
+    assert.are.equal(before + 2, color_new_calls)
+    assert_color(palette.BTN_BLUE_PRESS, select_button)
+
+    push_known_snake_snapshot(fake, 0, 0, false, 1, "revive")
+    assert.is_false(select_button.TouchEnabled)
+    assert_color(palette.BTN_DISABLED, select_button)
+    assert.are.equal(3, select_writes())
+    before = color_new_calls
+    select_button.OnTouchEnded:Fire()
+    assert.are.equal(3, select_writes(), "抬起复用禁用染色已成功写入的颜色")
+    assert.are.equal(before, color_new_calls)
+
+    local revive_button = assert(find_node(engine, "revive_mode_keep_revive_button"))
+    local shop_button = assert(find_node(engine, "revive_shop_" .. Protocol.UPGRADES.SNAKE_BODY .. "_button"))
+    assert.is_false(revive_button.TouchEnabled)
+    assert.is_true(shop_button.TouchEnabled)
+    assert_color(palette.BTN_DISABLED, revive_button)
+    assert_color(palette.BTN_BLUE, shop_button)
+    local shop_writes = observe_color(shop_button, false)
+    shop_button.OnTouchBegan:Fire()
+    shop_button.OnTouchEnded:Fire()
+    shop_button.OnTouchEnded:Fire()
+    assert.are.equal(0, shop_writes())
+    assert.are.equal(before, color_new_calls)
+    assert_color(palette.BTN_BLUE, shop_button)
+  end)
+
+  it("复活静态标题只提交一次文案且拒写后补写", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local create = _G.World.CreateUnit
+    local writes = { revive_countdown_caption = 0, revive_shop_title = 0 }
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local node = create(world, unit_type, values)
+      local name = values.Name
+      if writes[name] == nil then return node end
+      local text = node.Text
+      if text ~= nil and text ~= "" then writes[name] = writes[name] + 1 end
+      node.Text = nil
+      return setmetatable(node, {
+        __index = function(_, field)
+          if field == "Text" then return text end
+        end,
+        __newindex = function(self, field, value)
+          if field ~= "Text" then
+            rawset(self, field, value)
+            return
+          end
+          writes[name] = writes[name] + 1
+          if name == "revive_shop_title" and writes[name] == 1 then error("引擎拒绝文案") end
+          text = value
+        end,
+      })
+    end
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    assert.are.equal("复活倒计时", assert(find_node(engine, "revive_countdown_caption")).Text)
+    assert.are.equal("复活商城", assert(find_node(engine, "revive_shop_title")).Text)
+    assert.are.same({ revive_countdown_caption = 1, revive_shop_title = 2 }, writes)
+  end)
+
   it("client 榜单默认隐藏、可经 EUI 按钮切换并在选色与复活期间让位", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)

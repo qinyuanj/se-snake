@@ -195,7 +195,6 @@ function RevivePanel:Init()
 
   local countdown_caption = require_node(factory:create_label("revive_countdown_caption", {
     parent = modal_bg,
-    text = ReviveConfig.COUNTDOWN_CAPTION,
     color = Tokens.COLOR.TEXT_DARK,
     bold = true,
     font_size = Tokens.FONT_SIZE.SUBTITLE,
@@ -230,7 +229,6 @@ function RevivePanel:Init()
   self._penalty_card = penalty_card
   local penalty_text = require_node(factory:create_label("revive_penalty_text", {
     parent = penalty_card,
-    text = ReviveConfig.PENALTY_TEXT,
     color = Tokens.COLOR.TEXT_DARK,
     font_size = Tokens.FONT_SIZE.CAPTION,
     align_h = "left",
@@ -256,7 +254,6 @@ function RevivePanel:Init()
     init_hidden(self, card)
     local label = require_node(factory:create_label(prefix .. "_label", {
       parent = card,
-      text = row.label,
       color = Tokens.COLOR.TEXT_DARK,
       bold = true,
       font_size = Tokens.FONT_SIZE.SUBTITLE,
@@ -268,7 +265,6 @@ function RevivePanel:Init()
     init_hidden(self, label)
     local price = require_node(factory:create_label(prefix .. "_price", {
       parent = card,
-      text = row.price_text,
       color = Tokens.COLOR.TEXT_GOLD,
       font_size = Tokens.FONT_SIZE.CAPTION,
       align_h = "center",
@@ -293,7 +289,6 @@ function RevivePanel:Init()
       color = Tokens.COLOR.BTN_GOLD,
       disable_color = Tokens.COLOR.BTN_DISABLED,
       text_color = Tokens.COLOR.BTN_GOLD_TEXT,
-      text = row.label,
       font_size = Tokens.FONT_SIZE.BUTTON,
       stretch = Tokens.STRETCH.BUTTON,
       z_order = Tokens.Z.MODAL_CONTENT,
@@ -326,7 +321,6 @@ function RevivePanel:Init()
 
   local shop_title = require_node(factory:create_label("revive_shop_title", {
     parent = modal_bg,
-    text = ReviveConfig.SHOP_TITLE,
     color = Tokens.COLOR.TEXT_DARK,
     bold = true,
     font_size = Tokens.FONT_SIZE.SUBTITLE,
@@ -355,7 +349,6 @@ function RevivePanel:Init()
     local prefix = "revive_shop_" .. row.id
     local name = require_node(factory:create_label(prefix .. "_name", {
       parent = shop_card,
-      text = row.label,
       color = Tokens.COLOR.TEXT_DARK,
       bold = true,
       font_size = Tokens.FONT_SIZE.BODY,
@@ -387,7 +380,6 @@ function RevivePanel:Init()
     init_hidden(self, level)
     local status = require_node(factory:create_label(prefix .. "_status", {
       parent = shop_card,
-      text = row.effect_text,
       color = Tokens.COLOR.TEXT_SUB,
       font_size = Tokens.FONT_SIZE.BODY,
       align_h = "left",

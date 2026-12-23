@@ -362,7 +362,12 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
       sent_to_server[#sent_to_server + 1] = payload
     end)
     snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100))))
+    local mask = assert(ui.by_name.revive_modal_mask)
+    assert.is_false(panel:view().visible)
+    assert.is_false(effective_visible(mask))
+    panel:Update(ClientApp.Bootstrap.view())
     assert.is_true(panel:view().visible)
+    assert.is_true(effective_visible(mask))
     assert.are.equal("6.0s", panel:view().countdown_text)
 
     local time_card_button = ui.buttons[8]
@@ -415,6 +420,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
       }
     ))))
     assert.is_false(panel:view().visible)
+    assert.is_false(effective_visible(mask))
 
     assert.is_true(ClientApp.Bootstrap.dispose())
     assert.are.equal(0, snapshot_remote.OnClientEvent:listener_count())
@@ -424,6 +430,64 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     assert.is_false(panel:view().visible)
     keep_button.fire_click()
     assert.are.equal(2, #sent_to_server)
+  end)
+
+  it("手动创建与自动挂载并存时，会话快照只驱动受管复活遮罩，手动实例由显式 Update 驱动", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local color = assert(ui.by_name.color_modal_mask)
+    local automatic = assert(ui.by_name.revive_modal_mask)
+    local panel = assert(ClientApp.Bootstrap.create_revive_panel())
+    local manual = assert(ui.by_name.revive_modal_mask)
+    assert.are_not.equal(automatic, manual)
+    assert.are.equal(ui.root, automatic.Parent.Parent)
+    assert.are.equal(ui.root, manual.Parent.Parent)
+    assert.is_true(effective_visible(color))
+    assert.is_false(effective_visible(automatic))
+    assert.is_false(effective_visible(manual))
+
+    local masks = { color, automatic, manual }
+    local peak = 1
+    for _, node in ipairs({ color, automatic, automatic.Parent, manual, manual.Parent }) do
+      local visible = node.Visible
+      node.Visible = nil
+      setmetatable(node, {
+        __index = function(_, field)
+          if field == "Visible" then return visible end
+        end,
+        __newindex = function(self, field, value)
+          if field ~= "Visible" then
+            rawset(self, field, value)
+            return
+          end
+          visible = value
+          local shown = 0
+          for _, mask in ipairs(masks) do
+            if effective_visible(mask) then shown = shown + 1 end
+          end
+          peak = math.max(peak, shown)
+        end,
+      })
+    end
+
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    local waiting = make_waiting_snapshot(1, 100)
+    snapshots:Fire(assert(Protocol.encode(waiting)))
+    assert.is_false(effective_visible(color))
+    assert.is_true(effective_visible(automatic))
+    assert.is_false(effective_visible(manual))
+    assert.is_false(panel:view().visible)
+    assert.are.equal(1, peak)
+
+    snapshots:Fire(assert(Protocol.encode(make_alive_snapshot(2, 101))))
+    assert.is_false(effective_visible(automatic))
+    panel:Update(waiting)
+    assert.is_true(effective_visible(manual))
+    assert.are.equal("6.0s", panel:view().countdown_text)
+    snapshots:Fire(assert(Protocol.encode(make_alive_snapshot(3, 102))))
+    assert.is_true(effective_visible(manual))
+    assert.are.equal(1, peak)
   end)
 
   it("等待事实不依赖槽位，冷却补挂直接投影最新等待和画幅", function()

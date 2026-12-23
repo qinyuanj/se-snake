@@ -264,7 +264,8 @@ local function apply_ui_slot(factory, node, field, slot)
   end
   local previous = slot.in_flight
   slot.in_flight = revision
-  local ok = pcall(slot.setter, node, field, slot.first, slot.second, slot.third, slot.fourth, slot.fifth)
+  local called, result = pcall(slot.setter, node, field, slot.first, slot.second, slot.third, slot.fourth, slot.fifth)
+  local ok = called and result ~= false
   slot.in_flight = previous
   if factory._disposed or factory._writes_stopped then
     return false
@@ -400,6 +401,12 @@ local function apply_adapter_color(adapter, field, rgba)
   end
   if Color == nil or Color.New == nil then return end
   return write_ui_field(adapter, field, write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
+end
+
+local function apply_button_color(adapter, rgba)
+  if Color == nil or Color.New == nil then return end
+  return write_ui_node_field(adapter._factory, adapter._node, "Color", write_constructed_field,
+    Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
 end
 
 ---@param adapter table
@@ -600,7 +607,7 @@ function EuiButtonAdapter:set_disabled(disabled)
   self._disabled = disabled == true
   local ok = write_ui_field(self, "TouchEnabled", write_engine_field, not self._disabled)
   local rgba = self._disabled and self._disable_rgba or self._normal_rgba
-  if rgba ~= nil then return apply_adapter_color(self, "Color", rgba) and ok end
+  if rgba ~= nil then return apply_button_color(self, rgba) and ok end
   return ok
 end
 
@@ -615,7 +622,7 @@ function EuiButtonAdapter:set_rgba(rgba)
   end
   self._normal_rgba = copied
   if not self._disabled then
-    return apply_adapter_color(self, "Color", copied)
+    return apply_button_color(self, copied)
   end
 end
 
@@ -660,13 +667,13 @@ local function bind_button_press(adapter)
   local factory = adapter._factory
   factory:connect(node.OnTouchBegan, function()
     if not adapter._disabled and adapter._press_rgba ~= nil then
-      apply_adapter_color(adapter, "Color", adapter._press_rgba)
+      apply_button_color(adapter, adapter._press_rgba)
     end
   end)
   factory:connect(node.OnTouchEnded, function()
     local rgba = adapter._disabled and adapter._disable_rgba or adapter._normal_rgba
     if rgba ~= nil then
-      apply_adapter_color(adapter, "Color", rgba)
+      apply_button_color(adapter, rgba)
     end
   end)
 end
@@ -725,7 +732,7 @@ local function attach_child(parent_adapter, child)
 end
 
 local function seed_ui_fields(factory, node, initial)
-  if factory._panel_managed then return end
+  if factory._panel_managed and initial.applied_color == nil then return end
   local function seed(field, setter, first, second, third, fourth, fifth)
     if first == nil then return end
     factory._write_slots[node][field] = {
@@ -734,6 +741,11 @@ local function seed_ui_fields(factory, node, initial)
     }
   end
   factory._write_slots[node] = {}
+  local rgba = initial.applied_color or initial.color
+  if rgba ~= nil and Color ~= nil then
+    seed("Color", write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
+  end
+  if factory._panel_managed then return end
   seed("Position", write_constructed_field, Vector2.New, 0, 0)
   seed("Size", write_constructed_field, Vector2.New, 0, 0)
   seed("Visible", write_engine_field, initial.visible == true)
@@ -743,10 +755,6 @@ local function seed_ui_fields(factory, node, initial)
   seed("FontSize", write_engine_field, initial.font_size)
   seed("Opacity", write_engine_field, initial.opacity)
   seed("LocalZOrder", write_engine_field, initial.z_order)
-  local rgba = initial.color or initial.applied_color
-  if rgba ~= nil and Color ~= nil then
-    seed("Color", write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
-  end
   rgba = initial.text_color
   if rgba ~= nil and Color ~= nil then
     seed("TextColor", write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
@@ -1443,14 +1451,13 @@ function EuiUiFactory:create_button(name, options)
   local normal_rgba = options.color or tokens.COLOR.BTN_BLUE
   local press_rgba = options.press_color or options.color or tokens.COLOR.BTN_BLUE_PRESS
   local disable_rgba = options.disable_color or tokens.COLOR.BTN_DISABLED
-  local normal_color = to_engine_color(normal_rgba)
-  local disable_color = to_engine_color(disable_rgba)
+  local applied_rgba = is_disabled and disable_rgba or normal_rgba
   local values = {
     Name = name,
     Parent = parent_node,
     Anchor = Vector2.New(0, 0),
     Image = image,
-    Color = is_disabled and disable_color or normal_color,
+    Color = to_engine_color(applied_rgba),
     TouchEnabled = not is_disabled,
     SwallowTouchEnabled = true,
     Visible = false,
@@ -1469,7 +1476,6 @@ function EuiUiFactory:create_button(name, options)
       node.StretchAreaPercentEnabled = false
     end
   end
-  local applied_rgba = is_disabled and disable_rgba or normal_rgba
   local adapter = wrap_eui_button(self, node, parent_adapter, stretch, {
     visible = false,
     touch_enabled = not is_disabled,
@@ -2919,12 +2925,8 @@ local function create_revive_panel(session, factory, scope)
       if active_session ~= session then
         return
       end
-      if message.channel == Protocol.CHANNELS.SNAPSHOT and session.arena_view ~= nil then
-        created:Update(session.arena_view:view())
-      elseif message.channel == Protocol.CHANNELS.REVIVE or message.channel == Protocol.CHANNELS.SHOP then
-        created:apply_receipt(message)
-      end
-    end)
+      created:apply_receipt(message)
+    end, Protocol.CHANNELS.REVIVE)
     retain(factory._cleanups, dispose_listener, listener)
   end
   return created

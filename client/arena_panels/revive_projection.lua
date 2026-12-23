@@ -19,8 +19,6 @@ local expect = PanelRuntime.expect
 ---@class ClientReviveProjection
 ---@field waiting SpokeState
 ---@field remaining SpokeState
----@field total SpokeState
----@field session_revive_count SpokeState
 ---@field pending_mode SpokeState
 ---@field feedback SpokeState
 ---@field modes SpokeState[]
@@ -46,8 +44,6 @@ function ReviveProjection.new()
   return setmetatable({
     waiting = state(false),
     remaining = state(0),
-    total = state(0),
-    session_revive_count = state(0),
     pending_mode = state(),
     feedback = state(ReviveConfig.STATUS_EMPTY),
     modes = modes,
@@ -59,8 +55,6 @@ end
 function ReviveProjection:write(model, view)
   self.waiting:set(view.visible)
   self.remaining:set(view.remaining_ticks)
-  self.total:set(view.total_ticks)
-  self.session_revive_count:set(view.session_revive_count)
   self.feedback:set(view.feedback_text)
   local pending_mode
   for index, permission in ipairs(self.modes) do
