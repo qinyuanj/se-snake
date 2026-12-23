@@ -48,12 +48,16 @@ describe("购买交错时序", function()
     error("未等到复活等待快照")
   end
 
+  local function enter(player, color_index)
+    send(player, Message.ENTER_ROOM, "enter", {})
+    send(player, Message.SELECT_COLOR, "color", { color_index = color_index })
+    waiting(player)
+  end
+
   local function join()
     local player = fake:make_player(ACCOUNT)
     fake:add_player(player)
-    send(player, Message.ENTER_ROOM, "enter", {})
-    send(player, Message.SELECT_COLOR, "color", { color_index = 1 })
-    waiting(player)
+    enter(player, 1)
     return player
   end
 
@@ -87,12 +91,16 @@ describe("购买交错时序", function()
     assert.are.equal(1, count, request_id)
   end
 
+  local function purchase_wire(serial, id, product)
+    return assert(Protocol.encode(assert(Protocol.new_message(Message.PURCHASE_REQUEST, serial, {
+      request_id = id, product = product,
+    }))))
+  end
+
   it("已裁超时请求原样重放不再开窗或入账", function()
     local player = join()
     seq = seq + 1
-    local original = assert(Protocol.encode(assert(Protocol.new_message(Message.PURCHASE_REQUEST, seq, {
-      request_id = "A", product = Upgrade.SIZE,
-    }))))
+    local original = purchase_wire(seq, "A", Upgrade.SIZE)
     local command = fake:remote(Channel.COMMAND).OnServerEvent
     command:Fire(player, original)
     assert.are.equal(1, #commodity.prompt_calls)
@@ -123,9 +131,7 @@ describe("购买交错时序", function()
     local other = fake:make_player("other-buyer")
     store.data["other-buyer"] = Helpers.make_account_record(0, 0, nil, 6, 0)
     fake:add_player(other)
-    send(other, Message.ENTER_ROOM, "other-enter", {})
-    send(other, Message.SELECT_COLOR, "other-color", { color_index = 2 })
-    waiting(other)
+    enter(other, 2)
     command:Fire(other, original)
     assert.are.equal(3, #commodity.prompt_calls)
     assert.are.equal(other, commodity.prompt_calls[3].player)
@@ -138,30 +144,116 @@ describe("购买交错时序", function()
     assert.are.equal(2, orders({ "B", "C" }).permanent_levels.SIZE)
   end)
 
-  it("购买请求去重满额后只淘汰最早受理的请求", function()
+  for _, loaded in ipairs({ false, true }) do
+    it("购买预检无回执时恢复后可原样重试，档案已加载=" .. tostring(loaded), function()
+      if not loaded then store.get_failures = 20 end
+      local player = fake:make_player(ACCOUNT)
+      fake:add_player(player)
+      assert.are.equal(loaded and "loaded" or "load_failed", Host.get_account_status(ACCOUNT))
+      local command = fake:remote(Channel.COMMAND).OnServerEvent
+      local original = purchase_wire(3, "same-id", Upgrade.SIZE)
+      command:Fire(player, original)
+      assert.are.equal(0, #commodity.prompt_calls)
+      assert.are.equal(0, #fake:outbound(Channel.SHOP))
+      if not loaded then
+        store.get_failures = 0
+        assert.is_true(Host.load_account(player))
+      end
+      enter(player, 1)
+      command:Fire(player, original)
+      assert.are.equal(1, #commodity.prompt_calls)
+      pay(player, "size")
+      assert.are.equal(1, orders({ "same-id" }).permanent_levels.SIZE)
+      assert.are.equal(1, #fake:outbound(Channel.SHOP))
+    end)
+  end
+
+  it("已发停售回执的 ID 换商品也不重开或重发回执", function()
     local player = join()
-    for _, id in ipairs({ "oldest", "second" }) do
-      buy(player, id, Upgrade.SIZE)
-      fake:advance_time(TIMEOUT_S)
-    end
-    buy(player, "paid", Upgrade.SIZE)
+    commodity.goods.speed.IsForSale = false
+    buy(player, "catalog", Upgrade.SPEED)
+    local unavailable = receipt_at(Channel.SHOP, 1)
+    assert.are.equal("catalog", unavailable.request_id)
+    assert.are.equal(Reason.NOT_FOR_SALE, unavailable.reason)
+    assert.is_false(unavailable.ok)
+    commodity.goods.speed.IsForSale = true
+    buy(player, "catalog", Upgrade.SPEED)
+    buy(player, "catalog", Upgrade.MAGNET)
+    assert.are.equal(0, #commodity.prompt_calls)
+    assert.are.equal(1, #fake:outbound(Channel.SHOP))
+    buy(player, "new-id", Upgrade.MAGNET)
+    pay(player, "magnet")
+    assert.are.equal(1, orders({ "new-id" }).permanent_levels.MAGNET)
+  end)
+
+  it("大量停售预检失败后已裁超时和开窗失败请求仍不能重开", function()
+    local player = join()
+    seq = seq + 1
+    local command = fake:remote(Channel.COMMAND).OnServerEvent
+    local first = purchase_wire(seq, "A", Upgrade.SIZE)
+    command:Fire(player, first)
+    fake:advance_time(TIMEOUT_S)
+    local timeout = receipt_at(Channel.SHOP, 1)
+    assert.are.equal("A", timeout.request_id)
+    assert.are.equal(Reason.PURCHASE_TIMEOUT, timeout.reason)
+    seq = seq + 1
+    local paid = purchase_wire(seq, "B", Upgrade.SIZE)
+    command:Fire(player, paid)
     pay(player, "size")
-    review("superseded_purchase", "oldest", "ambiguous_completion")
-    review("superseded_purchase", "second", "ambiguous_completion")
+    review("superseded_purchase", "A", "ambiguous_completion")
+    buy(player, "late", Upgrade.MAGNET)
+    fake:advance_time(TIMEOUT_S)
+
+    commodity.prompt_error = "not_for_sale"
+    buy(player, "prompt-failed", Upgrade.SPEED)
+    commodity.prompt_error = nil
+    local failed = receipt_at(Channel.SHOP, 4)
+    assert.are.equal("prompt-failed", failed.request_id)
+    assert.is_false(failed.ok)
+    assert.are.equal(4, #commodity.prompt_calls)
+
+    local other_id = "other-buyer"
+    store.data[other_id] = Helpers.make_account_record(0, 0, nil, 6, 0)
+    local other = fake:make_player(other_id)
+    fake:add_player(other)
+    enter(other, 2)
+    command:Fire(other, first)
+    assert.are.equal(other, assert(commodity.prompt_calls[5]).player)
+    pay(other, "size")
 
     commodity.goods.speed.IsForSale = false
-    for index = 4, Protocol.LIMITS.MAX_TRACKED_REQUESTS do
+    local limit = Protocol.LIMITS.MAX_TRACKED_REQUESTS
+    for index = 1, limit do
       buy(player, "unlisted-" .. index, Upgrade.SPEED)
     end
-    buy(player, "oldest", Upgrade.SIZE)
-    assert.are.equal(3, #commodity.prompt_calls)
+    commodity.goods.speed.IsForSale = true
+    assert.are.equal(5, #commodity.prompt_calls)
+    local receipts = limit + 5
+    assert.are.equal(receipts, #fake:outbound(Channel.SHOP))
+    local last_unlisted = receipt_at(Channel.SHOP, receipts)
+    assert.are.equal("unlisted-" .. limit, last_unlisted.request_id)
+    assert.are.equal(Reason.NOT_FOR_SALE, last_unlisted.reason)
 
-    buy(player, "overflow", Upgrade.SPEED)
-    buy(player, "second", Upgrade.SIZE)
-    assert.are.equal(3, #commodity.prompt_calls)
-    buy(player, "oldest", Upgrade.SIZE)
-    assert.are.equal(4, #commodity.prompt_calls)
-    assert.are.equal(1, orders({ "paid" }).permanent_levels.SIZE)
+    command:Fire(other, first)
+    pay(other, "size")
+    assert.are.same({ "A" }, store.data[other_id].processed_request_order)
+    assert.are.equal(1, store.data[other_id].permanent_levels.SIZE)
+    command:Fire(player, paid)
+    pay(player, "size")
+    pay(player, "magnet")
+    pay(player, "magnet")
+    assert.are.equal(1, orders({ "B", "late" }).permanent_levels.MAGNET)
+
+    command:Fire(player, first)
+    pay(player, "size")
+    assert.are.equal(5, #commodity.prompt_calls)
+    assert.are.equal(1, orders({ "B", "late" }).permanent_levels.SIZE)
+
+    buy(player, "prompt-failed", Upgrade.MAGNET)
+    pay(player, "magnet")
+    assert.are.equal(5, #commodity.prompt_calls)
+    assert.are.equal(receipts + 1, #fake:outbound(Channel.SHOP))
+    assert.are.equal(1, orders({ "B", "late" }).permanent_levels.MAGNET)
   end)
 
   it("旧 Player 完成重放不得认领同商品新单", function()

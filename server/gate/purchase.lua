@@ -564,6 +564,17 @@ function Purchase:_prepare_prompt(pending, player)
   pending.phase = PHASE.AWAITING_CHARGE
   pending.deadline_s = self._time_s + self._show_time_s + PAYMENT_GRACE_S
   pending.prompt_started = true
+  local seen = self._seen_purchase_requests[account_id]
+  if seen == nil then
+    seen = { ids = {}, order = {} }
+    self._seen_purchase_requests[account_id] = seen
+  end
+  seen.ids[pending.request_id] = true
+  local order = seen.order
+  order[#order + 1] = pending.request_id
+  if #order > self._max_tracked_receipts then
+    seen.ids[table.remove(order, 1)] = nil
+  end
   return self._commerce.prompt_purchase(player, raw_goods_id, self._show_time_s)
 end
 
@@ -630,16 +641,6 @@ function Purchase:request_purchase(player, account_id, message)
     product = product,
     phase = PHASE.VALIDATING,
   }
-  if seen == nil then
-    seen = { ids = {}, order = {} }
-    self._seen_purchase_requests[account_id] = seen
-  end
-  seen.ids[request_id] = true
-  local order = seen.order
-  order[#order + 1] = request_id
-  if #order > self._max_tracked_receipts then
-    seen.ids[table.remove(order, 1)] = nil
-  end
   self._pending[account_id] = pending
   local called, prepared, reason, detail = pcall(self._prepare_prompt, self, pending, player)
   if not called or not prepared then
