@@ -1,5 +1,6 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
+local Signal = require("tests.support.fake_services").Signal
 local ClientApp = require("client.gate.api")
 
 local function install_fake_ui(fake, resolution)
@@ -37,6 +38,7 @@ local function install_fake_ui(fake, resolution)
         FontSize = values.FontSize,
         Position = values.Position,
         Size = values.Size,
+        OnClicked = Signal.new(),
       }
       ui.created[#ui.created + 1] = node
       return node
@@ -87,7 +89,7 @@ describe("client.gate Bootstrap 榜单面板宿主适配", function()
     local panel = assert(ClientApp.Bootstrap.create_leaderboard_panel())
     assert.is_not_nil(panel)
     assert.is_true(#ui.created >= 77)
-    assert.is_true(ui.created[1].Visible)
+    assert.is_false(ui.created[1].Visible)
 
     local leaderboard_remote = fake:remote(Protocol.CHANNELS.LEADERBOARD)
     leaderboard_remote.OnClientEvent:Fire(assert(Protocol.encode(leaderboard_message(
@@ -103,6 +105,7 @@ describe("client.gate Bootstrap 榜单面板宿主适配", function()
     assert.are.equal("21", panel:view().boards_by_id.kills.entries[1].value_text)
     local kills_view = panel:view().boards_by_id.kills
     assert.are.equal("acc-7", kills_view.entries[1].account_id)
+    assert.is_false(ui.created[1].Visible)
 
     leaderboard_remote.OnClientEvent:Fire(assert(Protocol.encode(leaderboard_message(
       2,
