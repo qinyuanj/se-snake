@@ -16,6 +16,7 @@ local PAID_REVIVES = {
 local REJECTION_REASONS = Protocol.REJECTION_REASONS
 local DEFAULT_SHOW_TIME_S = 10
 local PAYMENT_GRACE_S = 5
+local TIMEOUT_RECEIPT_RETRY_S = 1
 local DEFAULT_MAX_ERRORS = 100
 local DEFAULT_MAX_TRACKED_RECEIPTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
 
@@ -32,6 +33,10 @@ local PHASE = {
 local VALID_PRODUCTS = {}
 for _, product in pairs(Protocol.UPGRADES) do
   VALID_PRODUCTS[product] = true
+end
+local VALID_REASONS = {}
+for _, reason in pairs(REJECTION_REASONS) do
+  VALID_REASONS[reason] = true
 end
 
 local function is_state_independent_upgrade(product)
@@ -54,6 +59,7 @@ local function valid_string(value)
 end
 
 local function build_failure_receipt(account_id, request_id, quote, reason)
+  reason = VALID_REASONS[reason] and reason or REJECTION_REASONS.INVALID_STATE
   if quote ~= nil and PAID_REVIVES[quote.product] ~= nil then
     return {
       account_id = account_id, request_id = request_id,
@@ -116,6 +122,7 @@ end
 ---@field _history table<string, table<string, table>>
 ---@field _retry table<string, table[]>
 ---@field _processing table<string, table[]>
+---@field _timeout_unnotified table[]
 ---@field _time_s number
 ---@field _receipts_sent table<string, table<string, boolean>>
 ---@field _receipt_orders table<string, string[]>
@@ -170,6 +177,7 @@ function Purchase.new(options)
     _history = {},
     _retry = {},
     _processing = {},
+    _timeout_unnotified = {},
     _time_s = 0,
     _receipts_sent = {},
     _receipt_orders = {},
@@ -200,6 +208,7 @@ end
 
 function Purchase:advance(delta_seconds)
   self._time_s = self._time_s + delta_seconds
+  local unnotified = self._timeout_unnotified
   ---@type table[]?
   local expired
   for _, pending in pairs(self._pending) do
@@ -213,9 +222,34 @@ function Purchase:advance(delta_seconds)
   if expired ~= nil then
     for _, pending in ipairs(expired) do
       if pending.phase == PHASE.EXPIRED then
-        self:_emit_receipt(pending.player, build_failure_receipt(
+        pending.timeout_notified = true
+        local receipt = build_failure_receipt(
           pending.account_id, pending.request_id, pending.quote, REJECTION_REASONS.PURCHASE_TIMEOUT
-        ))
+        )
+        if not self:_emit_receipt(pending.player, receipt, true) and self._send_receipt ~= nil then
+          if #unnotified >= self._max_errors then
+            table.remove(unnotified, 1)
+          end
+          unnotified[#unnotified + 1] = {
+            player = pending.player, receipt = receipt, retry_at_s = self._time_s + TIMEOUT_RECEIPT_RETRY_S,
+          }
+        end
+      end
+    end
+  end
+  for index = #unnotified, 1, -1 do
+    local item = unnotified[index]
+    if item ~= nil and self._time_s >= item.retry_at_s then
+      item.retry_at_s = math.huge
+      if self:_emit_receipt(item.player, item.receipt, true) then
+        for current = #unnotified, 1, -1 do
+          if unnotified[current] == item then
+            table.remove(unnotified, current)
+            break
+          end
+        end
+      else
+        item.retry_at_s = self._time_s + TIMEOUT_RECEIPT_RETRY_S
       end
     end
   end
@@ -248,7 +282,7 @@ function Purchase:_mark_receipt_sent(account_id, request_id)
   end
 end
 
-function Purchase:_emit_receipt(player, fields)
+function Purchase:_emit_receipt(player, fields, is_timeout_notice)
   if player == nil or fields == nil or self._send_receipt == nil then
     return false
   end
@@ -264,7 +298,7 @@ function Purchase:_emit_receipt(player, fields)
     })
     return false
   end
-  if fields.reason ~= REJECTION_REASONS.PURCHASE_TIMEOUT then
+  if not is_timeout_notice then
     self:_mark_receipt_sent(account_id, request_id)
   end
   return true
@@ -286,7 +320,7 @@ function Purchase:_validate_goods(product, expected_price, currency)
   local info, err = self._commerce.get_goods_info(raw_id)
   if info == nil then
     self:_record_error("get_goods_info", nil, nil, raw_id .. ": " .. (err or "goods_not_found"))
-    return nil, REJECTION_REASONS.NOT_FOUND
+    return nil, REJECTION_REASONS.NOT_FOUND, err
   end
   if info.is_for_sale ~= true then
     self:_record_error("get_goods_info", nil, nil, raw_id .. ": not_for_sale")
@@ -374,6 +408,39 @@ function Purchase:_quote(account_id, product)
   }
 end
 
+function Purchase:_prepare_prompt(pending)
+  local account_id = pending.account_id
+  if self._persistence:get_status(account_id) ~= Persistence.STATUS.LOADED then
+    pending.quote = self:_quote(account_id, pending.product)
+    return false, "account_not_loaded"
+  end
+  local quote = self:_quote(account_id, pending.product)
+  pending.quote = deep_copy(quote)
+  if quote == nil or not quote.ok then
+    return false, quote ~= nil and quote.reason or REJECTION_REASONS.INVALID_STATE
+  end
+  local raw_goods_id, goods_reason, goods_error = self:_validate_goods(pending.product, quote.cost, quote.currency)
+  if self._pending[account_id] ~= pending then
+    return false, REJECTION_REASONS.INVALID_STATE
+  end
+  if raw_goods_id == nil then
+    return false, goods_reason, goods_error
+  end
+
+  pending.raw_goods_id = raw_goods_id
+  local history = self._history[account_id]
+  if history == nil then
+    history = {}
+    self._history[account_id] = history
+  end
+  pending.previous = history[raw_goods_id]
+  history[raw_goods_id] = pending
+  pending.phase = PHASE.AWAITING_CHARGE
+  pending.deadline_s = self._time_s + self._show_time_s + PAYMENT_GRACE_S
+  pending.prompt_started = true
+  return self._commerce.prompt_purchase(pending.player, raw_goods_id, self._show_time_s)
+end
+
 ---@param player any
 ---@param account_id string
 ---@param message table
@@ -416,73 +483,35 @@ function Purchase:request_purchase(player, account_id, message)
     return false, REJECTION_REASONS.CONFLICT
   end
 
-  if self._persistence:get_status(account_id) ~= Persistence.STATUS.LOADED then
-    local quote = self:_quote(account_id, product)
-    self:_emit_receipt(
-      player,
-      build_failure_receipt(account_id, request_id, quote, REJECTION_REASONS.INVALID_STATE)
-    )
-    return false, "account_not_loaded"
-  end
-
-  local quote = self:_quote(account_id, product)
-  if quote == nil or not quote.ok then
-    local reason = quote ~= nil and quote.reason or REJECTION_REASONS.INVALID_STATE
-    self:_emit_receipt(
-      player,
-      build_failure_receipt(account_id, request_id, quote, reason)
-    )
-    return false, reason
-  end
-
   local pending = {
     account_id = account_id,
     player = player,
     request_id = request_id,
     product = product,
-    quote = deep_copy(quote),
     phase = PHASE.VALIDATING,
   }
   self._pending[account_id] = pending
-  local raw_goods_id, goods_reason = self:_validate_goods(product, quote.cost, quote.currency)
-  if self._pending[account_id] ~= pending then
-    return false, REJECTION_REASONS.INVALID_STATE
-  end
-  if raw_goods_id == nil then
-    self:_release(pending)
-    self:_emit_receipt(
-      player,
-      build_failure_receipt(account_id, request_id, quote, goods_reason)
-    )
-    return false, goods_reason
-  end
-
-  pending.raw_goods_id = raw_goods_id
-  pending.phase = PHASE.AWAITING_CHARGE
-  pending.deadline_s = self._time_s + self._show_time_s + PAYMENT_GRACE_S
-  if history == nil then
-    history = {}
-    self._history[account_id] = history
-  end
-  local previous = history[raw_goods_id]
-  history[raw_goods_id] = pending
-
-  local prompt_ok, prompt_err = self._commerce.prompt_purchase(
-    player,
-    raw_goods_id,
-    self._show_time_s
-  )
-  if not prompt_ok then
-    self:_record_error("prompt_purchase", account_id, request_id, prompt_err or "charge_failed", pending)
-    if self._pending[account_id] == pending and pending.phase == PHASE.AWAITING_CHARGE then
+  local called, prepared, reason, detail = pcall(self._prepare_prompt, self, pending)
+  ---@type table?
+  local previous = pending.previous
+  pending.previous = nil
+  if not called or not prepared then
+    local stage = pending.prompt_started and "prompt_purchase" or "precheck_purchase"
+    reason = called and (reason or "charge_failed") or REJECTION_REASONS.INVALID_STATE
+    self:_record_error(stage, account_id, request_id, called and (detail or reason) or prepared, pending)
+    if pending.phase == PHASE.VALIDATING or pending.phase == PHASE.AWAITING_CHARGE or pending.phase == PHASE.EXPIRED then
       self:_release(pending)
-      history[raw_goods_id] = previous
-      self:_emit_receipt(
-        player,
-        build_failure_receipt(account_id, request_id, quote, REJECTION_REASONS.INVALID_STATE)
-      )
+      history = self._history[account_id]
+      local raw_goods_id = pending.raw_goods_id
+      if raw_goods_id ~= nil and history ~= nil and history[raw_goods_id] == pending then
+        rawset(history, raw_goods_id, previous)
+      end
+      if not pending.timeout_notified then
+        local quote = pending.quote or { product = product, entity_id = Protocol.LIMITS.MIN_ENTITY_ID }
+        self:_emit_receipt(player, build_failure_receipt(account_id, request_id, quote, reason))
+      end
     end
-    return false, prompt_err or "charge_failed"
+    return false, reason
   end
 
   if previous ~= nil and previous.phase == PHASE.EXPIRED then
@@ -577,16 +606,6 @@ function Purchase:_persist_and_commit(pending)
       local rollback_ok, rollback_err = self:_rollback_committed_purchase(pending)
       if not rollback_ok then
         self:_record_error("apply_rollback", pending.account_id, pending.request_id, rollback_err, pending)
-      else
-        self:_emit_completion_receipt(
-          pending,
-          build_failure_receipt(
-            pending.account_id,
-            pending.request_id,
-            pending.quote,
-            reason
-          )
-        )
       end
       return false, reason
     end
@@ -668,6 +687,10 @@ function Purchase:_process(pending, retry)
       local retries = self._retry[account_id] or {}
       self._retry[account_id] = retries
       retries[#retries + 1] = pending
+    elseif pending.phase == PHASE.MANUAL_REVIEW then
+      self:_emit_completion_receipt(pending, build_failure_receipt(
+        account_id, pending.request_id, pending.quote, pending.last_error or err
+      ))
     end
     index = index + 1
     pending = queue[index]
@@ -738,6 +761,7 @@ function Purchase:dispose()
   self._history = {}
   self._retry = {}
   self._processing = {}
+  self._timeout_unnotified = {}
   self._receipts_sent = {}
   self._receipt_orders = {}
   self._arena = nil

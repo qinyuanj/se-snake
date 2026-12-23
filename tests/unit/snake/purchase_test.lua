@@ -114,6 +114,7 @@ local function new_harness(opts)
       return goods_map[product]
     end,
     get_goods_info = function(raw_id)
+      trace[#trace + 1] = "get_goods_info"
       local ok, info = pcall(commodity.GetGoodsInfo, commodity, raw_id)
       if not ok or info == nil then
         return nil, ok and "not_found" or tostring(info)
@@ -141,7 +142,6 @@ local function new_harness(opts)
     commerce = commerce,
     arena = {
       validate_purchase = function(_, account_id, product)
-        trace[#trace + 1] = "validate"
         return sim:validate_purchase(account_id, product)
       end,
       apply_purchase = opts.apply_purchase or function(_, account_id, product, request_id)
@@ -209,7 +209,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_true(ok)
     assert.are.equal("pending", status)
-    assert.are.same({ "validate", "charge" }, h.trace)
+    assert.are.same({ "get_goods_info", "charge" }, h.trace)
     assert.are.equal(0, #h.receipts)
     assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
 
@@ -217,7 +217,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.is_true(done_ok)
     assert.are.equal("completed", done_status)
     assert.are.same(
-      { "validate", "charge", "validate", "persist", "validate", "apply", "sync_context", "receipt:true" },
+      { "get_goods_info", "charge", "get_goods_info", "persist", "apply", "sync_context", "receipt:true" },
       h.trace
     )
     assert.are.equal(1, #h.receipts)
@@ -269,7 +269,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_false(poor_ok)
     assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, poor_reason)
-    assert.are.same({ "validate", "receipt:false" }, h.trace)
+    assert.are.same({ "get_goods_info", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
     assert.are.equal(1, #h.receipts)
     assert.is_false(h.receipts[1].fields.ok)
@@ -293,7 +293,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_false(price_ok)
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, price_reason)
-    assert.are.same({ "validate", "receipt:false" }, h.trace)
+    assert.are.same({ "get_goods_info", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
     assert.are.equal(2, #h.receipts)
     assert.is_false(h.receipts[2].fields.ok)
@@ -342,7 +342,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_false(ok)
     assert.matches("panel_unavailable", err)
-    assert.are.same({ "validate", "charge", "receipt:false" }, h.trace)
+    assert.are.same({ "get_goods_info", "charge", "receipt:false" }, h.trace)
     assert.are.equal(1, #h.receipts)
     assert.is_false(h.receipts[1].fields.ok)
     assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, h.receipts[1].fields.reason)
@@ -429,7 +429,9 @@ describe("server.gate Purchase 购买编排与幂等", function()
     local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
     assert.is_false(ok)
     assert.are.equal("not_mounted", err)
-    assert.are.equal(0, #h.receipts)
+    assert.are.equal(1, #h.receipts)
+    assert.is_false(h.receipts[1].fields.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, h.receipts[1].fields.reason)
     local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
     assert.is_false(retry_ok)
     assert.are.equal("no_pending_purchase", retry_err)
@@ -495,7 +497,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(0, h.sim:snapshot("acc-exact").local_player.gold_beans)
     assert.are.equal(1, h.sim:snapshot("acc-exact").local_player.upgrades.SNAKE_BODY)
     assert.are.same(
-      { "validate", "charge", "validate", "persist", "validate", "apply", "sync_context", "receipt:true" },
+      { "get_goods_info", "charge", "get_goods_info", "persist", "apply", "sync_context", "receipt:true" },
       h.trace
     )
   end)

@@ -1836,6 +1836,104 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert.are.equal(2, #fake.commodity_service.prompt_calls)
   end)
 
+  local function track_purchase_panel(player, channel)
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    panel:Update(latest_snapshot_for(fake, player))
+    local receipts = {}
+    fake:remote(channel).OnClientEvent:Connect(function(payload)
+      local receipt = assert(Protocol.decode_payload(payload))
+      receipts[#receipts + 1] = receipt
+      panel:apply_receipt(receipt)
+    end)
+    return panel, factory.nodes, receipts
+  end
+
+  it("预检异常释放购买槽并恢复商城按钮", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.SHOP)
+    local commodity = fake.commodity_service
+    local get_goods_info = commodity.GetGoodsInfo
+    commodity.GetGoodsInfo = function()
+      return setmetatable({}, { __index = function() error("precheck goods fault") end })
+    end
+    local size = Protocol.UPGRADES.SIZE
+    assert.is_true(panel:begin_purchase(size, "precheck-fault"))
+    assert.is_false(nodes.revive_shop_SIZE_button.TouchEnabled)
+    local ok, err = pcall(send_command_as, fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "precheck-fault", product = size,
+    }))
+    commodity.GetGoodsInfo = get_goods_info
+    assert.is_true(ok, tostring(err))
+    assert.are.equal(0, #commodity.prompt_calls)
+    assert.are.equal(1, #receipts)
+    assert.are.equal("precheck-fault", receipts[1].request_id)
+    assert.are.equal(size, receipts[1].product)
+    assert.is_false(receipts[1].ok)
+    assert.is_true(nodes.revive_shop_SIZE_button.TouchEnabled)
+    local errors = ServerApp.Host.get_account_errors().purchase
+    assert.are.equal(1, #errors)
+    assert.are.equal("precheck_purchase", errors[1].stage)
+    assert.are.equal("acc-1", errors[1].account_id)
+    assert.are.equal("precheck-fault", errors[1].request_id)
+    assert.are.equal(size, errors[1].product)
+    assert.matches("precheck goods fault", errors[1].error, 1, true)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
+      request_id = "immediately-after-precheck", product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(1, #commodity.prompt_calls)
+    assert.are.equal("speed", commodity.prompt_calls[1].raw_goods_id)
+    commodity:complete_purchase("speed", 1, player)
+    fake:advance_time(16)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
+      request_id = "later-after-precheck", product = size,
+    }))
+    assert.are.equal("size", commodity.prompt_calls[2].raw_goods_id)
+    commodity:complete_purchase("size", 1, player)
+    assert.are.same({ "immediately-after-precheck", "later-after-precheck" },
+      account_store.data["acc-1"].processed_request_order)
+  end)
+
+  it("面板让出后抛错只恢复旧商品历史并保留新待支付槽", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local function buy(seq, id, product)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = product,
+      }))
+    end
+    local size = Protocol.UPGRADES.SIZE
+    buy(3, "original-size", size)
+    fake:advance_time(16)
+    commodity.on_prompt = function()
+      commodity.on_prompt = nil
+      coroutine.yield()
+      error("resumed prompt fault")
+    end
+    local prompt = coroutine.create(buy)
+    assert(coroutine.resume(prompt, 4, "failed-size", size))
+    assert.are.equal("suspended", coroutine.status(prompt))
+    assert.are.equal(2, #commodity.prompt_calls)
+    fake:advance_time(16)
+    buy(5, "active-speed", Protocol.UPGRADES.SPEED)
+    assert.are.equal(3, #commodity.prompt_calls)
+    assert(coroutine.resume(prompt))
+    assert.are.equal("dead", coroutine.status(prompt))
+    assert.is_true(has_purchase_error("prompt_purchase", "failed-size"))
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(2, #results)
+    assert.are.equal("failed-size", assert(Protocol.decode_payload(results[2].payload)).request_id)
+
+    buy(6, "blocked-by-speed", Protocol.UPGRADES.MAGNET)
+    assert.are.equal(3, #commodity.prompt_calls)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, assert(Protocol.decode_payload(results[3].payload)).reason)
+    commodity:complete_purchase("size", 1, player)
+    commodity:complete_purchase("speed", 1, player)
+    assert.are.same({ "original-size", "active-speed" }, account_store.data["acc-1"].processed_request_order)
+  end)
+
   it("待支付超时释放槽位并保留正常宽限期", function()
     local _, player = spawn_waiting_player(0, 0)
     local function buy(seq, id, product)
@@ -1933,6 +2031,130 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert.are.equal("coin-after-timeout", revive_results[2].request_id)
     assert.is_true(revive_results[2].ok)
     assert.is_false(panel:view().visible)
+  end)
+
+  it("超时回执首次发送抛错后补发一次并恢复商城按钮", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.SHOP)
+    local commodity = fake.commodity_service
+    local shop = fake:remote(Protocol.CHANNELS.SHOP)
+    local fire_client = shop.FireClient
+    local size = Protocol.UPGRADES.SIZE
+    assert.is_true(panel:begin_purchase(size, "timeout-send-fault"))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "timeout-send-fault", product = size,
+    }))
+    assert.are.equal("size", commodity.prompt_calls[1].raw_goods_id)
+    shop.FireClient = function()
+      shop.FireClient = fire_client
+      error("timeout send fault")
+    end
+    fake:advance_time(16)
+    assert.are.equal(0, #receipts)
+    assert.is_false(nodes.revive_shop_SIZE_button.TouchEnabled)
+    local errors = ServerApp.Host.get_account_errors().purchase
+    assert.are.equal(1, #errors)
+    assert.are.equal("send_receipt", errors[1].stage)
+    assert.are.equal("timeout-send-fault", errors[1].request_id)
+    assert.matches("timeout send fault", errors[1].error, 1, true)
+    fake:advance_time(0.5)
+    assert.are.equal(0, #receipts)
+    fake:advance_time(1)
+    assert.are.equal(1, #receipts)
+    assert.are.equal("timeout-send-fault", receipts[1].request_id)
+    assert.are.equal(size, receipts[1].product)
+    assert.are.equal(Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT, receipts[1].reason)
+    assert.is_false(receipts[1].ok)
+    assert.is_true(panel:view().shop_by_id[size].enabled)
+    assert.is_true(nodes.revive_shop_SIZE_button.TouchEnabled)
+    fake:advance_time(5)
+    assert.are.equal(1, #receipts)
+    commodity:complete_purchase("size", 1, player)
+    commodity:complete_purchase("size", 1, player)
+    assert.are.equal(2, #receipts)
+    assert.are.equal("timeout-send-fault", receipts[2].request_id)
+    assert.is_true(receipts[2].ok)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SIZE)
+    assert.are.equal(1, panel:view().shop_by_id[size].level)
+  end)
+
+  it("付费复活付款后停售发失败终态回执并恢复复活按钮", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.REVIVE)
+    local commodity = fake.commodity_service
+    local keep = Protocol.REVIVE_MODES.KEEP_REVIVE
+    assert.is_true(panel:begin_revive(keep, "delisted-paid-revive"))
+    assert.is_false(nodes.revive_mode_keep_revive_button.TouchEnabled)
+    assert.is_false(nodes.revive_mode_paradise_coin_button.TouchEnabled)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "delisted-paid-revive", mode = keep,
+    }))
+    assert.are.equal("keep_revive", commodity.prompt_calls[1].raw_goods_id)
+    commodity.goods.keep_revive.IsForSale = false
+    commodity:complete_purchase("keep_revive", 1, player)
+    commodity:complete_purchase("keep_revive", 1, player)
+    assert.is_true(has_purchase_error("post_charge_invalid", "delisted-paid-revive"))
+    assert.are.equal(1, #receipts)
+    assert.are.equal(Protocol.MESSAGE_TYPES.REVIVE_RESULT, receipts[1].type)
+    assert.are.equal("delisted-paid-revive", receipts[1].request_id)
+    assert.are.equal(keep, receipts[1].mode)
+    assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOR_SALE, receipts[1].reason)
+    assert.is_false(receipts[1].ok)
+    assert.is_false(panel:view().modes_by_id[keep].pending)
+    assert.is_true(panel:view().modes_by_id[keep].enabled)
+    assert.is_true(nodes.revive_mode_keep_revive_button.TouchEnabled)
+    assert.is_true(nodes.revive_mode_paradise_coin_button.TouchEnabled)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.is_not_nil(latest_snapshot_for(fake, player).local_player.revive)
+    assert.are.equal(2, account_store.data["acc-1"].lifetime_revive_count)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
+      request_id = "after-revive-review", product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal("speed", commodity.prompt_calls[2].raw_goods_id)
+    commodity:complete_purchase("speed", 1, player)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
+  end)
+
+  it("持久化无结果的复核错误留在账本并补发合法失败回执", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local shop = fake:remote(Protocol.CHANNELS.SHOP)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "missing-persist-outcome", product = Protocol.UPGRADES.SIZE,
+    }))
+    assert.are.equal("size", commodity.prompt_calls[1].raw_goods_id)
+    local update_async = account_store.UpdateAsync
+    account_store.UpdateAsync = function()
+      return nil
+    end
+    local fire_client = shop.FireClient
+    shop.FireClient = function()
+      shop.FireClient = fire_client
+      error("review send fault")
+    end
+    commodity:complete_purchase("size", 1, player)
+    account_store.UpdateAsync = update_async
+    local errors = ServerApp.Host.get_account_errors().purchase
+    assert.are.equal(2, #errors)
+    assert.are.equal("persist", errors[1].stage)
+    assert.are.equal("missing-persist-outcome", errors[1].request_id)
+    assert.are.equal("missing_persist_outcome", errors[1].error)
+    assert.are.equal("send_receipt", errors[2].stage)
+    assert.matches("review send fault", errors[2].error, 1, true)
+    assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
+
+    commodity:complete_purchase("size", 1, player)
+    commodity:complete_purchase("size", 1, player)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(1, #results)
+    local receipt = assert(Protocol.decode_payload(results[1].payload))
+    assert.are.equal("missing-persist-outcome", receipt.request_id)
+    assert.are.equal(Protocol.UPGRADES.SIZE, receipt.product)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipt.reason)
+    assert.is_false(receipt.ok)
+    assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SIZE)
+    assert.are.equal(0, #(account_store.data["acc-1"].processed_request_order or {}))
   end)
 
   it("回执发送抛错后释放购买槽且完成重放可补发一次", function()
