@@ -132,6 +132,7 @@ local REJECTION_REASONS = {
   INVALID_PAYLOAD = "invalid_payload",
   STALE_SEQUENCE = "stale_sequence",
   EXPIRED = "expired",
+  PURCHASE_TIMEOUT = "purchase_timeout",
 }
 
 local EVENT_TYPES = {

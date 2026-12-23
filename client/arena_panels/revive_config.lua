@@ -115,6 +115,7 @@ local REASON_LABELS = {
   [REASONS.INVALID_PAYLOAD] = "请求参数无效",
   [REASONS.STALE_SEQUENCE] = "请求已过期",
   [REASONS.EXPIRED] = "请求已超时",
+  [REASONS.PURCHASE_TIMEOUT] = "付款已超时",
 }
 
 ReviveConfig.PURCHASE_FAIL_TEXT = {}
