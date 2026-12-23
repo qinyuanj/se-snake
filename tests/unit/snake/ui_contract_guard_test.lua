@@ -9,11 +9,12 @@ local Protocol = require("common.arena_messages.api").Protocol
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 local LuaLiteral = require("tools.lua_literal")
 
--- 七档画幅：六档横屏（含超宽与矮屏）+ 一档竖屏。
+-- 八档画幅：七档横屏（含 1280×720 战斗缩放档）+ 一档竖屏。
 local VIEWPORTS = {
   { 1920, 1440 },
   { 1920, 1199 },
   { 1920, 1080 },
+  { 1280, 720 },
   { 2280, 1080 },
   { 2402, 1080 },
   { 1920, 886 },
@@ -594,9 +595,11 @@ local b = "official" .. "://image/99998"
       assert.is_true(stretch.top == stretch.bottom, name .. " 上下九宫格边距应对称")
       assert.is_true(stretch.left == stretch.right, name .. " 左右九宫格边距应对称")
     end
+    local control_source = read_text("client/gate/bootstrap.lua")
+    assert.is_nil(control_source:find("set_font_size(20)", 1, true), "技能键不得硬编码 20px 字号")
   end)
 
-  it("七档画幅下每个满数据界面态都产出可见节点且零越界零重叠", function()
+  it("八档画幅下每个满数据界面态都产出可见节点且零越界零重叠", function()
     for _, viewport in ipairs(VIEWPORTS) do
       local sw, sh = viewport[1], viewport[2]
       for _, state in ipairs(build_full_states()) do
@@ -618,7 +621,7 @@ local b = "official" .. "://image/99998"
     end
   end)
 
-  it("七档画幅下 GM 五个 Tab 展开态零重叠零越界且同一时刻只有一个 Tab 可见", function()
+  it("八档画幅下 GM 五个 Tab 展开态零重叠零越界且同一时刻只有一个 Tab 可见", function()
     for _, viewport in ipairs(VIEWPORTS) do
       local sw, sh = viewport[1], viewport[2]
       local factory = FakeUiFactory.new()
