@@ -194,7 +194,8 @@ local function find_panel_theme_violations(path, src, asset_meta)
   return violations
 end
 
----spoke 引用守卫：只检查代码中 require 的静态模块名，注释与字符串内容提及 spoke 不算引用。
+local SPOKE_PUBLIC_FACADE = "common.packages.spoke.api"
+
 ---@param path string
 ---@param src string
 ---@return string[]
@@ -213,8 +214,8 @@ local function find_spoke_reference_violations(path, src)
         local arg = tokens[arg_index]
         if arg ~= nil and arg.kind == "string" then
           local module_name = read_static_string_chain(tokens, arg_index)
-          if module_name:find("spoke", 1, true) then
-            violations[#violations + 1] = path .. ": 禁止引用 spoke"
+          if module_name:find("spoke", 1, true) and module_name ~= SPOKE_PUBLIC_FACADE then
+            violations[#violations + 1] = path .. ": 仅允许经 " .. SPOKE_PUBLIC_FACADE .. " 导入 spoke，禁止引用 " .. module_name
           end
         end
       end
@@ -542,12 +543,22 @@ local b = "official" .. "://image/99998"
     assert.is_truthy(uri_text:find("99999", 1, true), uri_text)
     assert.is_truthy(uri_text:find("99998", 1, true), uri_text)
 
-    local spoke_bad = [=[local S = require("common.packages.s\x70oke.api")]=]
-    assert.are.equal(1, #find_spoke_reference_violations("fixture_spoke.lua", spoke_bad))
-    assert.are.equal(1, #find_spoke_reference_violations(
-      "fixture_spoke_concat.lua",
-      [=[local S = require("common.packages." .. "spoke.api")]=]
-    ))
+    local spoke_facade = [=[
+local S = require("common.packages.spoke.api")
+local Escaped = require("common.packages.s\x70oke.api")
+local Concatenated = require("common.packages." .. "spoke.api")
+]=]
+    assert.are.same({}, find_spoke_reference_violations("fixture_spoke_facade.lua", spoke_facade))
+    for _, deep in ipairs({
+      'local S = require("common.packages.spoke.runtime.epoch")',
+      [=[local S = require("common.packages.s\x70oke.reactive.state")]=],
+      [=[local S = require("common.packages." .. "spoke.reactive.memo")]=],
+      'local S = require("common.packages.spoke_eggy.api")',
+    }) do
+      local violations = find_spoke_reference_violations("fixture_spoke_deep.lua", deep)
+      assert.are.equal(1, #violations, deep)
+      assert.is_truthy(violations[1]:find("禁止引用", 1, true), violations[1])
+    end
 
     local clean = table.concat({
       "-- Color . New() EUIFrame require('common.packages.spoke.api') official://image/99999",
@@ -756,7 +767,7 @@ local b = "official" .. "://image/99998"
     end
   end)
 
-  it("所有面板节点均由 UiFactory 注入，client.arena_panels 不引用 spoke", function()
+  it("所有面板节点均由 UiFactory 注入，client.arena_panels 仅可经 Spoke 公开门面导入", function()
     local dir = io.popen('dir /b "client\\arena_panels\\*.lua"')
     assert.is_not_nil(dir)
     for filename in dir:lines() do

@@ -64,8 +64,8 @@ end
 ---@field package _trigger Spoke.Trigger<any>?
 local methods = Memo --[[@as table]]
 
-function methods._make_tick_builder(epoch, frame)
-  return MemoBuilder.for_tick(epoch, frame, epoch._tracker)
+function methods._make_tick_builder(epoch, frame, reuse)
+  return MemoBuilder.for_tick(epoch, frame, epoch._tracker, reuse)
 end
 
 function methods:now()

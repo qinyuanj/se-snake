@@ -75,7 +75,7 @@ local Effect = Computation.extend("Effect", {
       return
     end
     self._current_signal = nil
-    local builder = EffectBuilder.new(nil, s, self._tracker)
+    local builder = EffectBuilder.for_tick(self, s)
     local result = block(builder)
 
     if is_signal(result) then

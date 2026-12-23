@@ -660,14 +660,28 @@ local function find_ui_reflow_violations(path, src)
   return violations
 end
 
--- spoke 引用边界：只有宿主适配入口与 tests/ 可以 require spoke.api，任何文件都不得深层引用其内部模块。
 local SPOKE_API = "common.packages.spoke.api"
 local SPOKE_PREFIX = "common.packages.spoke."
 local SPOKE_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
 
+local SPOKE_IMPORTER_FILES = {
+  ["server/gate/host.lua"] = true,
+  ["server/gate/runtime.lua"] = true,
+  ["server/gate/purchase.lua"] = true,
+  ["server/gate/persistence.lua"] = true,
+  ["server/gate/transactions.lua"] = true,
+  ["client/gate/bootstrap.lua"] = true,
+  ["client/gate/channel.lua"] = true,
+}
+
+local function is_spoke_panel_module(path)
+  local name = path:match("^client/arena_panels/([%w_]+)%.lua$")
+  return name ~= nil and name ~= "init"
+end
+
 local function is_spoke_importer(path)
-  return path == "server/gate/host.lua"
-    or path == "client/gate/bootstrap.lua"
+  return SPOKE_IMPORTER_FILES[path] == true
+    or is_spoke_panel_module(path)
     or path:match("^tests/") ~= nil
 end
 
@@ -677,7 +691,7 @@ local function find_spoke_reference_violations(path, src)
     local dst = raw_dst:gsub("/", ".")
     if dst == SPOKE_API then
       if not is_spoke_importer(path) then
-        violations[#violations + 1] = path .. ": 只有宿主适配入口与 tests/ 可引用 " .. SPOKE_API
+        violations[#violations + 1] = path .. ": 只有 ADR-0005 白名单内低频控制面、面板深模块与 tests/ 可引用 " .. SPOKE_API
       end
     elseif dst:sub(1, #SPOKE_PREFIX) == SPOKE_PREFIX then
       violations[#violations + 1] = path .. ": 禁止绕过 api.lua 深层引用 " .. dst
@@ -1057,11 +1071,13 @@ describe("repo mechanical contracts", function()
     end
   end)
 
-  it("spoke 供应链契约：35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
+  it("spoke 供应链契约：0538aeb 的 35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
     local manifest = assert(json.decode(read_text("docs/spoke_vendor_manifest.json")))
     assert.is_string(manifest.upstream_commit)
     assert.is_not_nil(manifest.upstream_commit:match("^[0-9a-f]+$"))
     assert.are.equal(40, #manifest.upstream_commit)
+    assert.are.equal("0538aeb09c608bc9944808d8cfb98fcfc32ec4a1", manifest.upstream_commit)
+    assert.are.equal("https://github.com/qinyuanj/spoke.git", manifest.upstream_repo)
     assert.are.equal("common/packages/spoke", manifest.package_root)
     assert.are.equal(35, manifest.file_count)
     assert.are.equal(35, #manifest.files)
@@ -1092,35 +1108,75 @@ describe("repo mechanical contracts", function()
     assert.are.same({}, violations, table.concat(violations, "\n"))
   end)
 
-  it("spoke 引用边界契约：仅宿主适配入口与 tests/ 可 require spoke.api，禁止深层引用内部模块", function()
+  it("spoke 引用边界契约：仅 ADR-0005 白名单低频控制面、面板深模块与 tests/ 可 require spoke.api，禁止深层引用内部模块", function()
     assert.are.same({}, collect_spoke_reference_violations())
   end)
 
-  it("spoke 引用边界契约负例自测：拦截泄漏给非入口文件与绕过 api.lua 的深层引用", function()
+  it("spoke 引用边界契约正负例自测：精确放行白名单文件，拦截共享端、战场模拟、视图数据面与绕过 api.lua 的深层引用", function()
     local allowed = 'local s = require("common.packages.spoke.api")\nreturn s\n'
-    assert.are.same({}, find_spoke_reference_violations("server/gate/host.lua", allowed))
-    assert.are.same({}, find_spoke_reference_violations("client/gate/bootstrap.lua", allowed))
-    assert.are.same({}, find_spoke_reference_violations("tests/unit/snake/probe_test.lua", allowed))
 
-    local leaked = find_spoke_reference_violations("common/arena_rules/api.lua", allowed)
-    assert.are.equal(1, #leaked)
-    assert.is_truthy(leaked[1]:find("spoke.api", 1, true))
-
-    local leakedGateSibling = find_spoke_reference_violations("server/gate/runtime.lua", allowed)
-    assert.are.equal(1, #leakedGateSibling)
-    assert.is_truthy(leakedGateSibling[1]:find("spoke.api", 1, true))
-
-    for _, clientSibling in ipairs({ "client/gate/input.lua", "client/arena_view/projection.lua" }) do
-      local leakedClientSibling = find_spoke_reference_violations(clientSibling, allowed)
-      assert.are.equal(1, #leakedClientSibling)
-      assert.is_truthy(leakedClientSibling[1]:find("spoke.api", 1, true))
+    local authorized = {
+      "server/gate/host.lua",
+      "server/gate/runtime.lua",
+      "server/gate/purchase.lua",
+      "server/gate/persistence.lua",
+      "server/gate/transactions.lua",
+      "client/gate/bootstrap.lua",
+      "client/gate/channel.lua",
+      "client/arena_panels/api.lua",
+      "client/arena_panels/hud_model.lua",
+      "client/arena_panels/leaderboard_model.lua",
+      "client/arena_panels/ui_layout.lua",
+      "tests/unit/snake/probe_test.lua",
+    }
+    for _, path in ipairs(authorized) do
+      assert.is_true(is_spoke_importer(path), path)
+      assert.are.same({}, find_spoke_reference_violations(path, allowed), path)
     end
 
-    for _, importer in ipairs({ "server/gate/host.lua", "client/gate/bootstrap.lua" }) do
+    local forbidden = {
+      "common/arena_rules/api.lua",
+      "common/arena_rules/config.lua",
+      "common/arena_messages/api.lua",
+      "common/arena_messages/protocol.lua",
+      "server/arena/api.lua",
+      "server/arena/simulation.lua",
+      "server/arena/snapshot.lua",
+      "server/gate/api.lua",
+      "client/gate/api.lua",
+      "client/gate/input.lua",
+      "client/arena_view/api.lua",
+      "client/arena_view/interpolation.lua",
+      "client/arena_view/entity_model.lua",
+      "client/arena_panels/init.lua",
+      "client/arena_panels/nested/hud_model.lua",
+      "client/arena_panels_extra/hud_model.lua",
+    }
+    for _, path in ipairs(forbidden) do
+      assert.is_false(is_spoke_importer(path), path)
+      local leaked = find_spoke_reference_violations(path, allowed)
+      assert.are.equal(1, #leaked, path)
+      assert.is_truthy(leaked[1]:find("spoke.api", 1, true), leaked[1])
+      assert.is_truthy(leaked[1]:find("ADR-0005", 1, true), leaked[1])
+    end
+
+    for _, importer in ipairs({
+      "server/gate/host.lua",
+      "server/gate/runtime.lua",
+      "server/gate/transactions.lua",
+      "client/gate/bootstrap.lua",
+      "client/gate/channel.lua",
+      "client/arena_panels/hud_model.lua",
+      "tests/unit/snake/probe_test.lua",
+    }) do
       local deep = find_spoke_reference_violations(importer,
         'local s = require("common.packages.spoke.runtime.epoch")\nreturn s\n')
       assert.are.equal(1, #deep)
-      assert.is_truthy(deep[1]:find("深层引用", 1, true))
+      assert.is_truthy(deep[1]:find("深层引用", 1, true), deep[1])
+      local stateDeep = find_spoke_reference_violations(importer,
+        'local s = require("common.packages.spoke.reactive.state")\nreturn s\n')
+      assert.are.equal(1, #stateDeep)
+      assert.is_truthy(stateDeep[1]:find("深层引用", 1, true), stateDeep[1])
     end
 
     local slashDeep = find_spoke_reference_violations("server/gate/host.lua",
@@ -1128,6 +1184,12 @@ describe("repo mechanical contracts", function()
     assert.are.equal(1, #slashDeep)
     assert.is_truthy(slashDeep[1]:find("深层引用", 1, true), slashDeep[1])
     assert.is_truthy(slashDeep[1]:find("common.packages.spoke.runtime.epoch", 1, true), slashDeep[1])
+
+    local panelDeep = find_spoke_reference_violations("client/arena_panels/hud_model.lua",
+      [=[local s = require("common\x2fpackages\x2fspoke\x2freactive\x2fstate")]=])
+    assert.are.equal(1, #panelDeep, table.concat(panelDeep, "\n"))
+    assert.is_truthy(panelDeep[1]:find("深层引用", 1, true), panelDeep[1])
+    assert.is_truthy(panelDeep[1]:find("common.packages.spoke.reactive.state", 1, true), panelDeep[1])
   end)
 
   it("短字符串解码共用实现处理合法转义并拒绝畸形输入", function()

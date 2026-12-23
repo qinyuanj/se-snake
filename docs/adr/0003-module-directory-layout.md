@@ -34,6 +34,8 @@ status: accepted
 - **唯一公开门面**：目录即深模块，跨目录 `require` 必须且只能经过唯一公开门面 `*/api.lua`（纯转发，不承载实现），继续禁止 `init.lua` 与深层穿透目录内部模块。
 - **Spoke 只读镜像**：`common/packages/spoke/` 保持上游 `a665942` 只读镜像与 `docs/spoke_vendor_manifest.json` 逐字节校验不变，禁止修改其中任何文件或深层引用其内部模块。
 
+> Spoke 演进说明（[ADR-0005](0005-spoke-dual-track-and-import-whitelist.md)）：只读镜像已整体升级至上游 `0538aeb` 并重算清单；下方“宿主授权边界”中 `require("common.packages.spoke.api")` 的 `is_spoke_importer` 白名单已修订为低频控制面、事务协作者与客户端面板深模块白名单，深层穿透仍禁止。SE 引擎全局白名单继续仅限 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个文件，模块目录归属、依赖方向与旧路径过渡结论均保持不变。
+
 ## 宿主授权边界
 
 - **授权只随入口文件移动，不扩大范围**：SE 引擎全局（`.luacheckrc` 按文件白名单）与 `require("common.packages.spoke.api")` 授权（`tests/native/repo_contracts_test.lua` 的 `is_spoke_importer`）仅属于两个宿主适配入口文件：

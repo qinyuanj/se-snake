@@ -58,7 +58,7 @@ function EpochTeardown.release_from(epoch, index, fallback_log)
     if releaser then
       local ok, error_value = releaser.release(record)
       if not ok then
-        report(epoch, releaser.message:format(tostring(epoch)), error_value, fallback_log)
+        pcall(report, epoch, releaser.message:format(tostring(epoch)), error_value, fallback_log)
       end
     end
   end

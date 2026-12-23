@@ -1,6 +1,6 @@
 # 百人贪吃蛇大战的模块架构
 
-状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`）；客户端视图已在 #57、#58 完成深视图演进与公开接口收口。
+状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`）；客户端视图已在 #57、#58 完成深视图演进与公开接口收口；Spoke 只读镜像已按 [ADR-0005](../adr/0005-spoke-dual-track-and-import-whitelist.md) 升级至上游 `0538aeb`。
 
 目录先告诉读者去哪找战场判定、复活商城和榜单，再说明代码怎么运行。借鉴 Skynet 的[薄启动脚本](https://github.com/cloudwu/skynet/blob/master/examples/login/main.lua)和[按职责命名的接入模块](https://github.com/cloudwu/skynet/blob/master/service/gate.lua)。不引入 Actor、邮箱、消息总线或 Skynet 运行环境。`gate` 指本端的 SE 接入和接线，不代表战场规则或玩家数据归接入层所有。
 
@@ -19,6 +19,12 @@
 | `client/ui_kit` | `client/arena_panels` | 选色、HUD、复活商城和榜单。各自的模型与面板保留明确文件名，共用现有布局工具 |
 
 依赖方向沿用现状。两个 `main.lua` 只调用本端挂载接口，不读取引擎全局。`server/gate` 依赖 `server/arena`；`client/gate` 依赖 `client/arena_view` 和 `client/arena_panels`。面板只为选色单向读取视觉配色。两端可依赖共享模块，`common/arena_messages` 可依赖 `common/arena_rules`，反向不允许。跨目录只经唯一的转发门面 `api.lua`，禁止跨端 `require` 和依赖环。`common/packages/spoke/` 保持只读。
+
+## Spoke 双轨架构与导入白名单（ADR-0005）
+
+高频数据面（服务端 30 Hz 权威模拟、NPC、空间网格与 10 Hz 流式快照编码；客户端 60 Hz 插值、实体渲染同步与相机更新）保持预分配缓冲与标量直通，禁止导入 Spoke 或逐实体建 `State`。低频控制面（宿主会话生命周期、`Dock` 托管、面板派生与低频购买/档案/榜单事务）采用手动 `SpokeTree.spawn_manual`，只在回调出口 `tree:has_pending()` 为真时经宿主重入守卫冲刷一次。对外 `*/api.lua` 门面不暴露 Spoke 类型或原语。
+
+Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白名单精确到文件与直接子级面板模块：服务端 `server/gate/host.lua`、`runtime.lua`、`purchase.lua`、`persistence.lua`、`transactions.lua`；客户端 `client/gate/bootstrap.lua`、`client/gate/channel.lua`；`client/arena_panels/` 直接子级单个 `.lua` 文件（不含 `init.lua` 与子目录）；以及 `tests/`。`common/arena_rules/`、`common/arena_messages/`、`server/arena/`、`client/arena_view/`、`client/gate/input.lua`、两个 `gate/api.lua` 与所有白名单外文件继续禁止导入，任何模块都不得深层引用 `common.packages.spoke.*` 内部模块。SE 引擎全局白名单严格保持仅 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个宿主适配入口，不因面板或事务协作者获准导入 Spoke 而扩大。面板使用 Spoke 时仍须遵守 ADR-0004 的 `UiFactory` 注入、原地重排与隐藏不销毁契约。上游 `0538aeb` 的 builder 非嵌套 Tick 复用与封存、单 `Dock` 256 槽位溢出告警、`SpokeTree` 的 `rollback_on_error` 事务回滚及 `Reaction` 静态触发器契约见 ADR-0005。
 
 `server/gate/api.lua` 只公开 `Host`。损坏档案、存储冲突与购买补偿的底层异常测试经 `tests/support/server_gate_harness.lua` 注入存储替身，覆盖不减少，但测试专用构造器不进入生产门面。
 
@@ -60,7 +66,7 @@
 ## 落地顺序与验收
 
 1. 写 ADR 记录新目录，并标明 [ADR-0001](../adr/0001-repository-foundation.md) 和 ADR-0002 中哪些实现路径随迁移更新，哪些决策仍有效。旧路径在对应文件迁移前继续生效。先用现有测试固定行为；缺少的场景先在旧路径上补断言，用宿主或工厂替身观察结果，不读写私有状态。
-2. 分共享端、服务端、客户端迁路径。同一步更新被迁模块的所有 `require`、调用方测试、路径引用与门禁；不留别名。引擎全局与 Spoke 的授权跟着 `host.lua`、`bootstrap.lua` 两个文件原样移动，不扩展到整个 `gate` 目录。资源 URI 扫描根、面板扫描名单与 Luacheck 负例分别跟文件一起迁，不提前换路径。每一步运行 `lua tools/cli.lua test fast --no-cache` 和 `lua tools/cli.lua emmylua`。
+2. 分共享端、服务端、客户端迁路径。同一步更新被迁模块的所有 `require`、调用方测试、路径引用与门禁；不留别名。引擎全局授权跟着 `host.lua`、`bootstrap.lua` 两个文件原样移动，不扩展到整个 `gate` 目录；Spoke 导入白名单后续由 ADR-0005 修订为低频控制面、事务协作者与客户端面板深模块，引擎全局白名单不变。资源 URI 扫描根、面板扫描名单与 Luacheck 负例分别跟文件一起迁，不提前换路径。每一步运行 `lua tools/cli.lua test fast --no-cache` 和 `lua tools/cli.lua emmylua`。
 3. 客户端视图接口收口已由 #57、#58 完成：投影、插值和相机目标放入 `arena_view`，SE 接入只注入工厂并读取只读快照，调用方无需了解两条渲染流。原浅层投影、插值、相机和手工双流测试已由 `ArenaView` 公开行为测试替换，旧 `client/gate` 实现与导出一并删除。购买或档案后续只有在能封装各自状态、让调用方少知道事务细节时才另开目录；同样先迁消费者并补等价行为测试，再删除旧导出。仅因名字不喜欢，不合并纯 Lua 拍驱动与 SE 宿主适配。
 
 以下是迁移验收用例，不表示当前测试已覆盖每种组合。用现有测试补齐缺项后再迁移。
