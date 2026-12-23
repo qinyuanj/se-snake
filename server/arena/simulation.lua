@@ -114,7 +114,7 @@ function Simulation:validate_purchase(account_id, product)
   return Shop.quote(self._state, account_id, product)
 end
 
--- 服务端确认后应用：在核心内存完成扣费与发货；平台支付与持久化顺序由宿主层（#24）编排。
+-- 服务端确认后应用：平台支付与持久化顺序由宿主层编排。
 ---@param account_id string
 ---@param product string
 ---@param request_id string?
@@ -126,6 +126,28 @@ function Simulation:apply_purchase(account_id, product, request_id)
     Shop.push_result(self._events, self._state.tick, account_id, request_id, result)
   end
   return result
+end
+
+function Simulation:validate_revive(account_id)
+  local session = self._state.sessions[account_id]
+  if session == nil or session.status ~= Revive.STATUS_REVIVE_WAITING or session.revive_waiting == nil then
+    return nil
+  end
+  return session.entity_id
+end
+
+function Simulation:set_unavailable_products(products)
+  local unavailable = {}
+  for product, value in pairs(products) do
+    if value == true then
+      unavailable[product] = true
+    end
+  end
+  self._state.unavailable_products = unavailable
+end
+
+function Simulation:apply_paid_revive(account_id, mode, request_id)
+  return Commands.apply_revive(self._state, self._events, account_id, mode, request_id, self._state.tick)
 end
 
 -- 取走自上次调用以来的事件副本；队列按需扩容不丢单拍事件，网络分包上限由宿主 Runtime 处理。

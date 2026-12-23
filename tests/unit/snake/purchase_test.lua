@@ -225,9 +225,9 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(entity_id, h.receipts[1].fields.entity_id)
     assert.is_true(h.receipts[1].fields.ok)
     assert.are.equal(1, h.receipts[1].fields.level)
-    assert.are.equal(body_price, h.receipts[1].fields.balance)
+    assert.are.equal(0, h.receipts[1].fields.balance)
     assert.are.equal(1, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
+    assert.are.equal(body_price * 2, h.account_store.data["acc-1"].gold_beans)
     assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
   end)
 
@@ -261,18 +261,19 @@ describe("server.gate Purchase 购买编排与幂等", function()
     for i = #h.trace, 1, -1 do
       h.trace[i] = nil
     end
+    h.commodity.goods[h.goods_map.SNAKE_BODY] = nil
     local poor_ok, poor_reason = h.purchase:request_purchase(
       player,
       "acc-1",
       purchase_message(3, "req-poor", Protocol.UPGRADES.SNAKE_BODY)
     )
     assert.is_false(poor_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS, poor_reason)
+    assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, poor_reason)
     assert.are.same({ "validate", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
     assert.are.equal(1, #h.receipts)
     assert.is_false(h.receipts[1].fields.ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS, h.receipts[1].fields.reason)
+    assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, h.receipts[1].fields.reason)
 
     h.account_store.data["acc-1"].gold_beans = body_price * 5
     assert.is_true(h.persistence:load_account("acc-1"))
@@ -451,12 +452,11 @@ describe("server.gate Purchase 购买编排与幂等", function()
 
 
 
-  it("余额刚好够购买时，落盘后先应用战场再同步账号上下文仍可成功发货", function()
+  it("新账号历史余额为零时，落盘后先应用战场再同步账号上下文仍可成功发货", function()
     local h = new_harness()
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     h.account_store.data["acc-exact"] = {
       schema_version = ServerApp.Persistence.SCHEMA_VERSION,
-      gold_beans = body_price,
+      gold_beans = 0,
       paradise_coins = 0,
       lifetime_kill_count = 0,
       lifetime_revive_count = 0,

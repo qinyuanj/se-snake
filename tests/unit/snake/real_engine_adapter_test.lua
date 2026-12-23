@@ -1551,7 +1551,7 @@ describe("真实引擎宿主接入与入口启动", function()
     buy_button.OnClicked:Fire(fake.local_player)
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.are.equal("1/20", find_node(engine, "revive_shop_SNAKE_BODY_level").Text)
-    assert.are.equal("45", find_node(engine, "revive_gold_beans_value").Text)
+    assert.is_nil(find_node(engine, "revive_gold_beans_value"))
 
     local revive_button = find_node(engine, "revive_mode_paradise_coin_button")
     assert.is_not_nil(revive_button)

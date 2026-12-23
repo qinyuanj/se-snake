@@ -99,6 +99,14 @@ function FakeHost.new()
       Price = { [self.enums.CurrencyType.GOLD] = spec.PRICE_GOLD_BEANS },
     })
   end
+  self.commodity_service:register_goods("keep_revive", {
+    RawId = "keep_revive", IsForSale = true,
+    Price = { [self.enums.CurrencyType.GOLD] = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS },
+  })
+  self.commodity_service:register_goods("paradise_coin_revive", {
+    RawId = "paradise_coin_revive", IsForSale = true,
+    Price = { [self.enums.CurrencyType.GALLERY] = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE },
+  })
   self.services.RunService = self.run_service
   self.services.DataStoreService = self.data_store_service
   self.services.CommodityService = self.commodity_service

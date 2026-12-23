@@ -28,6 +28,8 @@ local GOODS_ID_BY_PRODUCT = {
   [Protocol.UPGRADES.SIZE] = "size",
   [Protocol.UPGRADES.MAGNET] = "magnet",
   [Protocol.UPGRADES.REVIVE_TIME_CARD] = "revive_time_card",
+  [Protocol.REVIVE_MODES.KEEP_REVIVE] = "keep_revive",
+  [Protocol.REVIVE_MODES.PARADISE_COIN] = "paradise_coin_revive",
 }
 
 local GM_ALLOWED_FIELDS = {
@@ -606,6 +608,13 @@ local function resolve_goods_currency_and_price(info)
   if gold_id ~= nil and info.BuyCoinId == gold_id and info.BuyCoinNum ~= nil then
     return Protocol.CURRENCIES.GOLD_BEANS, info.BuyCoinNum
   end
+  local gallery_id = currency_type ~= nil and currency_type.GALLERY or nil
+  if gallery_id ~= nil and type(info.Price) == "table" and info.Price[gallery_id] ~= nil then
+    return Protocol.CURRENCIES.PARADISE_COINS, info.Price[gallery_id]
+  end
+  if gallery_id ~= nil and info.BuyCoinId == gallery_id and info.BuyCoinNum ~= nil then
+    return Protocol.CURRENCIES.PARADISE_COINS, info.BuyCoinNum
+  end
   return nil, nil
 end
 
@@ -1093,7 +1102,7 @@ function Host.mount()
     arena = runtime,
     send_receipt = function(player, fields)
       local receipt, msg_err = Protocol.new_message(
-        Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
+        fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
         runtime:next_outbound_seq(),
         fields
       )
@@ -1104,6 +1113,7 @@ function Host.mount()
     end,
   })
   session.purchase = purchase
+  runtime:set_unavailable_products(purchase:check_catalog())
 
   local function snapshot_and_broadcast()
     local order = session.player_order
@@ -1304,6 +1314,9 @@ function Host.mount()
       run_spawned(task_service, function()
         if active_session ~= session then
           return
+        end
+        if session.players[account_id] ~= player then
+          return false, "player_offline"
         end
         return purchase:on_purchase_completed(account_id, goods_id, goods_num)
       end)

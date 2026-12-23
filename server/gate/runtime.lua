@@ -99,6 +99,20 @@ function Runtime:apply_purchase(account_id, product, request_id)
   return simulation:apply_purchase(account_id, product, request_id)
 end
 
+function Runtime:validate_revive(account_id)
+  return self._simulation ~= nil and self._simulation:validate_revive(account_id) or nil
+end
+
+function Runtime:set_unavailable_products(products)
+  if self._simulation ~= nil then
+    self._simulation:set_unavailable_products(products)
+  end
+end
+
+function Runtime:apply_paid_revive(account_id, mode, request_id)
+  return self._simulation ~= nil and self._simulation:apply_paid_revive(account_id, mode, request_id) or nil
+end
+
 ---@param message_type string
 ---@param fields table
 ---@return string?, string?
@@ -265,7 +279,8 @@ function Runtime:receive_wire(account_id, wire)
   if message.type == Protocol.MESSAGE_TYPES.GM_COMMAND then
     return false, Protocol.ERRORS.INVALID_PAYLOAD
   end
-  if message.type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST and self._purchase_handler ~= nil then
+  if self._purchase_handler ~= nil and (message.type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST
+    or (message.type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE and message.mode ~= Protocol.REVIVE_MODES.FREE)) then
     return self._purchase_handler(account_id, message)
   end
   return simulation:submit(account_id, message)

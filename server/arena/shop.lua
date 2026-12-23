@@ -43,7 +43,6 @@ end
 ---@return table
 function Shop.quote(state, account_id, product)
   local account = state.account_contexts[account_id]
-  local balance = account ~= nil and account.gold_beans or 0
   local max_level, price_gold_beans = Accounts.product_spec(product)
   if max_level == nil or price_gold_beans == nil then
     return {
@@ -57,7 +56,7 @@ function Shop.quote(state, account_id, product)
       price_gold_beans = 0,
       cost = 0,
       currency = GOLD_BEANS,
-      balance = balance,
+      balance = 0,
     }
   end
   local level = current_level(account, product, max_level)
@@ -73,7 +72,7 @@ function Shop.quote(state, account_id, product)
     price_gold_beans = price_gold_beans,
     cost = 0,
     currency = GOLD_BEANS,
-    balance = balance,
+    balance = 0,
   }
   if waiting ~= nil then
     result.revive_remaining_ticks = Revive.remaining_ticks(state, session)
@@ -86,16 +85,11 @@ function Shop.quote(state, account_id, product)
     result.reason = REJECTION_REASONS.MAX_LEVEL
     return result
   end
-  if balance < price_gold_beans then
-    result.reason = REJECTION_REASONS.INSUFFICIENT_FUNDS
-    return result
-  end
   result.ok = true
   result.cost = price_gold_beans
   return result
 end
 
--- 在核心内存中执行扣费与发货；失败时返回拒绝结果且不修改任何状态。
 ---@param state SimulationState
 ---@param account_id string
 ---@param product any
@@ -116,9 +110,7 @@ function Shop.purchase(state, account_id, product)
     end
   end
   local account = state.account_contexts[account_id]
-  account.gold_beans = result.balance - result.cost
   account.permanent_levels[product] = next_level
-  result.balance = account.gold_beans
   result.level = next_level
   result.at_max_level = next_level >= result.max_level
   if product == TIME_CARD_PRODUCT then

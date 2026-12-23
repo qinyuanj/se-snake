@@ -914,7 +914,7 @@ describe("R1保级：手术刀切段致死的保级复活积分真源", function
     assert.is_not_nil(revived)
     assert.are.equal(30, revived.score)
     assert.are.equal(3, #revived.segments)
-    assert.are.equal(0, snap.local_player.gold_beans)
+    assert.are.equal(price, snap.local_player.gold_beans)
     assert.is_true(revived.buffs.protection_ticks > 0)
   end)
 end)

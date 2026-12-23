@@ -1196,7 +1196,7 @@ describe("R1保级：技能扣减致死后的保级复活积分真源", function
     assert.is_nil(snap.local_player.revive)
     assert.are.equal(INITIAL_SCORE, revived.score, "应恢复致死炮击前的积分而非扣后的 0 分")
     assert.are.equal(INITIAL_SCORE / 10, #revived.segments)
-    assert.are.equal(0, snap.local_player.gold_beans)
+    assert.are.equal(price, snap.local_player.gold_beans)
     assert.is_true(revived.buffs.protection_ticks > 0)
   end)
 end)

@@ -67,8 +67,6 @@ end
 
 local REVIVE_REASON_BY_ERROR = {
   ["不支持的复活方式"] = Protocol.REJECTION_REASONS.INVALID_PAYLOAD,
-  ["乐园币不足"] = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
-  ["金豆不足"] = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
 }
 
 local function revive_reason(err)
@@ -249,6 +247,27 @@ local function push_revive_event(events, state, snake, session, mode, tick)
   end
 end
 
+function Commands.apply_revive(state, events, account_id, mode, request_id, tick)
+  local snake, session, choose_err = Session.choose_revive(state, account_id, mode)
+  local result = {
+    account_id = account_id,
+    request_id = request_id,
+    entity_id = snake ~= nil and snake.entity_id or Protocol.LIMITS.MIN_ENTITY_ID,
+    mode = mode,
+    ok = snake ~= nil and session ~= nil,
+  }
+  if snake ~= nil and session ~= nil then
+    push_revive_event(events, state, snake, session, mode, tick)
+  else
+    local current_session = state.sessions[account_id]
+    if current_session ~= nil and current_session.entity_id ~= nil then
+      result.entity_id = current_session.entity_id
+    end
+    result.reason = revive_reason(choose_err)
+  end
+  return result
+end
+
 ---@param state SimulationState
 ---@param events SnakeEventQueue
 ---@param entry table
@@ -269,37 +288,9 @@ function Commands:_apply(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.SELECT_COLOR then
     select_color(state, events, entry, tick)
   elseif message_type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE then
-    local mode = entry.message.mode
-    local snake, session, choose_err = Session.choose_revive(
-      state,
-      entry.account_id,
-      mode
+    self._results[#self._results + 1] = Commands.apply_revive(
+      state, events, entry.account_id, entry.message.mode, entry.message.request_id, tick
     )
-    if snake ~= nil and session ~= nil then
-      push_revive_event(events, state, snake, session, mode, tick)
-      self._results[#self._results + 1] = {
-        account_id = entry.account_id,
-        request_id = entry.message.request_id,
-        entity_id = snake.entity_id,
-        mode = mode,
-        ok = true,
-        reason = nil,
-      }
-    else
-      local current_session = state.sessions[entry.account_id]
-      local entity_id = 1
-      if current_session ~= nil and current_session.entity_id ~= nil then
-        entity_id = current_session.entity_id
-      end
-      self._results[#self._results + 1] = {
-        account_id = entry.account_id,
-        request_id = entry.message.request_id,
-        entity_id = entity_id,
-        mode = mode,
-        ok = false,
-        reason = revive_reason(choose_err),
-      }
-    end
   elseif message_type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST then
     local result = Shop.purchase(state, entry.account_id, entry.message.product)
     Shop.push_result(events, tick, entry.account_id, entry.message.request_id, result)

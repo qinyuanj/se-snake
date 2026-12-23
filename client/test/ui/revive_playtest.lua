@@ -1,4 +1,3 @@
--- 复活等待与复活商城自测：阵亡后倒计时、余额、商城条目与购买禁用态。
 ---@type any
 local RunService = game:GetService("RunService")
 if RunService == nil or not RunService:IsStudio() then return end
@@ -32,8 +31,6 @@ local steps = {
     r:assertVisible("revive_modal_bg_visible", TF.findNode("revive_modal_bg"))
     r:assertVisible("revive_countdown_caption_visible", TF.findNode("revive_countdown_caption"))
     r:assertVisible("revive_countdown_value_visible", TF.findNode("revive_countdown_value"))
-    r:assertVisible("revive_gold_beans_value_visible", TF.findNode("revive_gold_beans_value"))
-    r:assertVisible("revive_paradise_coins_value_visible", TF.findNode("revive_paradise_coins_value"))
   end },
   { name = "check_revive_shop", delay = 0.5, fn = function(r)
     r:assertVisible("revive_shop_title_visible", TF.findNode("revive_shop_title"))
@@ -49,12 +46,12 @@ local steps = {
       end
       if button ~= nil then
         r:assertVisible("revive_shop_" .. key .. "_button_visible", button)
-        -- 色块按钮没有 EUIButton.Disabled 字段，禁用态表现为 TouchEnabled=false，
-        -- 因此按等级文本 "当前/上限" 反推期望的可购状态。
-        local level_text = level ~= nil and level.Text or ""
-        local current, max_level = level_text:match("^(%d+)/(%d+)$")
-        local expected_enabled = current ~= nil and tonumber(current) < tonumber(max_level)
-        r:assertTouchEnabled("revive_shop_" .. key .. "_button_touch", button, expected_enabled)
+        -- 色块按钮没有 EUIButton.Disabled 字段，禁用态表现为 TouchEnabled=false。
+        local label = TF.findNode("revive_shop_" .. key .. "_button_text")
+        r:assertNotNil("revive_shop_" .. key .. "_button_text_exists", label)
+        if label ~= nil then
+          r:assertTouchEnabled("revive_shop_" .. key .. "_button_touch", button, label.Text == "购买")
+        end
       end
     end
   end },
