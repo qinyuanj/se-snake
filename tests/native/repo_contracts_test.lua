@@ -1316,11 +1316,13 @@ describe("repo mechanical contracts", function()
     table.sort(ui_exports)
     assert.are.same({
       "ColorPanel", "GmPanel", "HudPanel", "Layout",
-      "LayoutUtil", "LeaderboardPanel", "RevivePanel", "Tokens",
+      "LayoutUtil", "LeaderboardPanel", "RevivePanel", "Tokens", "skill_name",
     }, ui_exports)
     assert.is_nil(ui_kit.HudModel)
     assert.is_nil(ui_kit.ReviveModel)
     assert.is_nil(ui_kit.GmConfig)
+    assert.is_nil(ui_kit.GmPanel.collapse)
+    assert.is_nil(ui_kit.GmPanel.set_entry_visible)
 
     local layout_util_exports = {}
     for key in pairs(ui_kit.LayoutUtil) do

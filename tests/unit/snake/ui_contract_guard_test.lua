@@ -6,6 +6,7 @@
 --   3. 断言语义结果（可见性、边界、重叠、触控、字阶、资源登记），不锁死具体节点名清单与创建顺序。
 local UiKit = require("client.arena_panels.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local Spoke = require("common.packages.spoke.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 local LuaLiteral = require("tools.lua_literal")
 
@@ -488,11 +489,29 @@ local function build_full_states()
     panel = gm_panel,
     fill = function(panel)
       panel:Update(full_hud_snapshot())
-      panel:collapse()
+      panel:set_mode(true, false)
     end,
   }
 
   return states
+end
+
+local function project_full_state(state, sw, sh)
+  local panel = state.panel
+  panel:Init()
+  local tree
+  if panel.attach_spoke ~= nil then
+    tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      panel:attach_spoke(builder)
+    end))
+  end
+  panel:Relayout(sw, sh)
+  state.fill(panel)
+  if tree ~= nil then
+    tree:flush()
+    assert.is_nil(tree.fault)
+    tree:dispose()
+  end
 end
 
 describe("全态 UI 几何与 Token 守卫", function()
@@ -613,10 +632,7 @@ local Concatenated = require("common.packages." .. "spoke.api")
     for _, viewport in ipairs(VIEWPORTS) do
       local sw, sh = viewport[1], viewport[2]
       for _, state in ipairs(build_full_states()) do
-        local panel = state.panel
-        panel:Init()
-        panel:Relayout(sw, sh)
-        state.fill(panel)
+        project_full_state(state, sw, sh)
         local violations, visible_nodes = inspect_visible(state.factory.order, sw, sh)
         assert.is_true(
           #visible_nodes > 0,
@@ -639,7 +655,7 @@ local Concatenated = require("common.packages." .. "spoke.api")
       gm:Init()
       gm:Relayout(sw, sh)
       gm:Update(full_hud_snapshot())
-      gm:collapse()
+      gm:set_mode(true, false)
       factory.nodes.gm_toggle:simulate_click()
       for _, tab_id in ipairs(GM_TAB_IDS) do
         factory.nodes["gm_tab_" .. tab_id]:simulate_click()
@@ -736,10 +752,7 @@ local Concatenated = require("common.packages." .. "spoke.api")
   it("引擎左下原点换算与 bootstrap.lua 换算规则一致，且 dispose 后零残留", function()
     local sw, sh = 1920, 1080
     for _, state in ipairs(build_full_states()) do
-      local panel = state.panel
-      panel:Init()
-      panel:Relayout(sw, sh)
-      state.fill(panel)
+      project_full_state(state, sw, sh)
       for _, node in ipairs(state.factory.order) do
         local world = node:world_rect()
         local engine = node:engine_rect(sh)

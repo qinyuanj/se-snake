@@ -605,19 +605,6 @@ function GmPanel:_apply_state()
   end
 end
 
----收起抽屉（模态面板出现时由宿主调用）。
-function GmPanel:collapse()
-  self._model:set_open(false)
-  self:_apply_state()
-end
-
----控制入口 chip 的可见性；抽屉展开时入口恒隐藏。
----@param visible boolean
-function GmPanel:set_entry_visible(visible)
-  self._entry_visible = visible == true
-  self:_apply_state()
-end
-
 function GmPanel:set_mode(entry_visible, open)
   self._entry_visible = entry_visible
   self._model:set_open(open)

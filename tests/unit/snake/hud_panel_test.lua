@@ -204,6 +204,12 @@ local function assert_rows_stacked(factory, container_name, row_names)
   end
 end
 
+local function mount_panel(panel)
+  return Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+    panel:attach_spoke(builder)
+  end))
+end
+
 describe("client.arena_panels HUD 面板", function()
   it("Init 经注入工厂创建并缓存全部节点句柄，重复 Init 不重复创建", function()
     local factory = FakeUiFactory.new()
@@ -251,6 +257,7 @@ describe("client.arena_panels HUD 面板", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
+    local tree = mount_panel(panel)
     local initial_count = factory.create_count
     local score_value = factory.nodes.stat_score_value
     local skill_icon = factory.nodes.skill_icon
@@ -274,6 +281,7 @@ describe("client.arena_panels HUD 面板", function()
         mud_slowed = true,
       },
     })))
+    tree:flush()
 
     assert_visible(factory, "hud_card_bg")
     local stat_expectations = {
@@ -370,6 +378,7 @@ describe("client.arena_panels HUD 面板", function()
       segments = { { x_m = -1, y_m = 0 } },
       held_skill = "AutoTurret",
     })))
+    tree:flush()
     assert_visible(factory, "hud_skill_bg")
     assert_visible(factory, "skill_caption")
     assert_visible(factory, "skill_slot_bg")
@@ -407,6 +416,7 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(score_value, factory.nodes.stat_score_value)
 
     panel:Update(make_view(nil))
+    tree:flush()
     assert.are.equal("0", factory.nodes.stat_score_value.Text)
     assert.are.equal("0", factory.nodes.stat_segments_value.Text)
     assert.are.equal("0", factory.nodes.stat_speed_value.Text)
@@ -436,6 +446,7 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(initial_count, factory.create_count)
 
     panel:Update(make_view(make_snake({ score = 8 })))
+    tree:flush()
     assert.is_true(panel:view().has_snake)
     assert.is_nil(panel:view().held_skill)
     assert.is_nil(panel:view().held_skill_name)
@@ -463,6 +474,7 @@ describe("client.arena_panels HUD 面板", function()
       },
     }))))
     panel:Update(arena_view:view())
+    tree:flush()
     assert.are.equal("3", score_value.Text)
     assert.are.equal("4", factory.nodes.stat_segments_value.Text)
     assert.are.equal("9", factory.nodes.stat_speed_value.Text)
@@ -472,6 +484,7 @@ describe("client.arena_panels HUD 面板", function()
 
     arena_view:advance(10 * TICK_S)
     panel:Update(arena_view:view())
+    tree:flush()
     assert.are.equal("3", score_value.Text)
     assert.are.equal("21", factory.nodes.stat_magnet_value.Text)
     assert.are.equal("4", factory.nodes.stat_segments_value.Text)
@@ -482,15 +495,18 @@ describe("client.arena_panels HUD 面板", function()
 
     assert.is_true(arena_view:receive_message(snapshot_message(2, 12, make_snake())))
     panel:Update(arena_view:view())
+    tree:flush()
     assert.is_false(panel:view().buffs.speed_boots.active)
     assert_hidden(factory, { "status_speed_boots_time" })
     assert.are.equal(initial_count, factory.create_count)
+    tree:dispose()
   end)
 
   it("仅按 local_player.entity_id 选取本地蛇而不受首项高分远端蛇干扰", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
+    local tree = mount_panel(panel)
     local remote_snake = make_snake({
       entity_id = 8,
       account_id = "acc-2",
@@ -508,6 +524,7 @@ describe("client.arena_panels HUD 面板", function()
       local_player = { entity_id = 7 },
       snakes = { remote_snake, local_snake },
     })
+    tree:flush()
     assert.are.equal("37", factory.nodes.stat_score_value.Text)
     assert.are.equal("2", factory.nodes.stat_segments_value.Text)
     assert.are.equal("7", factory.nodes.stat_speed_value.Text)
@@ -519,8 +536,10 @@ describe("client.arena_panels HUD 面板", function()
       local_player = { entity_id = 7 },
       snakes = { remote_snake },
     })
+    tree:flush()
     assert.is_false(panel:view().has_snake)
     assert.are.equal("0", factory.nodes.stat_score_value.Text)
+    tree:dispose()
   end)
 
   it("Relayout 在 1920x1080 与 1920x886 以世界矩形校验视口、字号、同行不重叠且零新建节点", function()
@@ -530,6 +549,7 @@ describe("client.arena_panels HUD 面板", function()
       panel:Relayout(1920, 1080)
     end)
     panel:Init()
+    local tree = mount_panel(panel)
     local initial_count = factory.create_count
     local first_node = factory.order[1]
     panel:Update(make_view(make_snake({
@@ -550,8 +570,10 @@ describe("client.arena_panels HUD 面板", function()
         mud_slowed = true,
       },
     })))
+    tree:flush()
 
     assert.is_true(panel:Relayout(1920, 1080))
+    tree:flush()
     assert.are.same({ x = 48, y = 204 }, factory.nodes.hud_card_bg.Position)
     assert.are.same({ width = 264, height = 196 }, factory.nodes.hud_card_bg.Size)
     assert.are.same({ x = 48, y = 412 }, factory.nodes.hud_status_bg.Position)
@@ -641,6 +663,7 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(initial_count, factory.create_count)
 
     assert.is_true(panel:Relayout(1920, 886))
+    tree:flush()
     assert.are.same({ x = 88, y = 168 }, factory.nodes.hud_card_bg.Position)
     assert.are.same({ width = 216, height = 168 }, factory.nodes.hud_card_bg.Size)
     assert.are.same({ x = 88, y = 344 }, factory.nodes.hud_status_bg.Position)
@@ -712,6 +735,7 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(first_node, factory.order[1])
 
     assert.is_true(panel:Relayout(1280, 720))
+    tree:flush()
     assert_visible_in_viewport(factory, 1280, 720)
     assert_fonts_controlled(factory, 1280, 720)
     assert_same_row_no_overlap(factory)
@@ -721,6 +745,7 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(13, factory.nodes.stat_score_value.FontSize)
 
     assert.is_true(panel:Relayout(720, 1280))
+    tree:flush()
     assert_visible_in_viewport(factory, 720, 1280)
     assert_fonts_controlled(factory, 720, 1280)
     assert_same_row_no_overlap(factory)
@@ -731,11 +756,13 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.equal(first_node, factory.order[1])
 
     assert.is_true(panel:Relayout(1920, 886))
+    tree:flush()
     assert.is_false(panel:Relayout(0, 0))
     assert.is_false(panel:Relayout(-100, 720))
     assert.are.same({ x = 88, y = 168 }, factory.nodes.hud_card_bg.Position)
     assert.are.same({ x = 96, y = 176, w = 60, h = 24 }, factory.nodes.stat_score_caption:world_rect())
     assert.are.equal(initial_count, factory.create_count)
+    tree:dispose()
   end)
 end)
 
@@ -743,9 +770,7 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
   it("手动树只冲刷变化的 HUD 文案与几何", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory):Init()
-    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
-      panel:attach_spoke(builder)
-    end))
+    local tree = mount_panel(panel)
     local score = node(factory, "stat_score_value")
     local status = node(factory, "status_speed_boots_time")
     local card = node(factory, "hud_status_bg")
@@ -783,7 +808,9 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
+    local tree = mount_panel(panel)
     assert.is_true(panel:Relayout(1920, 1080))
+    tree:flush()
     local initial_count = factory.create_count
     local all_status_nodes = {
       "hud_status_bg",
@@ -808,12 +835,15 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     }
 
     panel:set_visible(false)
+    tree:flush()
     panel:Update(make_view(make_snake({
       buffs = { golden_bell_ticks = 150, protection_ticks = 90 },
     })))
+    tree:flush()
     assert_hidden(factory, all_status_nodes)
 
     panel:set_visible(true)
+    tree:flush()
     for _, name in ipairs({
       "hud_status_bg",
       "status_golden_bell_icon",
@@ -838,14 +868,18 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     assert.are.equal(44, factory.nodes.status_protection_name.Position.y)
 
     panel:Update(make_view(make_snake({ buffs = {} })))
+    tree:flush()
     assert_hidden(factory, all_status_nodes)
 
     panel:set_visible(false)
+    tree:flush()
     panel:Update(make_view(make_snake({ buffs = { vacuum_ticks = 60 } })))
+    tree:flush()
     assert_hidden(factory, all_status_nodes)
     assert_hidden(factory, { "hud_card_bg", "stat_score_value" })
 
     panel:set_visible(true)
+    tree:flush()
     assert_visible(factory, "hud_status_bg")
     assert_visible(factory, "status_vacuum_icon")
     assert_visible(factory, "status_vacuum_name")
@@ -861,19 +895,24 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     assert.are.same({ x = 44, y = 12 }, factory.nodes.status_vacuum_name.Position)
 
     panel:set_visible(false)
+    tree:flush()
     assert_hidden(factory, all_status_nodes)
     assert.are.equal(initial_count, factory.create_count)
+    tree:dispose()
   end)
 
   it("R4 HUD 紧凑：单 Buff 与非连续双 Buff 收缩底板并紧贴首行，仅 Update 不调 Relayout 也即时重排", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
+    local tree = mount_panel(panel)
     assert.is_true(panel:Relayout(1920, 1080))
+    tree:flush()
 
     panel:Update(make_view(make_snake({
       buffs = { vacuum_ticks = 300 },
     })))
+    tree:flush()
     assert_visible(factory, "hud_status_bg")
     assert_hidden(factory, { "status_speed_boots_name", "status_giantize_name" })
     assert_visible(factory, "status_vacuum_name")
@@ -889,6 +928,7 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     panel:Update(make_view(make_snake({
       buffs = { golden_bell_ticks = 150, mud_slowed = true },
     })))
+    tree:flush()
     assert.are.equal(84, factory.nodes.hud_status_bg.Size.height, "两行底板高应为 24+2*28+4=84")
     assert.are.equal(12, factory.nodes.status_golden_bell_name.Position.y, "金钟罩作为首个激活行排在第 1 行")
     assert.are.equal(12, factory.nodes.status_golden_bell_time.Position.y)
@@ -896,6 +936,7 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     assert_hidden(factory, { "status_vacuum_name" })
 
     assert.is_true(panel:Relayout(1920, 886))
+    tree:flush()
     assert_visible_in_viewport(factory, 1920, 886)
     assert_same_row_no_overlap(factory)
     local bg_rect = factory.nodes.hud_status_bg:world_rect()
@@ -903,18 +944,23 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     assert.is_true(mud_rect.y + mud_rect.h <= bg_rect.y + bg_rect.h)
 
     panel:Update(make_view(make_snake({ buffs = {} })))
+    tree:flush()
     assert_hidden(factory, { "hud_status_bg" })
+    tree:dispose()
   end)
 
   it("R4 HUD 时长：GM 300s 与超过 30s 的毫秒进位不截断为 30.0s，常规 30s 与 10s 精确不变", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)
     panel:Init()
+    local tree = mount_panel(panel)
     assert.is_true(panel:Relayout(1920, 1080))
+    tree:flush()
 
     panel:Update(make_view(make_snake({
       buffs = { golden_bell_ticks = 9000, speed_boots_ticks = 900 },
     })))
+    tree:flush()
     assert.are.equal("300.0s", panel:view().buffs.golden_bell.text)
     assert.are.equal("300.0s", factory.nodes.status_golden_bell_time.Text)
     assert.are.equal("30.0s", factory.nodes.status_speed_boots_time.Text)
@@ -922,7 +968,9 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     panel:Update(make_view(make_snake({
       buffs = { golden_bell_ticks = 901 },
     })))
+    tree:flush()
     assert.are.equal("30.1s", factory.nodes.status_golden_bell_time.Text)
+    tree:dispose()
   end)
 end)
 

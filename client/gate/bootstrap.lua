@@ -248,9 +248,7 @@ local function write_constructed_field(node, field, constructor, ...)
   node[field] = constructor(...)
 end
 
-local function write_ui_field(adapter, field, setter, ...)
-  local factory = adapter._factory
-  local node = adapter._node
+local function write_ui_node_field(factory, node, field, setter, ...)
   local pending = factory._failed_writes[node]
   if pcall(setter, node, field, ...) then
     if pending ~= nil then
@@ -269,6 +267,10 @@ local function write_ui_field(adapter, field, setter, ...)
   if factory._session ~= nil then
     factory._session.ui_retries[factory] = true
   end
+end
+
+local function write_ui_field(adapter, field, setter, ...)
+  write_ui_node_field(adapter._factory, adapter._node, field, setter, ...)
 end
 
 local function retry_ui_fields(session)
@@ -1727,22 +1729,14 @@ local function project_joystick(session, visible)
     clear_joystick_touch(session)
   end
   local joystick = session.joystick
-  if joystick == nil then
+  local factory = session.joystick_factory
+  if joystick == nil or factory == nil then
     return
   end
   if session.joystick_visible ~= visible then
-    if pcall(write_engine_field, joystick, "Visible", visible) then
-      session.joystick_visible = visible
-    else
-      session.joystick_visible = nil
-    end
-  end
-  if session.joystick_enabled ~= visible then
-    if pcall(write_engine_field, joystick, "TouchEnabled", visible) then
-      session.joystick_enabled = visible
-    else
-      session.joystick_enabled = nil
-    end
+    session.joystick_visible = visible
+    write_ui_node_field(factory, joystick, "Visible", write_engine_field, visible)
+    write_ui_node_field(factory, joystick, "TouchEnabled", write_engine_field, visible)
   end
 end
 
@@ -1772,9 +1766,8 @@ local function project_panel_mode(session, mode, held_skill)
     session.skill_button:set_disabled(not hud or held_skill == nil)
     if held_skill ~= session.skill_button_skill then
       session.skill_button_skill = held_skill
-      local hud_view = held_skill ~= nil and session.hud_panel ~= nil and session.hud_panel:view() or nil
-      local skill_name = hud_view and hud_view.held_skill_name or held_skill
-      session.skill_button:set_text(held_skill and ("释放\n" .. skill_name) or "无技能")
+      local skill_name = UiKit.skill_name(held_skill)
+      session.skill_button:set_text(skill_name and ("释放\n" .. skill_name) or "无技能")
     end
   end
   if not hud then
@@ -1913,8 +1906,8 @@ local function create_joystick(session, factory)
     Image = "official://image/11018",
     Color = to_engine_color({ 70, 130, 180, 255 }),
     Opacity = 0.45,
-    Visible = true,
-    TouchEnabled = true,
+    Visible = false,
+    TouchEnabled = false,
     SwallowTouchEnabled = true,
     LocalZOrder = UiKit.Tokens.Z.PANEL_BG,
   })
@@ -2182,6 +2175,7 @@ end
 ---@field gm_remote any?
 ---@field gm_seq integer
 ---@field joystick any?
+---@field joystick_factory ClientEuiUiFactory?
 ---@field joystick_knob any?
 ---@field joystick_size number?
 ---@field joystick_touch_id any?
@@ -2201,7 +2195,8 @@ end
 ---@field project_modal boolean?
 ---@field active_ui_mode string?
 ---@field joystick_visible boolean?
----@field joystick_enabled boolean?
+---@field manual_panels ClientPanelDock?
+---@field manual_panel_count integer
 ---@field ui_retries table<ClientEuiUiFactory, boolean>
 ---@field frame_counter integer
 ---@field camera_vectors table?
@@ -2238,6 +2233,10 @@ local function finish_enter_room(session)
   end
 end
 
+---@class ClientPanelDock
+---@field call fun(self: ClientPanelDock, key: string, epoch: any): any
+---@field drop fun(self: ClientPanelDock, key: string)
+
 ---@type fun(builder: ClientPanelScope, session: ClientBootstrapSession)
 local install_auto_mount
 
@@ -2257,7 +2256,7 @@ local function flush_ui(session)
   if tree ~= nil and tree:has_pending() then
     tree:flush()
   end
-  if session.project_modal and not modal_hide_pending(session) then
+  if active_session == session and session.project_modal and not modal_hide_pending(session) then
     session.project_modal = false
     enter_panel_mode(session)
     if tree ~= nil and tree:has_pending() then
@@ -2269,8 +2268,10 @@ end
 local function drive_control(session)
   retry_ui_fields(session)
   flush_ui(session)
-  session.channel:drain(assert(session.consume))
-  flush_ui(session)
+  if active_session == session then
+    session.channel:drain(assert(session.consume))
+    flush_ui(session)
+  end
 end
 
 ---@param session ClientBootstrapSession
@@ -2347,6 +2348,7 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       end)
     end
     builder:use(session.channel)
+    session.manual_panels = builder:call(Spoke.Dock.new("client_manual_panels"))
     local command_remote = mount_remote(Protocol.CHANNELS.COMMAND)
     require_mount(type(command_remote.FireServer) == "function" and command_remote or nil, "remote_event_unavailable")
     session.command_remote = command_remote
@@ -2438,11 +2440,13 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       session.leaderboard_panel = nil
       session.gm_panel = nil
       session.joystick = nil
+      session.joystick_factory = nil
       session.joystick_knob = nil
       session.skill_button = nil
       session.leaderboard_toggle = nil
       session.camera_vectors = nil
       session.consume = nil
+      session.manual_panels = nil
     end)
     active_session = session
     pcall(refresh_resolution, session)
@@ -2475,13 +2479,7 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       end
       if channel_name == Protocol.CHANNELS.SNAPSHOT then
         finish_enter_room(session)
-        local retry_joystick = session.joystick_visible == nil or session.joystick_enabled == nil
-        local previous_mode = session.panel_mode:now()
         Spoke.batch(write_panel_states, session, arena_view:view())
-        flush_ui(session)
-        if retry_joystick and not session.project_modal and previous_mode == session.active_ui_mode then
-          project_joystick(session, previous_mode == MODE_HUD)
-        end
       elseif (channel_name == Protocol.CHANNELS.REVIVE or channel_name == Protocol.CHANNELS.SHOP)
         and session.revive_panel ~= nil and session.revive_panel:apply_receipt(message) then
         session.revive_waiting:set(session.revive_panel:view().visible)
@@ -2528,6 +2526,7 @@ function Bootstrap.init(options)
     held_skill = Spoke.State.new(),
     slots_changed = Spoke.Trigger.new(),
     ui_retries = {},
+    manual_panel_count = 0,
     frame_counter = 0,
   }
   local root = ClientSessionRoot.new()
@@ -2679,9 +2678,7 @@ local function new_ui_factory(world, parent, width, height)
   }, EuiUiFactory)
 end
 
----@param parent any?
----@return ClientEuiUiFactory?, string?
-function Bootstrap.create_ui_factory(parent)
+local function resolve_ui_factory(parent, session)
   local world = resolve_ui_world()
   if world == nil then
     return nil, "ui_unavailable"
@@ -2693,15 +2690,21 @@ function Bootstrap.create_ui_factory(parent)
       return nil, err
     end
   end
-  local session = active_session
   local width, height = read_device_resolution()
-  local factory = new_ui_factory(world, parent,
+  return new_ui_factory(world, parent,
     width or (session and session.screen_width:now()) or 0,
     height or (session and session.screen_height:now()) or 0)
-  if session ~= nil then
+end
+
+---@param parent any?
+---@return ClientEuiUiFactory?, string?
+function Bootstrap.create_ui_factory(parent)
+  local session = active_session
+  local factory, err = resolve_ui_factory(parent, session)
+  if factory ~= nil and session ~= nil then
     retain(session.cleanups, EuiUiFactory.dispose, factory)
   end
-  return factory
+  return factory, err
 end
 
 local function layout_and_sync_panel(panel, session, width, height)
@@ -2794,20 +2797,32 @@ local function create_revive_panel(session, factory, scope)
 end
 
 local function create_panel(parent, create)
-  local factory, err = Bootstrap.create_ui_factory(parent)
+  local session = active_session
+  if session == nil or session.manual_panels == nil then
+    return nil, "not_initialized"
+  end
+  local dock = session.manual_panels
+  local factory, err = resolve_ui_factory(parent, session)
   if factory == nil then
     return nil, err
   end
-  local session = active_session
-  local ok, panel = pcall(function()
-    local result = create(session, factory)
-    layout_and_sync_panel(result, session, factory._layout.width, factory._layout.height)
-    return result
+  local panel
+  local epoch = Spoke.LambdaEpoch.new(function(scope)
+    scope:use(factory)
+    panel = create(session, factory)
+    if panel.attach_spoke ~= nil then
+      panel:attach_spoke(scope)
+    end
+    layout_and_sync_panel(panel, session, factory._layout.width, factory._layout.height)
   end)
+  session.manual_panel_count = session.manual_panel_count + 1
+  local key = tostring(session.manual_panel_count)
+  local ok, mount_err = pcall(dock.call, dock, key, epoch)
   if not ok then
-    factory:dispose()
-    return nil, tostring(panel)
+    dock:drop(key)
+    return nil, tostring(mount_err)
   end
+  flush_control(session)
   return panel
 end
 
@@ -2954,8 +2969,13 @@ install_auto_mount = function(builder, session)
       relayout(width, height)
     end
     if knob ~= nil then
+      session.joystick_factory = factory
+      session.joystick_visible = false
       session.joystick_knob = knob
       session.joystick_size = session.joystick_size or UiKit.Layout.JOYSTICK_MIN_SIZE
+    end
+    if slot.key == "skill_button" then
+      session.skill_button_skill = nil
     end
     session[slot.key] = resource
     slot.relayout = relayout

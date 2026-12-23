@@ -7,7 +7,6 @@ local HudModel = require("client.arena_panels.hud_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
 local Tokens = require("client.arena_panels.ui_tokens")
-local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Spoke = require("common.packages.spoke.api")
 
 local round4 = LayoutUtil.round4
@@ -40,13 +39,10 @@ local EMPTY_TEXT = ""
 ---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientHudStatRow
----@field id string
 ---@field caption ClientHudNodeAdapter
 ---@field value ClientHudNodeAdapter
 
 ---@class ClientHudStatusRow
----@field id string
----@field kind string
 ---@field icon ClientHudNodeAdapter
 ---@field icon_image string
 ---@field name ClientHudNodeAdapter
@@ -197,7 +193,7 @@ function HudPanel:Init()
     caption:set_visible(false)
     value:set_text(EMPTY_TEXT)
     value:set_visible(false)
-    stat_rows[i] = { id = key.id, caption = caption, value = value }
+    stat_rows[i] = { caption = caption, value = value }
   end
 
   local skill_caption = require_node(factory:create_label("skill_caption", {
@@ -274,8 +270,6 @@ function HudPanel:Init()
     time:set_text(EMPTY_TEXT)
     time:set_visible(false)
     status_rows[i] = {
-      id = key.id,
-      kind = key.kind,
       icon = icon,
       icon_image = icon_image,
       name = name,
@@ -292,9 +286,7 @@ function HudPanel:Update(source)
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
-  local view = self._model:update(source)
-  PanelRuntime.ensure_attached(self)
-  return view
+  return self._model:update(source)
 end
 
 ---整体显隐：进房等待态与阵亡等待态下 HUD 整体隐藏，只在真正入场后常驻。
@@ -305,8 +297,12 @@ function HudPanel:set_visible(visible)
     error("HudPanel 需先调用 Init", 2)
   end
   self._visible:set(visible == true)
-  PanelRuntime.ensure_attached(self)
   return true
+end
+
+local function set_resolution(panel, width, height)
+  panel._width:set(width)
+  panel._height:set(height)
 end
 
 ---@param sw number
@@ -319,8 +315,7 @@ function HudPanel:Relayout(sw, sh)
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
-  Spoke.batch(PanelRuntime.set_resolution, self, sw, sh)
-  PanelRuntime.ensure_attached(self)
+  Spoke.batch(set_resolution, self, sw, sh)
   return true
 end
 
@@ -431,8 +426,10 @@ local function relayout(self, sw, sh)
   self._skill_name:set_position(skill_pad, slot_y + slot_size + skill_icon_gap)
   self._skill_name:set_size(skill_width, skill_name_height)
   self._skill_name:set_font_size(caption_font)
-  return true
 end
+
+---@class ClientPanelScope
+---@field call fun(self: ClientPanelScope, epoch: any): any
 
 ---@param builder ClientPanelScope
 function HudPanel:attach_spoke(builder)

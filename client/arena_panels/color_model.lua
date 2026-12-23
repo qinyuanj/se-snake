@@ -142,7 +142,6 @@ function ColorModel.new(options)
     _pending_state = Spoke.State.new(),
     _confirmed_state = Spoke.State.new(),
   }, ColorModel)
-  refresh_view(self)
   return self
 end
 

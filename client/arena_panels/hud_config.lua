@@ -6,7 +6,6 @@
 
 ---@class ClientHudStatusDef
 ---@field id string
----@field kind string
 ---@field label string
 ---@field icon string?
 
@@ -58,40 +57,40 @@ HudConfig.STAT_ROWS = {
 HudConfig.STATUS_ROWS = {
   {
     id = "speed_boots",
-    kind = "buff",
     label = "飞毛腿",
     icon = "official://image/14050",
   },
   {
     id = "giantize",
-    kind = "buff",
     label = "巨大化",
     icon = "official://image/14202",
   },
   {
     id = "vacuum",
-    kind = "buff",
     label = "吸尘器",
     icon = "official://image/14122",
   },
   {
     id = "golden_bell",
-    kind = "buff",
     label = "金钟罩",
     icon = "official://image/14095",
   },
   {
     id = "mud_swamp",
-    kind = "debuff",
     label = "泥巴沼泽",
     icon = "official://image/21675",
   },
   {
     id = "protection",
-    kind = "protection",
     label = "出生保护",
     icon = nil,
   },
 }
+
+---@param skill string?
+---@return string?
+function HudConfig.skill_name(skill)
+  return HudConfig.SKILL_NAMES[skill] or skill
+end
 
 return HudConfig

@@ -5,7 +5,6 @@ local ColorModel = require("client.arena_panels.color_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
 local Tokens = require("client.arena_panels.ui_tokens")
-local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Spoke = require("common.packages.spoke.api")
 
 local COLOR_COUNT = ColorConfig.COLOR_COUNT
@@ -271,9 +270,7 @@ function ColorPanel:Update(source)
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
-  local view = self._model:update(source)
-  PanelRuntime.ensure_attached(self)
-  return view
+  return self._model:update(source)
 end
 
 ---@param color_index integer
@@ -286,14 +283,17 @@ function ColorPanel:begin_select(color_index, request_id)
   if not self._visible:now() or not self._model:begin_select(color_index, request_id) then
     return false
   end
-  PanelRuntime.ensure_attached(self)
   return true
 end
 
 function ColorPanel:set_visible(visible)
   assert(self._initialized, "ColorPanel 需先调用 Init")
   self._visible:set(visible == true)
-  PanelRuntime.ensure_attached(self)
+end
+
+local function set_resolution(panel, width, height)
+  panel._width:set(width)
+  panel._height:set(height)
 end
 
 ---@param sw number
@@ -306,8 +306,7 @@ function ColorPanel:Relayout(sw, sh)
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
-  Spoke.batch(PanelRuntime.set_resolution, self, sw, sh)
-  PanelRuntime.ensure_attached(self)
+  Spoke.batch(set_resolution, self, sw, sh)
   return true
 end
 
@@ -404,7 +403,6 @@ local function relayout(self, sw, sh)
   status_node:set_position(padding, status_y)
   status_node:set_size(inner_width, status_height)
   status_node:set_font_size(status_font)
-  return true
 end
 
 ---@param builder ClientPanelScope

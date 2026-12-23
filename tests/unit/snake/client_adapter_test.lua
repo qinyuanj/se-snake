@@ -277,7 +277,7 @@ describe("client.gate Bootstrap 消息通道", function()
     assert.are.equal(120, ClientApp.Bootstrap.view().latest_tick)
   end)
 
-  it("帧末按序排空重入下行且故障监听器不会中断后续消息", function()
+  it("帧末按序消费固定批次且故障监听器不会中断下一帧消息", function()
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
     local trace = {}
     local snapshot = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
@@ -301,9 +301,9 @@ describe("client.gate Bootstrap 消息通道", function()
     end)
 
     fake:advance_frame(1)
-    assert.are.same({ "进房开始", "进房结束", "快照开始", "快照结束", "事件" }, trace)
+    assert.are.same({ "进房开始", "进房结束", "快照开始", "快照结束" }, trace)
     fake:advance_frame(1 / 60)
-    assert.are.equal(5, #trace)
+    assert.are.same({ "进房开始", "进房结束", "快照开始", "快照结束", "事件" }, trace)
   end)
 
   it("零脏帧稳态堆增长不超过半 KB", function()

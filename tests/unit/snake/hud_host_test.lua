@@ -205,6 +205,7 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
   it("create_hud 组装 5 行 HUD 并按引擎左下原点换算顶层与子节点坐标", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init())
     assert.is_not_nil(ClientApp.Bootstrap.create_hud)
     local panel = assert(ClientApp.Bootstrap.create_hud())
     assert.is_not_nil(panel)
@@ -302,6 +303,7 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
 
     local before_count = #ui.created
     assert.is_true(panel:Relayout(1920, 1080))
+    fake:advance_frame(1 / 60)
     assert.are.equal(before_count, #ui.created)
     -- 1920x1080：主卡逻辑 (48,204,264,196)：y_eui = 1080 - 204 - 196 = 680。
     assert.are.same({ x = 48, y = 680 }, card_bg.Position)

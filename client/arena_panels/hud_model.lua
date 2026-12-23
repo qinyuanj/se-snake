@@ -267,7 +267,7 @@ function HudModel:attach_spoke(builder, project_stat, project_skill, project_sta
   end
   builder:call(Spoke.Effect.new(function(effect)
     local skill = effect:d(self._held_skill)
-    project_skill(effect, skill and (HudConfig.SKILL_NAMES[skill] or skill), skill and HudConfig.SKILL_ICONS[skill])
+    project_skill(effect, HudConfig.skill_name(skill), skill and HudConfig.SKILL_ICONS[skill])
   end))
   for index, state in ipairs(self._statuses) do
     local text = builder:call(Spoke.Memo.new(function(memo)
@@ -339,7 +339,7 @@ function HudModel:view()
   local held_skill = self._held_skill:now()
   backing.held_skill = held_skill
   if held_skill ~= nil then
-    backing.held_skill_name = HudConfig.SKILL_NAMES[held_skill] or held_skill
+    backing.held_skill_name = HudConfig.skill_name(held_skill)
     backing.held_skill_icon = HudConfig.SKILL_ICONS[held_skill]
   else
     backing.held_skill_name = nil

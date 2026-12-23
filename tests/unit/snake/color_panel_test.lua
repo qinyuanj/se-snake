@@ -91,13 +91,17 @@ local function count_subtree(node)
   return total
 end
 
+local function mount_panel(panel)
+  return Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+    panel:attach_spoke(builder)
+  end))
+end
+
 describe("client.arena_panels ColorPanel 进房选色面板", function()
   it("手动树冲刷选色提交、确认与画幅，同值跳过 setter", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.ColorPanel.new(factory):Init()
-    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
-      panel:attach_spoke(builder)
-    end))
+    local tree = mount_panel(panel)
     local status = factory.nodes.color_status
     local card = factory.nodes.color_5_card
     local button = factory.nodes.color_5_button
@@ -137,6 +141,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.ColorPanel.new(factory)
     panel:Init()
+    local tree = mount_panel(panel)
     local first_count = factory.create_count
     local mask = factory.nodes.color_modal_mask
     local bg = factory.nodes.color_modal_bg
@@ -164,6 +169,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     end
 
     panel:Update(nil)
+    tree:flush()
     local view = panel:view()
     assert.are.equal(COLOR_COUNT, #view.colors)
     local shared_palette = ArenaViewApi.Config.PALETTE
@@ -199,6 +205,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     assert.has_error(function()
       UiKit.ColorPanel.new(nil)
     end)
+    tree:dispose()
   end)
 
   it("Update 展示选色状态且不本地判定出生，点击 12 色均提交对应合法编号", function()
@@ -210,8 +217,10 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
       end,
     })
     panel:Init()
+    local tree = mount_panel(panel)
     local initial_count = factory.create_count
     panel:Update(make_view(nil))
+    tree:flush()
     assert.is_true(panel:view().visible)
     assert.are.equal("请选择蛇体配色", panel:view().status_text)
 
@@ -226,6 +235,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     assert.is_nil(panel:view().confirmed_color_index)
 
     assert.is_true(panel:begin_select(5, "color-req-5"))
+    tree:flush()
     assert.are.equal(5, panel:view().pending_color_index)
     assert.is_nil(panel:view().confirmed_color_index)
     assert.is_true(panel:view().visible)
@@ -239,6 +249,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
 
     local server_view = make_view(5)
     panel:Update(server_view)
+    tree:flush()
     assert.are.equal(5, panel:view().confirmed_color_index)
     assert.is_nil(panel:view().pending_color_index)
     assert.are.equal(5, panel:view().selected_color_index)
@@ -247,9 +258,11 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     assert.are.equal(5, server_view.snakes[1].color_index)
 
     panel:Update(make_view(9))
+    tree:flush()
     assert.are.equal(9, panel:view().confirmed_color_index)
     assert.is_false(panel:view().visible)
     assert.are.equal(initial_count, factory.create_count)
+    tree:dispose()
   end)
 
   it("Relayout 在多分辨率与竖屏下原地重排 12 色，零新建零查找且保持可读", function()
@@ -259,7 +272,9 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
       panel:Relayout(1920, 1080)
     end)
     panel:Init()
+    local tree = mount_panel(panel)
     panel:Update(nil)
+    tree:flush()
     local initial_count = factory.create_count
     local title = factory.nodes.color_title
     local bg = factory.nodes.color_modal_bg
@@ -276,6 +291,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
       local sh = resolution[2]
       local expected_columns = resolution[3]
       assert.is_true(panel:Relayout(sw, sh))
+      tree:flush()
       assert_visible_geometry(factory, sw, sh)
       local bg_rect = bg:world_rect()
       local columns_by_swatch_x = {}
@@ -326,6 +342,7 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     assert.is_true(title_font_by_width[1920] < title_font_by_width[2560])
 
     assert.is_true(panel:Relayout(1920, 1080))
+    tree:flush()
     local snapshot = snapshot_geometry(factory)
     local layout_width = factory.layout_width
     local layout_height = factory.layout_height
@@ -341,5 +358,6 @@ describe("client.arena_panels ColorPanel 进房选色面板", function()
     assert.are.equal(layout_width, factory.layout_width)
     assert.are.equal(layout_height, factory.layout_height)
     assert.are.equal(initial_count, factory.create_count)
+    tree:dispose()
   end)
 end)

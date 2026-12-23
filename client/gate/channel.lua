@@ -131,11 +131,10 @@ end
 
 ---@param consume fun(message: table)
 function Channel:drain(consume)
-  while self._head <= self._tail do
+  for index = self._head, self._tail do
     if self._disposed then
       return
     end
-    local index = self._head
     local message = self._pending[index]
     ---@cast message -nil
     self._pending[index] = nil
