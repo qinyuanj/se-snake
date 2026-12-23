@@ -1739,9 +1739,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert(ClientApp.Bootstrap.on_message(function(message)
       if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then accepted = accepted + 1 end
     end))
-    local wire
     for index = 1, 30 do
-      wire = push_known_snake_snapshot(fake, 7, 9, false, index, nil, nil, index)
+      push_known_snake_snapshot(fake, 7, 9, false, index, nil, nil, index)
       for _ = 1, 6 do fake:advance_frame(1 / 60) end
     end
     assert.are.equal(30, accepted)
@@ -1759,7 +1758,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal("11", node("leaderboard_kills_row_1_value").Text)
     push_known_snake_snapshot(fake, 7, 9, false, 31, "revive")
     assert.is_true(node("revive_modal_mask").Visible)
-    wire = push_known_snake_snapshot(fake, 7, 9, false, 32, nil, nil, 42)
+    local wire = push_known_snake_snapshot(fake, 7, 9, false, 32, nil, nil, 42)
     assert.is_true(node("stat_score_value").Visible)
     assert.are.equal("42", node("stat_score_value").Text)
     assert.are.equal(32, accepted)
