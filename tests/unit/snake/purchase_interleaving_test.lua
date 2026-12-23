@@ -87,6 +87,83 @@ describe("购买交错时序", function()
     assert.are.equal(1, count, request_id)
   end
 
+  it("已裁超时请求原样重放不再开窗或入账", function()
+    local player = join()
+    seq = seq + 1
+    local original = assert(Protocol.encode(assert(Protocol.new_message(Message.PURCHASE_REQUEST, seq, {
+      request_id = "A", product = Upgrade.SIZE,
+    }))))
+    local command = fake:remote(Channel.COMMAND).OnServerEvent
+    command:Fire(player, original)
+    assert.are.equal(1, #commodity.prompt_calls)
+    fake:advance_time(TIMEOUT_S)
+    local timeout = receipt_at(Channel.SHOP, 1)
+    assert.are.equal("A", timeout.request_id)
+    assert.are.equal(Reason.PURCHASE_TIMEOUT, timeout.reason)
+
+    buy(player, "B", Upgrade.SIZE)
+    review("superseded_purchase", "A", "ambiguous_completion")
+    pay(player, "size")
+    assert.are.equal(2, #commodity.prompt_calls)
+    assert.are.equal(2, #fake:outbound(Channel.SHOP))
+    assert.are.equal(1, orders({ "B" }).permanent_levels.SIZE)
+
+    command:Fire(player, original)
+    command:Fire(player, original)
+    pay(player, "size")
+    assert.are.equal(2, #commodity.prompt_calls)
+    assert.are.equal(2, #fake:outbound(Channel.SHOP))
+    assert.are.equal(1, orders({ "B" }).permanent_levels.SIZE)
+
+    fake:remove_player(player)
+    player = join()
+    command:Fire(player, original)
+    assert.are.equal(2, #commodity.prompt_calls)
+
+    local other = fake:make_player("other-buyer")
+    store.data["other-buyer"] = Helpers.make_account_record(0, 0, nil, 6, 0)
+    fake:add_player(other)
+    send(other, Message.ENTER_ROOM, "other-enter", {})
+    send(other, Message.SELECT_COLOR, "other-color", { color_index = 2 })
+    waiting(other)
+    command:Fire(other, original)
+    assert.are.equal(3, #commodity.prompt_calls)
+    assert.are.equal(other, commodity.prompt_calls[3].player)
+
+    buy(player, "C", Upgrade.SIZE)
+    command:Fire(player, original)
+    assert.are.equal(4, #commodity.prompt_calls)
+    assert.are.equal(2, #fake:outbound(Channel.SHOP))
+    pay(player, "size")
+    assert.are.equal(2, orders({ "B", "C" }).permanent_levels.SIZE)
+  end)
+
+  it("购买请求去重满额后只淘汰最早受理的请求", function()
+    local player = join()
+    for _, id in ipairs({ "oldest", "second" }) do
+      buy(player, id, Upgrade.SIZE)
+      fake:advance_time(TIMEOUT_S)
+    end
+    buy(player, "paid", Upgrade.SIZE)
+    pay(player, "size")
+    review("superseded_purchase", "oldest", "ambiguous_completion")
+    review("superseded_purchase", "second", "ambiguous_completion")
+
+    commodity.goods.speed.IsForSale = false
+    for index = 4, Protocol.LIMITS.MAX_TRACKED_REQUESTS do
+      buy(player, "unlisted-" .. index, Upgrade.SPEED)
+    end
+    buy(player, "oldest", Upgrade.SIZE)
+    assert.are.equal(3, #commodity.prompt_calls)
+
+    buy(player, "overflow", Upgrade.SPEED)
+    buy(player, "second", Upgrade.SIZE)
+    assert.are.equal(3, #commodity.prompt_calls)
+    buy(player, "oldest", Upgrade.SIZE)
+    assert.are.equal(4, #commodity.prompt_calls)
+    assert.are.equal(1, orders({ "paid" }).permanent_levels.SIZE)
+  end)
+
   it("旧 Player 完成重放不得认领同商品新单", function()
     local old = join()
     buy(old, "old", Upgrade.SIZE)
