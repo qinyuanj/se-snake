@@ -125,7 +125,7 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
     local result = { in_task = in_task }
     submit(function()
       local status = persistence:get_status(account_id)
-      if result.reload or self:needs_load(account_id) then
+      if reload or self:needs_load(account_id) then
         start_load(result)
       elseif status == Persistence.STATUS.LOADING then
         result.ok, result.err = false, "account_loading"
@@ -180,6 +180,12 @@ end
 ---@field _tail integer
 ---@field _ports SnakeTransactionPorts
 ---@field _persistence SnakePersistence
+---@field _run_nonce string
+---@field _is_session_active fun(): boolean
+---@field _player_epoch fun(account_id: string): ServerPlayerEpoch?
+---@field _account_guard fun(account_id: string): fun(): boolean
+---@field _on_boards_changed fun(boards: string[])
+---@field _on_player_spawn fun(epoch: ServerPlayerEpoch)
 local LeaderboardTransactions = {}
 LeaderboardTransactions.__index = LeaderboardTransactions
 
@@ -222,7 +228,7 @@ function LeaderboardTransactions:_dispatch()
   if self._busy:now() or not self._is_session_active() or self._head > self._tail then
     return
   end
-  local work = self._queue[self._head]
+  local work = assert(self._queue[self._head])
   self._queue[self._head] = nil
   if self._head == self._tail then
     self._head, self._tail = 1, 0
