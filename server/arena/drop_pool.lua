@@ -208,6 +208,17 @@ function DropPool.advance_timers(state, tick)
   end
 end
 
+local DROP_SAFE_MIN_X_M = -HALF_WIDTH_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local DROP_SAFE_MAX_X_M = HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local DROP_SAFE_MIN_Y_M = -HALF_HEIGHT_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+local DROP_SAFE_MAX_Y_M = HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+
+local function spawn_death_drop(state, events, pickup_kind, x_m, y_m, source_entity_id)
+  local safe_x_m = clamp(x_m, DROP_SAFE_MIN_X_M, DROP_SAFE_MAX_X_M)
+  local safe_y_m = clamp(y_m, DROP_SAFE_MIN_Y_M, DROP_SAFE_MAX_Y_M)
+  return DropPool.spawn(state, events, pickup_kind, safe_x_m, safe_y_m, source_entity_id, 0, 0)
+end
+
 -- 阵亡掉落：蛇身折损为 Food10，局内属性道具按折损公式爆出同类，永久强化不参与。
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
@@ -235,7 +246,7 @@ function DropPool.settle_death(state, events, snake)
       x_m = segment_x_m[i]
       y_m = segment_y_m[i]
     end
-    if DropPool.spawn_food10(state, events, x_m, y_m, snake.entity_id, 0, 0) ~= nil then
+    if spawn_death_drop(state, events, FOOD10, x_m, y_m, snake.entity_id) ~= nil then
       spawned = spawned + 1
     end
   end
@@ -249,7 +260,7 @@ function DropPool.settle_death(state, events, snake)
       local angle_rad = scatter_index * GOLDEN_ANGLE_RAD
       local x_m = snake.x_m + math.cos(angle_rad) * STAT_PICKUP_SCATTER_RADIUS_M
       local y_m = snake.y_m + math.sin(angle_rad) * STAT_PICKUP_SCATTER_RADIUS_M
-      if DropPool.spawn(state, events, spec.kind, x_m, y_m, snake.entity_id, 0, 0) ~= nil then
+      if spawn_death_drop(state, events, spec.kind, x_m, y_m, snake.entity_id) ~= nil then
         spawned = spawned + 1
       end
     end
@@ -257,15 +268,13 @@ function DropPool.settle_death(state, events, snake)
   if snake.held_skill ~= nil then
     local held_drop_count = assert(math.tointeger(DROP_POOL_CONFIG.HELD_SKILL_DROP_COUNT))
     for _ = 1, held_drop_count do
-      if DropPool.spawn(
+      if spawn_death_drop(
         state,
         events,
         snake.held_skill,
         snake.x_m,
         snake.y_m,
-        snake.entity_id,
-        0,
-        0
+        snake.entity_id
       ) ~= nil then
         spawned = spawned + 1
       end
