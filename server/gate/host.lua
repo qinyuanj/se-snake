@@ -12,6 +12,7 @@ local KILLS_BOARD_STORE_NAME = "snake_kills"
 local REVIVES_BOARD_STORE_NAME = "snake_revives"
 local DEFAULT_STORE_SCOPE = "global"
 local PURCHASE_PANEL_SHOW_TIME_S = 10
+local MAX_HEARTBEAT_DRAIN_ROUNDS = 8
 local GM_EVENT_NAME = Kernel.Config.EVENTS.GM
 local GM_ACTION_PATTERN = "^[A-Za-z0-9_%.-]+$"
 -- 开发期 GM 构建开关：生产构建恒为关闭，既不注册 GM 传输通道也不接受 GM 自定义事件。
@@ -1000,7 +1001,7 @@ end
 ---@return ServerPlayerEpoch?, string?
 local function attach_player(session, intent)
   local account_id, player = intent.account_id, intent.player
-  if not session_alive(session) or session.pending_joins[account_id] ~= intent then
+  if not session_alive(session) or session.pending_joins[account_id] ~= intent or session.offline_players[player] then
     return nil, "player_offline"
   end
   local current = session.players[account_id]
@@ -1009,7 +1010,7 @@ local function attach_player(session, intent)
   end
   if current ~= nil then
     cleanup_session_player(session, current, true)
-    if not session_alive(session) or session.pending_joins[account_id] ~= intent then
+    if not session_alive(session) or session.pending_joins[account_id] ~= intent or session.offline_players[player] then
       return nil, "player_offline"
     end
     current = session.players[account_id]
@@ -1232,16 +1233,15 @@ local function connect_session_signals(session, builder, added, removing, comman
     if not session_alive(session) or player == nil then
       return
     end
+    session.offline_players[player] = true
+    for account_id, intent in pairs(session.pending_joins) do
+      if intent.player == player then
+        session.pending_joins[account_id] = nil
+      end
+    end
     local epoch = session.player_objects[player]
     if epoch ~= nil then
       cleanup_session_player(session, epoch, true)
-    else
-      local account_id = resolve_account_id(player)
-      if account_id ~= nil then
-        revoke_join(session, player, account_id)
-      else
-        session.offline_players[player] = true
-      end
     end
     flush_control(session)
   end
@@ -1312,10 +1312,12 @@ local function connect_session_signals(session, builder, added, removing, comman
         return
       end
       session.in_frame = true
-      while active_session == session and session.pending_delta_s > 0 do
+      local rounds = 0
+      while rounds < MAX_HEARTBEAT_DRAIN_ROUNDS and active_session == session and session.pending_delta_s > 0 do
         local delta = session.pending_delta_s
         session.pending_delta_s = 0
         local ok, err = pcall(advance_frame, session, delta)
+        rounds = rounds + 1
         if not ok then
           report_control_error(err)
         end

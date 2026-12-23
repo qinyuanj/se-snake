@@ -182,6 +182,34 @@ describe("server.gate Host 会话与玩家归属", function()
     assert.are.equal("player_offline", err)
   end)
 
+  it("心跳内待接入玩家离场时 UserId 缺失仍撤销接入", function()
+    fake.players_service:add_online(fake.local_player)
+    local player = fake:make_player("acc-2")
+    assert.is_true(Host.mount())
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    snapshots.FireClient = function(self, target, payload)
+      snapshots.FireClient = send
+      send(self, target, payload)
+      fake:add_player(player)
+      player.UserId = nil
+      fake:remove_player(player)
+    end
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.are.equal(0, player.LoseClient:listener_count())
+    assert.are.equal("unloaded", Host.get_account_status("acc-2"))
+
+    player.UserId = "acc-2"
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.is_nil(Helpers.latest_snapshot_for(fake, player))
+    local ok, err = Host.load_account(player)
+    assert.is_false(ok)
+    assert.are.equal("player_offline", err)
+
+    fake:add_player(player)
+    assert.are.equal(1, player.LoseClient:listener_count())
+  end)
+
   it("重复加入通知后 LoseClient 撤销资格且旧命令不能复活玩家", function()
     local player = fake.players_service:add_online(fake.local_player)
     local observer = fake.players_service:add_online(fake:make_player("acc-2"))
@@ -330,6 +358,34 @@ describe("server.gate Host 会话与玩家归属", function()
     assert.are.equal(player, packets[2].player)
     assert.are.equal(3, assert(Protocol.decode(packets[1].payload)).tick)
     assert.are.equal(6, assert(Protocol.decode(packets[2].payload)).tick)
+  end)
+
+  it("持续快照反馈在八轮后让出心跳并在下一次消费余量", function()
+    local player = fake.players_service:add_online(fake.local_player)
+    assert.is_true(Host.mount())
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    local feedback_budget = 12
+    snapshots.FireClient = function(self, target, payload)
+      send(self, target, payload)
+      if feedback_budget > 0 then
+        feedback_budget = feedback_budget - 1
+        fake.heartbeat:Fire(SNAPSHOT_STEP)
+      end
+    end
+
+    fake:advance_time(SNAPSHOT_STEP)
+    local packets = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+    assert.are.equal(8, #packets)
+    assert.are.equal(8 * Protocol.SNAPSHOT.INTERVAL_TICKS, assert(Protocol.decode(packets[8].payload)).tick)
+
+    feedback_budget = 0
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.are.equal(10, #packets)
+    assert.are.equal(10 * Protocol.SNAPSHOT.INTERVAL_TICKS, assert(Protocol.decode(packets[10].payload)).tick)
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.are.equal(11, #packets)
+    assert.are.equal(11 * Protocol.SNAPSHOT.INTERVAL_TICKS, assert(Protocol.decode(packets[11].payload)).tick)
   end)
 
   it("重入心跳时间计入榜单失败后的刷新冷却", function()
