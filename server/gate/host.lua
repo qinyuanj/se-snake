@@ -1072,12 +1072,12 @@ local function join_player(session, player, account_id)
   end
   local epoch, err = attach_player(session, player, account_id, true)
   if epoch == nil then
-    return err == "player_offline", err
+    return err == "player_offline"
   end
   if epoch.is_current() and session.account_transactions:needs_load(account_id) then
     local _, load_err = reload_player(session, epoch)
     if load_err == "host_task_failed" then
-      return false, load_err
+      return false
     end
   end
   return true
@@ -1431,7 +1431,8 @@ function Host.mount()
     attaching = 0,
     gm_seq = 0,
     leaderboard_time_s = 0,
-  } --[[@as ServerHostSession]]
+  }
+  ---@cast session ServerHostSession
   root.session = session
   mounting_session = session
   local tree, fault = Spoke.SpokeTree.spawn_manual(root, nil, { rollback_on_error = true })
