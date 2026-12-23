@@ -224,7 +224,6 @@ function Collision.mark_death_by(snake, cause, killer_id, killer_kind, killer_ac
   mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id, pre_death_score)
 end
 
--- 1e-12 仅吸收对称接触的浮点噪声，真实距离差不得按相对比例合并。
 local KILL_DISTANCE_TIE_EPSILON_SQ = 1e-12
 
 local function is_better_killer(distance_sq_m, killer_id, best_distance_sq_m, best_killer_id)
