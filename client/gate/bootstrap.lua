@@ -1736,14 +1736,6 @@ local function clear_joystick_touch(session)
   end
 end
 
----@param session ClientBootstrapSession
-local function set_revive_waiting(session, waiting)
-  if waiting or session.revive_waiting:now() then
-    session.revive_revision:set(session.revive_revision:now() + 1)
-  end
-  session.revive_waiting:set(waiting)
-end
-
 local function project_joystick(session, visible)
   if not visible then
     clear_joystick_touch(session)
@@ -1766,12 +1758,12 @@ local function write_panel_states(session, view)
   end
   local waiting = view.local_player ~= nil and view.local_player.revive ~= nil
   if session.revive_panel ~= nil then
-    waiting = session.revive_panel:_update_model(view).visible
+    waiting = session.revive_panel:Update(view).visible
   end
   local snake = find_local_player_snake(view)
   local in_arena = snake ~= nil
   session.in_arena:set(in_arena)
-  set_revive_waiting(session, waiting)
+  session.revive_waiting:set(waiting)
   if in_arena then
     session.color_confirmed:set(true)
   end
@@ -2221,6 +2213,7 @@ end
 ---@field cleanups ClientCleanup[]
 ---@field in_frame boolean?
 ---@field flushing boolean?
+---@field revive_sending boolean?
 ---@field control_error string?
 ---@field init_error string?
 ---@field arena_view ClientArenaView?
@@ -2253,7 +2246,6 @@ end
 ---@field in_arena SpokeState
 ---@field color_confirmed SpokeState
 ---@field revive_waiting SpokeState
----@field revive_revision SpokeState
 ---@field panel_intent SpokeState
 ---@field slots_revision SpokeState
 ---@field modal_revision SpokeState
@@ -2313,9 +2305,10 @@ local UI_SLOT_MODE = {
 }
 
 local function modal_hide_pending(session, mode)
-  local hud, color = session.hud_panel, session.color_panel
+  local hud, color, revive = session.hud_panel, session.color_panel, session.revive_panel
   if (mode ~= MODE_HUD and hud ~= nil and not hud:_projection_hidden())
-    or (mode ~= MODE_SELECT_COLOR and color ~= nil and not color:_projection_hidden()) then
+    or (mode ~= MODE_SELECT_COLOR and color ~= nil and not color:_projection_hidden())
+    or (mode ~= MODE_REVIVE_WAITING and revive ~= nil and not revive:_projection_hidden()) then
     return true
   end
   for factory in pairs(session.ui_retries) do
@@ -2386,6 +2379,7 @@ local function drive_control(session)
     end
     if session.hud_panel ~= nil then session.hud_panel:_request_projection_retry() end
     if session.color_panel ~= nil then session.color_panel:_request_projection_retry() end
+    if session.revive_panel ~= nil then session.revive_panel:_request_projection_retry() end
     if recheck_modal then session.modal_revision:set(session.modal_revision:now() + 1) end
   end
   flush_ui(session)
@@ -2394,7 +2388,7 @@ end
 ---@param session ClientBootstrapSession
 flush_control = function(session)
   local tree = session.tree
-  if tree == nil or session.in_frame or session.flushing then
+  if tree == nil or session.in_frame or session.flushing or session.revive_sending then
     return
   end
   local previous = session.flushing
@@ -2512,12 +2506,6 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       effect:d(session.modal_revision)
       finish_panel_mode(session, panel_mode:now())
     end))
-    builder:call(Spoke.Effect.new("client_revive_content", function(effect)
-      effect:d(session.revive_revision)
-      if session.active_ui_mode == MODE_REVIVE_WAITING and session.revive_panel ~= nil then
-        session.revive_panel:set_visible(true)
-      end
-    end))
     local function dispatch(message)
       session.channel:dispatch(message)
     end
@@ -2605,8 +2593,13 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
         finish_enter_room(session)
         Spoke.batch(write_panel_states, session, arena_view:view())
       elseif (channel_name == Protocol.CHANNELS.REVIVE or channel_name == Protocol.CHANNELS.SHOP)
-        and session.revive_panel ~= nil and session.revive_panel:_apply_receipt_model(message) then
-        set_revive_waiting(session, session.revive_panel:view().visible)
+        and session.revive_panel ~= nil then
+        local panel = session.revive_panel
+        Spoke.batch(function()
+          if panel:apply_receipt(message) then
+            session.revive_waiting:set(panel:view().visible)
+          end
+        end)
       end
       session.channel:publish(message)
     end
@@ -2645,7 +2638,6 @@ function Bootstrap.init(options)
     in_arena = Spoke.State.new(false),
     color_confirmed = Spoke.State.new(false),
     revive_waiting = Spoke.State.new(false),
-    revive_revision = Spoke.State.new(0),
     panel_intent = Spoke.State.new(),
     held_skill = Spoke.State.new(),
     slots_revision = Spoke.State.new(0),
@@ -2886,40 +2878,48 @@ local function create_leaderboard_panel(session, factory)
   return panel
 end
 
+local function submit_revive(session, panel, send, begin, key)
+  if session == nil or active_session ~= session or session.input == nil or session.revive_sending then
+    return
+  end
+  session.revive_sending = true
+  local called, sent, _, message = pcall(send, session.input, key)
+  session.revive_sending = false
+  if called and sent and active_session == session and message ~= nil and message.request_id ~= nil then
+    begin(panel, key, message.request_id)
+  end
+  flush_control(session)
+  if not called then error(sent, 0) end
+end
+
 local function create_revive_panel(session, factory, scope)
   ---@type ClientRevivePanel?
   local panel
   local created = UiKit.RevivePanel.new(factory, {
     on_revive = function(mode)
-      if session == nil or active_session ~= session or session.input == nil then
-        return
-      end
-      local ok, _, message = session.input:choose_revive(mode)
-      if ok and panel ~= nil and message ~= nil and message.request_id ~= nil then
-        panel:begin_revive(mode, message.request_id)
+      if panel ~= nil then
+        submit_revive(session, panel, Input.choose_revive, panel.begin_revive, mode)
       end
     end,
     on_purchase = function(product)
-      if session == nil or active_session ~= session or session.input == nil then
-        return
-      end
-      local ok, _, message = session.input:purchase_request(product)
-      if ok and panel ~= nil and message ~= nil and message.request_id ~= nil then
-        panel:begin_purchase(product, message.request_id)
+      if panel ~= nil then
+        submit_revive(session, panel, Input.purchase_request, panel.begin_purchase, product)
       end
     end,
   })
   panel = created
   created:Init()
-  if scope ~= nil then
-    created:set_visible(false)
-  elseif session ~= nil then
+  if scope == nil and session ~= nil then
     local listener = session.channel:on_message(function(message)
       if active_session ~= session then
         return
       end
-      created:apply_receipt(message)
-    end, Protocol.CHANNELS.REVIVE)
+      if message.channel == Protocol.CHANNELS.SNAPSHOT and session.arena_view ~= nil then
+        created:Update(session.arena_view:view())
+      elseif message.channel == Protocol.CHANNELS.REVIVE or message.channel == Protocol.CHANNELS.SHOP then
+        created:apply_receipt(message)
+      end
+    end)
     retain(factory._cleanups, dispose_listener, listener)
   end
   return created
@@ -3090,7 +3090,7 @@ install_auto_mount = function(builder, session)
     factory._dedicated_panel = true
     local resource, knob = slot.create(session, factory, scope)
     assert(resource, knob or "ui_slot_unavailable")
-    if slot.key == "hud_panel" or slot.key == "color_panel" then
+    if slot.key == "hud_panel" or slot.key == "color_panel" or slot.key == "revive_panel" then
       retain(factory._cleanups, resource.dispose, resource)
       resource:attach_spoke(scope)
       resource:set_visible(false)

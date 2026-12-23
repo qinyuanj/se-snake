@@ -1,6 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
+local Spoke = require("common.packages.spoke.api")
 local LayoutUtil = UiKit.LayoutUtil
 local Tokens = UiKit.Tokens
 local FakeUiFactory = require("tests.support.fake_ui_factory")
@@ -132,6 +133,144 @@ local function waiting_snapshot()
 end
 
 describe("client.arena_panels RevivePanel 复活等待与商城面板", function()
+  it("标量 Memo 只写变化倒计时、单行报价与触控、真实画幅变化", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      panel:attach_spoke(builder)
+    end))
+    local function flush()
+      tree:flush()
+      assert.is_nil(tree.fault)
+    end
+    local function snapshot(ticks)
+      return make_snapshot({
+        revive = { remaining_ticks = ticks, total_ticks = 240, available_modes = { Protocol.REVIVE_MODES.FREE } },
+      })
+    end
+    local function setter_counts()
+      local counts = {}
+      for name, node in pairs(factory.nodes) do
+        counts[name] = {
+          node.set_text_calls, node.set_disabled_calls, node.set_visible_calls,
+          node.set_position_calls, node.set_size_calls, node.set_font_size_calls, node.set_color_calls,
+        }
+      end
+      return counts
+    end
+    flush()
+    assert.is_true(panel:Relayout(1920, 1080))
+    local view = panel:Update(snapshot(30))
+    local countdown, root = factory.nodes.revive_countdown_value, factory.nodes.revive_root
+    assert.are.equal("1.0s", view.countdown_text)
+    assert.is_false(root.Visible)
+    flush()
+    assert.are.equal("1.0s", countdown.Text)
+    assert.is_true(root.Visible)
+    local product = Protocol.UPGRADES.SPEED
+    local baseline, created = setter_counts(), factory.create_count
+
+    panel:Init()
+    panel:Update(snapshot(30))
+    local current = snapshot(30)
+    current.local_player.gold_beans = 999
+    current.local_player.paradise_coins = 123
+    panel:Update(current)
+    current.local_player.revive.remaining_ticks = 29
+    panel:Update(current)
+    assert.is_true(panel:Relayout(1920, 1080))
+    assert.is_false(panel:apply_purchase_result({ product = product, request_id = "unknown", ok = true, level = 3 }))
+    flush()
+    assert.are.same(baseline, setter_counts())
+
+    current.local_player.revive.remaining_ticks = 27
+    panel:Update(current)
+    flush()
+    assert.are.equal("0.9s", countdown.Text)
+    baseline.revive_countdown_value[1] = baseline.revive_countdown_value[1] + 1
+    assert.are.same(baseline, setter_counts())
+
+    local item = current.local_player.shop.SPEED
+    item.level, item.price_gold_beans = 2, 42
+    panel:Update(current)
+    flush()
+    assert.are.equal("2/30", factory.nodes.revive_shop_SPEED_level.Text)
+    assert.are.equal("42 金豆", factory.nodes.revive_shop_SPEED_price.Text)
+    baseline.revive_shop_SPEED_level[1] = baseline.revive_shop_SPEED_level[1] + 1
+    baseline.revive_shop_SPEED_price[1] = baseline.revive_shop_SPEED_price[1] + 1
+    assert.are.same(baseline, setter_counts())
+
+    local button = factory.nodes.revive_shop_SPEED_button
+    item.unavailable = true
+    panel:Update(current)
+    flush()
+    assert_button_state(button, false, Tokens.COLOR.BTN_BLUE, "未上架")
+    assert.are.equal("不可用", button_label(button).Text)
+    baseline.revive_shop_SPEED_button[1] = baseline.revive_shop_SPEED_button[1] + 1
+    baseline.revive_shop_SPEED_button[2] = baseline.revive_shop_SPEED_button[2] + 1
+    baseline.revive_shop_SPEED_button_text[1] = baseline.revive_shop_SPEED_button_text[1] + 1
+    assert.are.same(baseline, setter_counts())
+
+    item.unavailable = false
+    panel:Update(current)
+    flush()
+    baseline = setter_counts()
+    assert.is_true(panel:begin_purchase(product, "speed-1"))
+    flush()
+    assert_button_state(button, false, Tokens.COLOR.BTN_BLUE, "待确认")
+    assert.are.equal("待确认", button_label(button).Text)
+    baseline.revive_shop_SPEED_button[1] = baseline.revive_shop_SPEED_button[1] + 1
+    baseline.revive_shop_SPEED_button[2] = baseline.revive_shop_SPEED_button[2] + 1
+    baseline.revive_shop_SPEED_button_text[1] = baseline.revive_shop_SPEED_button_text[1] + 1
+    assert.are.same(baseline, setter_counts())
+
+    local receipt = { product = product, request_id = "speed-1", ok = false, reason = Protocol.REJECTION_REASONS.NOT_FOR_SALE }
+    assert.is_true(panel:apply_purchase_result(receipt))
+    flush()
+    assert.are.equal("购买失败: 商品未在售", factory.nodes.revive_feedback_text.Text)
+    baseline = setter_counts()
+    assert.is_false(panel:apply_purchase_result(receipt))
+    flush()
+    assert.are.same(baseline, setter_counts())
+
+    assert.is_true(panel:Relayout(720, 1280))
+    flush()
+    assert.is_true(root.set_size_calls > baseline.revive_root[5])
+    assert.are.equal(720, root.Size.width)
+    assert.are.equal(1280, root.Size.height)
+    for name, counts in pairs(setter_counts()) do
+      for _, index in ipairs({ 1, 2, 3, 7 }) do
+        assert.are.equal(baseline[name][index], counts[index], name)
+      end
+    end
+    assert.are.equal(created, factory.create_count)
+    assert.are.equal(root, factory.nodes.revive_root)
+    panel:dispose()
+    tree:dispose()
+  end)
+
+  it("只读复活视图枚举不泄漏底表", function()
+    local panel = UiKit.RevivePanel.new(FakeUiFactory.new())
+    panel:Init()
+    local view = panel:Update(waiting_snapshot())
+    for _, proxy in ipairs({ view, view.shop_by_id.SPEED, view.modes_by_id.free }) do
+      local _, state = pairs(proxy)
+      if type(state) == "table" then
+        pcall(function() state.unexpected = true end)
+        assert.is_nil(state.unexpected)
+      end
+      local keys = 0
+      for key in pairs(proxy) do
+        assert.are_not.equal("unexpected", key)
+        keys = keys + 1
+      end
+      assert.is_true(keys > 0)
+      assert.is_nil(proxy.unexpected)
+    end
+    panel:dispose()
+  end)
+
   it("Init 在真实父子容器内创建全量节点并登记 14588/31003/11081 资产与 Token", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)

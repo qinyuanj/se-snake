@@ -202,6 +202,7 @@ function RevivePanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "revive_countdown_caption")
+  PanelRuntime.init_text(self, countdown_caption, ReviveConfig.COUNTDOWN_CAPTION)
   init_hidden(self, countdown_caption)
   self._countdown_caption = countdown_caption
   local countdown_value = require_node(factory:create_label("revive_countdown_value", {
@@ -235,6 +236,7 @@ function RevivePanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "revive_penalty_text")
+  PanelRuntime.init_text(self, penalty_text, ReviveConfig.PENALTY_TEXT)
   init_hidden(self, penalty_text)
   self._penalty_text = penalty_text
 
@@ -261,6 +263,7 @@ function RevivePanel:Init()
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
     }), prefix .. "_label")
+    PanelRuntime.init_text(self, label, row.label)
     init_hidden(self, label)
     local price = require_node(factory:create_label(prefix .. "_price", {
       parent = card,
@@ -271,6 +274,7 @@ function RevivePanel:Init()
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
     }), prefix .. "_price")
+    PanelRuntime.init_text(self, price, row.price_text)
     init_hidden(self, price)
     local status = require_node(factory:create_label(prefix .. "_status", {
       parent = card,
@@ -294,6 +298,7 @@ function RevivePanel:Init()
       z_order = Tokens.Z.MODAL_CONTENT,
       disabled = true,
     }), prefix .. "_button")
+    PanelRuntime.init_text(self, button, row.label)
     init_hidden(self, button)
     if button.set_disabled ~= nil then
       PanelRuntime.init_field(self, button, "set_disabled", true)
@@ -328,6 +333,7 @@ function RevivePanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "revive_shop_title")
+  PanelRuntime.init_text(self, shop_title, ReviveConfig.SHOP_TITLE)
   init_hidden(self, shop_title)
   self._shop_title = shop_title
 
@@ -356,6 +362,7 @@ function RevivePanel:Init()
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
     }), prefix .. "_name")
+    PanelRuntime.init_text(self, name, row.label)
     init_hidden(self, name)
     local price = require_node(factory:create_label(prefix .. "_price", {
       parent = shop_card,
@@ -386,6 +393,7 @@ function RevivePanel:Init()
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
     }), prefix .. "_status")
+    PanelRuntime.init_text(self, status, row.effect_text)
     init_hidden(self, status)
     local button = require_node(factory:create_button(prefix .. "_button", {
       parent = shop_card,
@@ -711,8 +719,9 @@ function RevivePanel:view()
 end
 
 function RevivePanel:set_visible(visible)
+  if self._disposed then return end
   self._mode_visible:set(visible)
-  if self._initialized and not self._disposed then PanelRuntime.sync(self) end
+  if self._initialized then PanelRuntime.sync(self) end
 end
 
 RevivePanel.dispose = PanelRuntime.dispose
