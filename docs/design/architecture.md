@@ -32,7 +32,8 @@ Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白
 
 - `Host.load_account(player)`：校验并解析玩家账号、重挂该玩家连接并经宿主任务服务重载档案；未挂载或非法玩家同步返回 `false, "not_mounted"` / `false, "invalid_player"`。重载任务同步完成时返回底层 `reload` 的 `(ok, err)`；经 `TaskService:Spawn` 延后执行时立即返回 `true, nil`，仅表示任务已受理/排队而非重载已成功完成。稍后任务失败不会再传给本次调用的调用方；持久化加载失败记录可经 `Host.get_account_errors()` 查询，档案加载结果可结合 `Host.get_account_status()` 观察。
 - `Host.retry_pending_purchase(account_id)` 与 `Host.retry_pending_leaderboards()`：按既有幂等规则补完单账号待决购买（不重启支付）和待写榜单增量；未挂载同步返回 `false, "not_mounted"`。任务同步完成时返回补写的 `(ok, err)`；经 `Spawn` 延后执行时同样立即返回 `true, nil` 表示已受理而非补写已完成，后续异步失败不回到原调用返回值，持久化/购买路径写入的错误记录可经 `Host.get_account_errors()` 查询。
-- `Host.refresh_leaderboard(board, limit)`：读取榜单快照并构造协议榜单消息向客户端广播；未挂载返回 `false, nil, "not_mounted"`，任务同步完成时返回 `(ok, message, err)`，经 `Spawn` 延后执行时立即返回 `true, nil, nil` 表示已受理。
+- `Host.refresh_leaderboard(board, limit)` 强制读取存储并广播。未挂载时返回 `false, nil, "not_mounted"`。同步完成时返回 `(ok, message, err)`。同榜已有读取在途时，强制请求在该读取结束后执行。排队或经 `Spawn` 延后执行时立即返回 `true, nil, nil` 表示已受理。
+- `Host.LEADERBOARD` 配置出生读榜缓存和自动广播间隔。默认 `CACHE_TTL_S` 为 2 秒，`REFRESH_COOLDOWN_S` 为 0.5 秒。缓存和冷却按 `Heartbeat` 累计时间计算。每榜首次变更立即推送，窗口内的写入在窗口结束后合并推送。玩家出生时可先收到缓存版本，随后收到最新广播。
 - `Host.get_account_status(account_id)` 与 `Host.get_account_errors()`：排障查询入口，分别返回账号档案状态字符串（`unloaded`/`loading`/`loaded`/`load_failed`，未挂载时返回 `unloaded`）以及错误记录深拷贝分组表 `{ persistence = table[], purchase = table[] }`（未挂载时返回 `{ persistence = {}, purchase = {} }`，挂载但购买模块为空时 `purchase` 也是空列表），不交出内部可变状态。
 
 测试同样可以通过这些公开运维边界验证运维契约，但不得另加只为测试观察内部状态的方法或读取内部可变表。
@@ -51,6 +52,7 @@ Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白
 
 - 购买流程拥有单账号单笔待处理状态。平台完成通知不带订单号，必须保留回调匹配与付后复核。已扣费但存档失败时，用原 `request_id` 补完，不重启支付。落盘后先应用战场内状态，再同步存档中的账号上下文；颠倒顺序会让余额刚好够的玩家在应用时被拒绝。成功回执只在战场应用与上下文同步都成功后发送；同步失败保留人工复核，补偿路径同样传播同步错误。应用失败保留现行账务补偿、人工复核和运维入口；本地补偿不等于平台退款。见[现有购买实现](../../server/gate/purchase.lua#L408)。
 - 账号档案是累计击杀和累计复活次数的真源。档案原子更新按原增量 ID 去重，随后以累计值更新 `OrderedDataStore` 并更新榜单版本；后续步骤失败用原 ID 补写，不再次计数。同账号、同榜、同拍的两条有效事件须分别计数。迁移保留异步任务实际执行时的会话有效性和玩家在线检查；加载失败仍阻断写回，离场后的延迟普通指令不得恢复在线资格。只有人屠榜和复活榜从这个流程取数，贡献榜与投币榜目前只展示平台来源。见[增量写入](../../server/gate/persistence.lua#L801)、[宿主事件接线](../../server/gate/host.lua#L916)和[榜单事务](../../server/gate/transactions.lua#L70)。
+- 榜单按数值降序读取，到分数低于目标名次时停页。同分按账号 ID 升序排列。单次读榜的翻页预算为 64 页，预算用尽时返回 `ordered_page_limit_exceeded`，客户端保留已有榜单。
 
 ### 战场视图与面板
 

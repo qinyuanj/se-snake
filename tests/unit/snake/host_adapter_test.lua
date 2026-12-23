@@ -365,6 +365,7 @@ describe("server.gate Host 宿主适配", function()
   end)
 
   it("一次宿主回调补多拍时每拍当拍交付事件与定向回执，且空拍不发事件", function()
+    fake:ordered_store("snake_kills").data["acc-history"] = 6
     assert.is_true(ServerApp.Host.mount())
     local player1 = fake:make_player("acc-1")
     local player2 = fake:make_player("acc-2")
@@ -420,11 +421,6 @@ describe("server.gate Host 宿主适配", function()
         }))
       end
     end)
-    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Connect(function(envelope)
-      local decoded = assert(Protocol.decode_payload(envelope))
-      all_seqs[#all_seqs + 1] = decoded.seq
-    end)
-
     send_command_as(fake, player1, select_color_message(2, "batch-color-p1", 3))
     send_command_as(fake, player2, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 2, {
       request_id = "batch-revive-p2",
@@ -478,10 +474,32 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(player2, timeline[8].player)
     assert.are.equal(6, timeline[8].message.tick)
 
-    assert.is_true(#all_seqs > #timeline, "选色确认应额外产出榜单推送并纳入全局序号检查")
-    for i = 1, #all_seqs do
-      assert.are.equal(i, all_seqs[i])
+    local outbound = fake:outbound(Protocol.CHANNELS.LEADERBOARD)
+    assert.are.equal(4, #outbound)
+    local by_player = { [player1] = {}, [player2] = {} }
+    for _, sent in ipairs(outbound) do
+      local message = assert(Protocol.decode_payload(sent.payload))
+      local boards = assert(by_player[sent.player])
+      assert.is_nil(boards[message.board])
+      boards[message.board] = message
     end
+    local kills = Protocol.LEADERBOARD_BOARDS.KILLS
+    local revives = Protocol.LEADERBOARD_BOARDS.REVIVES
+    assert.are.same(by_player[player1], by_player[player2])
+    assert.are.same({ { rank = 1, account_id = "acc-history", value = 6 } }, by_player[player1][kills].entries)
+    assert.are.equal(0, by_player[player1][kills].data_version)
+    assert.are.same({}, by_player[player1][revives].entries)
+    assert.are.equal(0, by_player[player1][revives].data_version)
+    all_seqs[#all_seqs + 1] = by_player[player1][kills].seq
+    all_seqs[#all_seqs + 1] = by_player[player1][revives].seq
+    table.sort(all_seqs)
+    for index, seq in ipairs(all_seqs) do
+      assert.are.equal(index, seq)
+    end
+    local event_count = #fake:outbound(Protocol.CHANNELS.EVENT)
+    fake:advance_time(ServerApp.Host.LEADERBOARD.REFRESH_COOLDOWN_S)
+    assert.are.equal(event_count, #fake:outbound(Protocol.CHANNELS.EVENT))
+    assert.are.equal(4, #fake:outbound(Protocol.CHANNELS.LEADERBOARD))
   end)
 
   it("双玩家同拍收包各自只收到本人裁剪快照与账号视图，无本地蛇玩家退化全量", function()
