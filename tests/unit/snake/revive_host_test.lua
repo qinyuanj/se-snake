@@ -195,8 +195,8 @@ local function make_alive_snapshot(seq, tick, options)
           speed_boots_ticks = 0,
           giantize_ticks = 0,
           vacuum_ticks = 0,
-          golden_bell_ticks = 0,
-          protection_ticks = 0,
+          golden_bell_ticks = options.golden_bell_ticks or 0,
+          protection_ticks = options.protection_ticks or 0,
           mud_slowed = false,
         },
         leaving = false,
@@ -559,5 +559,39 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     assert.is_true(toggle.Visible)
     assert.is_false(bg.Visible, "复活后应直接回到可操作战场而不是重开榜单")
     assert.are.equal("榜单", ui.by_name.btn_toggle_leaderboard_text.Text)
+  end)
+
+  it("#101 复活首条入场快照即完整显示活跃状态行，无空底板中间态且零新建节点", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    local snapshot_remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(1, 100))))
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 110, {
+      remaining_ticks = 0,
+    }))))
+    local status_bg = assert(ui.by_name.hud_status_bg)
+    local hud_card = assert(ui.by_name.hud_card_bg)
+    assert.is_false(effective_visible(hud_card), "阵亡等待态不应显示 HUD")
+    local created_count = #ui.created
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(3, 120, {
+      protection_ticks = Config.SPAWN.PROTECTION_S * Config.TICK_RATE,
+      golden_bell_ticks = 150,
+    }))))
+    assert.is_true(effective_visible(status_bg), "复活入场应显示状态卡底板")
+    for _, name in ipairs({
+      "status_protection_name",
+      "status_protection_time",
+      "status_golden_bell_icon",
+      "status_golden_bell_name",
+      "status_golden_bell_time",
+    }) do
+      assert.is_true(effective_visible(assert(ui.by_name[name])), name .. " 应与底板同刻可见")
+    end
+    assert.are.equal("3.0s", ui.by_name.status_protection_time.Text)
+    assert.is_false(effective_visible(assert(ui.by_name.status_vacuum_name)))
+    assert.are.equal(created_count, #ui.created, "入场投影不应新建节点")
   end)
 end)

@@ -739,6 +739,92 @@ describe("client.arena_panels HUD 面板", function()
 end)
 
 describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
+  it("#101 隐藏期 Update 后重新显示：底板与活跃状态行同刻可见，非活跃行隐藏且紧凑排布不回归", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory)
+    panel:Init()
+    assert.is_true(panel:Relayout(1920, 1080))
+    local initial_count = factory.create_count
+    local all_status_nodes = {
+      "hud_status_bg",
+      "status_speed_boots_icon",
+      "status_speed_boots_name",
+      "status_speed_boots_time",
+      "status_giantize_icon",
+      "status_giantize_name",
+      "status_giantize_time",
+      "status_vacuum_icon",
+      "status_vacuum_name",
+      "status_vacuum_time",
+      "status_golden_bell_icon",
+      "status_golden_bell_name",
+      "status_golden_bell_time",
+      "status_mud_swamp_icon",
+      "status_mud_swamp_name",
+      "status_mud_swamp_time",
+      "status_protection_icon",
+      "status_protection_name",
+      "status_protection_time",
+    }
+
+    panel:set_visible(false)
+    panel:Update(make_view(make_snake({
+      buffs = { golden_bell_ticks = 150, protection_ticks = 90 },
+    })))
+    assert_hidden(factory, all_status_nodes)
+
+    panel:set_visible(true)
+    for _, name in ipairs({
+      "hud_status_bg",
+      "status_golden_bell_icon",
+      "status_golden_bell_name",
+      "status_golden_bell_time",
+      "status_protection_name",
+      "status_protection_time",
+    }) do
+      assert_visible(factory, name)
+    end
+    assert.are.equal("5.0s", factory.nodes.status_golden_bell_time.Text)
+    assert.are.equal("3.0s", factory.nodes.status_protection_time.Text)
+    assert_hidden(factory, {
+      "status_protection_icon",
+      "status_speed_boots_name",
+      "status_giantize_name",
+      "status_vacuum_name",
+      "status_mud_swamp_name",
+    })
+    assert.are.equal(84, factory.nodes.hud_status_bg.Size.height)
+    assert.are.equal(12, factory.nodes.status_golden_bell_name.Position.y)
+    assert.are.equal(44, factory.nodes.status_protection_name.Position.y)
+
+    panel:Update(make_view(make_snake({ buffs = {} })))
+    assert_hidden(factory, all_status_nodes)
+
+    panel:set_visible(false)
+    panel:Update(make_view(make_snake({ buffs = { vacuum_ticks = 60 } })))
+    assert_hidden(factory, all_status_nodes)
+    assert_hidden(factory, { "hud_card_bg", "stat_score_value" })
+
+    panel:set_visible(true)
+    assert_visible(factory, "hud_status_bg")
+    assert_visible(factory, "status_vacuum_icon")
+    assert_visible(factory, "status_vacuum_name")
+    assert_visible(factory, "status_vacuum_time")
+    assert_hidden(factory, {
+      "status_golden_bell_icon",
+      "status_golden_bell_name",
+      "status_golden_bell_time",
+      "status_protection_name",
+      "status_protection_time",
+    })
+    assert.are.equal(52, factory.nodes.hud_status_bg.Size.height)
+    assert.are.same({ x = 44, y = 12 }, factory.nodes.status_vacuum_name.Position)
+
+    panel:set_visible(false)
+    assert_hidden(factory, all_status_nodes)
+    assert.are.equal(initial_count, factory.create_count)
+  end)
+
   it("R4 HUD 紧凑：单 Buff 与非连续双 Buff 收缩底板并紧贴首行，仅 Update 不调 Relayout 也即时重排", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)

@@ -101,6 +101,30 @@ local function status_of(view, row)
   return nil
 end
 
+---按整体显隐与模型最新状态投影状态卡：底板与各行图标/名称/时间同一时刻决定可见性。
+---@param panel ClientHudPanel
+---@param view table
+local function project_status_rows(panel, view)
+  local shell_visible = panel._shell_visible
+  local status_rows = panel._status_rows
+  local any_active = false
+  for i = 1, #status_rows do
+    local row = status_rows[i]
+    local status = status_of(view, row)
+    local active = false
+    if status ~= nil and status.active then
+      active = true
+      any_active = true
+      row.time:set_text(status.text)
+    end
+    local row_visible = shell_visible and active
+    row.name:set_visible(row_visible)
+    row.time:set_visible(row_visible)
+    row.icon:set_visible(row_visible and row.icon_image ~= EMPTY_TEXT)
+  end
+  panel._status_bg:set_visible(shell_visible and any_active)
+end
+
 local function reflow_status_rows(panel, view)
   if panel._status_layout_ready ~= true then
     return
@@ -147,7 +171,6 @@ function HudPanel.new(factory)
     _status_rows = {},
     _shell_visible = true,
     _has_skill = false,
-    _any_active = false,
     _skill_icon_visible = false,
     _status_layout_ready = false,
   }, HudPanel)
@@ -363,31 +386,9 @@ function HudPanel:Update(source)
     skill_name:set_visible(false)
   end
 
-  local status_rows = self._status_rows
-  local any_active = false
-  for i = 1, #status_rows do
-    local row = status_rows[i]
-    local status = status_of(view, row)
-    if status ~= nil and status.active then
-      any_active = true
-      row.name:set_visible(shell_visible)
-      row.time:set_text(status.text)
-      row.time:set_visible(shell_visible)
-      if row.icon_image ~= EMPTY_TEXT then
-        row.icon:set_visible(shell_visible)
-      else
-        row.icon:set_visible(false)
-      end
-    else
-      row.icon:set_visible(false)
-      row.name:set_visible(false)
-      row.time:set_visible(false)
-    end
-  end
-  self._any_active = any_active
   self._card_bg:set_visible(shell_visible)
   self._skill_bg:set_visible(shell_visible and has_skill)
-  self._status_bg:set_visible(shell_visible and any_active)
+  project_status_rows(self, view)
   reflow_status_rows(self, view)
   return view
 end
@@ -413,7 +414,7 @@ function HudPanel:set_visible(visible)
   self._skill_slot_bg:set_visible(shell_visible and has_skill)
   self._skill_name:set_visible(shell_visible and has_skill)
   self._skill_icon:set_visible(shell_visible and has_skill and self._skill_icon_visible == true)
-  self._status_bg:set_visible(shell_visible and self._any_active == true)
+  project_status_rows(self, self._model:view())
   return true
 end
 

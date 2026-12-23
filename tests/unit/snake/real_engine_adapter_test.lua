@@ -1322,6 +1322,27 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(joystick.Visible, "入场后应显示摇杆")
   end)
 
+  it("#101 出生首条入场快照即同刻显示状态卡底板与出生保护行", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    fake:add_player(fake.local_player)
+    assert.is_true(ServerApp.Host.mount())
+    fake:advance_frame(0.7)
+    local status_bg = assert(find_node(engine, "hud_status_bg"))
+    local protection_name = assert(find_node(engine, "status_protection_name"))
+    local protection_time = assert(find_node(engine, "status_protection_time"))
+    assert.is_false(status_bg.Visible, "选色等待态不应显示状态卡")
+    local node_count = #engine.nodes
+
+    assert(find_node(engine, "color_3_button")).OnClicked:Fire(fake.local_player)
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
+    assert.is_true(status_bg.Visible, "出生保护期间应显示状态卡底板")
+    assert.is_true(protection_name.Visible, "出生保护名称应与底板同刻可见")
+    assert.is_true(protection_time.Visible, "出生保护时间应与底板同刻可见")
+    assert.are.equal(node_count, #engine.nodes, "入场投影不应新建节点")
+  end)
+
   it("生产构建客户端零 GM 节点，开发构建才创建 GM 入口与抽屉", function()
     local engine
     local original_flag = Kernel.DevConfig.GM_ENABLED
