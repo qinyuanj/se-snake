@@ -101,6 +101,34 @@ local function status_of(view, row)
   return nil
 end
 
+local function reflow_status_rows(panel, view)
+  if panel._status_layout_ready ~= true then
+    return
+  end
+  local status_rows = panel._status_rows
+  local pad = panel._status_pad
+  local row_h = panel._status_row_h
+  local gap = panel._status_row_gap
+  local active_count = 0
+  for i = 1, #status_rows do
+    local row = status_rows[i]
+    local status = status_of(view, row)
+    if status ~= nil and status.active then
+      active_count = active_count + 1
+      local row_y = pad + (active_count - 1) * (row_h + gap)
+      row.icon:set_position(pad, row_y + panel._status_icon_y_off)
+      row.name:set_position(panel._status_name_x, row_y)
+      row.time:set_position(panel._status_time_x, row_y)
+    end
+  end
+  local box_h = panel._status_box_full_h
+  if active_count > 0 then
+    box_h = pad * 2 + active_count * row_h + (active_count - 1) * gap
+  end
+  panel._status_bg:set_position(panel._status_box_x, panel._status_box_y)
+  panel._status_bg:set_size(panel._status_box_w, box_h)
+end
+
 ---@param factory ClientHudUiFactory
 ---@return ClientHudPanel
 function HudPanel.new(factory)
@@ -121,6 +149,7 @@ function HudPanel.new(factory)
     _has_skill = false,
     _any_active = false,
     _skill_icon_visible = false,
+    _status_layout_ready = false,
   }, HudPanel)
 end
 
@@ -359,6 +388,7 @@ function HudPanel:Update(source)
   self._card_bg:set_visible(shell_visible)
   self._skill_bg:set_visible(shell_visible and has_skill)
   self._status_bg:set_visible(shell_visible and any_active)
+  reflow_status_rows(self, view)
   return view
 end
 
@@ -447,21 +477,35 @@ function HudPanel:Relayout(sw, sh)
     1,
     status_inner_w - status_icon_size - status_name_width - value_gap * 2
   )
+  local status_icon_y_off = math.floor((status_height - status_icon_size) * 0.5)
+  local status_name_x = status_pad + status_icon_size + value_gap
+  local status_time_x = status_name_x + status_name_width + value_gap
   local status_rows = self._status_rows
   for i = 1, #status_rows do
     local row = status_rows[i]
     local row_y = status_pad + (i - 1) * (status_height + status_gap)
-    local icon_y = row_y + math.floor((status_height - status_icon_size) * 0.5)
+    local icon_y = row_y + status_icon_y_off
     row.icon:set_position(status_pad, icon_y)
     row.icon:set_size(status_icon_size, status_icon_size)
-    local name_x = status_pad + status_icon_size + value_gap
-    row.name:set_position(name_x, row_y)
+    row.name:set_position(status_name_x, row_y)
     row.name:set_size(status_name_width, status_height)
     row.name:set_font_size(caption_font)
-    row.time:set_position(name_x + status_name_width + value_gap, row_y)
+    row.time:set_position(status_time_x, row_y)
     row.time:set_size(status_time_width, status_height)
     row.time:set_font_size(caption_font)
   end
+  self._status_box_x = status.x
+  self._status_box_y = status.y
+  self._status_box_w = status.w
+  self._status_box_full_h = status.h
+  self._status_pad = status_pad
+  self._status_row_h = status_height
+  self._status_row_gap = status_gap
+  self._status_icon_y_off = status_icon_y_off
+  self._status_name_x = status_name_x
+  self._status_time_x = status_time_x
+  self._status_layout_ready = true
+  reflow_status_rows(self, self._model:view())
 
   local skill = frame.hud_skill
   self._skill_bg:set_position(skill.x, skill.y)

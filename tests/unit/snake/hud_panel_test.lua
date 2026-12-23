@@ -374,7 +374,8 @@ describe("client.arena_panels HUD 面板", function()
     assert_visible(factory, "skill_slot_bg")
     assert_visible(factory, "skill_name")
     assert.are.equal("自动炮台", factory.nodes.skill_name.Text)
-    assert_hidden(factory, { "skill_icon" })
+    assert_visible(factory, "skill_icon")
+    assert.are.equal("official://image/15178", factory.nodes.skill_icon.Image)
     assert.are.equal("1", factory.nodes.stat_segments_value.Text)
     assert.are.equal("0", factory.nodes.stat_speed_value.Text)
     assert.are.equal("0", factory.nodes.stat_size_value.Text)
@@ -734,6 +735,68 @@ describe("client.arena_panels HUD 面板", function()
     assert.are.same({ x = 88, y = 168 }, factory.nodes.hud_card_bg.Position)
     assert.are.same({ x = 96, y = 176, w = 60, h = 24 }, factory.nodes.stat_score_caption:world_rect())
     assert.are.equal(initial_count, factory.create_count)
+  end)
+end)
+
+describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
+  it("R4 HUD 紧凑：单 Buff 与非连续双 Buff 收缩底板并紧贴首行，仅 Update 不调 Relayout 也即时重排", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory)
+    panel:Init()
+    assert.is_true(panel:Relayout(1920, 1080))
+
+    panel:Update(make_view(make_snake({
+      buffs = { vacuum_ticks = 300 },
+    })))
+    assert_visible(factory, "hud_status_bg")
+    assert_hidden(factory, { "status_speed_boots_name", "status_giantize_name" })
+    assert_visible(factory, "status_vacuum_name")
+    assert.are.equal(52, factory.nodes.hud_status_bg.Size.height, "单 Buff 行底板高应为 2*12+28=52 而非 212")
+    assert.are.same({ x = 44, y = 12 }, factory.nodes.status_vacuum_name.Position, "单真空 Buff 应紧贴状态卡首行")
+    assert.are.same({ x = 140, y = 12 }, factory.nodes.status_vacuum_time.Position)
+    assert.is_true(
+      factory.nodes.status_vacuum_time:world_rect().y + factory.nodes.status_vacuum_time:world_rect().h
+        <= factory.nodes.hud_status_bg:world_rect().y + factory.nodes.hud_status_bg:world_rect().h,
+      "可见行必须位于收缩后的底板内"
+    )
+
+    panel:Update(make_view(make_snake({
+      buffs = { golden_bell_ticks = 150, mud_slowed = true },
+    })))
+    assert.are.equal(84, factory.nodes.hud_status_bg.Size.height, "两行底板高应为 24+2*28+4=84")
+    assert.are.equal(12, factory.nodes.status_golden_bell_name.Position.y, "金钟罩作为首个激活行排在第 1 行")
+    assert.are.equal(12, factory.nodes.status_golden_bell_time.Position.y)
+    assert.are.equal(44, factory.nodes.status_mud_swamp_name.Position.y, "泥巴沼泽作为第二个激活行排在第 2 行")
+    assert_hidden(factory, { "status_vacuum_name" })
+
+    assert.is_true(panel:Relayout(1920, 886))
+    assert_visible_in_viewport(factory, 1920, 886)
+    assert_same_row_no_overlap(factory)
+    local bg_rect = factory.nodes.hud_status_bg:world_rect()
+    local mud_rect = factory.nodes.status_mud_swamp_name:world_rect()
+    assert.is_true(mud_rect.y + mud_rect.h <= bg_rect.y + bg_rect.h)
+
+    panel:Update(make_view(make_snake({ buffs = {} })))
+    assert_hidden(factory, { "hud_status_bg" })
+  end)
+
+  it("R4 HUD 时长：GM 300s 与超过 30s 的毫秒进位不截断为 30.0s，常规 30s 与 10s 精确不变", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory)
+    panel:Init()
+    assert.is_true(panel:Relayout(1920, 1080))
+
+    panel:Update(make_view(make_snake({
+      buffs = { golden_bell_ticks = 9000, speed_boots_ticks = 900 },
+    })))
+    assert.are.equal("300.0s", panel:view().buffs.golden_bell.text)
+    assert.are.equal("300.0s", factory.nodes.status_golden_bell_time.Text)
+    assert.are.equal("30.0s", factory.nodes.status_speed_boots_time.Text)
+
+    panel:Update(make_view(make_snake({
+      buffs = { golden_bell_ticks = 901 },
+    })))
+    assert.are.equal("30.1s", factory.nodes.status_golden_bell_time.Text)
   end)
 end)
 

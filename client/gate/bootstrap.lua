@@ -1587,6 +1587,16 @@ local function update_skill_button(session, view)
   session.held_skill = held_skill
   if session.skill_button ~= nil then
     session.skill_button:set_disabled(held_skill == nil)
+    if held_skill ~= session.skill_button_skill then
+      session.skill_button_skill = held_skill
+      local label_text = "无技能"
+      if held_skill ~= nil then
+        local hud_view = session.hud_panel ~= nil and session.hud_panel:view() or nil
+        local skill_name = hud_view ~= nil and hud_view.held_skill_name or nil
+        label_text = "释放\n" .. (skill_name or held_skill)
+      end
+      session.skill_button:set_text(label_text)
+    end
   end
 end
 
@@ -2023,7 +2033,7 @@ local function create_skill_button(session)
     color = tokens.COLOR.TINT_WHITE,
     press_color = tokens.COLOR.SKILL_BTN_PRESS,
     disable_color = tokens.COLOR.SKILL_BTN_DISABLED,
-    text = "释放技能",
+    text = "无技能",
     text_color = tokens.COLOR.BTN_GOLD_TEXT,
     bold = true,
     font_size = tokens.FONT_SIZE.BUTTON,
@@ -2033,7 +2043,7 @@ local function create_skill_button(session)
   if button == nil then
     return nil
   end
-  button:set_text("释放技能")
+  button:set_text("无技能")
   button:set_font_size(20)
   button:set_disabled(true)
   button:set_visible(true)
@@ -2280,6 +2290,7 @@ end
 ---@field joystick_origin_x number?
 ---@field joystick_origin_y number?
 ---@field skill_button table?
+---@field skill_button_skill string?
 ---@field leaderboard_toggle table?
 ---@field held_skill string?
 ---@field leaderboard_visible boolean

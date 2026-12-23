@@ -8,7 +8,7 @@ local FakeUiFactory = require("tests.support.fake_ui_factory")
 local Config = Kernel.Config
 local EXPECTED_PENALTY_TEXT = "免费复活或乐园币复活将重置本局成长属性，仅保留商城永久强化；保级复活可保留阵亡前全部状态。"
 local DESIGN_WIDTH = 1120
-local DESIGN_HEIGHT = 784
+local DESIGN_HEIGHT = 820
 
 local function make_shop(overrides)
   overrides = overrides or {}
@@ -288,13 +288,15 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("永久蛇身", factory.nodes.revive_shop_SNAKE_BODY_name.Text)
     assert.are.equal("5 金豆", factory.nodes.revive_shop_SNAKE_BODY_price.Text)
     assert.are.equal("20/20", factory.nodes.revive_shop_SNAKE_BODY_level.Text)
-    assert.are.equal("已满级", factory.nodes.revive_shop_SNAKE_BODY_status.Text)
+    assert.are.equal("出生蛇身 +1 节", factory.nodes.revive_shop_SNAKE_BODY_status.Text)
     assert.are.equal("已满级", button_label(body_button).Text)
     assert_button_state(body_button, false, Tokens.COLOR.BTN_BLUE, "蛇身商品按钮")
     assert.is_false(body_button:simulate_click())
 
     assert.are.equal("2/30", factory.nodes.revive_shop_SPEED_level.Text)
     assert.are.equal("15 金豆", factory.nodes.revive_shop_SPEED_price.Text)
+    assert.are.equal("出生速度 +10%", factory.nodes.revive_shop_SPEED_status.Text)
+    assert.are.equal("购买", button_label(factory.nodes.revive_shop_SPEED_button).Text)
     assert_button_state(
       factory.nodes.revive_shop_SPEED_button,
       true,
@@ -307,7 +309,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_true(panel:begin_purchase(Protocol.UPGRADES.REVIVE_TIME_CARD, "buy-card-1"))
     assert_button_state(card_button, false, Tokens.COLOR.BTN_BLUE, "减时卡按钮")
     assert.is_false(card_button:simulate_click())
-    assert.are.equal("待确认", factory.nodes.revive_shop_REVIVE_TIME_CARD_status.Text)
+    assert.are.equal("复活等待 -5s", factory.nodes.revive_shop_REVIVE_TIME_CARD_status.Text)
     assert.are.equal("待确认", button_label(card_button).Text)
     assert.are.equal("6.0s", countdown_node.Text)
     assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
@@ -474,11 +476,11 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("不可用", factory.nodes.revive_mode_keep_revive_status.Text)
 
     local shop_expectations = {
-      { id = "SNAKE_BODY", label = "永久蛇身", price = "5 金豆", level = "20/20", status = "已满级", disabled = true },
-      { id = "SPEED", label = "永久加速", price = "15 金豆", level = "3/30", status = "购买", disabled = false },
-      { id = "SIZE", label = "永久变大", price = "10 金豆", level = "30/30", status = "已满级", disabled = true },
-      { id = "MAGNET", label = "永久吸力", price = "20 金豆", level = "1/30", status = "购买", disabled = false },
-      { id = "REVIVE_TIME_CARD", label = "减时卡", price = "5 金豆", level = "2/12", status = "购买", disabled = false },
+      { id = "SNAKE_BODY", label = "永久蛇身", price = "5 金豆", level = "20/20", effect = "出生蛇身 +1 节", status = "已满级", disabled = true },
+      { id = "SPEED", label = "永久加速", price = "15 金豆", level = "3/30", effect = "出生速度 +10%", status = "购买", disabled = false },
+      { id = "SIZE", label = "永久变大", price = "10 金豆", level = "30/30", effect = "体型间距 +10%", status = "已满级", disabled = true },
+      { id = "MAGNET", label = "永久吸力", price = "20 金豆", level = "1/30", effect = "吸收半径 +0.5m", status = "购买", disabled = false },
+      { id = "REVIVE_TIME_CARD", label = "减时卡", price = "5 金豆", level = "2/12", effect = "复活等待 -5s", status = "购买", disabled = false },
     }
     for i, expected in ipairs(shop_expectations) do
       assert.are.equal(expected.id, ready_view.shop[i].id)
@@ -486,9 +488,10 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       assert.are.equal(expected.label, factory.nodes[prefix .. "_name"].Text)
       assert.are.equal(expected.price, factory.nodes[prefix .. "_price"].Text)
       assert.are.equal(expected.level, factory.nodes[prefix .. "_level"].Text)
-      assert.are.equal(expected.status, factory.nodes[prefix .. "_status"].Text)
+      assert.are.equal(expected.effect, factory.nodes[prefix .. "_status"].Text, expected.label .. " 状态列展示效果说明")
       local button = factory.nodes[prefix .. "_button"]
       assert_button_state(button, not expected.disabled, Tokens.COLOR.BTN_BLUE, expected.label)
+      assert.are.equal(expected.status, button_label(button).Text, expected.label .. " 按钮展示操作状态")
     end
     assert.is_false(panel:begin_purchase(Protocol.UPGRADES.SNAKE_BODY, "req-max"))
     assert.has_error(function()
@@ -557,6 +560,69 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     }))
     assert.is_true(panel:view().visible)
     assert.is_true(factory.nodes.revive_root:is_effectively_visible())
+    assert.are.equal("", panel:view().feedback_text, "下一次进入复活等待不得残留上一次复活成功提示")
+    assert.are.equal("", factory.nodes.revive_feedback_text.Text)
+  end)
+
+  it("购买失败反馈在本次打开期间保留并在关窗重开后清空", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    local revive_fields = {
+      remaining_ticks = 180,
+      total_ticks = 240,
+      available_modes = { Protocol.REVIVE_MODES.FREE },
+    }
+    panel:Update(make_snapshot({ tick = 100, revive = revive_fields }))
+    assert.is_true(panel:begin_purchase(Protocol.UPGRADES.SPEED, "buy-insufficient"))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
+      request_id = "buy-insufficient",
+      product = Protocol.UPGRADES.SPEED,
+      ok = false,
+      reason = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
+    }))
+    assert.are.equal("购买失败: 余额不足", factory.nodes.revive_feedback_text.Text)
+
+    panel:Update(make_snapshot({ tick = 101, revive = revive_fields }))
+    assert.are.equal("购买失败: 余额不足", factory.nodes.revive_feedback_text.Text, "同次打开收到后续快照不应清掉错误反馈")
+
+    panel:Update(make_snapshot({ tick = 102, revive = nil }))
+    assert.is_false(panel:view().visible)
+    panel:Update(make_snapshot({ tick = 103, revive = revive_fields }))
+    assert.is_true(panel:view().visible)
+    assert.are.equal("", factory.nodes.revive_feedback_text.Text, "再次阵亡重开面板不得残留上次购买失败文案")
+  end)
+
+  it("复活反馈文案在 31003 底板安全留白内居中且不压底边", function()
+    local viewports = {
+      { 1920, 1080 },
+      { 720, 1280 },
+      { 2402, 1080 },
+      { 1920, 1440 },
+    }
+    for _, viewport in ipairs(viewports) do
+      local sw, sh = viewport[1], viewport[2]
+      local factory = FakeUiFactory.new()
+      local panel = UiKit.RevivePanel.new(factory)
+      panel:Init()
+      assert.is_true(panel:Relayout(sw, sh))
+      panel:Update(waiting_snapshot())
+      local frame = UiKit.Layout.new_frame()
+      assert.is_true(UiKit.Layout.compute_into(sw, sh, frame))
+      local bg_rect = factory.nodes.revive_modal_bg:world_rect()
+      local fb_node = factory.nodes.revive_feedback_text
+      local fb_rect = fb_node:world_rect()
+      local shop_rect = factory.nodes.revive_shop_card:world_rect()
+      local bottom_gap = bg_rect.y + bg_rect.h - (fb_rect.y + fb_rect.h)
+      assert.is_true(rect_inside(fb_rect, bg_rect), sw .. "x" .. sh .. " 反馈文案不得越出底板")
+      assert.is_true(
+        bottom_gap >= LayoutUtil.round4(40 * frame.scale) - 0.001,
+        sw .. "x" .. sh .. " 反馈文案底边须避开底板下边框（实测间距 " .. tostring(bottom_gap) .. "）"
+      )
+      assert.are.equal("center", fb_node.TextHorizontalAlignment, "反馈文案水平居中避开两侧圆角")
+      assert.is_false(rects_overlap(fb_rect, shop_rect), "反馈文案不得与商城卡片重叠")
+    end
   end)
 
   it("复活 pending 锁住原本可用的其它方式并在失败后恢复", function()

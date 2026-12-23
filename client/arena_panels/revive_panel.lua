@@ -10,7 +10,7 @@ local SHOP_ROWS = ReviveConfig.SHOP_ROWS
 local EMPTY_TEXT = ReviveConfig.STATUS_EMPTY
 
 local PANEL_WIDTH = 1120
-local PANEL_HEIGHT = 784
+local PANEL_HEIGHT = 820
 local PANEL_PAD = 28
 local HEADER_HEIGHT = 48
 local PENALTY_HEIGHT = 60
@@ -19,7 +19,7 @@ local MODE_TITLE_HEIGHT = 32
 local MODE_PRICE_HEIGHT = 24
 local SHOP_TITLE_HEIGHT = 32
 local SHOP_ROW_HEIGHT = 44
-local FEEDBACK_HEIGHT = 28
+local FEEDBACK_HEIGHT = 36
 local GAP_SM = 12
 local GAP_MD = 16
 local GAP_LG = 20
@@ -164,7 +164,7 @@ local function apply_view(panel, view)
     row.price:set_visible(visible)
     row.level:set_text(entry.level_text)
     row.level:set_visible(visible)
-    row.status:set_text(entry.status_text)
+    row.status:set_text(entry.effect_text)
     row.status:set_visible(visible)
     local button = row.button
     button:set_text(entry.status_text)
@@ -524,7 +524,7 @@ function RevivePanel:Init()
     text = EMPTY_TEXT,
     color = Tokens.COLOR.TEXT_DARK,
     font_size = Tokens.FONT_SIZE.BODY,
-    align_h = "left",
+    align_h = "center",
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "revive_feedback_text")
@@ -675,7 +675,7 @@ function RevivePanel:Relayout(sw, sh)
   local shop_card_h = card_pad * 2
     + #SHOP_ROWS * shop_row_h
     + (#SHOP_ROWS - 1) * row_gap
-  local feedback_h = math.max(round4(FEEDBACK_HEIGHT * scale), body_font + 4)
+  local feedback_h = math.max(round4(FEEDBACK_HEIGHT * scale), body_font + 8)
   local content_h = padding * 2
     + header_h
     + gap_sm

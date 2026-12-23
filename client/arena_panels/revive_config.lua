@@ -19,6 +19,7 @@ local REASONS = Protocol.REJECTION_REASONS
 ---@class ClientReviveShopDef
 ---@field id string
 ---@field label string
+---@field effect_text string
 ---@field default_price integer
 ---@field default_max_level integer
 
@@ -70,30 +71,35 @@ ReviveConfig.SHOP_ROWS = {
   {
     id = UPGRADE_IDS.SNAKE_BODY,
     label = "永久蛇身",
+    effect_text = "出生蛇身 +1 节",
     default_price = UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS,
     default_max_level = UPGRADES.SNAKE_BODY.MAX_LEVELS,
   },
   {
     id = UPGRADE_IDS.SPEED,
     label = "永久加速",
+    effect_text = "出生速度 +10%",
     default_price = UPGRADES.SPEED.PRICE_GOLD_BEANS,
     default_max_level = UPGRADES.SPEED.MAX_LEVELS,
   },
   {
     id = UPGRADE_IDS.SIZE,
     label = "永久变大",
+    effect_text = "体型间距 +10%",
     default_price = UPGRADES.SIZE.PRICE_GOLD_BEANS,
     default_max_level = UPGRADES.SIZE.MAX_LEVELS,
   },
   {
     id = UPGRADE_IDS.MAGNET,
     label = "永久吸力",
+    effect_text = "吸收半径 +0.5m",
     default_price = UPGRADES.MAGNET.PRICE_GOLD_BEANS,
     default_max_level = UPGRADES.MAGNET.MAX_LEVELS,
   },
   {
     id = UPGRADE_IDS.REVIVE_TIME_CARD,
     label = "减时卡",
+    effect_text = "复活等待 -5s",
     default_price = UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS,
     default_max_level = UPGRADES.REVIVE_TIME_CARD.MAX_LEVELS,
   },

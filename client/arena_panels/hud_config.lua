@@ -34,6 +34,7 @@ HudConfig.SKILL_ICONS = {
   InkBomb = "official://image/16577",
   FireRing = "official://image/14008",
   MudSwamp = "official://image/21675",
+  AutoTurret = "official://image/15178",
   Scalpel = "official://image/15803",
   GoldenBell = "official://image/14095",
   Vacuum = "official://image/14122",
