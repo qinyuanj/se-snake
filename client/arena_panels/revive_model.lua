@@ -1,4 +1,3 @@
--- 复活等待与 ReviveShop 视图模型：仅消费服务端快照与匹配 request_id 的回执，不本地裁决购买或复活。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.arena_panels.read_only")
@@ -12,6 +11,7 @@ local SHOP_ROWS = ReviveConfig.SHOP_ROWS
 local FREE_MODE = Protocol.REVIVE_MODES.FREE
 local PURCHASE_RESULT_TYPE = Protocol.MESSAGE_TYPES.PURCHASE_RESULT
 local REVIVE_RESULT_TYPE = Protocol.MESSAGE_TYPES.REVIVE_RESULT
+local PURCHASE_TIMEOUT = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT
 
 local COUNTDOWN_TEXT = {}
 for tenth = 0, MAX_WAIT_TENTHS do
@@ -118,6 +118,7 @@ end
 ---@field _pending_purchases table<string, string?>
 ---@field _pending_revive_mode string?
 ---@field _pending_revive_request_id string?
+---@field _timed_out_requests table<string, string>
 ---@field _last_snapshot_tick number?
 ---@field _revive_confirmed_tick number?
 ---@field _remaining_confirmed_tick number?
@@ -272,6 +273,7 @@ function ReviveModel.new()
     _pending_purchases = {},
     _pending_revive_mode = nil,
     _pending_revive_request_id = nil,
+    _timed_out_requests = {},
     _last_snapshot_tick = nil,
     _revive_confirmed_tick = nil,
     _remaining_confirmed_tick = nil,
@@ -421,10 +423,16 @@ function ReviveModel:apply_purchase_result(receipt)
   if product == nil or not valid_request_id(request_id) then
     return false
   end
-  if self._pending_purchases[product] ~= request_id then
+  if self._pending_purchases[product] == request_id then
+    self._pending_purchases[product] = nil
+    if receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT then
+      self._timed_out_requests[product] = request_id
+    end
+  elseif receipt.ok == true and self._timed_out_requests[product] == request_id then
+    self._timed_out_requests[product] = nil
+  else
     return false
   end
-  self._pending_purchases[product] = nil
   local backing = self._backing
   local confirmed_tick = self._last_snapshot_tick or -1
   if receipt.ok ~= true then
@@ -461,11 +469,20 @@ function ReviveModel:apply_revive_result(receipt)
   end
   local mode = receipt.mode
   local request_id = receipt.request_id
-  if mode ~= self._pending_revive_mode or request_id ~= self._pending_revive_request_id then
+  if mode == nil or not valid_request_id(request_id) then
     return false
   end
-  self._pending_revive_mode = nil
-  self._pending_revive_request_id = nil
+  if mode == self._pending_revive_mode and request_id == self._pending_revive_request_id then
+    self._pending_revive_mode = nil
+    self._pending_revive_request_id = nil
+    if receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT then
+      self._timed_out_requests[mode] = request_id
+    end
+  elseif receipt.ok == true and self._timed_out_requests[mode] == request_id then
+    self._timed_out_requests[mode] = nil
+  else
+    return false
+  end
   local backing = self._backing
   if receipt.ok ~= true then
     backing.feedback_text = ReviveConfig.REVIVE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_REVIVE_FAILED

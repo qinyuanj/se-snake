@@ -586,6 +586,60 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("", factory.nodes.revive_feedback_text.Text, "再次阵亡重开面板不得残留上次购买失败文案")
   end)
 
+  it("超时后旧单成功回执只消费一次并保留新单等待状态", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    local speed = Protocol.UPGRADES.SPEED
+    local keep = Protocol.REVIVE_MODES.KEEP_REVIVE
+    local speed_button = factory.nodes.revive_shop_SPEED_button
+    local keep_button = factory.nodes.revive_mode_keep_revive_button
+    panel:Update(waiting_snapshot())
+
+    assert.is_true(panel:begin_purchase(speed, "speed-old"))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = speed, request_id = "speed-old",
+      ok = false, reason = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT,
+    }))
+    assert.is_true(speed_button.TouchEnabled)
+    assert.is_true(panel:begin_purchase(speed, "speed-new"))
+    local old_purchase = {
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = speed, request_id = "speed-old",
+      ok = true, level = 3, max_level = 30,
+    }
+    assert.is_true(panel:apply_receipt(old_purchase))
+    assert.are.equal(3, panel:view().shop_by_id[speed].level)
+    assert.are.equal("购买成功", factory.nodes.revive_feedback_text.Text)
+    assert.is_true(panel:view().shop_by_id[speed].pending)
+    assert.is_false(speed_button.TouchEnabled)
+    assert.is_false(panel:apply_receipt(old_purchase))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = speed, request_id = "speed-new",
+      ok = false, reason = Protocol.REJECTION_REASONS.CONFLICT,
+    }))
+    assert.is_true(speed_button.TouchEnabled)
+
+    assert.is_true(panel:begin_revive(keep, "keep-old"))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT, mode = keep, request_id = "keep-old",
+      ok = false, reason = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT,
+    }))
+    assert.is_true(keep_button.TouchEnabled)
+    assert.is_true(panel:begin_revive(keep, "keep-new"))
+    local old_revive = {
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT, mode = keep, request_id = "keep-old", ok = true,
+    }
+    assert.is_true(panel:apply_receipt(old_revive))
+    assert.is_false(panel:view().visible)
+    assert.is_true(panel:view().modes_by_id[keep].pending)
+    assert.is_false(panel:apply_receipt(old_revive))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT, mode = keep, request_id = "keep-new",
+      ok = false, reason = Protocol.REJECTION_REASONS.CONFLICT,
+    }))
+    assert.is_false(panel:view().modes_by_id[keep].pending)
+  end)
+
   it("复活反馈文案在 31003 底板安全留白内居中且不压底边", function()
     local viewports = {
       { 1920, 1080 },

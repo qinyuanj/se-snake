@@ -392,7 +392,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
   it("永久强化付后复核允许已复活账号同步等级", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    prepare_pending_body_purchase(h, "req-post-charge-invalid", body_price)
+    prepare_pending_body_purchase(h, "req-body-after-revive", body_price)
 
     local waiting_snap = h.sim:snapshot("acc-1")
     for _ = 1, waiting_snap.local_player.revive.remaining_ticks do
