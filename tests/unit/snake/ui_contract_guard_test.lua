@@ -194,8 +194,6 @@ local function find_panel_theme_violations(path, src, asset_meta)
   return violations
 end
 
----spoke 引用守卫（ADR-0005）：面板深模块可经唯一公开门面导入 Spoke，但任何绕过门面的内部模块引用都被拦截；
----只检查代码中 require 的静态模块名，注释与字符串内容提及 spoke 不算引用。
 local SPOKE_PUBLIC_FACADE = "common.packages.spoke.api"
 
 ---@param path string

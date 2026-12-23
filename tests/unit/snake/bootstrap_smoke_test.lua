@@ -125,7 +125,6 @@ describe("bootstrap smoke", function()
       tree:flush()
     end
 
-    -- 与上游 zero_dirty_flush 基准同档：GC 停止后每拍平均新增不超过 0.01 KB。
     local ZERO_DIRTY_FLUSH_KB_PER_OP_LIMIT = 0.01
     local warmup, samples = 500, 5000
     for _ = 1, warmup do

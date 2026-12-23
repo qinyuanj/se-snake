@@ -660,8 +660,6 @@ local function find_ui_reflow_violations(path, src)
   return violations
 end
 
--- spoke 引用边界（ADR-0005）：引擎全局仍只属于双宿主入口；Spoke 公开门面仅对低频控制面、
--- 事务协作者、客户端面板深模块与 tests/ 开放，任何文件都不得深层引用其内部模块。
 local SPOKE_API = "common.packages.spoke.api"
 local SPOKE_PREFIX = "common.packages.spoke."
 local SPOKE_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
