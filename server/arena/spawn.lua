@@ -128,7 +128,7 @@ end
 local function place_at_safe_point(state, snake, rng)
   local blockers = collect_blockers(state, snake)
   local heading_rad = rng:range_float(-math.pi, math.pi)
-  local spacing_m = Attributes.follow_spacing_m(snake)
+  local spacing_m = Attributes.follow_spacing_m(snake, state.tick)
   local dir_x = math.cos(heading_rad)
   local dir_y = math.sin(heading_rad)
   local segment_offset_x_m = -dir_x * spacing_m
@@ -197,8 +197,10 @@ local function place_snake(state, snake, color_index, score, body_levels, perman
   snake.speed_boots_expires_tick = 0
   snake.giantize_ticks = 0
   snake.giantize_start_tick = 0
+  snake.giantize_expires_tick = 0
   snake.vacuum_ticks = 0
   snake.vacuum_start_tick = 0
+  snake.vacuum_expires_tick = 0
   snake.golden_bell_ticks = 0
   snake.golden_bell_start_tick = 0
   snake.golden_bell_expires_tick = 0

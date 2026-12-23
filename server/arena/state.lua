@@ -66,8 +66,10 @@ local function new_snake_slot()
     speed_boots_expires_tick = 0,
     giantize_ticks = 0,
     giantize_start_tick = 0,
+    giantize_expires_tick = 0,
     vacuum_ticks = 0,
     vacuum_start_tick = 0,
+    vacuum_expires_tick = 0,
     golden_bell_ticks = 0,
     golden_bell_start_tick = 0,
     golden_bell_expires_tick = 0,
@@ -118,8 +120,10 @@ local function reset_snake_runtime(snake)
   snake.speed_boots_expires_tick = 0
   snake.giantize_ticks = 0
   snake.giantize_start_tick = 0
+  snake.giantize_expires_tick = 0
   snake.vacuum_ticks = 0
   snake.vacuum_start_tick = 0
+  snake.vacuum_expires_tick = 0
   snake.golden_bell_ticks = 0
   snake.golden_bell_start_tick = 0
   snake.golden_bell_expires_tick = 0

@@ -195,10 +195,10 @@ function DisguiseMine.advance(state, events, tick)
   end
 end
 
-local function is_head_touching_mine(snake, mine)
+local function is_head_touching_mine(snake, mine, tick)
   local dx_m = mine.x_m - snake.x_m
   local dy_m = mine.y_m - snake.y_m
-  local radius_m = Collision.effective_radius_m(snake)
+  local radius_m = Collision.effective_radius_m(snake, tick)
   return dx_m * dx_m + dy_m * dy_m <= radius_m * radius_m
 end
 
@@ -243,7 +243,7 @@ function DisguiseMine.resolve_triggers(state, events)
                   and snake.pending_death_cause == nil
                   and not belongs_to_owner(entity, snake.entity_id, snake.account_id)
                   and not Collision.is_invulnerable(snake, state.tick)
-                  and is_head_touching_mine(snake, entity)
+                  and is_head_touching_mine(snake, entity, state.tick)
                 then
                   best_slot = snake_slot
                   best_snake = snake

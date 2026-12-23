@@ -31,6 +31,8 @@ local BUFF_START_FIELDS = {
 local BUFF_EXPIRES_FIELDS = {
   [BUFF_FIELDS[Protocol.SKILLS.GOLDEN_BELL]] = "golden_bell_expires_tick",
   [BUFF_FIELDS[Protocol.SKILLS.SPEED_BOOTS]] = "speed_boots_expires_tick",
+  [BUFF_FIELDS[Protocol.SKILLS.GIANTIZE]] = "giantize_expires_tick",
+  [BUFF_FIELDS[Protocol.SKILLS.VACUUM]] = "vacuum_expires_tick",
 }
 local AREA_SKILLS = {
   [Protocol.SKILLS.INK_BOMB] = true,

@@ -108,44 +108,48 @@ function Attributes.speed_mps(snake, tick)
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Attributes.diameter_m(snake)
+function Attributes.diameter_m(snake, tick)
   local permanent_levels, pickup_count = size_inputs(snake)
   local buffs = buffs_of(snake)
   return Formulas.effectiveDiameterM(
     permanent_levels,
     pickup_count,
-    (buffs.giantize_ticks or 0) > 0
+    buff_active(buffs, "giantize_ticks", "giantize_expires_tick", tick)
   )
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Attributes.head_collision_radius_m(snake)
-  return Attributes.diameter_m(snake) / 2
+function Attributes.head_collision_radius_m(snake, tick)
+  return Attributes.diameter_m(snake, tick) / 2
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Attributes.follow_spacing_m(snake)
+function Attributes.follow_spacing_m(snake, tick)
   local permanent_levels, pickup_count = size_inputs(snake)
   local buffs = buffs_of(snake)
   return Formulas.effectiveFollowSpacingM(
     permanent_levels,
     pickup_count,
-    (buffs.giantize_ticks or 0) > 0
+    buff_active(buffs, "giantize_ticks", "giantize_expires_tick", tick)
   )
 end
 
 ---@param snake table
+---@param tick integer?
 ---@return number
-function Attributes.magnet_radius_m(snake)
+function Attributes.magnet_radius_m(snake, tick)
   local permanent_levels, pickup_count = magnet_inputs(snake)
   local buffs = buffs_of(snake)
   return Formulas.effectiveMagnetRadiusM(
     permanent_levels,
     pickup_count,
-    (buffs.vacuum_ticks or 0) > 0
+    buff_active(buffs, "vacuum_ticks", "vacuum_expires_tick", tick)
   )
 end
 
