@@ -135,6 +135,7 @@ end
 ---@field _max_errors integer
 ---@field _max_tracked_receipts integer
 ---@field _pending table<string, table>
+---@field _player_epochs table<string, table>
 ---@field _history table<string, table<any, table<string, table[]>>>
 ---@field _retry table<string, table[]>
 ---@field _processing table<string, table[]>
@@ -192,6 +193,7 @@ function Purchase.new(options)
     _max_errors = max_errors,
     _max_tracked_receipts = max_tracked,
     _pending = {},
+    _player_epochs = {},
     _history = {},
     _retry = {},
     _processing = {},
@@ -251,8 +253,7 @@ function Purchase:_confirm_prompt(pending, claimed)
       for previous_index = 1, index - 1 do
         local previous = candidates[previous_index]
         previous.candidates = nil
-        if previous.phase == PHASE.EXPIRED and not previous.superseded_logged then
-          previous.superseded_logged = true
+        if previous.phase == PHASE.EXPIRED then
           self:_record_error("superseded_purchase", pending.account_id, previous.request_id, "ambiguous_completion", previous)
         end
       end
@@ -283,7 +284,7 @@ function Purchase:advance(delta_seconds)
   end
   if expired ~= nil then
     for _, pending in ipairs(expired) do
-      if pending.phase == PHASE.EXPIRED then
+      if pending.phase == PHASE.EXPIRED and self._player_epochs[pending.account_id] == pending.player_epoch then
         pending.timeout_notified = true
         local receipt = build_failure_receipt(
           pending.account_id, pending.request_id, pending.quote, REJECTION_REASONS.PURCHASE_TIMEOUT
@@ -365,17 +366,15 @@ function Purchase:_send_outbox_item(key, item)
   end
   item.retry_at_s = math.huge
   local called, sent, err = pcall(self._send_receipt, deep_copy(item.receipt))
+  if self._outbox[key] ~= item then
+    return false
+  end
   if called and sent == true then
     if not item.is_timeout then
       self:_mark_receipt_sent(item.account_id, item.request_id)
     end
-    if self._outbox[key] == item then
-      self:_remove_outbox_item(key)
-    end
+    self:_remove_outbox_item(key)
     return true
-  end
-  if self._outbox[key] ~= item then
-    return false
   end
   if called and err == "invalid_player" then
     self:_remove_outbox_item(key)
@@ -430,13 +429,19 @@ function Purchase:_emit_receipt(fields, is_timeout_notice)
   return self:_send_outbox_item(key, item)
 end
 
-function Purchase:_validate_goods(product, expected_price, currency)
+function Purchase:_validate_goods(product, expected_price, currency, validating)
   local raw_id = self._commerce.get_goods_id(product)
+  if validating ~= nil and self._pending[validating.account_id] ~= validating then
+    return nil
+  end
   if not valid_string(raw_id) then
     self:_record_error("get_goods_info", nil, nil, "missing goods mapping: " .. tostring(product))
     return nil, REJECTION_REASONS.NOT_FOUND
   end
   local info, err = self._commerce.get_goods_info(raw_id)
+  if validating ~= nil and self._pending[validating.account_id] ~= validating then
+    return nil
+  end
   if info == nil then
     self:_record_error("get_goods_info", nil, nil, raw_id .. ": " .. (err or "goods_not_found"))
     return nil, REJECTION_REASONS.NOT_FOUND, err
@@ -538,10 +543,7 @@ function Purchase:_prepare_prompt(pending, player)
   if quote == nil or not quote.ok then
     return false, quote ~= nil and quote.reason or REJECTION_REASONS.INVALID_STATE
   end
-  local raw_goods_id, goods_reason, goods_error = self:_validate_goods(pending.product, quote.cost, quote.currency)
-  if self._pending[account_id] ~= pending then
-    return false, REJECTION_REASONS.INVALID_STATE
-  end
+  local raw_goods_id, goods_reason, goods_error = self:_validate_goods(pending.product, quote.cost, quote.currency, pending)
   if raw_goods_id == nil then
     return false, goods_reason, goods_error
   end
@@ -635,14 +637,25 @@ function Purchase:request_purchase(player, account_id, message)
     return false, REJECTION_REASONS.CONFLICT
   end
 
+  local player_epoch = self._player_epochs[account_id]
+  if player_epoch == nil then
+    player_epoch = {}
+    self._player_epochs[account_id] = player_epoch
+  end
   local pending = {
     account_id = account_id,
     request_id = request_id,
     product = product,
     phase = PHASE.VALIDATING,
+    player_epoch = player_epoch,
   }
   self._pending[account_id] = pending
   local called, prepared, reason, detail = pcall(self._prepare_prompt, self, pending, player)
+  -- 同世代超时仍须处理开窗结果和迟到付款。离场才撤销开窗协程的归属。
+  if self._player_epochs[account_id] ~= player_epoch
+    or (not pending.prompt_started and self._pending[account_id] ~= pending) then
+    return false
+  end
   if not called or not prepared then
     local stage = pending.prompt_started and "prompt_purchase" or "precheck_purchase"
     reason = called and (reason or "charge_failed") or REJECTION_REASONS.INVALID_STATE
@@ -900,6 +913,7 @@ function Purchase:retry_pending(account_id)
 end
 
 function Purchase:cancel_pending(account_id)
+  self._player_epochs[account_id] = nil
   for key, item in pairs(self._outbox) do
     if item.account_id == account_id then
       self:_remove_outbox_item(key)
@@ -916,6 +930,7 @@ end
 
 function Purchase:dispose()
   self._pending = {}
+  self._player_epochs = {}
   self._history = {}
   self._retry = {}
   self._processing = {}

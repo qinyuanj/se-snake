@@ -413,11 +413,149 @@ describe("购买交错时序", function()
     panel:Init()
     panel:Update(assert(snapshot(player)))
     local applied = {}
-    fake:remote(channel).OnClientEvent:Connect(function(payload)
-      applied[#applied + 1] = panel:apply_receipt(assert(Protocol.decode_payload(payload)))
-    end)
+    if channel ~= nil then
+      fake:remote(channel).OnClientEvent:Connect(function(payload)
+        applied[#applied + 1] = panel:apply_receipt(assert(Protocol.decode_payload(payload)))
+      end)
+    end
     return panel, ui.nodes, applied
   end
+
+  local function assert_size_success(panel, player, request_id, index)
+    local receipt, recipient = receipt_at(Channel.SHOP, index)
+    assert.are.equal(player, recipient)
+    assert.are.equal(request_id, receipt.request_id)
+    assert.are.equal(Upgrade.SIZE, receipt.product)
+    assert.is_true(receipt.ok)
+    assert.are.equal(1, receipt.level)
+    assert.is_true(panel:apply_receipt(receipt))
+    assert.is_false(panel:view().shop_by_id[Upgrade.SIZE].pending)
+    assert.are.equal("购买成功", panel:view().feedback_text)
+  end
+
+  it("离场后旧预检恢复不抢占重进同 ID 的成功回执", function()
+    local old = join()
+    local wire = purchase_wire(3, "retry", Upgrade.SIZE)
+    local command = fake:remote(Channel.COMMAND).OnServerEvent
+    local get_goods_info = commodity.GetGoodsInfo
+    commodity.GetGoodsInfo = function(service, raw_id)
+      coroutine.yield()
+      return get_goods_info(service, raw_id)
+    end
+    local precheck = coroutine.create(function() command:Fire(old, wire) end)
+    assert(coroutine.resume(precheck))
+    assert.are.equal("suspended", coroutine.status(precheck))
+    assert.are.equal(0, #commodity.prompt_calls)
+    assert.are.equal(0, #fake:outbound(Channel.SHOP))
+    commodity.GetGoodsInfo = get_goods_info
+
+    fake:remove_player(old)
+    local current = join()
+    local panel = panel_for(current)
+    assert.is_true(panel:begin_purchase(Upgrade.SIZE, "retry"))
+    command:Fire(current, wire)
+    assert.are.equal(1, #commodity.prompt_calls)
+    assert.are.equal(current, commodity.prompt_calls[1].player)
+    assert(coroutine.resume(precheck))
+    assert.are.equal("dead", coroutine.status(precheck))
+    assert.are.equal(0, #fake:outbound(Channel.SHOP))
+    assert.is_true(panel:view().shop_by_id[Upgrade.SIZE].pending)
+
+    pay(current, "size")
+    command:Fire(current, wire)
+    pay(current, "size")
+    fake:advance_time(TIMEOUT_S)
+    assert.are.equal(1, #commodity.prompt_calls)
+    assert.are.equal(1, orders({ "retry" }).permanent_levels.SIZE)
+    assert.are.equal(1, #fake:outbound(Channel.SHOP))
+    assert_size_success(panel, current, "retry", 1)
+  end)
+
+  it("离场后旧开窗恢复抛错不发回执且保留已开窗 ID 去重", function()
+    local old = join()
+    local wire = purchase_wire(3, "old-prompt", Upgrade.SIZE)
+    local command = fake:remote(Channel.COMMAND).OnServerEvent
+    commodity.on_prompt = function(player)
+      if player == old then
+        coroutine.yield()
+        error("旧玩家开窗失败", 0)
+      end
+    end
+    local prompt = coroutine.create(function() command:Fire(old, wire) end)
+    assert(coroutine.resume(prompt))
+    assert.are.equal("suspended", coroutine.status(prompt))
+    assert.are.equal(1, #commodity.prompt_calls)
+
+    fake:remove_player(old)
+    local current = join()
+    command:Fire(current, wire)
+    assert.are.equal(1, #commodity.prompt_calls)
+    local panel = panel_for(current)
+    assert.is_true(panel:begin_purchase(Upgrade.SIZE, "new-prompt"))
+    buy(current, "new-prompt", Upgrade.SIZE)
+    assert.are.equal(2, #commodity.prompt_calls)
+    assert.are.equal(current, commodity.prompt_calls[2].player)
+
+    assert(coroutine.resume(prompt))
+    assert.are.equal("dead", coroutine.status(prompt))
+    assert.are.equal(0, #fake:outbound(Channel.SHOP))
+    assert.is_true(panel:view().shop_by_id[Upgrade.SIZE].pending)
+    pay(current, "size")
+    command:Fire(current, wire)
+    fake:advance_time(TIMEOUT_S)
+    assert.are.equal(2, #commodity.prompt_calls)
+    assert.are.equal(1, orders({ "new-prompt" }).permanent_levels.SIZE)
+    assert.are.equal(1, #fake:outbound(Channel.SHOP))
+    assert_size_success(panel, current, "new-prompt", 1)
+  end)
+
+  it("离场后旧停售发送恢复不吞重进同 ID 的待补发成功回执", function()
+    local old = join()
+    local wire = purchase_wire(3, "unsent", Upgrade.SIZE)
+    local command = fake:remote(Channel.COMMAND).OnServerEvent
+    local shop = fake:remote(Channel.SHOP)
+    local transmit = shop.FireClient
+    commodity.goods.size.IsForSale = false
+    shop.FireClient = function(self, recipient, payload)
+      if recipient == old then
+        coroutine.yield()
+        return transmit(self, recipient, payload)
+      end
+      error("新玩家回执首发失败", 0)
+    end
+    local sending = coroutine.create(function() command:Fire(old, wire) end)
+    assert(coroutine.resume(sending))
+    assert.are.equal("suspended", coroutine.status(sending))
+    assert.are.equal(0, #commodity.prompt_calls)
+    command:Fire(old, wire)
+    assert.are.equal(0, #fake:outbound(Channel.SHOP))
+
+    fake:remove_player(old)
+    commodity.goods.size.IsForSale = true
+    local current = join()
+    local panel = panel_for(current)
+    assert.is_true(panel:begin_purchase(Upgrade.SIZE, "unsent"))
+    command:Fire(current, wire)
+    assert.are.equal(1, #commodity.prompt_calls)
+    assert.are.equal(current, commodity.prompt_calls[1].player)
+    pay(current, "size")
+    assert.are.equal(1, orders({ "unsent" }).permanent_levels.SIZE)
+    review("send_receipt", "unsent", "新玩家回执首发失败")
+    assert.are.equal(0, #fake:outbound(Channel.SHOP))
+    assert.is_true(panel:view().shop_by_id[Upgrade.SIZE].pending)
+
+    shop.FireClient = transmit
+    assert(coroutine.resume(sending))
+    assert.are.equal("dead", coroutine.status(sending))
+    for _ = 1, 20 do fake:advance_time(1) end
+    assert.are.equal(2, #fake:outbound(Channel.SHOP))
+    local failed, recipient = receipt_at(Channel.SHOP, 1)
+    assert.are.equal(old, recipient)
+    assert.are.equal("unsent", failed.request_id)
+    assert.is_false(failed.ok)
+    assert.are.equal(Reason.NOT_FOR_SALE, failed.reason)
+    assert_size_success(panel, current, "unsent", 2)
+  end)
 
   it("旧世代复活补发保留下一次复活等待与挂起", function()
     local player = join()

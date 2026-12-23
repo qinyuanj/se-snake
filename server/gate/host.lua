@@ -685,8 +685,10 @@ end
 ---@param session ServerHostSession
 ---@param account_id string
 local function cleanup_session_player(session, account_id)
-  detach_player_connections(session, account_id)
   session.players[account_id] = nil
+  if session.purchase ~= nil then
+    session.purchase:cancel_pending(account_id)
+  end
   for _, state in pairs(session.leaderboards) do
     state.waiting[account_id] = nil
   end
@@ -694,9 +696,7 @@ local function cleanup_session_player(session, account_id)
   if session.runtime ~= nil then
     session.runtime:leave(account_id)
   end
-  if session.purchase ~= nil then
-    session.purchase:cancel_pending(account_id)
-  end
+  detach_player_connections(session, account_id)
 end
 
 ---@param session ServerHostSession
@@ -1272,9 +1272,14 @@ function Host.mount()
           return false, "player_offline"
         end
         attach_player_connections(session, player, account_id)
+        local connections = session.player_connections[account_id]
         local ready, ready_err = account_transactions:ensure_ready(account_id)
         if not ready then
           return false, ready_err
+        end
+        if active_session ~= session or session.players[account_id] ~= player
+          or session.player_connections[account_id] ~= connections then
+          return false, "player_offline"
         end
         return runtime:receive_wire(account_id, payload)
       end)
