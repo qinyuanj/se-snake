@@ -58,6 +58,16 @@ local function clear_slot(slot)
   end
 end
 
+local function append_slot(queue)
+  local slot = {}
+  for j = 1, #EVENT_FIELDS do
+    slot[EVENT_FIELDS[j]] = false
+  end
+  queue._capacity = queue._capacity + 1
+  queue._slots[queue._capacity] = slot
+  return slot
+end
+
 ---@param capacity integer?
 ---@return SnakeEventQueue
 function Events.new_queue(capacity)
@@ -82,17 +92,15 @@ end
 ---@param tick integer
 ---@return table?
 function Events.push(queue, event_type, tick)
-  if queue._count >= queue._capacity then
-    return nil
-  end
-  local slot = queue._slots[queue._count + 1]
+  local index = queue._count + 1
+  local slot = queue._slots[index]
   if slot == nil then
-    return nil
+    slot = append_slot(queue)
   end
   clear_slot(slot)
   slot.event_type = event_type
   slot.tick = tick
-  queue._count = queue._count + 1
+  queue._count = index
   return slot
 end
 
