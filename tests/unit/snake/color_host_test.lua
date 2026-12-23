@@ -40,6 +40,7 @@ local function install_fake_ui(fake, resolution)
         Image = values.Image,
         Color = values.Color,
         Visible = values.Visible,
+        TouchEnabled = values.TouchEnabled,
         Disabled = values.Disabled,
         FontSize = values.FontSize,
         ButtonTextFontSize = values.ButtonTextFontSize,
@@ -147,6 +148,30 @@ describe("client.gate Bootstrap 选色面板宿主适配", function()
       restore = nil
     end
     fake:uninstall()
+  end)
+
+  it("create_color_panel 无需会话且显式重排与选色立即更新节点", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local parent = {}
+    local panel = assert(ClientApp.Bootstrap.create_color_panel(parent))
+    assert.is_nil(ClientApp.Bootstrap.view())
+    assert.are.equal(12, #ui.buttons)
+    local mask = ui.created[1]
+    assert.is_true(parent == mask.Parent)
+    assert.are.same({ x = 1280, y = 720 }, mask.Size)
+    assert.is_false(mask.Visible)
+    assert.is_true(panel:Relayout(720, 1280))
+    assert.are.same({ x = 720, y = 1280 }, mask.Size)
+    assert.is_false(mask.Visible)
+    panel:Update({ snakes = {} })
+    assert.is_true(mask.Visible)
+    assert.is_true(panel:begin_select(4, "color-4"))
+    assert.are.equal("已提交配色，等待服务端确认", ui.created[5].Text)
+    assert.is_false(ui.buttons[4].TouchEnabled)
+    local snapshot = make_snapshot(1, 10, 4)
+    panel:Update({ local_entity_id = 7, snakes = snapshot.snakes })
+    assert.is_false(mask.Visible)
   end)
 
   it("create_color_panel 经宿主节点创建 12 色并在点击时发送协议 select_color 指令", function()

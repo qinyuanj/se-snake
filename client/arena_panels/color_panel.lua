@@ -4,7 +4,9 @@ local ColorConfig = require("client.arena_panels.color_config")
 local ColorModel = require("client.arena_panels.color_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Tokens = require("client.arena_panels.ui_tokens")
+local Spoke = require("common.packages.spoke.api")
 
 local COLOR_COUNT = ColorConfig.COLOR_COUNT
 local COLORS = ColorConfig.COLORS
@@ -31,15 +33,15 @@ local PORTRAIT_COLUMNS = 3
 ---@class ClientColorNodeAdapter
 ---@field set_text fun(self: ClientColorNodeAdapter, text: string)
 ---@field set_color (fun(self: ClientColorNodeAdapter, r: integer, g: integer, b: integer))?
----@field set_rgba (fun(self: ClientColorNodeAdapter, rgba: table))?
 ---@field set_visible fun(self: ClientColorNodeAdapter, visible: boolean)
+---@field set_rgba (fun(self: ClientColorNodeAdapter, rgba: table))?
 ---@field set_position fun(self: ClientColorNodeAdapter, x: number, y: number)
 ---@field set_size fun(self: ClientColorNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientColorNodeAdapter, size: integer)
 ---@field set_disabled (fun(self: ClientColorNodeAdapter, disabled: boolean))?
 ---@field on_click (fun(self: ClientColorNodeAdapter, callback: fun()))?
 
----@class ClientColorUiFactory
+---@class ClientColorUiFactory: ClientPanelFactory
 ---@field create_label fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field create_image fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field create_button fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
@@ -50,11 +52,16 @@ local PORTRAIT_COLUMNS = 3
 ---@field swatch ClientColorNodeAdapter
 ---@field button ClientColorNodeAdapter
 
----@class ClientColorPanel
+---@class ClientColorPanel: ClientPanelRuntime
 ---@field _factory ClientColorUiFactory
 ---@field _model ClientColorModel
 ---@field _on_select (fun(color_index: integer))?
 ---@field _initialized boolean
+---@field _visible SpokeState
+---@field _width SpokeState
+---@field _height SpokeState
+---@field _layout_width number?
+---@field _layout_height number?
 ---@field _modal_mask ClientColorNodeAdapter
 ---@field _modal_bg ClientColorNodeAdapter
 ---@field _title ClientColorNodeAdapter
@@ -81,37 +88,19 @@ local function require_node(node, name)
 end
 
 ---@param panel ClientColorPanel
----@param view table
-local function apply_view(panel, view)
-  local visible = view.visible
-  panel._modal_mask:set_visible(visible)
-  panel._modal_bg:set_visible(visible)
-  panel._title:set_visible(visible)
-  panel._hint:set_visible(visible)
-  panel._status:set_text(view.status_text)
-  panel._status:set_visible(visible)
+---@param visible boolean
+local function project_visibility(panel, visible)
+  PanelRuntime.expect(panel, panel._modal_mask, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._modal_bg, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._title, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._hint, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._status, "set_visible", visible)
   local options = panel._options
-  local colors = view.colors
   for i = 1, #options do
     local option = options[i]
-    local entry = colors[i]
-    option.card:set_visible(visible)
-    if option.card.set_rgba ~= nil then
-      if entry.selected then
-        option.card:set_rgba(Tokens.COLOR.CARD_SELECTED)
-      else
-        option.card:set_rgba(Tokens.COLOR.CARD_CREAM)
-      end
-    end
-    option.swatch:set_visible(visible)
-    if option.swatch.set_disabled ~= nil then
-      option.swatch:set_disabled(not entry.enabled)
-    end
-    option.button:set_text(entry.label)
-    option.button:set_visible(visible)
-    if option.button.set_disabled ~= nil then
-      option.button:set_disabled(not entry.enabled)
-    end
+    PanelRuntime.expect(panel, option.card, "set_visible", visible)
+    PanelRuntime.expect(panel, option.swatch, "set_visible", visible)
+    PanelRuntime.expect(panel, option.button, "set_visible", visible)
   end
 end
 
@@ -131,21 +120,27 @@ function ColorPanel.new(factory, options)
     on_select = options.on_select
   end
   return setmetatable({
-    _factory = factory,
+    _factory = PanelRuntime.factory(factory),
     _model = ColorModel.new(options),
     _on_select = on_select,
     _initialized = false,
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
     _options = {},
+    _projection = PanelRuntime.new_projection(),
+    _retry_state = Spoke.State.new(0),
+    _visible = Spoke.State.new(),
+    _width = Spoke.State.new(0),
+    _height = Spoke.State.new(0),
   }, ColorPanel)
 end
 
 ---@return ClientColorPanel
 function ColorPanel:Init()
-  if self._initialized then
+  if self._initialized or self._disposed then
     return self
   end
+  PanelRuntime.init(self)
   local factory = self._factory
   local modal_mask = require_node(factory:create_image("color_modal_mask", {
     image = Tokens.ASSET.MODAL_MASK,
@@ -176,7 +171,7 @@ function ColorPanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "color_title")
-  title:set_text(ColorConfig.TITLE)
+  PanelRuntime.init_text(self, title, ColorConfig.TITLE)
   title:set_visible(false)
   local hint = require_node(factory:create_label("color_hint", {
     parent = modal_bg,
@@ -186,7 +181,7 @@ function ColorPanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "color_hint")
-  hint:set_text(ColorConfig.HINT)
+  PanelRuntime.init_text(self, hint, ColorConfig.HINT)
   hint:set_visible(false)
   local status = require_node(factory:create_label("color_status", {
     parent = modal_bg,
@@ -244,7 +239,7 @@ function ColorPanel:Init()
       z_order = Tokens.Z.MODAL_CONTENT,
       disabled = true,
     }), prefix .. "_button")
-    button:set_text(def.label)
+    PanelRuntime.init_text(self, button, def.label)
     button:set_visible(false)
     if button.set_disabled ~= nil then
       button:set_disabled(true)
@@ -253,7 +248,7 @@ function ColorPanel:Init()
     local function trigger_select()
       ---@type table?
       local entry = self._model:view().colors[color_index]
-      if entry ~= nil and entry.enabled and self._on_select ~= nil then
+      if not self._disposed and self._visible:now() and entry ~= nil and entry.enabled and self._on_select ~= nil then
         self._on_select(color_index)
       end
     end
@@ -274,14 +269,23 @@ function ColorPanel:Init()
   return self
 end
 
+---@type fun(panel: ClientColorPanel)
+local project
+
 ---@param source table?
 ---@return table
 function ColorPanel:Update(source)
+  if self._disposed then
+    return self._model:view()
+  end
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
   local view = self._model:update(source)
-  apply_view(self, view)
+  if self._visible:now() == nil then
+    self._visible:set(true)
+  end
+  PanelRuntime.sync(self, project)
   return view
 end
 
@@ -289,29 +293,57 @@ end
 ---@param request_id string
 ---@return boolean
 function ColorPanel:begin_select(color_index, request_id)
+  if self._disposed then
+    return false
+  end
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
-  local ok = self._model:begin_select(color_index, request_id)
-  if ok then
-    apply_view(self, self._model:view())
+  if self._visible:now() == false or not self._model:begin_select(color_index, request_id) then
+    return false
   end
-  return ok
+  self._visible:set(true)
+  PanelRuntime.sync(self, project)
+  return true
+end
+
+function ColorPanel:set_visible(visible)
+  if self._disposed then
+    return
+  end
+  assert(self._initialized, "ColorPanel 需先调用 Init")
+  self._visible:set(visible == true)
+  PanelRuntime.sync(self, project)
+end
+
+ColorPanel.dispose = PanelRuntime.dispose
+ColorPanel._projection_clean = PanelRuntime.clean
+ColorPanel._projection_hidden = PanelRuntime.hidden
+ColorPanel._request_projection_retry = PanelRuntime.request_retry
+
+local function set_resolution(panel, width, height)
+  panel._width:set(width)
+  panel._height:set(height)
 end
 
 ---@param sw number
 ---@param sh number
 ---@return boolean
 function ColorPanel:Relayout(sw, sh)
+  if self._disposed then
+    return valid_resolution(sw) and valid_resolution(sh)
+  end
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
-  if self._factory.set_layout_size ~= nil then
-    self._factory:set_layout_size(sw, sh)
-  end
+  Spoke.batch(set_resolution, self, sw, sh)
+  return PanelRuntime.sync(self, project)
+end
+
+local function relayout(self, sw, sh)
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
@@ -353,22 +385,22 @@ function ColorPanel:Relayout(sw, sh)
   if frame.modal_avail_height > panel_height then
     panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
   end
-  self._modal_mask:set_position(0, 0)
-  self._modal_mask:set_size(sw, sh)
-  self._modal_bg:set_position(panel_x, panel_y)
-  self._modal_bg:set_size(panel_width, panel_height)
+  PanelRuntime.expect(self, self._modal_mask, "set_size", sw, sh)
+  PanelRuntime.expect(self, self._modal_mask, "set_position", 0, 0, sh)
+  PanelRuntime.expect(self, self._modal_bg, "set_position", panel_x, panel_y, sh)
+  PanelRuntime.expect(self, self._modal_bg, "set_size", panel_width, panel_height)
 
   local inner_width = math.max(1, panel_width - padding * 2)
   local title_y = padding
   local title_node = self._title
-  title_node:set_position(padding, title_y)
-  title_node:set_size(inner_width, title_height)
-  title_node:set_font_size(title_font)
+  PanelRuntime.expect(self, title_node, "set_position", padding, title_y)
+  PanelRuntime.expect(self, title_node, "set_size", inner_width, title_height)
+  PanelRuntime.expect(self, title_node, "set_font_size", title_font)
   local hint_y = title_y + title_height
   local hint_node = self._hint
-  hint_node:set_position(padding, hint_y)
-  hint_node:set_size(inner_width, hint_height)
-  hint_node:set_font_size(hint_font)
+  PanelRuntime.expect(self, hint_node, "set_position", padding, hint_y)
+  PanelRuntime.expect(self, hint_node, "set_size", inner_width, hint_height)
+  PanelRuntime.expect(self, hint_node, "set_font_size", hint_font)
 
   local grid_y = hint_y + hint_height + section_gap
   local cell_width = math.floor((inner_width - cell_gap * (columns - 1)) / columns)
@@ -385,23 +417,82 @@ function ColorPanel:Relayout(sw, sh)
     local row = math.floor(zero_based / columns)
     local cell_x = padding + column * (cell_width + cell_gap)
     local cell_y = grid_y + row * (cell_height + cell_gap)
-    option.card:set_position(cell_x, cell_y)
-    option.card:set_size(cell_width, cell_height)
+    PanelRuntime.expect(self, option.card, "set_position", cell_x, cell_y)
+    PanelRuntime.expect(self, option.card, "set_size", cell_width, cell_height)
     local swatch_y = math.floor((cell_height - swatch_size) * 0.5)
     local button_y = math.floor((cell_height - button_height) * 0.5)
-    option.swatch:set_position(card_pad, swatch_y)
-    option.swatch:set_size(swatch_size, swatch_size)
-    option.button:set_position(card_pad + swatch_size + swatch_gap, button_y)
-    option.button:set_size(button_width, button_height)
-    option.button:set_font_size(button_font)
+    PanelRuntime.expect(self, option.swatch, "set_position", card_pad, swatch_y)
+    PanelRuntime.expect(self, option.swatch, "set_size", swatch_size, swatch_size)
+    PanelRuntime.expect(self, option.button, "set_position", card_pad + swatch_size + swatch_gap, button_y)
+    PanelRuntime.expect(self, option.button, "set_size", button_width, button_height)
+    PanelRuntime.expect(self, option.button, "set_font_size", button_font)
   end
 
   local status_y = panel_height - padding - status_height
   local status_node = self._status
-  status_node:set_position(padding, status_y)
-  status_node:set_size(inner_width, status_height)
-  status_node:set_font_size(status_font)
-  return true
+  PanelRuntime.expect(self, status_node, "set_position", padding, status_y)
+  PanelRuntime.expect(self, status_node, "set_size", inner_width, status_height)
+  PanelRuntime.expect(self, status_node, "set_font_size", status_font)
+end
+
+local function modal_visible(visible, confirmed)
+  return visible == true and confirmed == nil
+end
+
+local function project_layout(self, width, height)
+  if (self._layout_width ~= width or self._layout_height ~= height) and valid_resolution(width) and valid_resolution(height) then
+    if self._factory.set_layout_size ~= nil then self._factory:set_layout_size(width, height) end
+    self._layout_height = height
+    relayout(self, width, height)
+    self._layout_width = width
+  end
+end
+
+local function project_content(self, visible, disabled, selected, text)
+  project_visibility(self, visible)
+  for index, option in ipairs(self._options) do
+    if option.swatch.set_disabled ~= nil then
+      PanelRuntime.expect(self, option.swatch, "set_disabled", disabled)
+    end
+    if option.button.set_disabled ~= nil then
+      PanelRuntime.expect(self, option.button, "set_disabled", disabled)
+    end
+    if option.card.set_rgba ~= nil then
+      local rgba = index == selected and Tokens.COLOR.CARD_SELECTED or Tokens.COLOR.CARD_CREAM
+      PanelRuntime.expect(self, option.card, "set_rgba", rgba)
+    end
+  end
+  PanelRuntime.expect(self, self._status, "set_text", text)
+end
+
+project = function(self)
+  local pending, confirmed = self._model._pending_state:now(), self._model._confirmed_state:now()
+  local visible = modal_visible(self._visible:now(), confirmed)
+  project_layout(self, self._width:now(), self._height:now())
+  project_content(self, visible, not visible or pending ~= nil, ColorModel.selected_color(pending, confirmed),
+    ColorModel.status_text(pending, confirmed))
+end
+
+---@param builder ClientPanelScope
+function ColorPanel:attach_spoke(builder)
+  if not self._initialized or self._spoke_attached or self._disposed then
+    error("选色面板必须已初始化、未挂接且未释放", 2)
+  end
+  local visible = builder:call(Spoke.Memo.new(function(memo)
+    return modal_visible(memo:d(self._visible), memo:d(self._model._confirmed_state))
+  end))
+  local selected = builder:call(Spoke.Memo.new(function(memo)
+    return ColorModel.selected_color(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
+  end))
+  local text = builder:call(Spoke.Memo.new(function(memo)
+    return ColorModel.status_text(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
+  end))
+  PanelRuntime.effect(self, builder, function(panel, effect)
+    local shown = effect:d(visible)
+    local pending = effect:d(panel._model._pending_state)
+    project_layout(panel, effect:d(panel._width), effect:d(panel._height))
+    project_content(panel, shown, not shown or pending ~= nil, effect:d(selected), effect:d(text))
+  end)
 end
 
 ---@return table

@@ -10,6 +10,7 @@ local Layout = require("client.arena_panels.ui_layout")
 
 return {
   HudPanel = HudPanel,
+  skill_name = require("client.arena_panels.hud_config").skill_name,
   ColorPanel = ColorPanel,
   LeaderboardPanel = LeaderboardPanel,
   RevivePanel = RevivePanel,

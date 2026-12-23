@@ -50,6 +50,7 @@ local ATTR_TIER_KEYS = { "speed_tier_text", "size_tier_text", "magnet_tier_text"
 ---@field controls ClientGmNodeAdapter[]
 
 ---@class ClientGmPanel
+---@field _on_open (fun(open: boolean))?
 ---@field _factory ClientGmUiFactory
 ---@field _model ClientGmModel
 ---@field _hud_model table
@@ -167,16 +168,19 @@ function GmPanel.new(factory, options)
     error("GmPanel.new 需要注入提供 create_container/create_label/create_image/create_button 的 UI 工厂", 2)
   end
   local on_command = nil
+  local on_open = nil
   if type(options) == "table" then
     on_command = options.on_command
+    on_open = options.on_open
   end
   return setmetatable({
     _factory = factory,
     _model = GmModel.new(),
     _hud_model = HudModel.new(),
     _on_command = on_command,
+    _on_open = on_open,
     _initialized = false,
-    _entry_visible = true,
+    _entry_visible = on_open == nil,
     _frame = Layout.new_frame(),
     _drawer_parts = {},
     _tab_views = {},
@@ -206,8 +210,15 @@ function GmPanel:Init()
     stretch = Tokens.STRETCH.GM_BLOCK,
     z_order = Tokens.Z.PANEL_CONTENT,
   }), "gm_toggle")
-  toggle:set_visible(true)
+  toggle:set_visible(self._entry_visible)
   toggle:on_click(function()
+    if not self._entry_visible then
+      return
+    end
+    if self._on_open ~= nil then
+      self._on_open(true)
+      return
+    end
     self._model:toggle()
     self:_apply_state()
   end)
@@ -250,6 +261,10 @@ function GmPanel:Init()
     Tokens.COLOR.GM_SUB
   )
   collapse:on_click(function()
+    if self._on_open ~= nil then
+      self._on_open(false)
+      return
+    end
     self._model:set_open(false)
     self:_apply_state()
   end)
@@ -590,16 +605,9 @@ function GmPanel:_apply_state()
   end
 end
 
----收起抽屉（模态面板出现时由宿主调用）。
-function GmPanel:collapse()
-  self._model:set_open(false)
-  self:_apply_state()
-end
-
----控制入口 chip 的可见性；抽屉展开时入口恒隐藏。
----@param visible boolean
-function GmPanel:set_entry_visible(visible)
-  self._entry_visible = visible == true
+function GmPanel:set_mode(entry_visible, open)
+  self._entry_visible = entry_visible
+  self._model:set_open(open)
   self:_apply_state()
 end
 

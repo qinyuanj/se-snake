@@ -6,7 +6,9 @@ local HudConfig = require("client.arena_panels.hud_config")
 local HudModel = require("client.arena_panels.hud_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Tokens = require("client.arena_panels.ui_tokens")
+local Spoke = require("common.packages.spoke.api")
 
 local round4 = LayoutUtil.round4
 local valid_resolution = LayoutUtil.valid_resolution
@@ -22,9 +24,6 @@ local SKILL_CAPTION_HEIGHT = 24
 local SKILL_SLOT_SIZE = 68
 local SKILL_ICON_GAP = 8
 local SKILL_NAME_HEIGHT = 24
-local BUFF_KIND = "buff"
-local DEBUFF_KIND = "debuff"
-local PROTECTION_KIND = "protection"
 local EMPTY_TEXT = ""
 
 ---@class ClientHudNodeAdapter
@@ -35,32 +34,31 @@ local EMPTY_TEXT = ""
 ---@field set_size fun(self: ClientHudNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientHudNodeAdapter, size: integer)
 
----@class ClientHudUiFactory
+---@class ClientHudUiFactory: ClientPanelFactory
 ---@field create_label fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field create_image fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
 
 ---@class ClientHudStatRow
----@field id string
 ---@field caption ClientHudNodeAdapter
 ---@field value ClientHudNodeAdapter
 
 ---@class ClientHudStatusRow
----@field id string
----@field kind string
 ---@field icon ClientHudNodeAdapter
 ---@field icon_image string
 ---@field name ClientHudNodeAdapter
 ---@field time ClientHudNodeAdapter
 
----@class ClientHudStatusView
----@field active boolean
----@field text string
-
----@class ClientHudPanel
+---@class ClientHudPanel: ClientPanelRuntime
 ---@field _factory ClientHudUiFactory
----@field _model table
+---@field _model ClientHudModel
 ---@field _initialized boolean
+---@field _visible SpokeState
+---@field _width SpokeState
+---@field _height SpokeState
+---@field _layout_width number?
+---@field _layout_height number?
+---@field _layout_mask integer?
 ---@field _frame ClientUiLayoutFrame
 ---@field _card_bg ClientHudNodeAdapter
 ---@field _status_bg ClientHudNodeAdapter
@@ -84,47 +82,7 @@ local function require_node(node, name)
   return node
 end
 
----@param view table
----@param row ClientHudStatusRow
----@return ClientHudStatusView?
-local function status_of(view, row)
-  local kind = row.kind
-  if kind == BUFF_KIND then
-    return view.buffs[row.id]
-  end
-  if kind == DEBUFF_KIND then
-    return view.debuffs[row.id]
-  end
-  if kind == PROTECTION_KIND then
-    return view.protection
-  end
-  return nil
-end
-
----@param panel ClientHudPanel
----@param view table
-local function project_status_rows(panel, view)
-  local shell_visible = panel._shell_visible
-  local status_rows = panel._status_rows
-  local any_active = false
-  for i = 1, #status_rows do
-    local row = status_rows[i]
-    local status = status_of(view, row)
-    local active = false
-    if status ~= nil and status.active then
-      active = true
-      any_active = true
-      row.time:set_text(status.text)
-    end
-    local row_visible = shell_visible and active
-    row.name:set_visible(row_visible)
-    row.time:set_visible(row_visible)
-    row.icon:set_visible(row_visible and row.icon_image ~= EMPTY_TEXT)
-  end
-  panel._status_bg:set_visible(shell_visible and any_active)
-end
-
-local function reflow_status_rows(panel, view)
+local function reflow_status_rows(panel, mask)
   if panel._status_layout_ready ~= true then
     return
   end
@@ -135,21 +93,47 @@ local function reflow_status_rows(panel, view)
   local active_count = 0
   for i = 1, #status_rows do
     local row = status_rows[i]
-    local status = status_of(view, row)
-    if status ~= nil and status.active then
+    if mask & (1 << (i - 1)) ~= 0 then
       active_count = active_count + 1
       local row_y = pad + (active_count - 1) * (row_h + gap)
-      row.icon:set_position(pad, row_y + panel._status_icon_y_off)
-      row.name:set_position(panel._status_name_x, row_y)
-      row.time:set_position(panel._status_time_x, row_y)
+      PanelRuntime.expect(panel, row.icon, "set_position", pad, row_y + panel._status_icon_y_off)
+      PanelRuntime.expect(panel, row.name, "set_position", panel._status_name_x, row_y)
+      PanelRuntime.expect(panel, row.time, "set_position", panel._status_time_x, row_y)
     end
   end
   local box_h = panel._status_box_full_h
   if active_count > 0 then
     box_h = pad * 2 + active_count * row_h + (active_count - 1) * gap
   end
-  panel._status_bg:set_position(panel._status_box_x, panel._status_box_y)
-  panel._status_bg:set_size(panel._status_box_w, box_h)
+  PanelRuntime.expect(panel, panel._status_bg, "set_position", panel._status_box_x, panel._status_box_y, panel._layout_height)
+  PanelRuntime.expect(panel, panel._status_bg, "set_size", panel._status_box_w, box_h)
+end
+
+local function project_stat_visibility(panel, visible)
+  PanelRuntime.expect(panel, panel._card_bg, "set_visible", visible)
+  for _, row in ipairs(panel._stat_rows) do
+    PanelRuntime.expect(panel, row.caption, "set_visible", visible)
+    PanelRuntime.expect(panel, row.value, "set_visible", visible)
+  end
+end
+
+local function project_skill_visibility(panel, visible, has_skill, icon)
+  local shown = visible and has_skill
+  PanelRuntime.expect(panel, panel._skill_bg, "set_visible", shown)
+  PanelRuntime.expect(panel, panel._skill_caption, "set_visible", shown)
+  PanelRuntime.expect(panel, panel._skill_slot_bg, "set_visible", shown)
+  PanelRuntime.expect(panel, panel._skill_name, "set_visible", shown)
+  PanelRuntime.expect(panel, panel._skill_icon, "set_visible", shown and icon ~= nil and icon ~= EMPTY_TEXT)
+end
+
+local function project_status_visibility(panel, visible, mask)
+  PanelRuntime.expect(panel, panel._status_bg, "set_visible", visible and mask ~= 0)
+  for index, row in ipairs(panel._status_rows) do
+    local shown = visible and mask & (1 << (index - 1)) ~= 0
+    PanelRuntime.expect(panel, row.name, "set_visible", shown)
+    PanelRuntime.expect(panel, row.time, "set_visible", shown)
+    PanelRuntime.expect(panel, row.icon, "set_visible", shown and row.icon_image ~= EMPTY_TEXT)
+  end
 end
 
 ---@param factory ClientHudUiFactory
@@ -162,24 +146,27 @@ function HudPanel.new(factory)
     error("HudPanel.new 需要注入提供 create_label/create_image 的 UI 工厂", 2)
   end
   return setmetatable({
-    _factory = factory,
+    _factory = PanelRuntime.factory(factory),
     _model = HudModel.new(),
     _initialized = false,
     _frame = Layout.new_frame(),
     _stat_rows = {},
     _status_rows = {},
-    _shell_visible = true,
-    _has_skill = false,
-    _skill_icon_visible = false,
+    _visible = Spoke.State.new(),
+    _width = Spoke.State.new(0),
+    _height = Spoke.State.new(0),
     _status_layout_ready = false,
+    _projection = PanelRuntime.new_projection(),
+    _retry_state = Spoke.State.new(0),
   }, HudPanel)
 end
 
 ---@return ClientHudPanel
 function HudPanel:Init()
-  if self._initialized then
+  if self._initialized or self._disposed then
     return self
   end
+  PanelRuntime.init(self)
   local factory = self._factory
   local card_bg = require_node(factory:create_image("hud_card_bg", {
     color = Tokens.COLOR.HUD_SURFACE,
@@ -235,11 +222,11 @@ function HudPanel:Init()
       }),
       "stat_value_" .. key.id
     )
-    caption:set_text(key.label)
+    PanelRuntime.init_text(self, caption, key.label)
     caption:set_visible(false)
     value:set_text(EMPTY_TEXT)
     value:set_visible(false)
-    stat_rows[i] = { id = key.id, caption = caption, value = value }
+    stat_rows[i] = { caption = caption, value = value }
   end
 
   local skill_caption = require_node(factory:create_label("skill_caption", {
@@ -251,7 +238,7 @@ function HudPanel:Init()
     align_v = "center",
     z_order = Tokens.Z.HUD_CONTENT,
   }), "skill_caption")
-  skill_caption:set_text(HudConfig.SKILL_CAPTION)
+  PanelRuntime.init_text(self, skill_caption, HudConfig.SKILL_CAPTION)
   skill_caption:set_visible(false)
   local skill_slot_bg = require_node(factory:create_image("skill_slot_bg", {
     parent = skill_bg,
@@ -311,13 +298,11 @@ function HudPanel:Init()
     }), "status_time_" .. key.id)
     icon:set_image(icon_image)
     icon:set_visible(false)
-    name:set_text(key.label)
+    PanelRuntime.init_text(self, name, key.label)
     name:set_visible(false)
     time:set_text(EMPTY_TEXT)
     time:set_visible(false)
     status_rows[i] = {
-      id = key.id,
-      kind = key.kind,
       icon = icon,
       icon_image = icon_image,
       name = name,
@@ -328,108 +313,69 @@ function HudPanel:Init()
   return self
 end
 
+---@type fun(panel: ClientHudPanel)
+local project
+
 ---@param source table?
 ---@return table
 function HudPanel:Update(source)
+  if self._disposed then
+    return self._model:view()
+  end
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
   local view = self._model:update(source)
-  local shell_visible = self._shell_visible
-  local stat_rows = self._stat_rows
-  for i = 1, #stat_rows do
-    local row = stat_rows[i]
-    row.caption:set_visible(shell_visible)
-    row.value:set_visible(shell_visible)
+  if self._visible:now() == nil then
+    self._visible:set(true)
   end
-  local score_row = stat_rows[1]
-  local segment_row = stat_rows[2]
-  local speed_row = stat_rows[3]
-  local size_row = stat_rows[4]
-  local magnet_row = stat_rows[5]
-  if score_row == nil or segment_row == nil or speed_row == nil
-    or size_row == nil or magnet_row == nil then
-    error("HUD 统计行未初始化", 2)
-  end
-  score_row.value:set_text(view.score_text)
-  segment_row.value:set_text(view.segment_count_text)
-  local attributes = view.attributes
-  speed_row.value:set_text(attributes.speed_tier_text)
-  size_row.value:set_text(attributes.size_tier_text)
-  magnet_row.value:set_text(attributes.magnet_tier_text)
-
-  local skill_caption = self._skill_caption
-  local skill_slot_bg = self._skill_slot_bg
-  local skill_icon = self._skill_icon
-  local skill_name = self._skill_name
-  local has_skill = view.held_skill ~= nil
-  self._has_skill = has_skill
-  skill_caption:set_visible(shell_visible and has_skill)
-  skill_slot_bg:set_visible(shell_visible and has_skill)
-  if has_skill then
-    skill_name:set_text(view.held_skill_name or EMPTY_TEXT)
-    skill_name:set_visible(shell_visible)
-    local icon = view.held_skill_icon
-    if icon ~= nil and icon ~= EMPTY_TEXT then
-      skill_icon:set_image(icon)
-      skill_icon:set_visible(shell_visible)
-      self._skill_icon_visible = true
-    else
-      skill_icon:set_visible(false)
-      self._skill_icon_visible = false
-    end
-  else
-    skill_icon:set_visible(false)
-    self._skill_icon_visible = false
-    skill_name:set_text(EMPTY_TEXT)
-    skill_name:set_visible(false)
-  end
-
-  self._card_bg:set_visible(shell_visible)
-  self._skill_bg:set_visible(shell_visible and has_skill)
-  project_status_rows(self, view)
-  reflow_status_rows(self, view)
+  PanelRuntime.sync(self, project)
   return view
 end
 
----整体显隐：进房等待态与阵亡等待态下 HUD 整体隐藏，只在真正入场后常驻。
 ---@param visible boolean
 ---@return boolean
 function HudPanel:set_visible(visible)
+  if self._disposed then
+    return true
+  end
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
-  self._shell_visible = visible == true
-  local shell_visible = self._shell_visible
-  self._card_bg:set_visible(shell_visible)
-  for i = 1, #self._stat_rows do
-    local row = self._stat_rows[i]
-    row.caption:set_visible(shell_visible)
-    row.value:set_visible(shell_visible)
-  end
-  local has_skill = self._has_skill == true
-  self._skill_bg:set_visible(shell_visible and has_skill)
-  self._skill_caption:set_visible(shell_visible and has_skill)
-  self._skill_slot_bg:set_visible(shell_visible and has_skill)
-  self._skill_name:set_visible(shell_visible and has_skill)
-  self._skill_icon:set_visible(shell_visible and has_skill and self._skill_icon_visible == true)
-  project_status_rows(self, self._model:view())
+  visible = visible == true
+  self._visible:set(visible)
+  PanelRuntime.sync(self, project)
   return true
+end
+
+HudPanel.dispose = PanelRuntime.dispose
+HudPanel._projection_clean = PanelRuntime.clean
+HudPanel._projection_hidden = PanelRuntime.hidden
+HudPanel._request_projection_retry = PanelRuntime.request_retry
+
+local function set_resolution(panel, width, height)
+  panel._width:set(width)
+  panel._height:set(height)
 end
 
 ---@param sw number
 ---@param sh number
 ---@return boolean
 function HudPanel:Relayout(sw, sh)
+  if self._disposed then
+    return valid_resolution(sw) and valid_resolution(sh)
+  end
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
-  if self._factory.set_layout_size ~= nil then
-    self._factory:set_layout_size(sw, sh)
-  end
+  Spoke.batch(set_resolution, self, sw, sh)
+  return PanelRuntime.sync(self, project)
+end
+
+local function relayout(self, sw, sh)
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
@@ -441,29 +387,29 @@ function HudPanel:Relayout(sw, sh)
   local value_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
 
   local card = frame.hud_card
-  self._card_bg:set_position(card.x, card.y)
-  self._card_bg:set_size(card.w, card.h)
+  PanelRuntime.expect(self, self._card_bg, "set_position", card.x, card.y, sh)
+  PanelRuntime.expect(self, self._card_bg, "set_size", card.w, card.h)
   local inner_w = card.w - pad * 2
   local caption_width = math.max(CAPTION_MIN_WIDTH, round4(CAPTION_WIDTH * scale))
   if caption_width > inner_w - value_gap - 32 then
     caption_width = math.max(32, math.floor(inner_w * 0.48))
   end
-  local value_width = math.max(1, inner_w - caption_width - value_gap)
+  local value_width = math.tointeger(math.max(1, inner_w - caption_width - value_gap))
   local stat_rows = self._stat_rows
   for i = 1, #stat_rows do
     local row = stat_rows[i]
     local row_y = pad + (i - 1) * (row_height + row_gap)
-    row.caption:set_position(pad, row_y)
-    row.caption:set_size(caption_width, row_height)
-    row.caption:set_font_size(caption_font)
-    row.value:set_position(pad + caption_width + value_gap, row_y)
-    row.value:set_size(value_width, row_height)
-    row.value:set_font_size(value_font)
+    PanelRuntime.expect(self, row.caption, "set_position", pad, row_y)
+    PanelRuntime.expect(self, row.caption, "set_size", caption_width, row_height)
+    PanelRuntime.expect(self, row.caption, "set_font_size", caption_font)
+    PanelRuntime.expect(self, row.value, "set_position", pad + caption_width + value_gap, row_y)
+    PanelRuntime.expect(self, row.value, "set_size", value_width, row_height)
+    PanelRuntime.expect(self, row.value, "set_font_size", value_font)
   end
 
   local status = frame.hud_status
-  self._status_bg:set_position(status.x, status.y)
-  self._status_bg:set_size(status.w, status.h)
+  PanelRuntime.expect(self, self._status_bg, "set_position", status.x, status.y, sh)
+  PanelRuntime.expect(self, self._status_bg, "set_size", status.w, status.h)
   local status_pad = frame.status_pad
   local status_height = frame.status_row_height
   local status_gap = frame.status_row_gap
@@ -473,10 +419,10 @@ function HudPanel:Relayout(sw, sh)
     math.max(48, round4(STATUS_NAME_WIDTH * scale)),
     math.max(36, math.floor((status_inner_w - status_icon_size - value_gap * 2) * 0.56))
   )
-  local status_time_width = math.max(
+  local status_time_width = math.tointeger(math.max(
     1,
     status_inner_w - status_icon_size - status_name_width - value_gap * 2
-  )
+  ))
   local status_icon_y_off = math.floor((status_height - status_icon_size) * 0.5)
   local status_name_x = status_pad + status_icon_size + value_gap
   local status_time_x = status_name_x + status_name_width + value_gap
@@ -485,14 +431,14 @@ function HudPanel:Relayout(sw, sh)
     local row = status_rows[i]
     local row_y = status_pad + (i - 1) * (status_height + status_gap)
     local icon_y = row_y + status_icon_y_off
-    row.icon:set_position(status_pad, icon_y)
-    row.icon:set_size(status_icon_size, status_icon_size)
-    row.name:set_position(status_name_x, row_y)
-    row.name:set_size(status_name_width, status_height)
-    row.name:set_font_size(caption_font)
-    row.time:set_position(status_time_x, row_y)
-    row.time:set_size(status_time_width, status_height)
-    row.time:set_font_size(caption_font)
+    PanelRuntime.expect(self, row.icon, "set_position", status_pad, icon_y)
+    PanelRuntime.expect(self, row.icon, "set_size", status_icon_size, status_icon_size)
+    PanelRuntime.expect(self, row.name, "set_position", status_name_x, row_y)
+    PanelRuntime.expect(self, row.name, "set_size", status_name_width, status_height)
+    PanelRuntime.expect(self, row.name, "set_font_size", caption_font)
+    PanelRuntime.expect(self, row.time, "set_position", status_time_x, row_y)
+    PanelRuntime.expect(self, row.time, "set_size", status_time_width, status_height)
+    PanelRuntime.expect(self, row.time, "set_font_size", caption_font)
   end
   self._status_box_x = status.x
   self._status_box_y = status.y
@@ -505,36 +451,116 @@ function HudPanel:Relayout(sw, sh)
   self._status_name_x = status_name_x
   self._status_time_x = status_time_x
   self._status_layout_ready = true
-  reflow_status_rows(self, self._model:view())
 
   local skill = frame.hud_skill
-  self._skill_bg:set_position(skill.x, skill.y)
-  self._skill_bg:set_size(skill.w, skill.h)
+  PanelRuntime.expect(self, self._skill_bg, "set_position", skill.x, skill.y, sh)
+  PanelRuntime.expect(self, self._skill_bg, "set_size", skill.w, skill.h)
   local skill_pad = pad
   local skill_caption_height = math.max(16, round4(SKILL_CAPTION_HEIGHT * scale))
   local skill_name_height = math.max(16, round4(SKILL_NAME_HEIGHT * scale))
   local skill_icon_gap = math.max(4, round4(SKILL_ICON_GAP * scale))
-  local skill_width = math.max(1, skill.w - skill_pad * 2)
-  local max_slot = math.min(
+  local skill_width = assert(math.tointeger(math.max(1, skill.w - skill_pad * 2)))
+  local max_slot = assert(math.tointeger(math.min(
     skill_width,
     skill.h - skill_pad * 2 - skill_caption_height - skill_name_height - skill_icon_gap * 2
-  )
+  )))
   local slot_size = math.max(24, math.min(round4(SKILL_SLOT_SIZE * scale), max_slot))
   local icon_size = math.max(16, slot_size - 8)
-  self._skill_caption:set_position(skill_pad, skill_pad)
-  self._skill_caption:set_size(skill_width, skill_caption_height)
-  self._skill_caption:set_font_size(caption_font)
+  PanelRuntime.expect(self, self._skill_caption, "set_position", skill_pad, skill_pad)
+  PanelRuntime.expect(self, self._skill_caption, "set_size", skill_width, skill_caption_height)
+  PanelRuntime.expect(self, self._skill_caption, "set_font_size", caption_font)
   local slot_x = math.floor((skill.w - slot_size) * 0.5)
   local slot_y = skill_pad + skill_caption_height + skill_icon_gap
-  self._skill_slot_bg:set_position(slot_x, slot_y)
-  self._skill_slot_bg:set_size(slot_size, slot_size)
+  PanelRuntime.expect(self, self._skill_slot_bg, "set_position", slot_x, slot_y)
+  PanelRuntime.expect(self, self._skill_slot_bg, "set_size", slot_size, slot_size)
   local icon_offset = math.floor((slot_size - icon_size) * 0.5)
-  self._skill_icon:set_position(slot_x + icon_offset, slot_y + icon_offset)
-  self._skill_icon:set_size(icon_size, icon_size)
-  self._skill_name:set_position(skill_pad, slot_y + slot_size + skill_icon_gap)
-  self._skill_name:set_size(skill_width, skill_name_height)
-  self._skill_name:set_font_size(caption_font)
-  return true
+  PanelRuntime.expect(self, self._skill_icon, "set_position", slot_x + icon_offset, slot_y + icon_offset)
+  PanelRuntime.expect(self, self._skill_icon, "set_size", icon_size, icon_size)
+  PanelRuntime.expect(self, self._skill_name, "set_position", skill_pad, slot_y + slot_size + skill_icon_gap)
+  PanelRuntime.expect(self, self._skill_name, "set_size", skill_width, skill_name_height)
+  PanelRuntime.expect(self, self._skill_name, "set_font_size", caption_font)
+end
+
+local function shown_mask(visible, mask)
+  return visible and mask or 0
+end
+
+local function skill_text(skill)
+  return HudConfig.skill_name(skill) or EMPTY_TEXT
+end
+
+local function project_layout(self, width, height, mask)
+  local layout_changed = self._layout_width ~= width or self._layout_height ~= height
+  if layout_changed and valid_resolution(width) and valid_resolution(height) then
+    if self._factory.set_layout_size ~= nil then self._factory:set_layout_size(width, height) end
+    self._layout_height = height
+    relayout(self, width, height)
+    self._layout_width = width
+  end
+  if layout_changed or self._layout_mask ~= mask then
+    reflow_status_rows(self, mask)
+    self._layout_mask = mask
+  end
+end
+
+local function project_content(self, visible, mask, held_skill, name)
+  local icon = HudConfig.SKILL_ICONS[held_skill]
+  project_stat_visibility(self, visible)
+  project_skill_visibility(self, visible, held_skill ~= nil, icon)
+  project_status_visibility(self, visible, shown_mask(visible, mask))
+  PanelRuntime.expect(self, self._skill_name, "set_text", name)
+  PanelRuntime.expect(self, self._skill_icon, "set_image", icon or EMPTY_TEXT)
+end
+
+project = function(self)
+  local mask, skill = self._model:active_status_mask(), self._model._held_skill:now()
+  project_layout(self, self._width:now(), self._height:now(), mask)
+  project_content(self, self._visible:now() == true, mask, skill, skill_text(skill))
+  for index, state in ipairs(self._model._stats) do
+    PanelRuntime.expect(self, self._stat_rows[index].value, "set_text", HudModel.stat_text(index, state:now()))
+  end
+  for index, state in ipairs(self._model._statuses) do
+    PanelRuntime.expect(self, self._status_rows[index].time, "set_text", HudModel.status_text(index, state:now()))
+  end
+end
+
+---@class ClientPanelScope
+---@field call fun(self: ClientPanelScope, epoch: any): any
+---@field ports fun(self: ClientPanelScope): ClientPanelTickPorts
+---@class ClientPanelTickPorts
+---@field request_tick fun(self: ClientPanelTickPorts)
+
+---@param builder ClientPanelScope
+function HudPanel:attach_spoke(builder)
+  if not self._initialized or self._spoke_attached or self._disposed then
+    error("HUD 面板必须已初始化、未挂接且未释放", 2)
+  end
+  local mask = builder:call(Spoke.Memo.new(function(memo) return self._model:active_status_mask(memo) end))
+  local skill = builder:call(Spoke.Memo.new(function(memo)
+    return skill_text(memo:d(self._model._held_skill))
+  end))
+  local stats, statuses = {}, {}
+  for index, state in ipairs(self._model._stats) do
+    stats[index] = builder:call(Spoke.Memo.new(function(memo)
+      return HudModel.stat_text(index, memo:d(state))
+    end))
+  end
+  for index, state in ipairs(self._model._statuses) do
+    statuses[index] = builder:call(Spoke.Memo.new(function(memo)
+      return HudModel.status_text(index, memo:d(state))
+    end))
+  end
+  PanelRuntime.effect(self, builder, function(panel, effect)
+    local active_mask, name = effect:d(mask), effect:d(skill)
+    project_layout(panel, effect:d(panel._width), effect:d(panel._height), active_mask)
+    project_content(panel, effect:d(panel._visible) == true, active_mask, effect:d(panel._model._held_skill), name)
+    for index, text in ipairs(stats) do
+      PanelRuntime.expect(panel, panel._stat_rows[index].value, "set_text", effect:d(text))
+    end
+    for index, text in ipairs(statuses) do
+      PanelRuntime.expect(panel, panel._status_rows[index].time, "set_text", effect:d(text))
+    end
+  end)
 end
 
 ---@return table

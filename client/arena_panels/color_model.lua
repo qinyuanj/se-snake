@@ -2,6 +2,7 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.arena_panels.read_only")
 local ColorConfig = require("client.arena_panels.color_config")
+local Spoke = require("common.packages.spoke.api")
 
 local LIMITS = Protocol.LIMITS
 local PLAYER_KIND = Protocol.ENTITY_KINDS.PLAYER
@@ -61,23 +62,30 @@ local function find_local_snake(source, local_account_id)
   return nil
 end
 
+local function selected_color(pending, confirmed)
+  return pending or confirmed
+end
+
+local function status_text(pending, confirmed)
+  if pending ~= nil then
+    return ColorConfig.STATUS_PENDING
+  end
+  return confirmed and ColorConfig.CONFIRMED_TEXT[confirmed] or ColorConfig.STATUS_PROMPT
+end
+
 local function refresh_view(model)
   local backing = model._backing
-  local pending = backing.pending_color_index
-  local confirmed = backing.confirmed_color_index
-  local selected = pending
-  if selected == nil then
-    selected = confirmed
+  local pending = model._pending_state:now()
+  local confirmed = model._confirmed_state:now()
+  if backing.pending_color_index == pending and backing.confirmed_color_index == confirmed then
+    return
   end
+  backing.pending_color_index = pending
+  backing.confirmed_color_index = confirmed
+  local selected = selected_color(pending, confirmed)
   backing.selected_color_index = selected
   backing.visible = confirmed == nil
-  if pending ~= nil then
-    backing.status_text = ColorConfig.STATUS_PENDING
-  elseif confirmed ~= nil then
-    backing.status_text = ColorConfig.CONFIRMED_TEXT[confirmed]
-  else
-    backing.status_text = ColorConfig.STATUS_PROMPT
-  end
+  backing.status_text = status_text(pending, confirmed)
   local enabled = backing.visible and pending == nil
   for i = 1, COLOR_COUNT do
     local entry = model._color_backings[i]
@@ -91,8 +99,12 @@ end
 ---@field _color_backings table[]
 ---@field _view table
 ---@field _local_account_id string?
+---@field _pending_state SpokeState
+---@field _confirmed_state SpokeState
 local ColorModel = {}
 ColorModel.__index = ColorModel
+ColorModel.selected_color = selected_color
+ColorModel.status_text = status_text
 
 ---@param options table?
 ---@return ClientColorModel
@@ -131,9 +143,17 @@ function ColorModel.new(options)
     _color_backings = color_backings,
     _view = ReadOnly.wrap(backing),
     _local_account_id = local_account_id,
+    _pending_state = Spoke.State.new(),
+    _confirmed_state = Spoke.State.new(),
   }, ColorModel)
-  refresh_view(self)
   return self
+end
+
+local function confirm(model, index)
+  model._confirmed_state:set(index)
+  if model._pending_state:now() == index then
+    model._pending_state:set(nil)
+  end
 end
 
 ---@param source table?
@@ -144,12 +164,7 @@ function ColorModel:update(source)
     and snake.kind == PLAYER_KIND
     and is_integer_in_range(snake.color_index, LIMITS.MIN_COLOR_INDEX, LIMITS.MAX_COLOR_INDEX)
   then
-    local backing = self._backing
-    local confirmed = snake.color_index
-    backing.confirmed_color_index = confirmed
-    if backing.pending_color_index == confirmed then
-      backing.pending_color_index = nil
-    end
+    Spoke.batch(confirm, self, snake.color_index)
   end
   refresh_view(self)
   return self._view
@@ -159,21 +174,21 @@ end
 ---@param request_id string
 ---@return boolean
 function ColorModel:begin_select(color_index, request_id)
-  local backing = self._backing
-  if not backing.visible
-    or backing.pending_color_index ~= nil
+  if self._confirmed_state:now() ~= nil
+    or self._pending_state:now() ~= nil
     or not valid_request_id(request_id)
     or not is_integer_in_range(color_index, LIMITS.MIN_COLOR_INDEX, LIMITS.MAX_COLOR_INDEX)
   then
     return false
   end
-  backing.pending_color_index = color_index
+  Spoke.batch(self._pending_state.set, self._pending_state, color_index)
   refresh_view(self)
   return true
 end
 
 ---@return table
 function ColorModel:view()
+  refresh_view(self)
   return self._view
 end
 

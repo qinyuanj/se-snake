@@ -32,7 +32,10 @@ status: accepted
 - **统一 `Anchor = (0, 0)`**：所有 UI 节点显式锚定左下角，避免引擎按默认中心锚点二次偏移。
 - **父子容器是真容器**：面板的底板、卡片是真实的 `EUIImage` 父节点，子节点的坐标相对该父容器左下角原点换算；节点句柄在 `Init` 阶段一次性创建并缓存，运行期只做原地重排。
 - **原地重排生命周期**：宿主读取 `EuiManager:GetDeviceResolution()`，面板在 `Relayout(sw, sh)` 中原地更新 `Position`/`Size`/`FontSize`，重排路径零 `CreateUnit`、零 `FindFirstChild` 查找、零声明式适配字段。
-- **隐藏不等于销毁**：无头顶技能时右上技能卡整卡隐藏、右下技能键置灰禁用，节点本身仍保留在树上，不在运行期增删节点。右下技能键文案对齐 `ui-design-mock.html`：持有时显示两行“释放 / 技能名”（技能名复用 `HudConfig.SKILL_NAMES` 的模型输出），未持有时显示“无技能”，且仅在持有技能变化时重写标签。
+- **隐藏不等于销毁**：无头顶技能时右上技能卡整卡隐藏、右下技能键置灰禁用，节点本身仍保留在树上，不在运行期增删节点。右下技能键文案对齐 `ui-design-mock.html`：持有时显示两行“释放 / 技能名”，HUD 与技能键共用 `HudConfig.SKILL_NAMES`。未持有时显示“无技能”。技能键首次挂载或持有技能变化时投影标签。
+
+- **公开面板构造**：`Bootstrap.create_hud(parent)` 和 `Bootstrap.create_color_panel(parent)` 无需先调用 `Bootstrap.init()`。省略 `parent` 时使用本地 EUI 根。构造返回时初始几何已写入节点，显式 `Update`、`set_visible` 和 `Relayout` 在调用内完成投影。会话内创建的实例随会话释放，旧句柄不再写入节点。如果构造期间会话被释放，返回 `nil, "panel_disposed"`。
+- **独立面板生命周期**：`UiKit` 的 HUD 和选色面板在 `new`、`Init` 后可直接同步重排和更新。独立面板自行驱动 Manual 树。`dispose()` 停止投影并释放自持树，外部挂接的树仍由调用方管理。`Bootstrap` 构造时重试一次失败的初始写入。如果重试仍失败，释放已创建的节点并返回 `nil, err`。
 
 ## 宿主 UI 原语实测约束（2026-12 SE 试玩取证）
 
