@@ -252,7 +252,7 @@ function Runtime:_step_once()
   if not events_ok then
     return false, events_err
   end
-  if self._transport ~= nil and transport ~= nil then
+  if self._simulation ~= nil and transport ~= nil then
     local results_ok, results_err = self:_deliver_command_results(transport, results)
     if not results_ok then
       return false, results_err

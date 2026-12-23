@@ -885,10 +885,6 @@ local function extract_gm_fields(message)
   return raw
 end
 
----@param session ServerHostSession
----@param player any
----@param account_id string
----@return boolean
 local PlayerEpoch = Spoke.Epoch.extend("OnlinePlayer", {
   auto_arm_tick_after_init = false,
   init = function(epoch, builder)
@@ -1391,12 +1387,14 @@ local function init_session(session, builder)
     "host_connect_failed")
   session.player_dock = builder:call(Spoke.Dock.new("OnlinePlayers"))
   local players_ok, online_players = pcall(call_method, players_service, "GetPlayers")
+  require_mount(session, players_ok, "get_players_failed")
   local collected, initial_players = pcall(collect_online_players, online_players)
-  require_mount(session, players_ok and collected, "get_players_failed")
+  require_mount(session, collected, "get_players_failed")
+  ---@cast initial_players any[]
   for _, player in ipairs(initial_players) do
     if not session.offline_players[player] and session.pending_joins[player] == nil then
       local called, joined = pcall(join_player, session, player)
-      require_mount(session, called and joined, "initial_player_join_failed")
+      require_mount(session, called and joined == true, "initial_player_join_failed")
     end
   end
   return function()
@@ -1420,7 +1418,7 @@ function Host.mount()
     return false, "host_unavailable"
   end
   local root = SessionRoot.new()
-  root.session = {
+  local session = {
     players = {},
     player_objects = {},
     offline_players = setmetatable({}, { __mode = "k" }),
@@ -1433,8 +1431,8 @@ function Host.mount()
     attaching = 0,
     gm_seq = 0,
     leaderboard_time_s = 0,
-  }
-  local session = root.session
+  } --[[@as ServerHostSession]]
+  root.session = session
   mounting_session = session
   local tree, fault = Spoke.SpokeTree.spawn_manual(root, nil, { rollback_on_error = true })
   mounting_session = nil
