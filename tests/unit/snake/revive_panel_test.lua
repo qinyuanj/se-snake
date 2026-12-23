@@ -640,6 +640,92 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_false(panel:view().modes_by_id[keep].pending)
   end)
 
+  for _, confirmation in ipairs({ "成功回执", "权威快照" }) do
+    it("乱序回执保留" .. confirmation .. "确认的满级和倒计时", function()
+      local factory = FakeUiFactory.new()
+      local panel = UiKit.RevivePanel.new(factory)
+      panel:Init()
+      local product = Protocol.UPGRADES.REVIVE_TIME_CARD
+      local button = factory.nodes.revive_shop_REVIVE_TIME_CARD_button
+      local level_text = factory.nodes.revive_shop_REVIVE_TIME_CARD_level
+      local countdown = factory.nodes.revive_countdown_value
+      local function snapshot(tick, level, remaining_ticks)
+        return make_snapshot({
+          tick = tick,
+          shop = make_shop({
+            [product] = { level = level, max_level = 12, at_max_level = level == 12 },
+          }),
+          revive = {
+            remaining_ticks = remaining_ticks,
+            total_ticks = 180,
+            available_modes = { Protocol.REVIVE_MODES.FREE },
+          },
+        })
+      end
+      panel:Update(snapshot(100, 10, 180))
+      assert.is_true(panel:begin_purchase(product, "card-old"))
+      assert.is_true(panel:apply_receipt({
+        type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = product, request_id = "card-old",
+        ok = false, reason = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT,
+      }))
+      assert.is_true(button.TouchEnabled)
+      assert.is_true(panel:begin_purchase(product, "card-new"))
+      local new_receipt = {
+        type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = product, request_id = "card-new",
+        entity_id = 7, ok = true, level = 12, max_level = 12, revive_remaining_ticks = 0,
+      }
+      if confirmation == "权威快照" then
+        panel:Update(snapshot(101, 12, 0))
+      else
+        assert.is_true(panel:apply_receipt(new_receipt))
+        panel:Update(snapshot(100, 10, 180))
+      end
+      assert.are.equal("12/12", level_text.Text)
+      assert.are.equal("0.0s", countdown.Text)
+      assert.is_false(button.TouchEnabled)
+
+      local old_receipt = {
+        type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = product, request_id = "card-old",
+        entity_id = 7, ok = true, level = 11, max_level = 12, revive_remaining_ticks = 30,
+      }
+      assert.is_true(panel:apply_receipt(old_receipt))
+      assert.are.equal("12/12", level_text.Text)
+      assert.are.equal("0.0s", countdown.Text)
+      assert.is_false(button.TouchEnabled)
+      assert.is_false(panel:apply_receipt(old_receipt))
+      if confirmation == "权威快照" then
+        assert.is_true(panel:view().shop_by_id[product].pending)
+        assert.is_true(panel:apply_receipt(new_receipt))
+      end
+      assert.is_false(panel:view().shop_by_id[product].pending)
+      assert.is_false(panel:begin_purchase(product, "card-at-max"))
+    end)
+  end
+
+  it("迟到复活成功回执保留下一次阵亡的等待倒计时", function()
+    local panel = UiKit.RevivePanel.new(FakeUiFactory.new())
+    panel:Init()
+    local mode = Protocol.REVIVE_MODES.KEEP_REVIVE
+    panel:Update(waiting_snapshot())
+    assert.is_true(panel:begin_revive(mode, "revive-old"))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT, mode = mode, request_id = "revive-old",
+      ok = false, reason = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT,
+    }))
+    local next_death = waiting_snapshot()
+    next_death.latest_tick = 101
+    next_death.local_player.entity_id = 8
+    panel:Update(next_death)
+    local receipt = {
+      type = Protocol.MESSAGE_TYPES.REVIVE_RESULT, mode = mode, request_id = "revive-old",
+      entity_id = 8, ok = true,
+    }
+    assert.is_true(panel:apply_receipt(receipt))
+    assert.is_true(panel:view().visible)
+    assert.are.equal(180, panel:view().remaining_ticks)
+    assert.is_false(panel:apply_receipt(receipt))
+  end)
+
   it("复活反馈文案在 31003 底板安全留白内居中且不压底边", function()
     local viewports = {
       { 1920, 1080 },

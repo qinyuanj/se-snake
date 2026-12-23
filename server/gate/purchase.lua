@@ -132,7 +132,7 @@ end
 ---@field _max_errors integer
 ---@field _max_tracked_receipts integer
 ---@field _pending table<string, table>
----@field _history table<string, table<string, table>>
+---@field _history table<string, table<string, table[]>>
 ---@field _retry table<string, table[]>
 ---@field _processing table<string, table[]>
 ---@field _outbox table<string, SnakeReceiptOutboxItem>
@@ -218,6 +218,51 @@ end
 function Purchase:_release(pending)
   if self._pending[pending.account_id] == pending then
     self._pending[pending.account_id] = nil
+  end
+end
+
+function Purchase:_forget_failed_prompt(pending)
+  local history = self._history[pending.account_id]
+  local candidates = history ~= nil and history[pending.raw_goods_id] or nil
+  if candidates == nil then
+    return
+  end
+  for index = #candidates, 1, -1 do
+    if candidates[index] == pending then
+      table.remove(candidates, index)
+      break
+    end
+  end
+  if #candidates == 0 then
+    history[pending.raw_goods_id] = nil
+    if next(history) == nil then
+      self._history[pending.account_id] = nil
+    end
+  end
+end
+
+function Purchase:_confirm_prompt(pending, claimed)
+  local history = self._history[pending.account_id]
+  local candidates = history ~= nil and history[pending.raw_goods_id] or nil
+  if candidates == nil then
+    return
+  end
+  local count = #candidates
+  for index = count, 1, -1 do
+    if candidates[index] == pending then
+      local previous = candidates[index - 1]
+      if previous ~= nil and previous.phase == PHASE.EXPIRED then
+        self:_record_error("superseded_purchase", pending.account_id, previous.request_id, "ambiguous_completion", previous)
+      end
+      table.move(candidates, index, count, 1)
+      for tail = count - index + 2, count do
+        candidates[tail] = nil
+      end
+      if claimed then
+        candidates[1] = { request_id = pending.request_id }
+      end
+      return
+    end
   end
 end
 
@@ -504,8 +549,9 @@ function Purchase:_prepare_prompt(pending)
     history = {}
     self._history[account_id] = history
   end
-  pending.previous = history[raw_goods_id]
-  history[raw_goods_id] = pending
+  local candidates = history[raw_goods_id] or {}
+  history[raw_goods_id] = candidates
+  candidates[#candidates + 1] = pending
   pending.phase = PHASE.AWAITING_CHARGE
   pending.deadline_s = self._time_s + self._show_time_s + PAYMENT_GRACE_S
   pending.prompt_started = true
@@ -535,9 +581,11 @@ function Purchase:request_purchase(player, account_id, message)
 
   local history = self._history[account_id]
   if history ~= nil then
-    for _, previous in pairs(history) do
-      if previous.request_id == request_id then
-        return true, REJECTION_REASONS.DUPLICATE
+    for _, candidates in pairs(history) do
+      for _, candidate in ipairs(candidates) do
+        if candidate.request_id == request_id then
+          return true, REJECTION_REASONS.DUPLICATE
+        end
       end
     end
   end
@@ -564,9 +612,6 @@ function Purchase:request_purchase(player, account_id, message)
   }
   self._pending[account_id] = pending
   local called, prepared, reason, detail = pcall(self._prepare_prompt, self, pending)
-  ---@type table?
-  local previous = pending.previous
-  pending.previous = nil
   if not called or not prepared then
     local stage = pending.prompt_started and "prompt_purchase" or "precheck_purchase"
     reason = called and (reason or "charge_failed") or REJECTION_REASONS.INVALID_STATE
@@ -574,16 +619,7 @@ function Purchase:request_purchase(player, account_id, message)
     if pending.phase == PHASE.VALIDATING or pending.phase == PHASE.AWAITING_CHARGE or pending.phase == PHASE.EXPIRED then
       pending.phase = PHASE.FAILED
       self:_release(pending)
-      history = self._history[account_id]
-      local raw_goods_id = pending.raw_goods_id
-      if raw_goods_id ~= nil and history ~= nil and history[raw_goods_id] == pending then
-        if previous ~= nil and (previous.phase == PHASE.EXPIRED
-          or (previous.phase == PHASE.AWAITING_CHARGE and self._time_s < previous.deadline_s)) then
-          rawset(history, raw_goods_id, previous)
-        else
-          rawset(history, raw_goods_id, nil)
-        end
-      end
+      self:_forget_failed_prompt(pending)
       if not pending.timeout_notified then
         local quote = pending.quote or { product = product, entity_id = Protocol.LIMITS.MIN_ENTITY_ID }
         self:_emit_receipt(player, build_failure_receipt(account_id, request_id, quote, reason))
@@ -592,9 +628,7 @@ function Purchase:request_purchase(player, account_id, message)
     return false, reason
   end
 
-  if previous ~= nil and previous.phase == PHASE.EXPIRED then
-    self:_record_error("superseded_purchase", account_id, previous.request_id, "ambiguous_completion", previous)
-  end
+  self:_confirm_prompt(pending, false)
 
   if pending.phase == PHASE.COMPLETED then
     return true, "completed"
@@ -787,9 +821,10 @@ end
 function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num, player)
   ---@type table?
   local pending = self._pending[account_id]
-  if pending == nil or pending.raw_goods_id ~= raw_goods_id then
+  if pending == nil or pending.phase ~= PHASE.AWAITING_CHARGE or pending.raw_goods_id ~= raw_goods_id then
     local history = self._history[account_id]
-    pending = history ~= nil and history[raw_goods_id] or nil
+    local candidates = history ~= nil and history[raw_goods_id] or nil
+    pending = candidates ~= nil and candidates[#candidates] or nil
   end
   if pending == nil then
     self:_record_error("unexpected_completion", account_id, nil, tostring(raw_goods_id))
@@ -809,6 +844,7 @@ function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num, pla
     return true, REJECTION_REASONS.DUPLICATE
   end
   pending.player = player or pending.player
+  self:_confirm_prompt(pending, true)
   return self:_process(pending, false)
 end
 
@@ -830,6 +866,24 @@ function Purchase:cancel_pending(account_id)
   for key, item in pairs(self._outbox) do
     if item.account_id == account_id then
       self:_remove_outbox_item(key)
+    end
+  end
+  local history = self._history[account_id]
+  if history ~= nil then
+    for raw_goods_id, candidates in pairs(history) do
+      local first = candidates[1]
+      if first ~= nil and first.phase == nil then
+        table.remove(candidates, 1)
+      end
+      for _, candidate in ipairs(candidates) do
+        candidate.player = nil
+      end
+      if #candidates == 0 then
+        history[raw_goods_id] = nil
+      end
+    end
+    if next(history) == nil then
+      self._history[account_id] = nil
     end
   end
   local pending = self._pending[account_id]

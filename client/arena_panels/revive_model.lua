@@ -120,6 +120,7 @@ end
 ---@field _pending_revive_request_id string?
 ---@field _timed_out_requests table<string, string>
 ---@field _last_snapshot_tick number?
+---@field _local_entity_id integer?
 ---@field _revive_confirmed_tick number?
 ---@field _remaining_confirmed_tick number?
 ---@field _shop_confirmed_tick table
@@ -293,6 +294,7 @@ function ReviveModel:update(source)
   end
   local local_player = type(source) == "table" and source.local_player or nil
   if type(local_player) ~= "table" then
+    self._local_entity_id = nil
     if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
       self._revive_confirmed_tick = nil
       backing.visible = false
@@ -306,6 +308,7 @@ function ReviveModel:update(source)
     end
     return self._view
   end
+  self._local_entity_id = local_player.entity_id
 
   if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
     self._revive_confirmed_tick = nil
@@ -442,19 +445,21 @@ function ReviveModel:apply_purchase_result(receipt)
   end
 
   local entry = self._shop_backings[product]
-  if entry ~= nil then
-    local level = receipt.level ~= nil and receipt.level or entry.level
+  if entry ~= nil and receipt.level ~= nil and receipt.level > entry.level then
+    local level = receipt.level
     local max_level = receipt.max_level ~= nil and receipt.max_level or entry.max_level
     entry.level = level
     entry.max_level = max_level
     entry.level_text = level_text_of(level, max_level)
     entry.at_max_level = level >= max_level
     self._shop_confirmed_tick[product] = confirmed_tick
-  end
-  if receipt.revive_remaining_ticks ~= nil then
-    set_countdown(backing, receipt.revive_remaining_ticks)
-    self._remaining_confirmed_tick = confirmed_tick
-    refresh_mode_entries(self)
+    if backing.visible and receipt.revive_remaining_ticks ~= nil
+      and (receipt.entity_id == nil or receipt.entity_id == self._local_entity_id)
+      and receipt.revive_remaining_ticks < backing.remaining_ticks then
+      set_countdown(backing, receipt.revive_remaining_ticks)
+      self._remaining_confirmed_tick = confirmed_tick
+      refresh_mode_entries(self)
+    end
   end
   backing.feedback_text = ReviveConfig.STATUS_PURCHASE_OK
   refresh_shop_entry(self, product)
@@ -472,13 +477,14 @@ function ReviveModel:apply_revive_result(receipt)
   if mode == nil or not valid_request_id(request_id) then
     return false
   end
+  local timed_out = self._timed_out_requests[mode] == request_id
   if mode == self._pending_revive_mode and request_id == self._pending_revive_request_id then
     self._pending_revive_mode = nil
     self._pending_revive_request_id = nil
     if receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT then
       self._timed_out_requests[mode] = request_id
     end
-  elseif receipt.ok == true and self._timed_out_requests[mode] == request_id then
+  elseif receipt.ok == true and timed_out then
     self._timed_out_requests[mode] = nil
   else
     return false
@@ -486,6 +492,11 @@ function ReviveModel:apply_revive_result(receipt)
   local backing = self._backing
   if receipt.ok ~= true then
     backing.feedback_text = ReviveConfig.REVIVE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_REVIVE_FAILED
+    refresh_mode_entries(self)
+    return true
+  end
+  if receipt.entity_id ~= nil and self._local_entity_id ~= nil
+    and (receipt.entity_id < self._local_entity_id or (timed_out and receipt.entity_id == self._local_entity_id)) then
     refresh_mode_entries(self)
     return true
   end

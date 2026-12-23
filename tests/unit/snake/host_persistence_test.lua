@@ -1934,7 +1934,7 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert.are.same({ "original-size", "active-speed" }, account_store.data["acc-1"].processed_request_order)
   end)
 
-  it("同商品连续失败面板不得回流已失败历史", function()
+  it("同商品连续失败面板后原单迟到恰好入账一次", function()
     local account_store, player = spawn_waiting_player(0, 0)
     local commodity = fake.commodity_service
     local function buy(seq, id)
@@ -1956,6 +1956,7 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert(coroutine.resume(prompt_b, 5, "failed-b"))
     assert.are.equal("suspended", coroutine.status(prompt_b))
     assert.are.equal(3, #commodity.prompt_calls)
+    fake:advance_time(16)
     assert(coroutine.resume(prompt_a))
     assert(coroutine.resume(prompt_b))
     assert.are.equal("dead", coroutine.status(prompt_a))
@@ -1966,13 +1967,24 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
 
     commodity:complete_purchase("size", 1, player)
     local record = account_store.data["acc-1"]
-    assert.are.equal(0, record.permanent_levels.SIZE)
-    assert.are.equal(0, #(record.processed_request_order or {}))
-    assert.is_true(has_purchase_error("unexpected_completion"))
+    assert.are.equal(1, record.permanent_levels.SIZE)
+    assert.are.same({ "original-size" }, record.processed_request_order)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(4, #results)
+    local receipt = assert(Protocol.decode_payload(results[4].payload))
+    assert.are.equal("original-size", receipt.request_id)
+    assert.is_true(receipt.ok)
+    local writes = count_store_calls(account_store, "UpdateAsync", "acc-1")
+    commodity:complete_purchase("size", 1, player)
+    assert.are.equal(writes, count_store_calls(account_store, "UpdateAsync", "acc-1"))
+    assert.are.equal(4, #fake:outbound(Protocol.CHANNELS.SHOP))
+    assert.is_false(has_purchase_error("unexpected_completion"))
     buy(6, "after-failed-chain")
     assert.are.equal(4, #commodity.prompt_calls)
     commodity:complete_purchase("size", 1, player)
-    assert.are.same({ "after-failed-chain" }, account_store.data["acc-1"].processed_request_order)
+    record = account_store.data["acc-1"]
+    assert.are.equal(2, record.permanent_levels.SIZE)
+    assert.are.same({ "original-size", "after-failed-chain" }, record.processed_request_order)
   end)
 
   it("待支付超时释放槽位并保留正常宽限期", function()
