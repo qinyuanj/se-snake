@@ -44,7 +44,7 @@ local MIN_FONT_SIZE = 12
 ---@field set_disabled (fun(self: ClientReviveNodeAdapter, disabled: boolean))?
 ---@field on_click (fun(self: ClientReviveNodeAdapter, callback: fun()))?
 
----@class ClientReviveUiFactory
+---@class ClientReviveUiFactory: ClientPanelFactory
 ---@field create_container fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
 ---@field create_label fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
 ---@field create_image fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
@@ -69,6 +69,7 @@ local MIN_FONT_SIZE = 12
 ---@field button ClientReviveNodeAdapter
 
 ---@class ClientRevivePanel: ClientPanelRuntime
+---@field _factory ClientReviveUiFactory
 ---@field _mode_visible SpokeState
 ---@field _width SpokeState
 ---@field _layout_width number?
@@ -744,5 +745,6 @@ function RevivePanel:attach_spoke(builder)
     end
     ReviveProjection.project(panel, effect, graph)
   end)
+end
 
 return RevivePanel

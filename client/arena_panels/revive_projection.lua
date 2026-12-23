@@ -8,7 +8,23 @@ local SHOP_ROWS = ReviveConfig.SHOP_ROWS
 local state = Spoke.State.new
 local expect = PanelRuntime.expect
 
+---@class ClientReviveShopSignals
+---@field level SpokeState
+---@field max_level SpokeState
+---@field price SpokeState
+---@field at_max SpokeState
+---@field pending SpokeState
+---@field unavailable SpokeState
+
 ---@class ClientReviveProjection
+---@field waiting SpokeState
+---@field remaining SpokeState
+---@field total SpokeState
+---@field session_revive_count SpokeState
+---@field pending_mode SpokeState
+---@field feedback SpokeState
+---@field modes SpokeState[]
+---@field shop ClientReviveShopSignals[]
 local ReviveProjection = {}
 ReviveProjection.__index = ReviveProjection
 
@@ -64,6 +80,7 @@ function ReviveProjection:write(model, view)
 end
 
 ---@param builder ClientPanelScope
+---@param mode_visible SpokeState
 function ReviveProjection:attach(builder, mode_visible)
   local function memo(selector)
     return builder:call(Spoke.Memo.new(selector))
@@ -128,6 +145,8 @@ local function button_disabled(panel, button, disabled)
   end
 end
 
+---@param panel ClientRevivePanel
+---@param effect SpokeEffectBuilder
 function ReviveProjection.project(panel, effect, graph)
   local visible = effect:d(graph.visible)
   for _, node in ipairs(panel._visibility_nodes) do
