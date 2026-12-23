@@ -205,10 +205,10 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
   it("create_hud 组装 5 行 HUD 并按引擎左下原点换算顶层与子节点坐标", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
-    assert.is_true(ClientApp.Bootstrap.init())
     assert.is_not_nil(ClientApp.Bootstrap.create_hud)
     local panel = assert(ClientApp.Bootstrap.create_hud())
     assert.is_not_nil(panel)
+    assert.is_nil(ClientApp.Bootstrap.view())
     assert.are.equal(35, #ui.created, "HUD 应经宿主适配入口创建 35 个 EUI 节点")
     for i = 1, #ui.created do
       assert.are.same({ x = 0, y = 0 }, ui.created[i].Anchor, ui.created[i].Name .. " 锚点应为 (0,0)")
@@ -303,10 +303,13 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
 
     local before_count = #ui.created
     assert.is_true(panel:Relayout(1920, 1080))
-    fake:advance_frame(1 / 60)
     assert.are.equal(before_count, #ui.created)
     -- 1920x1080：主卡逻辑 (48,204,264,196)：y_eui = 1080 - 204 - 196 = 680。
     assert.are.same({ x = 48, y = 680 }, card_bg.Position)
+    assert.is_false(card_bg.Visible)
+    panel:Update({ local_entity_id = 7, snakes = { { entity_id = 7, score = 37 } } })
+    assert.is_true(card_bg.Visible)
+    assert.are.equal("37", require_created(ui, "stat_score_value").Text)
     assert.are.same({ x = 264, y = 196 }, card_bg.Size)
     -- 状态卡逻辑 (48,412,264,212)：y_eui = 1080 - 412 - 212 = 456。
     assert.are.same({ x = 48, y = 456 }, status_bg.Position)

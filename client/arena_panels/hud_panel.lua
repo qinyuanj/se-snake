@@ -37,6 +37,7 @@ local EMPTY_TEXT = ""
 ---@field create_label fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field create_image fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
+---@field flush_panel (fun(self: ClientHudUiFactory))?
 
 ---@class ClientHudStatRow
 ---@field caption ClientHudNodeAdapter
@@ -286,10 +287,16 @@ function HudPanel:Update(source)
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
-  return self._model:update(source)
+  local view = self._model:update(source)
+  if self._visible:now() == nil then
+    self._visible:set(true)
+  end
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
+  end
+  return view
 end
 
----整体显隐：进房等待态与阵亡等待态下 HUD 整体隐藏，只在真正入场后常驻。
 ---@param visible boolean
 ---@return boolean
 function HudPanel:set_visible(visible)
@@ -297,6 +304,9 @@ function HudPanel:set_visible(visible)
     error("HudPanel 需先调用 Init", 2)
   end
   self._visible:set(visible == true)
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
+  end
   return true
 end
 
@@ -316,6 +326,9 @@ function HudPanel:Relayout(sw, sh)
     return false
   end
   Spoke.batch(set_resolution, self, sw, sh)
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
+  end
   return true
 end
 
@@ -432,13 +445,17 @@ end
 ---@field call fun(self: ClientPanelScope, epoch: any): any
 
 ---@param builder ClientPanelScope
-function HudPanel:attach_spoke(builder)
+---@param defer_visibility boolean?
+function HudPanel:attach_spoke(builder, defer_visibility)
   assert(self._initialized and not self._spoke_attached)
   self._spoke_attached = true
+  if defer_visibility then
+    self._visible:set(nil)
+  end
   self._model:attach_spoke(builder, function(index, text)
     self._stat_rows[index].value:set_text(text)
   end, function(effect, name, icon)
-    local visible = effect:d(self._visible) and name ~= nil
+    local visible = effect:d(self._visible) == true and name ~= nil
     self._skill_bg:set_visible(visible)
     self._skill_caption:set_visible(visible)
     self._skill_slot_bg:set_visible(visible)
@@ -455,7 +472,7 @@ function HudPanel:attach_spoke(builder)
   end, function(active_rows)
     builder:call(Spoke.Effect.new(function(effect)
       local mask = effect:d(active_rows) or 0
-      local visible = effect:d(self._visible)
+      local visible = effect:d(self._visible) == true
       self._status_bg:set_visible(visible and mask ~= 0)
       for index, row in ipairs(self._status_rows) do
         local shown = visible and mask & (1 << (index - 1)) ~= 0
@@ -477,7 +494,7 @@ function HudPanel:attach_spoke(builder)
     end, layout_changed))
   end)
   builder:call(Spoke.Effect.new(function(effect)
-    local visible = effect:d(self._visible)
+    local visible = effect:d(self._visible) == true
     self._card_bg:set_visible(visible)
     for _, row in ipairs(self._stat_rows) do
       row.caption:set_visible(visible)

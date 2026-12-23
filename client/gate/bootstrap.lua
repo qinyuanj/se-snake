@@ -249,8 +249,15 @@ local function write_constructed_field(node, field, constructor, ...)
 end
 
 local function write_ui_node_field(factory, node, field, setter, ...)
+  if factory._disposed then
+    return
+  end
   local pending = factory._failed_writes[node]
-  if pcall(setter, node, field, ...) then
+  local ok = pcall(setter, node, field, ...)
+  if factory._disposed then
+    return
+  end
+  if ok then
     if pending ~= nil then
       pending[field] = nil
       if next(pending) == nil then
@@ -273,18 +280,25 @@ local function write_ui_field(adapter, field, setter, ...)
   write_ui_node_field(adapter._factory, adapter._node, field, setter, ...)
 end
 
-local function retry_ui_fields(session)
-  for factory in pairs(session.ui_retries) do
-    for node, pending in pairs(factory._failed_writes) do
-      for field, write in pairs(pending) do
-        if pcall(write.setter, node, field, table.unpack(write.args, 1, write.args.n)) then
-          pending[field] = nil
-        end
+local function retry_factory_fields(factory)
+  for node, pending in pairs(factory._failed_writes) do
+    for field, write in pairs(pending) do
+      if factory._disposed then
+        return
       end
-      if next(pending) == nil then
-        factory._failed_writes[node] = nil
+      if pcall(write.setter, node, field, table.unpack(write.args, 1, write.args.n)) then
+        pending[field] = nil
       end
     end
+    if next(pending) == nil then
+      factory._failed_writes[node] = nil
+    end
+  end
+end
+
+local function retry_ui_fields(session)
+  for factory in pairs(session.ui_retries) do
+    retry_factory_fields(factory)
     if next(factory._failed_writes) == nil then
       session.ui_retries[factory] = nil
     end
@@ -711,6 +725,10 @@ end
 ---@field _layout { width: number, height: number }
 ---@field _cleanups ClientCleanup[]
 ---@field _session ClientBootstrapSession?
+---@field _disposed boolean?
+---@field _standalone_tree SpokeTreeInstance?
+---@field _flushing_panel boolean?
+---@field flush_panel (fun(self: ClientEuiUiFactory))?
 ---@field _failed_writes table<any, table<string, { setter: function, args: table }>>
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
@@ -966,12 +984,41 @@ function EuiUiFactory:set_layout_size(screen_width, screen_height)
 end
 
 function EuiUiFactory:dispose()
+  if self._disposed then
+    return true
+  end
+  self._disposed = true
   if self._session ~= nil then
     self._session.ui_retries[self] = nil
   end
   self._failed_writes = {}
   release_all(self._cleanups)
   return true
+end
+
+local function project_standalone_panel(factory, tree)
+  if tree.fault ~= nil then
+    return
+  end
+  retry_factory_fields(factory)
+  if not factory._disposed and tree:has_pending() then
+    tree:flush()
+  end
+end
+
+---@param self ClientEuiUiFactory
+local function flush_standalone_panel(self)
+  local tree = self._standalone_tree
+  if tree == nil or self._disposed or self._flushing_panel then
+    return
+  end
+  self._flushing_panel = true
+  local ok, err = pcall(project_standalone_panel, self, tree)
+  self._flushing_panel = false
+  if not ok or tree.fault ~= nil then
+    self:dispose()
+    error(tostring(tree.fault or err), 0)
+  end
 end
 
 local function set_mesh_with_default_skin(unit, mesh_id)
@@ -2195,8 +2242,6 @@ end
 ---@field project_modal boolean?
 ---@field active_ui_mode string?
 ---@field joystick_visible boolean?
----@field manual_panels ClientPanelDock?
----@field manual_panel_count integer
 ---@field ui_retries table<ClientEuiUiFactory, boolean>
 ---@field frame_counter integer
 ---@field camera_vectors table?
@@ -2232,10 +2277,6 @@ local function finish_enter_room(session)
     session.waiting_for_room:set(false)
   end
 end
-
----@class ClientPanelDock
----@field call fun(self: ClientPanelDock, key: string, epoch: any): any
----@field drop fun(self: ClientPanelDock, key: string)
 
 ---@type fun(builder: ClientPanelScope, session: ClientBootstrapSession)
 local install_auto_mount
@@ -2348,7 +2389,6 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       end)
     end
     builder:use(session.channel)
-    session.manual_panels = builder:call(Spoke.Dock.new("client_manual_panels"))
     local command_remote = mount_remote(Protocol.CHANNELS.COMMAND)
     require_mount(type(command_remote.FireServer) == "function" and command_remote or nil, "remote_event_unavailable")
     session.command_remote = command_remote
@@ -2446,7 +2486,6 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       session.leaderboard_toggle = nil
       session.camera_vectors = nil
       session.consume = nil
-      session.manual_panels = nil
     end)
     active_session = session
     pcall(refresh_resolution, session)
@@ -2526,7 +2565,6 @@ function Bootstrap.init(options)
     held_skill = Spoke.State.new(),
     slots_changed = Spoke.Trigger.new(),
     ui_retries = {},
-    manual_panel_count = 0,
     frame_counter = 0,
   }
   local root = ClientSessionRoot.new()
@@ -2667,13 +2705,13 @@ local function resolve_ui_world()
 end
 
 ---@return ClientEuiUiFactory
-local function new_ui_factory(world, parent, width, height)
+local function new_ui_factory(world, parent, width, height, auto_session)
   return setmetatable({
     _parent = parent,
     _world = world,
     _layout = { width = width, height = height },
     _cleanups = {},
-    _session = active_session,
+    _session = auto_session,
     _failed_writes = {},
   }, EuiUiFactory)
 end
@@ -2798,32 +2836,50 @@ end
 
 local function create_panel(parent, create)
   local session = active_session
-  if session == nil or session.manual_panels == nil then
-    return nil, "not_initialized"
-  end
-  local dock = session.manual_panels
   local factory, err = resolve_ui_factory(parent, session)
   if factory == nil then
     return nil, err
   end
-  local panel
-  local epoch = Spoke.LambdaEpoch.new(function(scope)
-    scope:use(factory)
-    panel = create(session, factory)
+  local ok, result = pcall(function()
+    local panel = create(session, factory)
     if panel.attach_spoke ~= nil then
-      panel:attach_spoke(scope)
+      local epoch = Spoke.LambdaEpoch.new(function(scope)
+        panel:attach_spoke(scope, true)
+      end)
+      local tree, fault = Spoke.SpokeTree.spawn_manual(epoch, nil, { rollback_on_error = true })
+      if fault ~= nil then
+        error(tostring(fault), 0)
+      end
+      factory._standalone_tree = tree
+      factory.flush_panel = flush_standalone_panel
+      retain(factory._cleanups, function(owner)
+        owner._standalone_tree = nil
+        tree:dispose()
+      end, factory)
     end
-    layout_and_sync_panel(panel, session, factory._layout.width, factory._layout.height)
+    if session ~= nil and active_session == session then
+      retain(session.cleanups, EuiUiFactory.dispose, factory)
+    end
+    if session == nil or active_session == session then
+      layout_and_sync_panel(panel, session, factory._layout.width, factory._layout.height)
+      if factory.flush_panel ~= nil then
+        factory:flush_panel()
+      end
+    end
+    return panel
   end)
-  session.manual_panel_count = session.manual_panel_count + 1
-  local key = tostring(session.manual_panel_count)
-  local ok, mount_err = pcall(dock.call, dock, key, epoch)
   if not ok then
-    dock:drop(key)
-    return nil, tostring(mount_err)
+    factory:dispose()
+    return nil, tostring(result)
   end
-  flush_control(session)
-  return panel
+  if session ~= nil and active_session == session and not factory._disposed then
+    flush_control(session)
+  end
+  if factory._disposed or (session ~= nil and active_session ~= session) then
+    factory:dispose()
+    return nil, "panel_disposed"
+  end
+  return result
 end
 
 function Bootstrap.create_hud(parent)
@@ -2946,7 +3002,7 @@ install_auto_mount = function(builder, session)
 
   local function mount_ui(slot, parent, scope)
     local width, height = width_state:now(), height_state:now()
-    local factory = scope:use(new_ui_factory(assert(resolve_ui_world(), "ui_unavailable"), parent, width, height))
+    local factory = scope:use(new_ui_factory(assert(resolve_ui_world(), "ui_unavailable"), parent, width, height, session))
     local resource, knob = slot.create(session, factory, scope)
     assert(resource, knob or "ui_slot_unavailable")
     if slot.key == "hud_panel" or slot.key == "color_panel" then

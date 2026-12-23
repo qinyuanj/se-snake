@@ -45,6 +45,7 @@ local PORTRAIT_COLUMNS = 3
 ---@field create_image fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field create_button fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field set_layout_size (fun(self: ClientColorUiFactory, screen_width: number, screen_height: number))?
+---@field flush_panel (fun(self: ClientColorUiFactory))?
 
 ---@class ClientColorOptionNodes
 ---@field card ClientColorNodeAdapter
@@ -270,7 +271,14 @@ function ColorPanel:Update(source)
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
-  return self._model:update(source)
+  local view = self._model:update(source)
+  if self._visible:now() == nil then
+    self._visible:set(true)
+  end
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
+  end
+  return view
 end
 
 ---@param color_index integer
@@ -280,8 +288,12 @@ function ColorPanel:begin_select(color_index, request_id)
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
-  if not self._visible:now() or not self._model:begin_select(color_index, request_id) then
+  if self._visible:now() == false or not self._model:begin_select(color_index, request_id) then
     return false
+  end
+  self._visible:set(true)
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
   end
   return true
 end
@@ -289,6 +301,9 @@ end
 function ColorPanel:set_visible(visible)
   assert(self._initialized, "ColorPanel 需先调用 Init")
   self._visible:set(visible == true)
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
+  end
 end
 
 local function set_resolution(panel, width, height)
@@ -307,6 +322,9 @@ function ColorPanel:Relayout(sw, sh)
     return false
   end
   Spoke.batch(set_resolution, self, sw, sh)
+  if self._factory.flush_panel ~= nil then
+    self._factory:flush_panel()
+  end
   return true
 end
 
@@ -406,9 +424,13 @@ local function relayout(self, sw, sh)
 end
 
 ---@param builder ClientPanelScope
-function ColorPanel:attach_spoke(builder)
+---@param defer_visibility boolean?
+function ColorPanel:attach_spoke(builder, defer_visibility)
   assert(self._initialized and not self._spoke_attached)
   self._spoke_attached = true
+  if defer_visibility then
+    self._visible:set(nil)
+  end
   ---@type integer?
   local previous
   self._model:attach_spoke(builder, self._visible, function(visible)

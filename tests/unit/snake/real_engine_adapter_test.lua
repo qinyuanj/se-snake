@@ -1639,7 +1639,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(nodes, #engine.nodes)
   end)
 
-  it("公开创建的 HUD 与选色仅在宿主出口冲刷并随会话释放", function()
+  it("公开创建的 HUD 与选色立即投影并随会话释放", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
@@ -1656,7 +1656,7 @@ describe("真实引擎宿主接入与入口启动", function()
       listener_score = score.Text
     end))
     push_known_snake_snapshot(fake, 10, 20)
-    assert.are.equal("0", listener_score)
+    assert.are.equal("41", listener_score)
     assert.are.equal("41", score.Text)
 
     local setter_score, setter_color
@@ -1672,8 +1672,8 @@ describe("真实引擎宿主接入与入口启动", function()
       end,
     })
     fake:advance_frame(1 / 60)
-    assert.are.equal("41", setter_score)
-    assert.is_true(setter_color)
+    assert.are.equal("42", setter_score)
+    assert.is_false(setter_color)
     assert.are.equal("42", score.Text)
     assert.is_false(color_mask.Visible)
 
@@ -1695,6 +1695,87 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
     fake:advance_frame(1 / 60)
     assert.are.equal(0, writes)
+  end)
+
+  it("公开构造在下行回调重入释放时返回 panel_disposed", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local bootstrap = ClientApp.Bootstrap
+    assert.is_true(bootstrap.init({ local_account_id = "acc-1" }))
+    local received, disposed = {}, false
+    assert(bootstrap.on_message(function(message)
+      received[#received + 1] = message.seq
+      if message.seq == 1 then
+        push_known_snake_snapshot(fake, 10, 20, false, 2)
+      else
+        disposed = bootstrap.dispose()
+      end
+    end))
+    push_known_snake_snapshot(fake, 10, 20, false, 1)
+    assert.are.same({ 1 }, received)
+
+    local panel, err = bootstrap.create_hud()
+    assert.are.same({ 1, 2 }, received)
+    assert.is_true(disposed)
+    assert.is_true(assert(find_node(engine, "hud_card_bg")).removed_from_parent)
+    assert.is_nil(panel)
+    assert.are.equal("panel_disposed", err)
+  end)
+
+  it("手动 HUD 隐藏持续失败也不阻挡自动选色退出", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local bootstrap = ClientApp.Bootstrap
+    assert.is_true(bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local automatic = assert(find_node(engine, "hud_card_bg"))
+    local color = assert(find_node(engine, "color_modal_mask"))
+    local joystick = assert(find_node(engine, "joystick_move"))
+    assert.is_true(color.Visible)
+    assert.is_false(automatic.Visible)
+    assert.is_false(joystick.Visible)
+
+    local parent = {}
+    local hud = assert(bootstrap.create_hud(parent))
+    local manual
+    for _, node in ipairs(engine.nodes) do
+      if node.Name == "hud_card_bg" and node.Parent == parent then
+        manual = node
+        break
+      end
+    end
+    assert(manual)
+    hud:set_visible(true)
+    fake:advance_frame(1 / 60)
+    assert.is_true(manual.Visible)
+    manual.Visible = nil
+    local hide_attempts, fail_hide = 0, true
+    setmetatable(manual, {
+      __index = { Visible = true },
+      __newindex = function(node, key, value)
+        if key == "Visible" and value == false then
+          hide_attempts = hide_attempts + 1
+          if fail_hide then error("引擎拒绝隐藏独立 HUD") end
+        end
+        rawset(node, key, value)
+      end,
+    })
+    hud:set_visible(false)
+    fake:advance_frame(1 / 60)
+    assert.is_true(hide_attempts > 0)
+    assert.is_true(manual.Visible)
+
+    push_known_snake_snapshot(fake, 10, 20)
+    assert.is_false(color.Visible)
+    assert.is_true(automatic.Visible)
+    assert.is_true(joystick.Visible)
+    fake:advance_frame(1 / 60)
+    assert.is_true(manual.Visible)
+    assert.is_true(automatic.Visible)
+    assert.is_true(joystick.TouchEnabled)
+
+    fail_hide = false
+    hud:set_visible(false)
+    assert.is_false(manual.Visible)
   end)
 
   it("下行 drain 固定批次尾界并在监听器 dispose 后停止", function()
