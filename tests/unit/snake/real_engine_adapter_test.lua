@@ -2374,7 +2374,12 @@ describe("真实引擎宿主接入与入口启动", function()
     end
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
     assert.are.equal("复活倒计时", assert(find_node(engine, "revive_countdown_caption")).Text)
-    assert.are.equal("复活商城", assert(find_node(engine, "revive_shop_title")).Text)
+    local shop_title = assert(find_node(engine, "revive_shop_title"))
+    assert.are.equal("", shop_title.Text)
+    assert.are.same({ revive_countdown_caption = 1, revive_shop_title = 1 }, writes)
+
+    fake:advance_frame(1 / 60)
+    assert.are.equal("复活商城", shop_title.Text)
     assert.are.same({ revive_countdown_caption = 1, revive_shop_title = 2 }, writes)
   end)
 
