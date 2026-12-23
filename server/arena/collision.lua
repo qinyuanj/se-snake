@@ -226,34 +226,15 @@ end
 
 local KILL_DISTANCE_TIE_EPSILON_SQ = 1e-12
 
-local function is_better_killer(distance_sq_m, killer_id, best_distance_sq_m, best_killer_id)
-  if best_killer_id == 0 then
-    return true
-  end
-  if distance_sq_m < best_distance_sq_m - KILL_DISTANCE_TIE_EPSILON_SQ then
-    return true
-  end
-  if distance_sq_m > best_distance_sq_m + KILL_DISTANCE_TIE_EPSILON_SQ then
-    return false
-  end
-  return killer_id < best_killer_id
-end
-
-local function settle_head_on_head(grid, snakes, capacity, tick)
+local function scan_head_contacts(grid, snakes, capacity, tick, choose_killers)
   local head_head = grid.head_head
   local head_next = grid.head_next
   local head_contact_radius_m = MAX_HEAD_RADIUS_M * 2
   local death_flag = grid.head_death_flag
-  local best_distance_sq = grid.head_best_distance_sq
+  local min_distance_sq = grid.head_best_distance_sq
   local best_killer_id = grid.head_best_killer_id
   local best_killer_slot = grid.head_best_killer_slot
   local pair_count = 0
-  for i = 1, capacity do
-    death_flag[i] = false
-    best_distance_sq[i] = math.huge
-    best_killer_id[i] = 0
-    best_killer_slot[i] = 0
-  end
   for i = 1, capacity do
     local first = snakes[i]
     if first ~= nil
@@ -289,31 +270,57 @@ local function settle_head_on_head(grid, snakes, capacity, tick)
           and not Collision.is_invulnerable(second, tick)
           and Collision.head_on_head_contact(first, second, tick)
         then
-          death_flag[i] = true
-          death_flag[candidate_slot] = true
           local dx_m = first.x_m - second.x_m
           local dy_m = first.y_m - second.y_m
           local distance_sq_m = dx_m * dx_m + dy_m * dy_m
-          local first_killer_id = second.entity_id
-          if is_better_killer(distance_sq_m, first_killer_id, best_distance_sq[i], best_killer_id[i]) then
-            best_distance_sq[i] = distance_sq_m
-            best_killer_id[i] = first_killer_id
-            best_killer_slot[i] = candidate_slot
+          if choose_killers then
+            local second_killer_id = second.entity_id
+            if distance_sq_m <= min_distance_sq[i] + KILL_DISTANCE_TIE_EPSILON_SQ
+              and (best_killer_id[i] == 0 or second_killer_id < best_killer_id[i])
+            then
+              best_killer_id[i] = second_killer_id
+              best_killer_slot[i] = candidate_slot
+            end
+            local first_killer_id = first.entity_id
+            if distance_sq_m <= min_distance_sq[candidate_slot] + KILL_DISTANCE_TIE_EPSILON_SQ
+              and (best_killer_id[candidate_slot] == 0 or first_killer_id < best_killer_id[candidate_slot])
+            then
+              best_killer_id[candidate_slot] = first_killer_id
+              best_killer_slot[candidate_slot] = i
+            end
+          else
+            death_flag[i] = true
+            death_flag[candidate_slot] = true
+            if distance_sq_m < min_distance_sq[i] then
+              min_distance_sq[i] = distance_sq_m
+            end
+            if distance_sq_m < min_distance_sq[candidate_slot] then
+              min_distance_sq[candidate_slot] = distance_sq_m
+            end
+            pair_count = pair_count + 1
           end
-          local second_killer_id = first.entity_id
-          if is_better_killer(distance_sq_m, second_killer_id, best_distance_sq[candidate_slot], best_killer_id[candidate_slot]) then
-            best_distance_sq[candidate_slot] = distance_sq_m
-            best_killer_id[candidate_slot] = second_killer_id
-            best_killer_slot[candidate_slot] = i
-          end
-          pair_count = pair_count + 1
         end
       end
     end
   end
-  if pair_count == 0 then
+  return pair_count
+end
+
+local function settle_head_on_head(grid, snakes, capacity, tick)
+  local death_flag = grid.head_death_flag
+  local min_distance_sq = grid.head_best_distance_sq
+  local best_killer_id = grid.head_best_killer_id
+  local best_killer_slot = grid.head_best_killer_slot
+  for i = 1, capacity do
+    death_flag[i] = false
+    min_distance_sq[i] = math.huge
+    best_killer_id[i] = 0
+    best_killer_slot[i] = 0
+  end
+  if scan_head_contacts(grid, snakes, capacity, tick, false) == 0 then
     return
   end
+  scan_head_contacts(grid, snakes, capacity, tick, true)
   local cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD
   for i = 1, capacity do
     if death_flag[i] then

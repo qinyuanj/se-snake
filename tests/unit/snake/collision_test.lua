@@ -1188,4 +1188,101 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
     assert.are.same({ ["acc-a"] = 2, ["acc-b"] = 1 }, delta_by_account)
     assert_no_repeat_settlement(sim)
   end)
+
+  it("链式近容差归属锚定最小距离且不随槽位顺序改变", function()
+    local target_tick = 110
+    local angle = math.rad(72)
+    local radius = 0.91
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    local function radial(r, rad, spawn_tick)
+      local heading = rad > 0 and rad - math.pi or rad + math.pi
+      return { r * math.cos(rad), r * math.sin(rad), heading, spawn_tick or 1 }
+    end
+    local specs = {
+      ["acc-a"] = { 0, 0, 0, 1 },
+      ["acc-b"] = radial(radius, 0, 2),
+      ["acc-c"] = radial(radius + 4e-13, angle),
+      ["acc-d"] = radial(radius + 8e-13, -angle),
+      ["acc-x"] = { 35, 35, 0, 1 },
+    }
+    local function run(leave_before)
+      local values = {}
+      local function reserve(account)
+        local spec = specs[account]
+        local moved = (target_tick - spec[4]) * step_m
+        values[#values + 1] = spec[3]
+        values[#values + 1] = spec[1] - math.cos(spec[3]) * moved
+        values[#values + 1] = spec[2] - math.sin(spec[3]) * moved
+      end
+      local join_order = { "acc-x", "acc-d", "acc-c", "acc-a" }
+      for _, account in ipairs(join_order) do
+        reserve(account)
+      end
+      reserve("acc-b")
+      local index = 0
+      local rng = {
+        range_float = function(_, min_value, max_value)
+          index = index + 1
+          local value = values[index] or min_value
+          assert(value >= min_value and value <= max_value)
+          return value
+        end,
+        range_int = function(_, min_value)
+          return min_value
+        end,
+      }
+      local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+      for i, account in ipairs(join_order) do
+        spawn_snake(sim, account, i)
+      end
+      assert.are.equal(SPAWN_TICK, sim:step())
+      sim:drain_events()
+      if leave_before then
+        assert.is_true(sim:leave("acc-x"))
+      end
+      spawn_snake(sim, "acc-b", 5, SPAWN_TICK + 1)
+      assert.are.equal(SPAWN_TICK + 1, sim:step())
+      sim:drain_events()
+      if not leave_before then
+        assert.is_true(sim:leave("acc-x"))
+      end
+      for tick = SPAWN_TICK + 2, target_tick - 1 do
+        assert.are.equal(tick, sim:step())
+        assert.are.equal(0, #events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH))
+      end
+      local entity_of, account_of = {}, {}
+      for _, snake in ipairs(sim:snapshot().snakes) do
+        account_of[snake.entity_id] = snake.account_id
+        entity_of[snake.account_id] = snake.entity_id
+      end
+      assert.is_true(entity_of["acc-d"] < entity_of["acc-c"] and entity_of["acc-c"] < entity_of["acc-b"])
+      assert.are.equal(target_tick, sim:step())
+      local killer_by_victim, _, after = settlement_of(sim:drain_events(), account_of)
+      assert.are.equal(target_tick + 1, sim:step())
+      assert.are.equal(0, #events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH))
+      return killer_by_victim, entity_of, after
+    end
+    local first, ids_first, pos_first = run(false)
+    local second, ids_second, pos_second = run(true)
+    assert.are.same(ids_first, ids_second)
+    assert.are.same(first, second)
+    for _, account in ipairs({ "acc-a", "acc-b", "acc-c", "acc-d" }) do
+      assert.are.equal(pos_first[account].x_m, pos_second[account].x_m)
+      assert.are.equal(pos_first[account].y_m, pos_second[account].y_m)
+    end
+    local function dist_sq(other)
+      local dx = pos_first["acc-a"].x_m - pos_first[other].x_m
+      local dy = pos_first["acc-a"].y_m - pos_first[other].y_m
+      return dx * dx + dy * dy
+    end
+    local ab_sq, ac_sq, ad_sq = dist_sq("acc-b"), dist_sq("acc-c"), dist_sq("acc-d")
+    assert.is_true(ac_sq > ab_sq and ad_sq > ac_sq)
+    assert.is_true(ac_sq - ab_sq < 1e-12 and ad_sq - ac_sq < 1e-12 and ad_sq - ab_sq > 1e-12)
+    assert.are.same({
+      ["acc-a"] = "acc-c",
+      ["acc-b"] = "acc-a",
+      ["acc-c"] = "acc-a",
+      ["acc-d"] = "acc-a",
+    }, first)
+  end)
 end)
