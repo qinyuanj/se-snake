@@ -118,7 +118,7 @@ end
 local function effective_visible(node)
   local current = node
   while current ~= nil and current.kind ~= "EUIRootNode" do
-    if current.Visible == false or current.destroyed == true then
+    if current.Visible == false or current.removed_from_parent or current.destroyed then
       return false
     end
     current = current.Parent
@@ -444,7 +444,7 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     local hud = assert(ui.by_name.hud_card_bg)
     assert.is_true(color.Visible)
     assert.is_nil(ui.by_name.revive_modal_bg)
-    assert.is_true(ui.by_name.revive_root.destroyed)
+    assert.is_true(ui.by_name.revive_root.removed_from_parent)
     local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
     snapshots:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100))))
     assert.is_false(color.Visible)
