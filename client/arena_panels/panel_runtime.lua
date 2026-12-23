@@ -1,28 +1,52 @@
 local Spoke = require("common.packages.spoke.api")
 
+---@class ClientPanelWriteSlot
+---@field node table
+---@field method string
+---@field v1 any
+---@field v2 any
+---@field vversion integer
+---@field in_version integer?
+---@field depth integer
+---@field last1 any
+---@field last2 any
+---@field has_ok boolean?
+---@field dirty boolean
+---@field attempted_version integer?
+---@field layout_height number?
+
 ---@class ClientPanelRuntime
 ---@field _spoke_attached boolean?
 ---@field _owned_spoke_tree SpokeTreeInstance?
----@field _projection table
----@field _revision integer
+---@field _projection { by_node: table, slots: ClientPanelWriteSlot[] }
 ---@field _height SpokeState
+---@field _layout_height number?
 ---@field _retry_state SpokeState
+---@field _retry_revision integer?
 ---@field _retry_ports ClientPanelTickPorts?
----@field _in_effect boolean?
----@field _sync_depth integer?
+---@field _in_projection boolean?
+---@field _in_own_flush boolean?
+---@field _projection_error any
 ---@field _disposed boolean?
 ---@field _factory ClientPanelFactory
 ---@field attach_spoke fun(self: any, builder: ClientPanelScope)
+
 ---@class ClientPanelFactory
 ---@field _for_panel (fun(self: table): any)?
----@field _retry_panel_writes (fun(self: table): boolean)?
----@field _panel_writes_clean (fun(self: table): boolean)?
+---@field _manage_panel_writes (fun(self: table))?
 ---@field _slot_key string?
+---@field _panel_projected (fun(self: table))?
 ---@field _stop_panel_writes (fun(self: table))?
 local PanelRuntime = {}
 
 function PanelRuntime.factory(factory)
   return factory._for_panel and factory:_for_panel() or factory
+end
+
+function PanelRuntime.init(panel)
+  if panel._factory._manage_panel_writes ~= nil then
+    panel._factory:_manage_panel_writes()
+  end
 end
 
 ---@param panel ClientPanelRuntime
@@ -35,20 +59,6 @@ function PanelRuntime.dispose(panel)
   panel._owned_spoke_tree = nil
   if tree ~= nil then
     tree:dispose()
-  end
-end
-
----@param panel ClientPanelRuntime
-local function ensure_tree(panel)
-  if not panel._spoke_attached and not panel._disposed then
-    local tree, fault = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
-      panel:attach_spoke(builder)
-    end), nil, { rollback_on_error = true })
-    if fault ~= nil then
-      PanelRuntime.dispose(panel)
-      error(tostring(fault), 0)
-    end
-    panel._owned_spoke_tree = tree
   end
 end
 
@@ -65,134 +75,145 @@ function PanelRuntime.expect(panel, node, method, first, second)
   end
   local slot = fields[method]
   if slot == nil then
-    slot = { node = node, method = method }
+    slot = { node = node, method = method, depth = 0, vversion = 0, dirty = true }
     fields[method] = slot
     projection.slots[#projection.slots + 1] = slot
   end
-  local layout_height = method == "set_position" and panel._height:now() or nil
-  if slot.first ~= first or slot.second ~= second or slot.layout_height ~= layout_height then
-    slot.first, slot.second = first, second
-    slot.layout_height = layout_height
-    slot.pending = true
-    panel._revision = panel._revision + 1
+  local layout_height = method == "set_position" and panel._layout_height or nil
+  if slot.v1 ~= first or slot.v2 ~= second or slot.layout_height ~= layout_height then
+    slot.v1, slot.v2, slot.layout_height = first, second, layout_height
+    slot.vversion = slot.vversion + 1
+    slot.dirty = true
   end
 end
 
-local function reconcile(panel, derive, retry, partition)
-  (partition or derive)(panel)
+local function write_slot(panel, slot)
   repeat
-    local revision = panel._revision
-    for _, slot in ipairs(panel._projection.slots) do
-      if panel._disposed then
-        return
-      end
-      local first, second = slot.first, slot.second
-      local layout_height = slot.layout_height
-      local current = slot.written and slot.last_first == first and slot.last_second == second
-        and slot.last_layout_height == layout_height
-      local in_flight = slot.writing and slot.in_first == first and slot.in_second == second
-        and slot.in_layout_height == layout_height
-      if not current and not in_flight and (retry or slot.pending) then
-        local writing, in_first, in_second, in_layout_height =
-          slot.writing, slot.in_first, slot.in_second, slot.in_layout_height
-        slot.writing, slot.in_first, slot.in_second, slot.in_layout_height = true, first, second, layout_height
-        local ok, result = pcall(slot.node[slot.method], slot.node, first, second)
-        slot.writing, slot.in_first, slot.in_second, slot.in_layout_height =
-          writing, in_first, in_second, in_layout_height
-        if slot.first == first and slot.second == second and slot.layout_height == layout_height then
-          slot.pending = false
-          slot.written = ok and result ~= false
-          if slot.written then
-            slot.last_first, slot.last_second, slot.last_layout_height = first, second, layout_height
-          end
-        elseif ok and result ~= false then
-          slot.written, slot.pending = false, true
-        end
-      end
-      if revision ~= panel._revision then
-        break
-      end
-    end
-    if revision == panel._revision then
+    local version = slot.vversion
+    if slot.in_version == version then
       return
     end
-    derive(panel)
+    local previous = slot.in_version
+    slot.in_version = version
+    slot.depth = slot.depth + 1
+    slot.attempted_version = version
+    local first, second = slot.v1, slot.v2
+    local ok, result = pcall(slot.node[slot.method], slot.node, first, second)
+    slot.depth = slot.depth - 1
+    slot.in_version = previous
+    local current = version == slot.vversion
+    slot.has_ok = current and ok and result ~= false
+    slot.dirty = not slot.has_ok
+    if slot.has_ok then
+      slot.last1, slot.last2 = first, second
+    end
+    if current then
+      return
+    end
   until panel._disposed
 end
 
-local function clean(panel)
-  if panel._disposed then
-    return false
-  end
-  if panel._factory._panel_writes_clean ~= nil then
-    return panel._factory:_panel_writes_clean()
-  end
+local function reconcile(panel, retry)
   for _, slot in ipairs(panel._projection.slots) do
-    if not slot.written and not slot.writing then
-      return false
+    if panel._disposed then return end
+    local cached = slot.depth == 0 and not slot.dirty and slot.has_ok
+      and slot.last1 == slot.v1 and slot.last2 == slot.v2
+    if not cached and (retry or slot.depth > 0 or slot.attempted_version ~= slot.vversion) then
+      write_slot(panel, slot)
     end
+  end
+end
+
+function PanelRuntime.clean(panel)
+  if panel._disposed or panel._projection_error ~= nil then return false end
+  for _, slot in ipairs(panel._projection.slots) do
+    if slot.dirty and slot.depth == 0 then return false end
   end
   return true
 end
 
-function PanelRuntime.sync(panel, derive)
-  if panel._disposed then
-    return false
-  end
-  ensure_tree(panel)
-  local depth = panel._sync_depth or 0
-  panel._sync_depth = depth + 1
-  reconcile(panel, derive, panel._factory._slot_key == nil)
-  panel._sync_depth = depth
-  if depth > 0 then
-    return clean(panel)
-  end
-  if not clean(panel) and not panel._disposed and not panel._in_effect and panel._factory._slot_key == nil then
-    panel._retry_state:set(panel._retry_state:now() + 1)
-    if panel._retry_ports ~= nil then
-      panel._retry_ports:request_tick()
+function PanelRuntime.hidden(panel)
+  local has_visibility = false
+  for _, slot in ipairs(panel._projection.slots) do
+    if slot.method == "set_visible" then
+      if slot.v1 ~= false or slot.dirty or slot.depth > 0 then return false end
+      has_visibility = true
     end
+  end
+  return has_visibility
+end
+
+function PanelRuntime.request_retry(panel)
+  if panel._retry_ports ~= nil and not panel._disposed and not PanelRuntime.clean(panel) then
+    panel._retry_state:set(panel._retry_state:now() + 1)
+    panel._retry_ports:request_tick()
+  end
+end
+
+local function project_slots(panel, derive, input, retry)
+  derive(panel, input)
+  reconcile(panel, retry)
+end
+
+local function project(panel, derive, input, retry)
+  local notify = panel._factory._panel_projected
+  local hidden = notify ~= nil and PanelRuntime.hidden(panel)
+  local previous = panel._in_projection
+  panel._in_projection = true
+  local ok, err = pcall(project_slots, panel, derive, input, retry)
+  panel._in_projection = previous
+  panel._projection_error = not ok and err or nil
+  if notify ~= nil and not panel._disposed and not hidden and PanelRuntime.hidden(panel) then
+    notify(panel._factory)
+  end
+end
+
+function PanelRuntime.sync(panel, fallback)
+  if panel._disposed then return false end
+  if panel._in_projection or panel._in_own_flush then
+    project(panel, fallback, nil, true)
+    return PanelRuntime.clean(panel)
+  end
+  if not panel._spoke_attached then
+    local tree, fault = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      panel:attach_spoke(builder)
+    end), nil, { rollback_on_error = true })
+    if fault ~= nil then error(tostring(fault), 0) end
+    panel._owned_spoke_tree = tree
   end
   local tree = panel._owned_spoke_tree
-  if tree ~= nil and tree:has_pending() and not panel._in_effect then
-    tree:flush()
+  if tree == nil then
+    if panel._factory._slot_key == nil then PanelRuntime.request_retry(panel) end
+    return true
   end
-  if tree ~= nil and tree.fault ~= nil then
-    error(tostring(tree.fault), 0)
+  if panel._projection_error ~= nil then PanelRuntime.request_retry(panel) end
+  if tree:has_pending() then
+    local previous = panel._in_own_flush
+    panel._in_own_flush = true
+    local ok, err = pcall(tree.flush, tree)
+    panel._in_own_flush = previous
+    if not ok or tree.fault ~= nil then error(tostring(tree.fault or err), 0) end
   end
-  return clean(panel)
+  if not PanelRuntime.clean(panel) and not panel._disposed and panel._projection_error == nil then
+    local previous = panel._in_projection
+    panel._in_projection = true
+    local ok, err = pcall(reconcile, panel, true)
+    panel._in_projection = previous
+    if not ok then error(err, 0) end
+  end
+  return PanelRuntime.clean(panel)
 end
 
-function PanelRuntime.effect(panel, builder, observe, derive, partition)
-  builder:call(Spoke.Effect.new(function(effect)
-    if not panel._disposed then
-      observe(effect)
-      panel._in_effect = true
-      reconcile(panel, derive, false, partition)
-      panel._in_effect = false
-    end
-  end))
-end
-
-function PanelRuntime.attach(panel, builder, derive)
+function PanelRuntime.effect(panel, builder, derive)
   panel._spoke_attached = true
   panel._retry_ports = builder:ports()
-  if panel._factory._slot_key ~= nil then
-    return
-  end
-  local retry_revision = panel._retry_state:now()
+  panel._retry_revision = panel._retry_state:now()
   builder:call(Spoke.Effect.new(function(effect)
+    if panel._disposed then return end
     local revision = effect:d(panel._retry_state)
-    if not panel._disposed and retry_revision ~= revision then
-      retry_revision = revision
-      panel._in_effect = true
-      if panel._factory._retry_panel_writes ~= nil then
-        panel._factory:_retry_panel_writes()
-      else
-        reconcile(panel, derive, true)
-      end
-      panel._in_effect = false
-    end
+    local retry = revision ~= panel._retry_revision
+    panel._retry_revision = revision
+    project(panel, derive, effect, retry)
   end))
 end
 

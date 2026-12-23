@@ -476,11 +476,15 @@ end
 
 ---@param source table?
 ---@return table
-function RevivePanel:Update(source)
+function RevivePanel:_update_model(source)
   if not self._initialized then
     error("RevivePanel 需先调用 Init", 2)
   end
-  local view = self._model:update(source)
+  return self._model:update(source)
+end
+
+function RevivePanel:Update(source)
+  local view = self:_update_model(source)
   apply_view(self, view)
   return view
 end
@@ -541,11 +545,15 @@ end
 
 ---@param message table?
 ---@return boolean
-function RevivePanel:apply_receipt(message)
+function RevivePanel:_apply_receipt_model(message)
   if not self._initialized then
     error("RevivePanel 需先调用 Init", 2)
   end
-  local ok = self._model:apply_receipt(message)
+  return self._model:apply_receipt(message)
+end
+
+function RevivePanel:apply_receipt(message)
+  local ok = self:_apply_receipt_model(message)
   if ok then
     apply_view(self, self._model:view())
   end

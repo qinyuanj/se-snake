@@ -128,7 +128,6 @@ function ColorPanel.new(factory, options)
     _modal_rect = Layout.new_rect(),
     _options = {},
     _projection = PanelRuntime.new_projection(),
-    _revision = 0,
     _retry_state = Spoke.State.new(0),
     _visible = Spoke.State.new(),
     _width = Spoke.State.new(0),
@@ -141,6 +140,7 @@ function ColorPanel:Init()
   if self._initialized or self._disposed then
     return self
   end
+  PanelRuntime.init(self)
   local factory = self._factory
   local modal_mask = require_node(factory:create_image("color_modal_mask", {
     image = Tokens.ASSET.MODAL_MASK,
@@ -317,6 +317,9 @@ function ColorPanel:set_visible(visible)
 end
 
 ColorPanel.dispose = PanelRuntime.dispose
+ColorPanel._projection_clean = PanelRuntime.clean
+ColorPanel._projection_hidden = PanelRuntime.hidden
+ColorPanel._request_projection_retry = PanelRuntime.request_retry
 
 local function set_resolution(panel, width, height)
   panel._width:set(width)
@@ -341,9 +344,6 @@ function ColorPanel:Relayout(sw, sh)
 end
 
 local function relayout(self, sw, sh)
-  if self._factory.set_layout_size ~= nil then
-    self._factory:set_layout_size(sw, sh)
-  end
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
@@ -439,20 +439,17 @@ local function modal_visible(visible, confirmed)
   return visible == true and confirmed == nil
 end
 
-local function derive_layout(self)
-  local width, height = self._width:now(), self._height:now()
+local function project_layout(self, width, height)
   if (self._layout_width ~= width or self._layout_height ~= height) and valid_resolution(width) and valid_resolution(height) then
+    if self._factory.set_layout_size ~= nil then self._factory:set_layout_size(width, height) end
+    self._layout_height = height
     relayout(self, width, height)
-    self._layout_width, self._layout_height = width, height
+    self._layout_width = width
   end
 end
 
-local function derive_content(self)
-  local pending, confirmed = self._model._pending_state:now(), self._model._confirmed_state:now()
-  local visible = modal_visible(self._visible:now(), confirmed)
+local function project_content(self, visible, disabled, selected, text)
   project_visibility(self, visible)
-  local disabled = not visible or pending ~= nil
-  local selected = ColorModel.selected_color(pending, confirmed)
   for index, option in ipairs(self._options) do
     if option.swatch.set_disabled ~= nil then
       PanelRuntime.expect(self, option.swatch, "set_disabled", disabled)
@@ -465,12 +462,15 @@ local function derive_content(self)
       PanelRuntime.expect(self, option.card, "set_rgba", rgba)
     end
   end
-  PanelRuntime.expect(self, self._status, "set_text", ColorModel.status_text(pending, confirmed))
+  PanelRuntime.expect(self, self._status, "set_text", text)
 end
 
 project = function(self)
-  derive_layout(self)
-  derive_content(self)
+  local pending, confirmed = self._model._pending_state:now(), self._model._confirmed_state:now()
+  local visible = modal_visible(self._visible:now(), confirmed)
+  project_layout(self, self._width:now(), self._height:now())
+  project_content(self, visible, not visible or pending ~= nil, ColorModel.selected_color(pending, confirmed),
+    ColorModel.status_text(pending, confirmed))
 end
 
 ---@param builder ClientPanelScope
@@ -487,16 +487,12 @@ function ColorPanel:attach_spoke(builder)
   local text = builder:call(Spoke.Memo.new(function(memo)
     return ColorModel.status_text(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
   end))
-  PanelRuntime.effect(self, builder, function(effect)
-    effect:d(self._width)
-    effect:d(self._height)
-  end, project, derive_layout)
-  PanelRuntime.effect(self, builder, function(effect)
-    effect:d(visible)
-    effect:d(selected)
-    effect:d(text)
-  end, project, derive_content)
-  PanelRuntime.attach(self, builder, project)
+  PanelRuntime.effect(self, builder, function(panel, effect)
+    local shown = effect:d(visible)
+    local pending = effect:d(panel._model._pending_state)
+    project_layout(panel, effect:d(panel._width), effect:d(panel._height))
+    project_content(panel, shown, not shown or pending ~= nil, effect:d(selected), effect:d(text))
+  end)
 end
 
 ---@return table

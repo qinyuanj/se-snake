@@ -268,10 +268,11 @@ local function update_states(model, snake)
   statuses[6]:set(math.max(0, buffs.protection_ticks or 0))
 end
 
-function HudModel:active_status_mask()
+function HudModel:active_status_mask(memo)
   local mask = 0
   for index, state in ipairs(self._statuses) do
-    local value = state:now()
+    local value
+    if memo == nil then value = state:now() else value = memo:d(state) end
     if value == true or (type(value) == "number" and value > 0) then
       mask = mask | (1 << (index - 1))
     end

@@ -65,7 +65,7 @@ local function install_fake_ui(fake, resolution)
         __index = node,
         __newindex = function(_, key, value)
           if ui.on_write ~= nil then
-            ui.on_write(node.Name, key, value)
+            ui.on_write(node.Name, key, value, node)
           end
           node[key] = value
         end,
@@ -584,7 +584,12 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     snake.score = 2
     assert.are.equal(2, hud:Update(source).score)
     assert.are.equal("1", score.Text)
+    assert.are.equal(0, attempts)
+    tree:flush()
+    assert.are.equal(1, attempts)
+    assert.are.equal("1", score.Text)
     reject = false
+    hud:Update(source)
     tree:flush()
     assert.is_nil(tree.fault)
     assert.are.equal(2, hud:view().score)
@@ -629,6 +634,70 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.are.equal(1, attempts)
     hud:dispose()
   end)
+
+  it("HUD 积分 ABA 外层写后抛错，返回与后续同值更新均保留最新积分", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = false }))
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local function update(score)
+      hud:Update({ local_entity_id = 7, snakes = { { entity_id = 7, score = score } } })
+    end
+    update(1)
+    local score = require_created(ui, "stat_score_value")
+    local nested, writes = nil, 0
+    ui.on_write = function(name, field, value, backing)
+      if name ~= "stat_score_value" or field ~= "Text" then return end
+      writes = writes + 1
+      if value == "2" then
+        update(1)
+        nested = score.Text
+        backing.Text = value
+        error("宿主写入旧积分后抛错")
+      end
+    end
+    update(2)
+    assert.are.equal("1", nested)
+    assert.are.equal("1", score.Text)
+    assert.are.equal(1, hud:view().score)
+    local converged = writes
+    update(1)
+    fake:advance_frame(1 / 60)
+    assert.are.equal("1", score.Text)
+    assert.are.equal(converged, writes)
+  end)
+
+  for _, case in ipairs({
+    { "HUD", ClientApp.Bootstrap.create_hud, "hud_card_bg", "stat_score_value" },
+    { "选色", ClientApp.Bootstrap.create_color_panel, "color_modal_mask", "color_4_button_text" },
+  }) do
+    it(case[1] .. " 显隐 ABA 外层拒写后不重放旧隐藏", function()
+      local ui
+      ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+      local panel = assert(case[2]())
+      panel:Update({ snakes = {} })
+      local root, child = require_created(ui, case[3]), require_created(ui, case[4])
+      assert.is_true(root.Visible)
+      assert.is_true(child.Visible)
+      local rejects, nested = 0, nil
+      ui.on_write = function(name, field, value)
+        if name == case[3] and field == "Visible" and not value then
+          rejects = rejects + 1
+          panel:set_visible(true)
+          nested = { root.Visible, child.Visible }
+          error("宿主拒绝旧隐藏")
+        end
+      end
+      panel:set_visible(false)
+      assert.are.same({ true, true }, nested)
+      assert.is_true(root.Visible)
+      assert.is_true(child.Visible)
+      panel:set_visible(true)
+      assert.are.equal(1, rejects)
+      assert.is_true(root.Visible)
+      assert.is_true(child.Visible)
+    end)
+  end
 
   it("HUD 成功的旧积分 setter 返回后恢复重入的新积分", function()
     local ui

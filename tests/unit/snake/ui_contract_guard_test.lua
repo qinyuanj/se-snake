@@ -515,13 +515,14 @@ local function project_full_state(state, sw, sh)
 end
 
 describe("全态 UI 几何与 Token 守卫", function()
-  it("HUD 与选色 Memo 派生及宿主单次冲刷契约", function()
+  it("HUD 与选色使用 Memo 投影，宿主冲刷只有统一出口", function()
     for _, path in ipairs({ PANEL_FILES[1], PANEL_FILES[2] }) do
       local source = read_text(path)
       assert.is_truthy(source:find("Spoke.Memo.new", 1, true), path)
       assert.is_truthy(source:find("PanelRuntime.effect", 1, true), path)
     end
     local source = read_text("client/gate/bootstrap.lua")
+    assert.is_falsy(source:find("reconcile_current_mode", 1, true))
     local _, flushes = source:gsub("tree:flush%(%s*%)", "")
     local _, exits = source:gsub("flush_ui%(session%)", "")
     assert.are.equal(1, flushes)

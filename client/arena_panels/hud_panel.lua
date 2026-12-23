@@ -157,7 +157,6 @@ function HudPanel.new(factory)
     _height = Spoke.State.new(0),
     _status_layout_ready = false,
     _projection = PanelRuntime.new_projection(),
-    _revision = 0,
     _retry_state = Spoke.State.new(0),
   }, HudPanel)
 end
@@ -167,6 +166,7 @@ function HudPanel:Init()
   if self._initialized or self._disposed then
     return self
   end
+  PanelRuntime.init(self)
   local factory = self._factory
   local card_bg = require_node(factory:create_image("hud_card_bg", {
     color = Tokens.COLOR.HUD_SURFACE,
@@ -349,6 +349,9 @@ function HudPanel:set_visible(visible)
 end
 
 HudPanel.dispose = PanelRuntime.dispose
+HudPanel._projection_clean = PanelRuntime.clean
+HudPanel._projection_hidden = PanelRuntime.hidden
+HudPanel._request_projection_retry = PanelRuntime.request_retry
 
 local function set_resolution(panel, width, height)
   panel._width:set(width)
@@ -373,9 +376,6 @@ function HudPanel:Relayout(sw, sh)
 end
 
 local function relayout(self, sw, sh)
-  if self._factory.set_layout_size ~= nil then
-    self._factory:set_layout_size(sw, sh)
-  end
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
@@ -489,13 +489,13 @@ local function skill_text(skill)
   return HudConfig.skill_name(skill) or EMPTY_TEXT
 end
 
-local function derive_layout(self)
-  local width, height = self._width:now(), self._height:now()
-  local mask = self._model:active_status_mask()
+local function project_layout(self, width, height, mask)
   local layout_changed = self._layout_width ~= width or self._layout_height ~= height
   if layout_changed and valid_resolution(width) and valid_resolution(height) then
+    if self._factory.set_layout_size ~= nil then self._factory:set_layout_size(width, height) end
+    self._layout_height = height
     relayout(self, width, height)
-    self._layout_width, self._layout_height = width, height
+    self._layout_width = width
   end
   if layout_changed or self._layout_mask ~= mask then
     reflow_status_rows(self, mask)
@@ -503,26 +503,25 @@ local function derive_layout(self)
   end
 end
 
-local function derive_content(self)
-  local visible = self._visible:now() == true
-  local held_skill = self._model._held_skill:now()
-  local name, icon = skill_text(held_skill), HudConfig.SKILL_ICONS[held_skill]
+local function project_content(self, visible, mask, held_skill, name)
+  local icon = HudConfig.SKILL_ICONS[held_skill]
   project_stat_visibility(self, visible)
   project_skill_visibility(self, visible, held_skill ~= nil, icon)
-  project_status_visibility(self, visible, shown_mask(visible, self._model:active_status_mask()))
+  project_status_visibility(self, visible, shown_mask(visible, mask))
+  PanelRuntime.expect(self, self._skill_name, "set_text", name)
+  PanelRuntime.expect(self, self._skill_icon, "set_image", icon or EMPTY_TEXT)
+end
+
+project = function(self)
+  local mask, skill = self._model:active_status_mask(), self._model._held_skill:now()
+  project_layout(self, self._width:now(), self._height:now(), mask)
+  project_content(self, self._visible:now() == true, mask, skill, skill_text(skill))
   for index, state in ipairs(self._model._stats) do
     PanelRuntime.expect(self, self._stat_rows[index].value, "set_text", HudModel.stat_text(index, state:now()))
   end
   for index, state in ipairs(self._model._statuses) do
     PanelRuntime.expect(self, self._status_rows[index].time, "set_text", HudModel.status_text(index, state:now()))
   end
-  PanelRuntime.expect(self, self._skill_name, "set_text", name)
-  PanelRuntime.expect(self, self._skill_icon, "set_image", icon or EMPTY_TEXT)
-end
-
-project = function(self)
-  derive_layout(self)
-  derive_content(self)
 end
 
 ---@class ClientPanelScope
@@ -536,42 +535,32 @@ function HudPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("HUD 面板必须已初始化、未挂接且未释放", 2)
   end
-  local mask = builder:call(Spoke.Memo.new(function(memo)
-    for _, status in ipairs(self._model._statuses) do memo:d(status) end
-    return self._model:active_status_mask()
-  end))
+  local mask = builder:call(Spoke.Memo.new(function(memo) return self._model:active_status_mask(memo) end))
   local skill = builder:call(Spoke.Memo.new(function(memo)
     return skill_text(memo:d(self._model._held_skill))
   end))
-  local visible_mask = builder:call(Spoke.Memo.new(function(memo)
-    return shown_mask(memo:d(self._visible) == true, memo:d(mask))
-  end))
-  local texts = {}
+  local stats, statuses = {}, {}
   for index, state in ipairs(self._model._stats) do
-    texts[#texts + 1] = builder:call(Spoke.Memo.new(function(memo)
+    stats[index] = builder:call(Spoke.Memo.new(function(memo)
       return HudModel.stat_text(index, memo:d(state))
     end))
   end
   for index, state in ipairs(self._model._statuses) do
-    texts[#texts + 1] = builder:call(Spoke.Memo.new(function(memo)
+    statuses[index] = builder:call(Spoke.Memo.new(function(memo)
       return HudModel.status_text(index, memo:d(state))
     end))
   end
-  PanelRuntime.effect(self, builder, function(effect)
-    effect:d(mask)
-    effect:d(self._width)
-    effect:d(self._height)
-  end, project, derive_layout)
-  PanelRuntime.effect(self, builder, function(effect)
-    effect:d(skill)
-    effect:d(visible_mask)
-    effect:d(self._visible)
-    for _, text in ipairs(texts) do
-      effect:d(text)
+  PanelRuntime.effect(self, builder, function(panel, effect)
+    local active_mask, name = effect:d(mask), effect:d(skill)
+    project_layout(panel, effect:d(panel._width), effect:d(panel._height), active_mask)
+    project_content(panel, effect:d(panel._visible) == true, active_mask, effect:d(panel._model._held_skill), name)
+    for index, text in ipairs(stats) do
+      PanelRuntime.expect(panel, panel._stat_rows[index].value, "set_text", effect:d(text))
     end
-    effect:d(self._model._held_skill)
-  end, project, derive_content)
-  PanelRuntime.attach(self, builder, project)
+    for index, text in ipairs(statuses) do
+      PanelRuntime.expect(panel, panel._status_rows[index].time, "set_text", effect:d(text))
+    end
+  end)
 end
 
 ---@return table

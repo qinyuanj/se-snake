@@ -211,6 +211,88 @@ local function mount_panel(panel)
 end
 
 describe("client.arena_panels HUD 面板", function()
+  it("HUD 重入同一隐藏版本的 ABA 必须立即写回底板和积分", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory):Init()
+    panel:Update(make_view(make_snake({ score = 1 })))
+    local card, score = node(factory, "hud_card_bg"), node(factory, "stat_score_value")
+    local setter = card.set_visible
+    local shown, hidden
+    function card:set_visible(visible)
+      if not visible and shown == nil then
+        panel:set_visible(true)
+        shown = { card.Visible, score.Visible }
+        panel:set_visible(false)
+        hidden = { card.Visible, score.Visible }
+      end
+      return setter(self, visible)
+    end
+    panel:set_visible(false)
+    assert.are.same({ true, true }, shown)
+    assert.are.same({ false, false }, hidden)
+    assert.is_false(card.Visible)
+    assert.is_false(score.Visible)
+    panel:dispose()
+  end)
+
+  it("HUD setter 提交旧值后重入同值缓存仍须真实写回", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory):Init()
+    local source = make_view(make_snake({ score = 1 }))
+    panel:Update(source)
+    local score = node(factory, "stat_score_value")
+    local setter = score.set_text
+    local nested
+    function score:set_text(text)
+      setter(self, text)
+      if text == "2" then
+        source.snakes[1].score = 1
+        panel:Update(source)
+        nested = score.Text
+      end
+    end
+    source.snakes[1].score = 2
+    panel:Update(source)
+    assert.are.equal("1", nested)
+    assert.are.equal("1", score.Text)
+    panel:dispose()
+  end)
+
+  for _, case in ipairs({
+    { "HUD", UiKit.HudPanel, "hud_card_bg", 144, 112 },
+    { "选色", UiKit.ColorPanel, "color_modal_mask", 720, 1280 },
+  }) do
+    it(case[1] .. " 布局端口抛错后仍能同步补写首次拒绝的尺寸", function()
+      local function exercise(throw_once)
+        local factory = FakeUiFactory.new()
+        local panel = case[2].new(factory):Init()
+        assert.is_true(panel:Relayout(1280, 720))
+        if throw_once then
+          local setter = factory.set_layout_size
+          function factory:set_layout_size()
+            self.set_layout_size = setter
+            error("layout_fail")
+          end
+          local ok, result = pcall(panel.Relayout, panel, 1920, 1080)
+          if ok then assert.is_false(result) end
+        end
+        local root = node(factory, case[3])
+        local attempts, setter = 0, root.set_size
+        function root:set_size(width, height)
+          attempts = attempts + 1
+          if attempts == 1 then return false end
+          return setter(self, width, height)
+        end
+        assert.is_true(panel:Relayout(720, 1280))
+        assert.are.equal(2, attempts)
+        assert.are.same({ width = case[4], height = case[5] }, root.Size)
+        panel:dispose()
+      end
+      exercise(false)
+      exercise(true)
+    end)
+  end
+
   it("HUD 底板 setter 重入同面板显隐后立即收敛", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory):Init()
@@ -229,10 +311,12 @@ describe("client.arena_panels HUD 面板", function()
       setter(self, visible)
     end
     panel:set_visible(false)
+    tree:flush()
     assert.are.equal(1, calls)
     assert.is_true(card.Visible)
     assert.is_true(score.Visible)
     panel:set_visible(false)
+    tree:flush()
     assert.is_false(card.Visible)
     assert.is_false(score.Visible)
     panel:dispose()
@@ -816,7 +900,7 @@ describe("client.arena_panels HUD 面板", function()
 end)
 
 describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
-  it("挂接手动树的 HUD 同步投影，且只写变化的文案与几何", function()
+  it("外部手动树冲刷才投影 HUD，Memo 等价文案与几何零写", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory):Init()
     local tree = mount_panel(panel)
@@ -824,11 +908,13 @@ describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
     local status = node(factory, "status_speed_boots_time")
     local card = node(factory, "hud_status_bg")
     local source = make_view(make_snake({ score = 19, buffs = { speed_boots_ticks = 30 } }))
+    local initial_writes = score.set_text_calls
     panel:Update(source)
     panel:Relayout(1920, 1080)
+    assert.are.equal(initial_writes, score.set_text_calls)
+    tree:flush()
     assert.are.equal("19", score.Text)
     assert.are.equal("1.0s", status.Text)
-    tree:flush()
     local score_writes, status_writes, layout_writes = score.set_text_calls, status.set_text_calls, card.set_size_calls
     panel:Update(make_view(make_snake({ score = 19, buffs = { speed_boots_ticks = 30 } })))
     source.snakes[1].buffs.speed_boots_ticks = 29

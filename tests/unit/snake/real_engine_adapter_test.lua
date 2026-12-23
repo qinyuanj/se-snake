@@ -7,6 +7,7 @@ local ServerApp = require("server.gate.api")
 local HostTestHelpers = require("tests.support.host_test_helpers")
 local make_account_record = HostTestHelpers.make_account_record
 local ClientApp = require("client.gate.api")
+local Spoke = require("common.packages.spoke.api")
 local UiKit = require("client.arena_panels.api")
 local UiLayout = UiKit.Layout
 local UiTokens = UiKit.Tokens
@@ -1913,6 +1914,55 @@ describe("真实引擎宿主接入与入口启动", function()
     local before = attempts
     fake:advance_frame(1 / 60)
     assert.are.equal(before, attempts)
+  end)
+
+  it("宿主快照在单次树冲刷内写 HUD 积分与复活遮罩", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local spawn = Spoke.SpokeTree.spawn_manual
+    local flushes, depth = 0, 0
+    Spoke.SpokeTree.spawn_manual = function(...)
+      local tree, fault = spawn(...)
+      local flush = tree.flush
+      tree.flush = function(self)
+        flushes = flushes + 1
+        depth = depth + 1
+        local ok, err = pcall(flush, self)
+        depth = depth - 1
+        if not ok then error(err, 0) end
+      end
+      return tree, fault
+    end
+    local ok, ready, err = pcall(ClientApp.Bootstrap.init, { local_account_id = "acc-1", auto_mount = true })
+    Spoke.SpokeTree.spawn_manual = spawn
+    assert.is_true(ok, tostring(ready))
+    assert.is_true(ready, err)
+
+    local function observe(name, field, target)
+      local node = assert(find_node(engine, name))
+      local value, observed = node[field], {}
+      node[field] = nil
+      setmetatable(node, {
+        __index = { [field] = value },
+        __newindex = function(self, key, next_value)
+          if key == field and next_value == target then observed[#observed + 1] = depth end
+          rawset(self, key, next_value)
+        end,
+      })
+      return observed
+    end
+    local score = observe("stat_score_value", "Text", "5")
+    local revive = observe("revive_modal_mask", "Visible", true)
+    local before = flushes
+    push_known_snake_snapshot(fake, 10, 20, false, 1)
+    assert.are.equal(before + 1, flushes)
+    assert.are.same({ 1 }, score)
+    push_known_snake_snapshot(fake, 10, 20, false, 2)
+    assert.are.equal(before + 1, flushes)
+    assert.are.same({ 1 }, score)
+    push_known_snake_snapshot(fake, 10, 20, false, 3, "revive")
+    assert.are.equal(before + 2, flushes)
+    assert.are.same({ 1 }, revive)
   end)
 
   it("摇杆显隐与 HUD 文案写入失败后，同值快照仍重试并分发", function()
