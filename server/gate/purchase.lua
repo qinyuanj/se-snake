@@ -121,6 +121,10 @@ end
 ---@field retry_delay_s number
 ---@field logged_error boolean
 
+---@class SnakeSeenPurchaseRequests
+---@field ids table<string, boolean>
+---@field order string[]
+
 ---@class SnakePurchaseOrchestrator
 ---@field _persistence SnakePersistence
 ---@field _commerce table
@@ -137,6 +141,7 @@ end
 ---@field _outbox table<string, SnakeReceiptOutboxItem>
 ---@field _timeout_slot_keys table<string, string>
 ---@field _time_s number
+---@field _seen_purchase_requests table<string, SnakeSeenPurchaseRequests>
 ---@field _receipts_sent table<string, table<string, boolean>>
 ---@field _receipt_orders table<string, string[]>
 ---@field _errors table[]
@@ -193,6 +198,7 @@ function Purchase.new(options)
     _outbox = {},
     _timeout_slot_keys = {},
     _time_s = 0,
+    _seen_purchase_requests = {},
     _receipts_sent = {},
     _receipt_orders = {},
     _errors = {},
@@ -586,7 +592,9 @@ function Purchase:request_purchase(player, account_id, message)
     return false, REJECTION_REASONS.INVALID_PAYLOAD
   end
 
-  if self:_has_sent_receipt(account_id, request_id)
+  local seen = self._seen_purchase_requests[account_id]
+  if (seen ~= nil and seen.ids[request_id])
+    or self:_has_sent_receipt(account_id, request_id)
     or self._outbox[outbox_key(account_id, request_id)] ~= nil
     or self._persistence:get_receipt(account_id, request_id) ~= nil
     or has_request(self._retry[account_id], request_id)
@@ -622,6 +630,16 @@ function Purchase:request_purchase(player, account_id, message)
     product = product,
     phase = PHASE.VALIDATING,
   }
+  if seen == nil then
+    seen = { ids = {}, order = {} }
+    self._seen_purchase_requests[account_id] = seen
+  end
+  seen.ids[request_id] = true
+  local order = seen.order
+  order[#order + 1] = request_id
+  if #order > self._max_tracked_receipts then
+    seen.ids[table.remove(order, 1)] = nil
+  end
   self._pending[account_id] = pending
   local called, prepared, reason, detail = pcall(self._prepare_prompt, self, pending, player)
   if not called or not prepared then
@@ -902,6 +920,7 @@ function Purchase:dispose()
   self._processing = {}
   self._outbox = {}
   self._timeout_slot_keys = {}
+  self._seen_purchase_requests = {}
   self._receipts_sent = {}
   self._receipt_orders = {}
   self._arena = nil
