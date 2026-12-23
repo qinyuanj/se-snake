@@ -79,7 +79,8 @@ local function cut_body(state, events, caster, victim, first_index, hit_x_m, hit
     end
     DropPool.spawn_food10(state, events, x_m, y_m, victim.entity_id, 0, 0)
   end
-  victim.score = victim.score + score_delta
+  local previous_score = victim.score
+  victim.score = previous_score + score_delta
   local remaining_segments = math.tointeger(Formulas.segmentsFromScore(victim.score)) or 0
   if remaining_segments < 0 then
     remaining_segments = 0
@@ -87,6 +88,7 @@ local function cut_body(state, events, caster, victim, first_index, hit_x_m, hit
     remaining_segments = MAX_SEGMENTS
   end
   victim.segment_count = remaining_segments
+  return previous_score
 end
 
 ---@param state SimulationState
@@ -195,14 +197,15 @@ function Scalpel.cast(state, snake, events)
           dir_y_m
         )
         if first_index ~= nil then
-          cut_body(state, events, snake, victim, first_index, hit_x_m, hit_y_m)
+          local previous_score = cut_body(state, events, snake, victim, first_index, hit_x_m, hit_y_m)
           if not Formulas.isAliveAtScore(victim.score) then
             Collision.mark_death_by(
               victim,
               Protocol.DEATH_CAUSES.SCALPEL,
               snake.entity_id,
               snake.kind,
-              snake.account_id
+              snake.account_id,
+              previous_score
             )
             has_death = true
           end

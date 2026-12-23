@@ -199,7 +199,8 @@ local function apply_hit(state, entity, events, victim, hit_x_m, hit_y_m)
   if Collision.is_invulnerable(victim, state.tick) then
     return false
   end
-  local score = victim.score - SCORE_DAMAGE
+  local previous_score = victim.score
+  local score = previous_score - SCORE_DAMAGE
   victim.score = score
   local segment_count = Formulas.segmentsFromScore(score)
   if segment_count > MAX_SEGMENTS then
@@ -208,7 +209,7 @@ local function apply_hit(state, entity, events, victim, hit_x_m, hit_y_m)
     segment_count = 0
   end
   victim.segment_count = segment_count
-  Movement.sync_segments(victim)
+  Movement.sync_segments(victim, nil, state.tick)
 
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_HIT, state.tick)
@@ -238,7 +239,8 @@ local function apply_hit(state, entity, events, victim, hit_x_m, hit_y_m)
       Protocol.DEATH_CAUSES.AUTO_TURRET,
       entity.owner_id,
       entity.owner_kind,
-      entity.owner_account_id
+      entity.owner_account_id,
+      previous_score
     )
     Collision.settle_deaths(state, events)
   end

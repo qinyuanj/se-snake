@@ -46,16 +46,43 @@ function Revive.begin_waiting(state, snake)
   waiting.entity_id = snake.entity_id
   waiting.total_ticks = total_ticks
   waiting.ready_tick = state.tick + total_ticks
+  waiting.death_tick = state.tick
   waiting.death_x_m = snake.x_m
   waiting.death_y_m = snake.y_m
   local preserved = waiting.preserved
-  preserved.score = snake.score
+  preserved.score = snake.pre_death_score or snake.score
+  preserved.permanent_body_levels = snake.permanent_body_levels or 0
   preserved.speed_pickup_count = snake.speed_pickup_count or 0
   preserved.size_pickup_count = snake.size_pickup_count or 0
   preserved.magnet_pickup_count = snake.magnet_pickup_count or 0
   preserved.held_skill = snake.held_skill
   session.revive_waiting = waiting
   return true
+end
+
+---@param state SimulationState
+---@param account_id string
+---@return integer?
+function Revive.refresh_waiting(state, account_id)
+  local session = state.sessions[account_id]
+  if session == nil
+    or session.status ~= Revive.STATUS_REVIVE_WAITING
+    or session.revive_waiting == nil
+    or state:find_snake_by_account(account_id) ~= nil
+  then
+    return nil
+  end
+  local account = Accounts.ensure(state, account_id)
+  local permanent_levels = account.permanent_levels
+  local card_count = permanent_levels ~= nil and permanent_levels.REVIVE_TIME_CARD or 0
+  local next_total = assert(math.tointeger(Formulas.reviveWaitTicks(
+    session.session_revive_count or 0,
+    card_count
+  )))
+  local waiting = session.revive_waiting
+  waiting.total_ticks = next_total
+  waiting.ready_tick = (waiting.death_tick or state.tick) + next_total
+  return Revive.remaining_ticks(state, session)
 end
 
 ---@param state SimulationState

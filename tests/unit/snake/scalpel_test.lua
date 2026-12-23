@@ -867,3 +867,54 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.same(events, round_trip_events(events))
   end)
 end)
+
+describe("R1保级：手术刀切段致死的保级复活积分真源", function()
+  it("R1保级：手术刀切断全部蛇节致死后保级复活恢复斩前积分与节数", function()
+    local caster_spawn = { x_m = -80, y_m = 0, heading_rad = 0 }
+    local target_spawn = { x_m = -69.5, y_m = 0, heading_rad = 0 }
+    local rng = build_rng({ caster_spawn, target_spawn }, {
+      { roll = SCALPEL_ROLL, at_spawn = caster_spawn },
+    })
+    local sim = Core.Simulation.new({ rng = rng })
+    submit_spawns(sim, { "acc-caster", "acc-target" }, {
+      ["acc-target"] = { SNAKE_BODY = 2 },
+    })
+
+    local price = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
+    assert.is_true(sim:set_account_context("acc-target", { gold_beans = price }))
+    local cast_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
+    step_to(sim, cast_tick - 1)
+    local before = sim:snapshot()
+    local target_before = find_snake(before, "acc-target")
+    assert.are.equal(Protocol.SKILLS.SCALPEL, find_snake(before, "acc-caster").held_skill)
+    assert.are.equal(30, target_before.score)
+    assert.are.equal(3, #target_before.segments)
+    assert.is_true(target_before.x_m - find_snake(before, "acc-caster").x_m > Config.SKILLS.Scalpel.LENGTH_M)
+    sim:drain_events()
+
+    submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
+    assert.are.equal(cast_tick, sim:step())
+    assert.is_nil(find_snake(sim:snapshot(), "acc-target"))
+    assert.are.equal(1, #sim:snapshot().revive_waiting)
+    sim:drain_events()
+
+    local revive_tick = cast_tick + 1
+    assert.is_true(sim:submit("acc-target", Protocol.new_message(
+      Protocol.MESSAGE_TYPES.CHOOSE_REVIVE,
+      4,
+      {
+        request_id = "target-keep-after-scalpel",
+        mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+      }
+    ), revive_tick))
+    assert.are.equal(revive_tick, sim:step())
+
+    local snap = sim:snapshot("acc-target")
+    local revived = find_snake(snap, "acc-target")
+    assert.is_not_nil(revived)
+    assert.are.equal(30, revived.score)
+    assert.are.equal(3, #revived.segments)
+    assert.are.equal(0, snap.local_player.gold_beans)
+    assert.is_true(revived.buffs.protection_ticks > 0)
+  end)
+end)

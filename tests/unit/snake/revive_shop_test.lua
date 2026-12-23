@@ -4,6 +4,7 @@ local Protocol = require("common.arena_messages.api").Protocol
 local FakeRng = require("tests.support.fake_rng")
 
 local Config = Kernel.Config
+local Formulas = Kernel.Formulas
 local SPAWN_TICK = 1
 local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
 
@@ -327,6 +328,134 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, #sim:snapshot("acc-1").snakes)
   end)
 
+  it("减时卡按总时长的实际减少量刷新剩余倒计时并遵守 1 秒保底总时长", function()
+    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
+    assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price * 2 }))
+    local death_tick = die_at_wall(sim, "acc-1")
+
+    assert.is_true(sim:submit("acc-1", purchase_message(3, "card-partial-1", Protocol.UPGRADES.REVIVE_TIME_CARD), death_tick + 1))
+    assert.are.equal(death_tick + 1, sim:step())
+    local after_first = sim:snapshot("acc-1").local_player.revive
+    assert.are.equal(Formulas.reviveWaitTicks(0, 1), after_first.total_ticks)
+
+    local remaining_before_second = after_first.remaining_ticks - 1
+    assert.is_true(sim:submit("acc-1", purchase_message(4, "card-partial-2", Protocol.UPGRADES.REVIVE_TIME_CARD), death_tick + 2))
+    assert.are.equal(death_tick + 2, sim:step())
+
+    local expected_total = Formulas.reviveWaitTicks(0, 2)
+    local total_reduction = after_first.total_ticks - expected_total
+    local full_card_reduction = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL * Config.TICK_RATE
+    assert.is_true(total_reduction < full_card_reduction, "第二张卡受 1 秒保底限制，实际减免必须小于 5 秒")
+    local expected_remaining = math.max(0, remaining_before_second - total_reduction)
+    local player = sim:snapshot("acc-1").local_player
+    assert.are.equal(2, player.upgrades.REVIVE_TIME_CARD)
+    assert.are.equal(expected_total, player.revive.total_ticks)
+    assert.are.equal(expected_remaining, player.revive.remaining_ticks)
+    assert.is_true(expected_remaining > 0, "第二张卡只减少 2 秒总时长，本例剩余倒计时不得被误压到 0")
+
+    local purchase_tick = death_tick + 2
+    local ready_tick = purchase_tick + expected_remaining
+    assert.is_true(sim:submit("acc-1", choose_revive_message(5, "free-too-early", Protocol.REVIVE_MODES.FREE), ready_tick - 1))
+    step_many(sim, expected_remaining - 1)
+    assert.are.equal(1, sim:snapshot("acc-1").local_player.revive.remaining_ticks)
+    assert.are.equal(0, #sim:snapshot("acc-1").snakes, "剩余倒计时归零前不得免费复活")
+    sim:drain_command_results()
+
+    assert.is_true(sim:submit("acc-1", choose_revive_message(6, "free-after-floor-total", Protocol.REVIVE_MODES.FREE), ready_tick))
+    assert.are.equal(ready_tick, sim:step())
+    assert.are.equal(1, #sim:snapshot("acc-1").snakes)
+  end)
+
+  it("减时卡在 60 秒封顶区间不减少当前剩余倒计时", function()
+    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+    local revive_price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
+    local sim = Core.Simulation.new({ rng = wall_spawn_rng(), npc_enabled = false })
+    assert.is_true(sim:set_account_context("acc-cap", {
+      gold_beans = card_price * 2,
+      paradise_coins = revive_price * 30,
+    }))
+    spawn_at_wall(sim, "acc-cap")
+    local expected_death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
+    for revive_index = 1, 30 do
+      step_until_tick(sim, expected_death_tick)
+      assert.is_not_nil(sim:snapshot("acc-cap").local_player.revive)
+      sim:drain_events()
+      local revive_tick = expected_death_tick + 1
+      assert.is_true(sim:submit("acc-cap", choose_revive_message(
+        revive_index * 10,
+        "cap-revive-" .. revive_index,
+        Protocol.REVIVE_MODES.PARADISE_COIN
+      ), revive_tick))
+      assert.are.equal(revive_tick, sim:step())
+      sim:drain_events()
+      expected_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
+    end
+
+    local death_tick = expected_death_tick
+    step_until_tick(sim, death_tick)
+    local waiting_before = sim:snapshot("acc-cap").local_player.revive
+    assert.are.equal(1800, waiting_before.total_ticks)
+    assert.are.equal(1800, waiting_before.remaining_ticks)
+    sim:drain_events()
+
+    local purchase_tick = death_tick + 1
+    assert.is_true(sim:submit("acc-cap", purchase_message(999, "cap-card-1", Protocol.UPGRADES.REVIVE_TIME_CARD), purchase_tick))
+    assert.are.equal(purchase_tick, sim:step())
+    local after_card = sim:snapshot("acc-cap").local_player.revive
+    assert.are.equal(Formulas.reviveWaitTicks(30, 1), after_card.total_ticks)
+    assert.are.equal(waiting_before.remaining_ticks - 1, after_card.remaining_ticks,
+      "封顶区间总等待未缩短时，购买减时卡只能随时间自然流逝，不得额外扣减剩余拍数")
+  end)
+
+  it("保级复活保留阵亡前局内成长并让等待期间新购的永久蛇身生效", function()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local speed_price = Config.PERMANENT_UPGRADES.SPEED.PRICE_GOLD_BEANS
+    local keep_price = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
+    local body_levels = 5
+    local speed_levels = 2
+    local initial_gold = body_price * body_levels + speed_price * speed_levels + keep_price
+    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
+    assert.is_true(sim:set_account_context("acc-keep-body", { gold_beans = initial_gold }))
+    local death_tick = die_at_wall(sim, "acc-keep-body")
+
+    local products = {
+      Protocol.UPGRADES.SNAKE_BODY, Protocol.UPGRADES.SNAKE_BODY,
+      Protocol.UPGRADES.SPEED,
+      Protocol.UPGRADES.SNAKE_BODY, Protocol.UPGRADES.SNAKE_BODY,
+      Protocol.UPGRADES.SPEED, Protocol.UPGRADES.SNAKE_BODY,
+    }
+    local tick = death_tick
+    for index, product in ipairs(products) do
+      local gap = (index <= 2) and 1 or 15
+      for _ = 1, gap - 1 do tick = sim:step() end
+      tick = tick + 1
+      assert.is_true(sim:submit("acc-keep-body", purchase_message(10 + index, "keep-buy-" .. index, product), tick))
+      assert.are.equal(tick, sim:step())
+      sim:drain_events()
+    end
+
+    local revive_tick = tick + 1
+    assert.is_true(sim:submit("acc-keep-body", choose_revive_message(
+      99,
+      "keep-with-new-body",
+      Protocol.REVIVE_MODES.KEEP_REVIVE
+    ), revive_tick))
+    assert.are.equal(revive_tick, sim:step())
+    sim:drain_events()
+
+    local snapshot = sim:snapshot("acc-keep-body")
+    local revived = snapshot.snakes[1]
+    assert.is_not_nil(revived)
+    assert.are.equal(body_levels, snapshot.local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(speed_levels, snapshot.local_player.upgrades.SPEED)
+    assert.are.equal(Formulas.initialScore(body_levels), revived.score,
+      "阵亡时积分为基础 10 分，新购 5 级永久蛇身须在本次保级复活补齐 5 节基础分")
+    assert.are.equal(Formulas.segmentsFromScore(Formulas.initialScore(body_levels)), #revived.segments)
+    assert.are.equal(speed_levels, revived.attributes.speed_tier)
+    assert.are.equal(0, snapshot.local_player.gold_beans)
+  end)
+
   it("存活中与余额不足的购买请求被拒绝，不扣费不升级", function()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local max_body = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
@@ -591,7 +720,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.is_true(maxed.local_player.shop.REVIVE_TIME_CARD.at_max_level)
     assert.are.equal(card_price, maxed.local_player.gold_beans)
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, maxed.local_player.revive.total_ticks)
-    assert.are.equal(0, maxed.local_player.revive.remaining_ticks)
+    assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE - 1, maxed.local_player.revive.remaining_ticks)
     sim:drain_events()
 
     local over_tick = purchase_tick + 1
