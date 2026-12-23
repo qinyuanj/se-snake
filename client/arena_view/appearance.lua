@@ -113,6 +113,7 @@ function Appearance:resolve(key)
     icon_id = valid_resource(icon_table[appearance_key]) or VisualConfig.FALLBACK_ICON,
     color = copy_color(defaults.color, VisualConfig.FALLBACK_COLOR),
     alpha = alpha,
+    tint_color = defaults.tint_color == true,
     material_key = defaults.material_key or "solid",
     skin_mode = "default",
     diameter_m = diameter_m,

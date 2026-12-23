@@ -22,12 +22,113 @@ VisualConfig.PALETTE = {
 -- 官方基础几何占位模型；缺省映射或资源不可用时的安全回退。
 VisualConfig.SHAPES = {
   sphere = { mesh = "official://mesh/54402" },
-  disc = { mesh = "official://mesh/54670" },
+  disc = { mesh = "official://mesh/90003" },
   cube = { mesh = "official://mesh/90002" },
   cylinder = { mesh = "official://mesh/90003" },
   ring = { mesh = "official://mesh/59269" },
   trail = { mesh = "official://mesh/54402" },
   line = { mesh = "official://mesh/54402" },
+}
+
+-- SE 2026-12-22 实机测量：Scale=1 时 Size 为完整包围盒尺寸（米）；tint1 为 SetRenderMeshWithDefaultSkin 的槽 1 默认色。
+-- 原生染色约束（ADR-0004）：创建后只写 ModelColor1 立即生效；写 ModelColor2~4 会触发默认皮肤重载并把槽 1 重置回默认色。
+VisualConfig.MESH_SPECS = {
+  ["official://mesh/59274"] = {
+    size = { x = 3, y = 3, z = 3 },
+    skin = "official://skin/59274_0",
+    pivot = "center",
+    tint1 = { r = 247, g = 161, b = 161 },
+  },
+  ["official://mesh/54402"] = {
+    size = { x = 3.02, y = 2.88, z = 3.1 },
+    skin = "official://skin/54402_0",
+    pivot = "center",
+    tint1 = { r = 255, g = 255, b = 255 },
+  },
+  ["official://mesh/59269"] = {
+    size = { x = 3, y = 1, z = 3 },
+    skin = "official://skin/59269_0",
+    pivot = "center",
+    tint1 = { r = 247, g = 161, b = 161 },
+  },
+  ["official://mesh/90003"] = {
+    size = { x = 3, y = 3, z = 3 },
+    skin = "official://skin/90003_0",
+    pivot = "center",
+    tint1 = { r = 255, g = 149, b = 160 },
+  },
+  ["official://mesh/90002"] = {
+    size = { x = 3, y = 3, z = 3 },
+    skin = "official://skin/90002_0",
+    pivot = "center",
+    tint1 = { r = 246, g = 161, b = 161 },
+  },
+  ["official://mesh/55702"] = {
+    size = { x = 1, y = 1, z = 1 },
+    skin = "official://skin/55702_0",
+    pivot = "bottom",
+    tint1 = { r = 251, g = 52, b = 26 },
+  },
+  ["official://mesh/58178"] = {
+    size = { x = 10, y = 3.5, z = 10 },
+    skin = "official://skin/58178_0",
+    pivot = "bottom",
+    tint1 = { r = 229, g = 119, b = 169 },
+  },
+  ["official://mesh/58149"] = {
+    size = { x = 6.5, y = 3.5, z = 6.5 },
+    skin = "official://skin/58149_0",
+    pivot = "bottom",
+    tint1 = { r = 100, g = 62, b = 48 },
+  },
+  ["official://mesh/58068"] = {
+    size = { x = 1.5, y = 1.54, z = 1.5 },
+    skin = "official://skin/58068_0",
+    pivot = "bottom",
+    tint1 = { r = 166, g = 236, b = 255 },
+  },
+  ["official://mesh/400808"] = {
+    size = { x = 2, y = 2, z = 2 },
+    skin = "official://skin/400808_0",
+    pivot = "bottom",
+    tint1 = { r = 229, g = 10, b = 32 },
+  },
+  ["official://mesh/50002"] = {
+    size = { x = 4.5, y = 5, z = 5 },
+    skin = "official://skin/50002_0",
+    pivot = "bottom",
+    tint1 = { r = 255, g = 255, b = 255 },
+  },
+  ["official://mesh/58038"] = {
+    size = { x = 1.5, y = 3, z = 2 },
+    skin = "official://skin/58038_0",
+    pivot = "bottom",
+    tint1 = { r = 235, g = 152, b = 152 },
+  },
+  ["official://mesh/50299"] = {
+    size = { x = 2, y = 3.5, z = 2 },
+    skin = "official://skin/50299_0",
+    pivot = "bottom",
+    tint1 = { r = 255, g = 225, b = 148 },
+  },
+  ["official://mesh/7000250"] = {
+    size = { x = 1, y = 3.5, z = 1 },
+    skin = "official://skin/7000250_0",
+    pivot = "bottom",
+    tint1 = { r = 220, g = 183, b = 135 },
+  },
+  ["official://mesh/400807"] = {
+    size = { x = 1.88, y = 1.42, z = 1.08 },
+    skin = "official://skin/400807_0",
+    pivot = "bottom",
+    tint1 = { r = 116, g = 142, b = 213 },
+  },
+  ["official://mesh/400895"] = {
+    size = { x = 1.2, y = 1.8, z = 1.2 },
+    skin = "official://skin/400895_0",
+    pivot = "bottom",
+    tint1 = { r = 234, g = 149, b = 238 },
+  },
 }
 
 VisualConfig.FALLBACK_COLOR = { r = 255, g = 255, b = 255 }
@@ -41,9 +142,9 @@ VisualConfig.MODELS = {
   Food3 = "official://mesh/58178",
   Food5 = "official://mesh/58149",
   Food10 = "official://mesh/58068",
-  SpeedPickup = "official://mesh/55989",
-  SizePickup = "official://mesh/54527",
-  MagnetPickup = "official://mesh/54722",
+  SpeedPickup = "official://mesh/59274",
+  SizePickup = "official://mesh/59274",
+  MagnetPickup = "official://mesh/59274",
   InkBomb = "official://mesh/400808",
   AutoTurret = "official://mesh/50002",
   Scalpel = "official://mesh/58038",
@@ -51,8 +152,8 @@ VisualConfig.MODELS = {
   Vacuum = "official://mesh/7000250",
   SpeedBoots = "official://mesh/400807",
   Giantize = "official://mesh/400895",
-  GoldenBellShield = "official://mesh/54077",
-  SpawnProtection = "official://mesh/54076",
+  GoldenBellShield = "official://mesh/59274",
+  SpawnProtection = "official://mesh/59274",
 }
 
 VisualConfig.EFFECTS = {
@@ -102,6 +203,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.5,
     ground_m = 0,
     alpha = 1,
+    tint_color = true,
     material_key = "solid",
   },
   SnakeSegment = {
@@ -110,6 +212,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.5,
     ground_m = 0,
     alpha = 0.42,
+    tint_color = true,
     material_key = "jelly",
   },
   Food1 = {
@@ -133,6 +236,7 @@ VisualConfig.APPEARANCE = {
     diameter_m = 1.8,
     center_height_m = 0.9,
     ground_m = 0,
+    color = { r = 180, g = 130, b = 70 },
     alpha = 1,
     material_key = "solid",
   },
@@ -150,6 +254,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.5,
     color = { r = 58, g = 154, b = 255 },
     alpha = 1,
+    tint_color = true,
   },
   SizePickup = {
     shape = "sphere",
@@ -157,6 +262,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.5,
     color = { r = 80, g = 200, b = 120 },
     alpha = 1,
+    tint_color = true,
   },
   MagnetPickup = {
     shape = "sphere",
@@ -164,6 +270,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.5,
     color = { r = 170, g = 120, b = 255 },
     alpha = 1,
+    tint_color = true,
   },
   InkBomb = {
     shape = "sphere",
@@ -178,6 +285,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.4,
     color = { r = 92, g = 64, b = 42 },
     alpha = 1,
+    tint_color = true,
   },
   Scalpel = {
     shape = "sphere",
@@ -218,6 +326,7 @@ VisualConfig.APPEARANCE = {
     shape = "ring",
     color = { r = 255, g = 72, b = 72 },
     alpha = 0.55,
+    tint_color = true,
   },
   InkBombProjectile = {
     shape = "sphere",
@@ -225,32 +334,38 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.45,
     color = { r = 35, g = 35, b = 48 },
     alpha = 1,
+    tint_color = true,
   },
   InkBombExplosion = {
     shape = "disc",
     color = { r = 255, g = 96, b = 32 },
     alpha = 0.84,
+    tint_color = true,
   },
   MudSwampLanding = {
     shape = "ring",
     color = { r = 139, g = 94, b = 52 },
     alpha = 0.5,
+    tint_color = true,
   },
   MudSwampPool = {
     shape = "cylinder",
     color = { r = 92, g = 64, b = 42 },
     alpha = 0.72,
+    tint_color = true,
   },
   FireRing = {
     shape = "ring",
     color = { r = 255, g = 92, b = 24 },
     alpha = 0.85,
+    tint_color = true,
   },
   AutoTurret = {
     shape = "cylinder",
     diameter_m = 1.2,
     center_height_m = 0.6,
     alpha = 1,
+    tint_color = true,
   },
   AutoTurretAttack = {
     shape = "line",
@@ -258,6 +373,7 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.45,
     color = { r = 255, g = 226, b = 122 },
     alpha = 0.95,
+    tint_color = true,
   },
   ScalpelSlash = {
     shape = "trail",
@@ -265,16 +381,19 @@ VisualConfig.APPEARANCE = {
     center_height_m = 0.5,
     color = { r = 220, g = 244, b = 255 },
     alpha = 0.88,
+    tint_color = true,
   },
   GoldenBellShield = {
     shape = "sphere",
     color = { r = 255, g = 205, b = 76 },
-    alpha = 0.34,
+    alpha = 0.2,
+    tint_color = true,
   },
   SpawnProtection = {
     shape = "sphere",
     color = { r = 105, g = 210, b = 255 },
-    alpha = 0.34,
+    alpha = 0.2,
+    tint_color = true,
   },
 }
 

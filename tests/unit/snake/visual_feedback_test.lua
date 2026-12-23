@@ -95,6 +95,7 @@ local APPEARANCE_FIELDS = {
   "icon_id",
   "color",
   "alpha",
+  "tint_color",
   "material_key",
   "skin_mode",
   "diameter_m",
@@ -123,6 +124,23 @@ describe("client 视觉反馈配置与外观映射", function()
       local key = rgb.r .. "," .. rgb.g .. "," .. rgb.b
       assert.is_nil(seen[key], "配色索引不可共享同一 RGB: " .. key)
       seen[key] = true
+    end
+  end)
+
+  it("所有 SHAPES 与 MODELS 网格均登记实测基础尺寸、默认皮肤与轴心", function()
+    local config = ArenaViewApi.Config
+    local sources = { config.SHAPES, config.MODELS }
+    for _, source in ipairs(sources) do
+      for key, value in pairs(source) do
+        local mesh = type(value) == "table" and value.mesh or value
+        local spec = config.MESH_SPECS[mesh]
+        assert.is_not_nil(spec, "缺少 MESH_SPECS: " .. tostring(key) .. " -> " .. tostring(mesh))
+        assert.is_true(spec.size.x > 0 and spec.size.y > 0 and spec.size.z > 0)
+        assert.is_true(spec.pivot == "center" or spec.pivot == "bottom")
+        assert.is_string(spec.skin)
+        assert.is_true(spec.skin ~= "")
+        assert.is_true(spec.tint1.r >= 0 and spec.tint1.g >= 0 and spec.tint1.b >= 0)
+      end
     end
   end)
 
@@ -811,9 +829,12 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal("RenderUnit", warning_unit.unit_type)
     assert.are.equal("official://mesh/59269", warning_unit.mesh_id)
     assert.are.same({ x = 40, y = 0.12, z = 0 }, warning_unit.Position)
-    assert.are.same({ x = 20, y = 0.1, z = 20 }, warning_unit.Scale)
+    assert.is_near(20 / 3, warning_unit.Scale.x, 1e-9)
+    assert.is_near(0.1, warning_unit.Scale.y, 1e-9)
+    assert.is_near(20 / 3, warning_unit.Scale.z, 1e-9)
     assert.are.equal(0, #warning_unit.color_calls, "UseSkinList=false 时不得走槽位染色而漏掉 ModelColor1")
-    assert.are.same({ r = 255, g = 72, b = 72 }, warning_unit.ModelColor1)
+    assert.are.same({ r = 255, g = 72, b = 72 }, warning_unit.rendered_color1)
+    assert.are.equal(0, warning_unit.secondary_slot_writes, "写 ModelColor2~4 会把原生槽 1 重置回默认色")
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(2, 11, {
       projectiles = {
@@ -837,7 +858,7 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(3, #world.created)
     assert.is_true(world.created[1].destroyed)
     assert.is_true(world.created[2].destroyed)
-    assert.are.equal("official://mesh/54670", world.created[3].mesh_id)
+    assert.are.equal("official://mesh/90003", world.created[3].mesh_id)
 
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(4, 18))))
     assert.is_true(world.created[3].destroyed)
@@ -875,6 +896,142 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     local unit = world.created[1]
     assert.are.same({ "custom://missing-food5", "official://mesh/54402" }, unit.mesh_attempts)
     assert.are.equal("official://mesh/54402", unit.mesh_id)
+  end)
+
+  it("缺失模型以 official://skin/0 静默返回时也回退到基础几何", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    world.missing_skin_meshes["custom://silent-missing-food5"] = true
+    assert.is_true(ClientApp.Bootstrap.init({
+      visual_config = {
+        models = { Food5 = "custom://silent-missing-food5" },
+        effects = {},
+        audio = {},
+        icons = {},
+      },
+    }))
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
+      placed = {
+        VisualSnapshots.disguise_mine(),
+      },
+    }))))
+    assert.are.equal(1, #world.created)
+    local unit = world.created[1]
+    assert.are.same({ "custom://silent-missing-food5", "official://mesh/54402" }, unit.mesh_attempts)
+    assert.are.equal("official://mesh/54402", unit.mesh_id)
+    assert.are_not.equal("official://skin/0", unit.SkinId)
+    assert.are.same({ r = 180, g = 130, b = 70 }, unit.rendered_color1)
+  end)
+
+  it("食物按包围盒归一并贴地保留自然槽色且伪装地雷与 Food5 完全一致", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    assert.is_true(ClientApp.Bootstrap.init())
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
+      pickups = {
+        {
+          entity_id = 11,
+          pickup_kind = Protocol.PICKUP_KINDS.FOOD3,
+          x_m = 1,
+          y_m = 2,
+          pool = Protocol.PICKUP_POOLS.NATURAL,
+        },
+        {
+          entity_id = 12,
+          pickup_kind = Protocol.PICKUP_KINDS.FOOD5,
+          x_m = 5,
+          y_m = 6,
+          pool = Protocol.PICKUP_POOLS.NATURAL,
+        },
+      },
+      placed = {
+        VisualSnapshots.disguise_mine(),
+      },
+    }))))
+    assert.are.equal(3, #world.created)
+    local donut, food5, mine
+    for i = 1, #world.created do
+      local unit = world.created[i]
+      if unit.Position.x == 1 and unit.Position.z == 2 then
+        donut = unit
+      elseif unit.Position.x == 5 and unit.Position.z == 6 then
+        food5 = unit
+      else
+        mine = unit
+      end
+    end
+    assert.is_not_nil(donut)
+    assert.is_not_nil(food5)
+    assert.is_not_nil(mine)
+
+    assert.are.equal("official://mesh/58178", donut.mesh_id)
+    assert.is_near(0, donut.Position.y, 1e-9, "甜甜圈底部轴心必须贴地而非悬浮 0.6m")
+    assert.is_near(1.2, donut.Size.x, 1e-6)
+    assert.is_near(1.2 * 3.5 / 10, donut.Size.y, 1e-6, "甜甜圈必须保持自然扁平比例而非拉成 1.2m 高柱")
+    assert.is_near(1.2, donut.Size.z, 1e-6)
+    assert.are.same({ r = 229, g = 119, b = 169 }, donut.rendered_color1, "不得把默认槽 1 以外的自然配色洗掉")
+    assert.are.equal(0, donut.secondary_slot_writes)
+
+    assert.are.equal("official://mesh/58149", food5.mesh_id)
+    assert.is_near(1.8, food5.Size.x, 1e-6)
+    assert.is_near(1.8, food5.Size.z, 1e-6)
+    assert.is_near(1.8, mine.Size.x, 1e-6)
+    assert.are.equal(food5.mesh_id, mine.mesh_id)
+    assert.are.same(food5.Scale, mine.Scale)
+    assert.are.equal(food5.Position.y, mine.Position.y)
+    assert.are.same(food5.rendered_color1, mine.rendered_color1)
+    assert.are.equal(food5.rendered_alpha, mine.rendered_alpha)
+  end)
+
+  it("三种属性道具为 1 米蓝绿紫球且出生保护为可透视半透明球壳", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    assert.is_true(ClientApp.Bootstrap.init())
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+
+    local snake = snapshot_snake(7, 0, 0, 3, 0, 60)
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
+      snakes = { snake },
+      pickups = {
+        { entity_id = 21, pickup_kind = Protocol.PICKUP_KINDS.SPEED_PICKUP, x_m = 10, y_m = 0, pool = Protocol.PICKUP_POOLS.NATURAL },
+        { entity_id = 22, pickup_kind = Protocol.PICKUP_KINDS.SIZE_PICKUP, x_m = 14, y_m = 0, pool = Protocol.PICKUP_POOLS.NATURAL },
+        { entity_id = 23, pickup_kind = Protocol.PICKUP_KINDS.MAGNET_PICKUP, x_m = 18, y_m = 0, pool = Protocol.PICKUP_POOLS.NATURAL },
+      },
+    }))))
+    local by_x = {}
+    local shield = nil
+    for i = 1, #world.created do
+      local unit = world.created[i]
+      if unit.Position.x == 10 or unit.Position.x == 14 or unit.Position.x == 18 then
+        by_x[unit.Position.x] = unit
+      elseif unit.Position.x == 0 and unit.rendered_alpha < 1 then
+        shield = unit
+      end
+    end
+    assert.is_not_nil(by_x[10])
+    assert.is_not_nil(by_x[14])
+    assert.is_not_nil(by_x[18])
+    assert.is_not_nil(shield)
+    assert.are.same({ r = 58, g = 154, b = 255 }, by_x[10].rendered_color1)
+    assert.are.same({ r = 80, g = 200, b = 120 }, by_x[14].rendered_color1)
+    assert.are.same({ r = 170, g = 120, b = 255 }, by_x[18].rendered_color1)
+    for _, unit in pairs(by_x) do
+      assert.is_near(1, unit.Size.x, 1e-6)
+      assert.is_near(1, unit.Size.y, 1e-6)
+      assert.is_near(1, unit.Size.z, 1e-6)
+      assert.is_near(0.5, unit.Position.y, 1e-6)
+    end
+    assert.is_near(0.2, shield.rendered_alpha, 1e-6)
+    assert.are.same({ r = 105, g = 210, b = 255 }, shield.rendered_color1)
+    assert.is_near(1.55, shield.Size.x, 1e-6)
+    assert.is_near(0.5, shield.Position.y, 1e-6, "球壳中心必须与蛇头球心重合")
   end)
 
   it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
@@ -919,17 +1076,17 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(3, #world.created)
     assert.are.equal(0, world.destroy_count)
 
-    local shield_mesh_id = ArenaViewApi.Config.MODELS.GoldenBellShield
+    local head_mesh_id = ArenaViewApi.Config.MODELS.SnakeHead
     local head_unit = nil
     local shield_unit = nil
     local mine_unit = nil
     for i = 1, #world.created do
       local unit = world.created[i]
       assert.is_false(unit.destroyed)
-      if unit.mesh_id == shield_mesh_id then
-        shield_unit = unit
-      elseif unit.Position.x == 4 and unit.Position.z == 5 then
+      if unit.mesh_id == head_mesh_id and unit.Position.x == 4 and unit.rendered_alpha == 1 then
         head_unit = unit
+      elseif unit.Position.x == 4 and unit.Position.z == 5 and unit.rendered_alpha < 1 then
+        shield_unit = unit
       elseif unit.Position.x == 10 and unit.Position.z == 12 then
         mine_unit = unit
       end
@@ -937,8 +1094,14 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_not_nil(head_unit)
     assert.is_not_nil(shield_unit)
     assert.is_not_nil(mine_unit)
-    assert.are.same(ArenaViewApi.Config.PALETTE[snake.color_index].rgb, head_unit.ModelColor1)
-    assert.are.same(ArenaViewApi.Config.APPEARANCE.GoldenBellShield.color, shield_unit.ModelColor1)
+    assert.are.same({ r = 67, g = 97, b = 238 }, head_unit.rendered_color1)
+    assert.is_near(1, head_unit.Size.x, 1e-6, "默认蛇头视觉直径必须等于碰撞直径 1m")
+    assert.is_near(1, head_unit.Size.y, 1e-6)
+    assert.is_near(1, head_unit.Size.z, 1e-6)
+    assert.is_near(0.5, head_unit.Position.y, 1e-6)
+    assert.are.same({ r = 255, g = 205, b = 76 }, shield_unit.rendered_color1)
+    assert.is_near(0.2, shield_unit.rendered_alpha, 1e-6)
+    assert.is_near(1.8, shield_unit.Size.x, 1e-6)
 
     snake.x_m = 6
     snake.y_m = 5
@@ -1119,7 +1282,10 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     local head_unit = nil
     for i = 1, #world.created do
       local unit = world.created[i]
-      if unit.mesh_id == ArenaViewApi.Config.MODELS.SnakeHead and unit.Position.x == 4 then
+      if unit.mesh_id == ArenaViewApi.Config.MODELS.SnakeHead
+        and unit.Position.x == 4
+        and unit.rendered_alpha == 1
+      then
         head_unit = unit
         break
       end
@@ -1162,8 +1328,355 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.is_near(6, head_unit.Position.x, 1e-9)
     assert.is_near(0.5, head_unit.Position.y, 1e-9)
     assert.is_near(5, head_unit.Position.z, 1e-9)
-    assert.is_near(1, head_unit.Scale.x, 1e-9)
-    assert.is_near(1, head_unit.Scale.y, 1e-9)
-    assert.is_near(1, head_unit.Scale.z, 1e-9)
+    assert.is_near(1 / 3, head_unit.Scale.x, 1e-9)
+    assert.is_near(1 / 3, head_unit.Scale.y, 1e-9)
+    assert.is_near(1 / 3, head_unit.Scale.z, 1e-9)
+  end)
+
+  local function skill_color_cases()
+    return {
+      { key = "InkBomb", rgb = { r = 35, g = 35, b = 48 } },
+      { key = "Scalpel", rgb = { r = 220, g = 244, b = 255 } },
+      { key = "GoldenBell", rgb = { r = 255, g = 205, b = 76 } },
+      { key = "Vacuum", rgb = { r = 105, g = 210, b = 255 } },
+      { key = "SpeedBoots", rgb = { r = 58, g = 154, b = 255 } },
+      { key = "Giantize", rgb = { r = 80, g = 200, b = 120 } },
+    }
+  end
+
+  local function skill_pickups(skill_colors)
+    local pickups = {}
+    for index, item in ipairs(skill_colors) do
+      pickups[index] = {
+        entity_id = 100 + index,
+        pickup_kind = item.key,
+        x_m = index * 10,
+        y_m = 0,
+        pool = Protocol.PICKUP_POOLS.NATURAL,
+      }
+    end
+    return pickups
+  end
+
+  it("六种技能模型首帧与稳态保留自然槽色且不覆写 ModelColor1", function()
+    local skill_colors = skill_color_cases()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
+    local pickups = skill_pickups(skill_colors)
+    receive_visual(view, snapshot_message(1, 10, { pickups = pickups }))
+    for index, item in ipairs(skill_colors) do
+      local unit = world.created[index]
+      local spec = ArenaViewApi.Config.MESH_SPECS[unit.mesh_id]
+      assert.are.equal(ArenaViewApi.Config.MODELS[item.key], unit.mesh_id)
+      assert.are.equal(0, unit.model_color1_writes, item.key .. " 首帧自然模型不得覆写 ModelColor1")
+      assert.are.same(spec.tint1, unit.rendered_color1)
+    end
+    receive_visual(view, snapshot_message(2, 13, { pickups = pickups }))
+    for index, item in ipairs(skill_colors) do
+      assert.are.equal(0, world.created[index].model_color1_writes, item.key .. " 自然稳态不得写 ModelColor1")
+    end
+    view:dispose()
+  end)
+
+  it("六种技能模型缺失时回退基础几何并写各自描述符颜色", function()
+    local skill_colors = {
+      { key = "InkBomb", rgb = { r = 35, g = 35, b = 48 } },
+      { key = "Scalpel", rgb = { r = 220, g = 244, b = 255 } },
+      { key = "GoldenBell", rgb = { r = 255, g = 205, b = 76 } },
+      { key = "Vacuum", rgb = { r = 105, g = 210, b = 255 } },
+      { key = "SpeedBoots", rgb = { r = 58, g = 154, b = 255 } },
+      { key = "Giantize", rgb = { r = 80, g = 200, b = 120 } },
+    }
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
+    local pickups = skill_pickups(skill_colors)
+    for _, item in ipairs(skill_colors) do
+      world.fail_meshes[ArenaViewApi.Config.MODELS[item.key]] = true
+    end
+    receive_visual(view, snapshot_message(1, 10, { pickups = pickups }))
+    for index, item in ipairs(skill_colors) do
+      local unit = world.created[index]
+      assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, unit.mesh_id)
+      assert.are.same(item.rgb, unit.rendered_color1, item.key .. " 回退基础几何不得白模")
+      assert.are.equal(1, unit.model_color1_writes)
+    end
+    receive_visual(view, snapshot_message(2, 13, { pickups = pickups }))
+    for index in ipairs(skill_colors) do
+      assert.are.equal(1, world.created[index].model_color1_writes, "稳态不得重复写 ModelColor1")
+    end
+    view:dispose()
+  end)
+
+  it("自然模型只在染色切回自然时恢复实测 tint1 且未知网格不写猜测颜色", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local base = {
+      id = 1,
+      shape = "sphere",
+      mesh_id = "official://mesh/58178",
+      fallback_mesh_id = ArenaViewApi.Config.SHAPES.sphere.mesh,
+      using_fallback = false,
+      tint_color = true,
+      color = { r = 58, g = 154, b = 255 },
+      alpha = 1,
+      diameter_m = 1.2,
+      x_m = 0,
+      y_m = 0,
+      height_m = 0.6,
+    }
+    local handle = assert(factory:create(base))
+    local unit = world.created[1]
+    assert.are.equal(1, unit.model_color1_writes)
+    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
+
+    handle:update(base)
+    assert.are.equal(1, unit.model_color1_writes, "染色稳态不得重复写 ModelColor1")
+    base.tint_color = false
+    base.color = { r = 1, g = 2, b = 3 }
+    handle:update(base)
+    assert.are.equal(2, unit.model_color1_writes, "染色切回自然必须恢复默认皮肤 tint1 一次")
+    assert.are.same({ r = 229, g = 119, b = 169 }, unit.rendered_color1)
+    handle:update(base)
+    assert.are.equal(2, unit.model_color1_writes, "自然稳态不得重复写 ModelColor1")
+    handle:destroy()
+
+    local unknown_base = {
+      id = 2,
+      shape = "sphere",
+      mesh_id = "custom://unregistered-shared-mesh",
+      fallback_mesh_id = ArenaViewApi.Config.SHAPES.sphere.mesh,
+      using_fallback = false,
+      tint_color = true,
+      color = { r = 58, g = 154, b = 255 },
+      alpha = 1,
+      diameter_m = 1,
+      x_m = 10,
+      y_m = 0,
+      height_m = 0.5,
+    }
+    handle = assert(factory:create(unknown_base))
+    unit = world.created[2]
+    assert.are.equal("custom://unregistered-shared-mesh", unit.mesh_id)
+    assert.are.equal(1, unit.model_color1_writes)
+    unknown_base.tint_color = false
+    handle:update(unknown_base)
+    assert.are.equal(1, unit.model_color1_writes, "缺少实测 spec/tint1 时不得拿默认白色覆写槽 1")
+    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
+    handle:destroy()
+  end)
+
+  it("SetRenderMeshWithDefaultSkin 后读取 SkinId 抛错按装载失败回退基础几何", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local config = ArenaViewApi.Config
+    local primary_mesh = config.MODELS.SpeedPickup
+    world.on_read = function(target, key)
+      if key == "SkinId" and target.RenderMeshId == primary_mesh then
+        error("engine SkinId getter failed")
+      end
+    end
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local handle = factory:create({
+      id = 1,
+      shape = "sphere",
+      mesh_id = primary_mesh,
+      fallback_mesh_id = config.SHAPES.sphere.mesh,
+      using_fallback = false,
+      tint_color = true,
+      color = { r = 58, g = 154, b = 255 },
+      alpha = 1,
+      diameter_m = 1,
+      x_m = 0,
+      y_m = 0,
+      height_m = 0.5,
+    })
+    assert.is_not_nil(handle, "SkinId 读取抛错必须视为本次 mesh 装载失败并继续尝试 fallback")
+    local unit = world.created[1]
+    assert.are.equal(config.SHAPES.sphere.mesh, unit.mesh_id)
+    assert.are_not.equal("official://skin/0", unit.SkinId)
+    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
+    handle:destroy()
+  end)
+
+  it("单个 RenderUnit 颜色与透明度写入抛错不阻断兄弟 unit 且稳态不重写", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local config = ArenaViewApi.Config
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local handle = assert(factory:create({
+      id = 1,
+      shape = "line",
+      mesh_id = config.MODELS.SpeedPickup,
+      fallback_mesh_id = config.SHAPES.sphere.mesh,
+      using_fallback = false,
+      tint_color = true,
+      color = { r = 10, g = 20, b = 30 },
+      alpha = 0.5,
+      diameter_m = 0.5,
+      length_m = 3,
+      origin_x_m = 0,
+      target_x_m = 3,
+      height_m = 0.5,
+    }))
+    assert.are.equal(3, #world.created)
+    local u1, u2, u3 = world.created[1], world.created[2], world.created[3]
+
+    world.on_write = function(target, key)
+      if target == u1 and (key == "ModelColor1" or key == "ModelAlpha") then
+        error("u1 rejected " .. tostring(key))
+      end
+      if target == u2 and key == "ModelAlpha" then
+        error("u2 rejected alpha")
+      end
+    end
+    local desc2 = {
+      id = 1,
+      shape = "line",
+      mesh_id = config.MODELS.SpeedPickup,
+      fallback_mesh_id = config.SHAPES.sphere.mesh,
+      using_fallback = false,
+      tint_color = true,
+      color = { r = 40, g = 50, b = 60 },
+      alpha = 0.8,
+      diameter_m = 0.5,
+      length_m = 3,
+      origin_x_m = 5,
+      target_x_m = 8,
+      height_m = 0.5,
+    }
+    local ok, err = pcall(handle.update, handle, desc2)
+    assert.is_true(ok, tostring(err))
+    assert.are.same({ r = 40, g = 50, b = 60 }, u2.rendered_color1, "同 unit 的 ModelAlpha 失败不得连带跳过 ModelColor1")
+    assert.are.same({ r = 40, g = 50, b = 60 }, u3.rendered_color1)
+    assert.are.equal(0.8, u3.rendered_alpha)
+    assert.is_near(7.5, u3.Position.x, 1e-9)
+    assert.is_near(5.5, u1.Position.x, 1e-9, "染色失败不得跳过本 unit 的位移变换")
+
+    local attempts = {}
+    world.on_write = function(_, key)
+      attempts[key] = (attempts[key] or 0) + 1
+    end
+    handle:update(desc2)
+    assert.is_nil(attempts.ModelColor1)
+    assert.is_nil(attempts.ModelAlpha)
+    assert.is_nil(attempts.Position)
+    assert.is_nil(attempts.Scale)
+    handle:destroy()
+  end)
+
+  it("主模型与回退模型均占位失败后下次同描述符仍重试且恢复后稳态不再重载", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local config = ArenaViewApi.Config
+    local primary_mesh = config.MODELS.SpeedPickup
+    local fallback_mesh = config.SHAPES.sphere.mesh
+    world.missing_skin_meshes[primary_mesh] = true
+    world.missing_skin_meshes[fallback_mesh] = true
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local desc = {
+      id = 1,
+      shape = "sphere",
+      mesh_id = primary_mesh,
+      fallback_mesh_id = fallback_mesh,
+      using_fallback = false,
+      tint_color = true,
+      color = { r = 58, g = 154, b = 255 },
+      alpha = 1,
+      diameter_m = 1,
+      x_m = 0,
+      y_m = 0,
+      height_m = 0.5,
+    }
+    local handle = assert(factory:create(desc))
+    local unit = world.created[1]
+    assert.are.equal("official://skin/0", unit.SkinId)
+    assert.are.equal(2, #unit.mesh_attempts)
+
+    world.missing_skin_meshes[primary_mesh] = nil
+    handle:update(desc)
+    assert.are.equal(3, #unit.mesh_attempts, "上次全部装载失败时不得因缓存跳过同描述符重试")
+    assert.are.equal(primary_mesh, unit.mesh_id)
+    assert.are_not.equal("official://skin/0", unit.SkinId)
+    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
+
+    handle:update(desc)
+    handle:update(desc)
+    assert.are.equal(3, #unit.mesh_attempts, "装载恢复后稳态不得重复调用 SetRenderMeshWithDefaultSkin")
+    handle:destroy()
+  end)
+
+  it("Food5 与 Food10 按独立实测基准尺寸等比缩放且底面贴地", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
+    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
+    receive_visual(view, snapshot_message(1, 10, {
+      pickups = {
+        { entity_id = 1, pickup_kind = Protocol.PICKUP_KINDS.FOOD5, x_m = 3, y_m = 4, pool = Protocol.PICKUP_POOLS.NATURAL },
+        { entity_id = 2, pickup_kind = Protocol.PICKUP_KINDS.FOOD10, x_m = 8, y_m = 9, pool = Protocol.PICKUP_POOLS.DROP },
+      },
+    }))
+    assert.are.equal(2, #world.created)
+    local food5, food10 = world.created[1], world.created[2]
+    assert.are.equal("official://mesh/58149", food5.mesh_id)
+    assert.is_near(1.8 / 6.5, food5.Scale.x, 1e-9, "Food5 实测包围盒最大边 6.5m，目标 1.8m")
+    assert.is_near(1.8 / 6.5, food5.Scale.y, 1e-9)
+    assert.is_near(1.8 / 6.5, food5.Scale.z, 1e-9)
+    assert.is_near(0, food5.Position.y, 1e-9, "Food5 底面必须贴地 y=0")
+
+    assert.are.equal("official://mesh/58068", food10.mesh_id)
+    assert.is_near(1.0 / 1.54, food10.Scale.x, 1e-9, "Food10 实测包围盒最大边 1.54m，目标 1.0m")
+    assert.is_near(1.0 / 1.54, food10.Scale.y, 1e-9)
+    assert.is_near(1.0 / 1.54, food10.Scale.z, 1e-9)
+    assert.is_near(0, food10.Position.y, 1e-9, "Food10 底面必须贴地 y=0")
+    view:dispose()
+  end)
+end)
+
+describe("R1地雷头顶：逻辑技能身份与渲染外观别名解耦", function()
+  it("R1地雷头顶：DisguiseMine 持有期间跨快照复用同一渲染描述，切换技能才替换", function()
+    local factory = FakeVisualFactory.new()
+    local arena_view = new_visual_view(factory)
+    local function snake_with_skill(skill)
+      local snake = snapshot_snake(7, 4, 5, 3, 0, 0)
+      snake.segments = {}
+      snake.held_skill = skill
+      return snake
+    end
+
+    local mine_skill = Protocol.SKILLS.DISGUISE_MINE
+    assert.is_string(mine_skill)
+    receive_visual(arena_view, snapshot_message(1, 70, {
+      snakes = { snake_with_skill(mine_skill) },
+    }))
+    local held = factory:find_active("HeldSkill")
+    local held_id = held.id
+    local create_after_first = factory.create_count
+    assert.are.equal(mine_skill, held.descriptor.skill)
+
+    for index = 2, 5 do
+      receive_visual(arena_view, snapshot_message(index, 70 + index, {
+        snakes = { snake_with_skill(mine_skill) },
+      }))
+      arena_view:advance(Protocol.SNAPSHOT.INTERVAL_TICKS / Kernel.Config.TICK_RATE)
+      assert.is_true(held.active, "同种头顶地雷持有期间不得被销毁")
+      assert.is_false(held.destroyed)
+      assert.are.equal(held_id, factory:find_active("HeldSkill").id)
+      assert.are.equal(create_after_first, factory.create_count)
+    end
+
+    receive_visual(arena_view, snapshot_message(6, 80, {
+      snakes = { snake_with_skill(Protocol.SKILLS.GOLDEN_BELL) },
+    }))
+    assert.is_true(held.destroyed, "切换为金钟罩后旧头顶描述应回收")
+    local bell = factory:find_active("HeldSkill")
+    assert.are_not.equal(held_id, bell.id)
+    assert.are.equal(Protocol.SKILLS.GOLDEN_BELL, bell.descriptor.skill)
+    arena_view:dispose()
   end)
 end)

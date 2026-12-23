@@ -44,7 +44,16 @@ status: accepted
 - **按下反馈用 `OnTouchBegan` / `OnTouchEnded` 切染色**：`EUIImage` 没有 `OnPressed`/`OnReleased`，只有 `EUISlider` 才有。
 - **`EUIJoystick` 当前版本不可用于本玩法**：2026-12-22 复核发现，即使 `Enabled`、`TouchEnabled`、`Visible` 同时成立并提高 `LocalZOrder`，`EUIJoystick` 仍不显示、不接收触摸；此前“补齐 `TouchEnabled` 后可用”的结论仅适用于早期试玩版本，已被当前版本推翻。
 - **摇杆改为 `EUIImage` 触摸盘 + `OnTouchBegan/Moved/Ended`**：底圆必须是 `EUIImage` 且 `TouchEnabled`、`SwallowTouchEnabled` 同时成立；子圆点用 `EUIImage` 承载视觉反馈。底盘层级高于画布/HUD、低于模态遮罩。`EUITouchInfo` 使用根节点左下原点：`BeganPosition` 在 began 事件可靠，`MovedPosition` 在 began 瞬间可能是旧值；方向计算必须以 began 记录的锚点为基准，右拖映射世界 +x、上拖映射世界 -z，松手归零。
-- **RenderUnit 单模式染色必须直写 `ModelColor1~4`**：当前 `UseSkinList=false` 的 `RenderUnit` 上 `SetSlotModelColor(ALL, ...)` 不抛错但也不改 `ModelColor1`，只有 `UseSkinList=true` 时才走槽位染色；选色与蛇体颜色一律由宿主适配层写 `ModelColor1~4`，避免开场选色“协议成功但外观不变”。
+- **RenderUnit 皮肤与四槽 `ModelColor` 实测约束（2026-12-22 对照实验修订）**：`ModelColor1~4` 是 4 个独立材质槽的颜色（`FColor3`），不是同一颜色的四个分量。`SetRenderMeshWithDefaultSkin(mesh)` 会同时设置 `SkinId` 与四槽默认颜色：例如 `59274_0` 默认槽 1 为 `(247,161,161)`（粉球来源），而食物模型四槽各不相同（`Food10` 奶油蛋糕靠四槽配色呈现草莓与奶油）。创建后**只写 `ModelColor1`** 会立即更新原生渲染，`ModelAlpha` 原地写入同样立即生效；但写入 `ModelColor2~4` 会触发原生皮肤默认色重载，把槽 1 重置回默认色，导致“读 `ModelColor1` 已是目标色、画面仍是粉球”。因此：
+  - 统一通过 `SetRenderMeshWithDefaultSkin` 装载 mesh（`UseSkinList=false`），不走 `SetSlotModelColor`；需要自定义单色的对象（蛇头/蛇身、属性球、预警圈/泥坑/斩击/火环几何、护盾、被同色染色的炮台）只原地写 `ModelColor1`。
+  - 需要保留官方自然多槽配色的食物与技能模型（`Food1/3/5/10`、墨汁炸弹、削笔刀、金钟、扫把、加速鞋、沙漏等）在装载默认皮肤后不改 `ModelColor1`；只有从自定义槽 1 染色切回自然外观时才把槽 1 恢复为 `MESH_SPECS[mesh].tint1`。
+  - 换色与透明度变化原地更新，不销毁重建 `RenderUnit`，稳态帧零 `CreateUnit`、零 `Destroy`。
+- **`RenderUnit` 尺寸归一与轴心对齐**：`Scale=(1,1,1)` 时 `RenderUnit.Size` 已是完整包围盒尺寸（例如 `59274` 为 `3×3×3 m`，`58178` 甜甜圈为 `10×3.5×10 m`），旧实现把逻辑目标直径直接当 `Scale` 导致蛇球放大 3 倍、甜甜圈放大 8 倍以上。宿主必须按 `MESH_SPECS[mesh].size` 归一：
+  - 中心轴心模型（球、圆环、圆柱、立方体）`Position.Y = height_m`，`Scale` 按各轴目标尺寸除以基础尺寸。
+  - 底部轴心模型（食物与道具模型）保持自然长宽比做最大边等比缩放，底部对齐逻辑底面 `height_m - diameter/2`（地面拾取物贴地、头顶技能悬于蛇头上方），不拉成球体高度也不浮空。
+  - `SHAPES.disc` 使用平放圆柱 `90003`（原 `54670` 是 `10×10×0.01 m` 竖直平面），圆环 `59269` 位于水平 XZ 面；`54722` 实测尺寸为 `40×40×0.01 m` 异常扁平，不作属性道具模型。三种 `StatPickup` 按规格“蛇球等大 + 蓝/绿/独立光效”统一用 `59274` 球体染成蓝/绿/紫。
+  - 缺失 mesh 时 `SetRenderMeshWithDefaultSkin` 在实机可能不抛错而写占位皮肤 `official://skin/0`；宿主须把抛错、返回失败与该占位皮肤一并视为装载失败并回退到 `fallback_mesh_id`，回退到基础几何时写入描述符颜色避免白模。
+- **护盾球壳模型选择**：`54076`/`54077` 默认皮肤在 `ModelAlpha=0.2` 下实机几乎不可见；出生保护与金钟罩护盾统一使用 `59274` 球体、`ModelColor1` 染成蓝/金、`ModelAlpha=0.2`，球心对齐蛇头球心（`Position.Y = snake_diameter/2`），尺寸按护盾直径归一，实测可透出内部蛇头。
 - **遮罩 `14588` 是半透渐变背景图**（不是纯色暗幕）：`Opacity=0.56` 时战场仍清晰可见，弹窗底板与战场之间靠 `31003` 明亮底板本身拉开层级，不额外叠暗色块。
 
 ## 开发期 GM 边界
@@ -69,6 +78,8 @@ status: accepted
 - **把牌榜满数据硬塞进矮屏**：行高有可读下限，强行压缩会让字号低于 12px；宁可裁掉低位名次，也不做不可读排版。
 - **用声明式适配字段替代 `Relayout`**：面板节点的父链与尺寸在运行期会变，声明式适配无法保证多画幅下的绝对坐标与九宫格折叠正确。
 - **在 `Relayout`/`Update` 热路径中创建、查找或销毁节点**：会破坏 UI 原地重排契约，导致节点泄漏与坐标漂移。
+- **在 `RenderUnit` 上依次写 `ModelColor1~4` 四个槽位**：写槽 2~4 会触发原生默认皮肤重载并把槽 1 重置回默认粉色/白色；只写 `ModelColor1` 才会稳定染色。
+- **用 ctor `SkinId` 而不走 `SetRenderMeshWithDefaultSkin` 或依赖 `54076`/`54077` 低透明皮肤**：前者会丢失多槽默认配色并把食物染成单色团块，后者在 `ModelAlpha=0.2` 下近乎不可见；统一走 `SetRenderMeshWithDefaultSkin` 加槽 1 染色与 `59274` 半透明球壳。
 - **用 `EUIFrame` 作为面板容器**：`EUIFrame` 不提供背景，不能承载底板与遮罩的层级关系。
 - **为 GM 通道放宽生产限频或复用生产限频常量**：前者会让开发开关泄漏到生产防护，后者在开发期会被正常玩家流量误伤；两者都改为独立配置。
 - **把 GM 面板做成生产可见的调试入口**：生产构建必须零 GM 节点、零开发通道、伪造 `gm_command` 无效。

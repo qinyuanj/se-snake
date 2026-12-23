@@ -902,20 +902,44 @@ function EuiUiFactory:dispose()
   return true
 end
 
+local function set_mesh_with_default_skin(unit, mesh_id)
+  local result = unit.SetRenderMeshWithDefaultSkin(unit, mesh_id)
+  if result == false then
+    return false
+  end
+  -- SE 实测对不存在的 mesh 不抛错，而是写入 official://skin/0 占位皮肤；SkinId 读取异常同样视为装载失败。
+  return unit.SkinId ~= "official://skin/0"
+end
+
+local function write_model_color1(unit, color3)
+  unit.ModelColor1 = color3
+end
+
+local function write_model_alpha(unit, alpha)
+  unit.ModelAlpha = alpha
+end
+
+local function try_render_mesh(unit, mesh_id)
+  if type(mesh_id) ~= "string" or mesh_id == "" then
+    return false
+  end
+  local ok, loaded = pcall(set_mesh_with_default_skin, unit, mesh_id)
+  return ok and loaded == true
+end
+
 local function apply_render_mesh(unit, descriptor)
   if unit == nil or unit.SetRenderMeshWithDefaultSkin == nil then
-    return false
+    return nil
   end
   local primary = descriptor.mesh_id
   local fallback = descriptor.fallback_mesh_id
-  local applied = false
-  if type(primary) == "string" and primary ~= "" then
-    applied = pcall(unit.SetRenderMeshWithDefaultSkin, unit, primary)
+  if try_render_mesh(unit, primary) then
+    return primary
   end
-  if not applied and type(fallback) == "string" and fallback ~= "" and fallback ~= primary then
-    applied = pcall(unit.SetRenderMeshWithDefaultSkin, unit, fallback)
+  if fallback ~= primary and try_render_mesh(unit, fallback) then
+    return fallback
   end
-  return applied
+  return nil
 end
 
 -- 探测缓存以 Vector3.New 引用为键：引擎全局不变时只探测一次，测试替换构造器时会重新探测。
@@ -958,33 +982,26 @@ local function is_vector3_component_writable()
   return vector3_component_writable
 end
 
-local function apply_render_color(unit, color, alpha)
-  if unit == nil then
-    return
+local DEFAULT_MESH_SPEC = {
+  size = { x = 1, y = 1, z = 1 },
+  pivot = "center",
+  tint1 = { r = 255, g = 255, b = 255 },
+}
+
+local function mesh_spec_of(mesh_id)
+  local specs = ArenaViewApi.Config.MESH_SPECS
+  local spec = specs ~= nil and mesh_id ~= nil and specs[mesh_id] or nil
+  if spec == nil then
+    return DEFAULT_MESH_SPEC
   end
-  local rgb = color or { r = 255, g = 255, b = 255 }
-  local color3 = Color3.FromRGB(rgb.r, rgb.g, rgb.b)
-  -- SE 当前 RenderUnit 的 UseSkinList=false 时 SetSlotModelColor(ALL, ...) 不抛错也不改 ModelColor1，
-  -- 因此只有启用皮肤列表时才走槽位染色，单模式必须直接写 ModelColor1~4。
-  if unit.UseSkinList == true and unit.SetSlotModelColor ~= nil and Enums ~= nil then
-    local slot_group = Enums.SkinSlotIndex
-    local color_group = Enums.ModelColorIndex
-    local slot = slot_group ~= nil and (slot_group.ALL or slot_group.SLOT_1) or nil
-    local color_index = color_group ~= nil and (color_group.MODEL_COLOR_1 or 1) or nil
-    if slot ~= nil and color_index ~= nil then
-      pcall(unit.SetSlotModelColor, unit, slot, color_index, color3)
-    end
+  return spec
+end
+
+local function positive_base(value)
+  if type(value) ~= "number" or value <= 0 then
+    return 1
   end
-  pcall(function()
-    unit.ModelColor1 = color3
-    unit.ModelColor2 = color3
-    unit.ModelColor3 = color3
-    unit.ModelColor4 = color3
-  end)
-  pcall(function()
-    unit.ModelAlpha = alpha or 1
-    unit.ModelVisible = true
-  end)
+  return value
 end
 
 ---@class ClientWorldRenderHandle
@@ -998,6 +1015,8 @@ end
 ---@field _alpha any
 ---@field _positions any[]
 ---@field _scales any[]
+---@field _applied_mesh_id string?
+---@field _tint_active boolean?
 local WorldRenderHandle = {}
 WorldRenderHandle.__index = WorldRenderHandle
 
@@ -1031,6 +1050,8 @@ function WorldRenderHandle.new(factory, descriptor)
     _positions = {},
     _scales = {},
     _last_transforms = {},
+    _applied_mesh_id = nil,
+    _tint_active = nil,
   }, WorldRenderHandle)
   local count = sub_unit_count(descriptor)
   for _ = 1, count do
@@ -1040,6 +1061,9 @@ function WorldRenderHandle.new(factory, descriptor)
       Position = position,
       Scale = scale,
       ModelVisible = true,
+      ModelAlpha = 1,
+      UseSkinList = false,
+      CastShadow = false,
     }
     if factory._parent ~= nil then
       values.Parent = factory._parent
@@ -1070,52 +1094,72 @@ end
 function WorldRenderHandle:_apply_mesh(descriptor)
   local mesh_id = descriptor.mesh_id
   local fallback_mesh_id = descriptor.fallback_mesh_id
-  if mesh_id == self._mesh_id and fallback_mesh_id == self._fallback_mesh_id then
-    return
+  if mesh_id == self._mesh_id and fallback_mesh_id == self._fallback_mesh_id and self._applied_mesh_id ~= nil then
+    return false
   end
   self._mesh_id = mesh_id
   self._fallback_mesh_id = fallback_mesh_id
+  local first_applied = nil
   for i = 1, #self._units do
-    apply_render_mesh(self._units[i], descriptor)
+    local applied = apply_render_mesh(self._units[i], descriptor)
+    if first_applied == nil then
+      first_applied = applied
+    end
   end
+  self._applied_mesh_id = first_applied
+  return true
 end
 
-function WorldRenderHandle:_apply_color(descriptor)
-  local color = descriptor.color
-  local r = color ~= nil and color.r or nil
-  local g = color ~= nil and color.g or nil
-  local b = color ~= nil and color.b or nil
+function WorldRenderHandle:_apply_color(descriptor, mesh_changed)
+  local applied_mesh = self._applied_mesh_id
+  local specs = ArenaViewApi.Config.MESH_SPECS
+  local spec = (specs ~= nil and applied_mesh ~= nil) and specs[applied_mesh] or nil
+  local tint1 = spec ~= nil and spec.tint1 or nil
+  local is_placeholder_fallback = descriptor.using_fallback == true
+    or (applied_mesh ~= nil and descriptor.mesh_id ~= nil and applied_mesh ~= descriptor.mesh_id)
+  local want_tint = descriptor.tint_color == true or is_placeholder_fallback
+  local color = want_tint and descriptor.color or tint1
+  local r = color ~= nil and color.r or 255
+  local g = color ~= nil and color.g or 255
+  local b = color ~= nil and color.b or 255
   local alpha = descriptor.alpha or 1
-  if r == self._color_r and g == self._color_g and b == self._color_b and alpha == self._alpha then
+  local color_changed = r ~= self._color_r or g ~= self._color_g or b ~= self._color_b
+  local alpha_changed = alpha ~= self._alpha
+  local tint_mode_changed = want_tint ~= self._tint_active
+  if not mesh_changed and not color_changed and not alpha_changed and not tint_mode_changed then
     return
   end
+  local write_color = (want_tint and (mesh_changed or color_changed or tint_mode_changed))
+    or (not want_tint and self._tint_active == true and tint1 ~= nil)
+  local color3 = write_color and Color3.FromRGB(r, g, b) or nil
   self._color_r = r
   self._color_g = g
   self._color_b = b
   self._alpha = alpha
+  self._tint_active = want_tint
   for i = 1, #self._units do
-    apply_render_color(self._units[i], color, alpha)
+    local unit = self._units[i]
+    if color3 ~= nil then
+      -- ADR-0004 实机约束：只写 ModelColor1；写 ModelColor2~4 会重载默认皮肤并抹掉槽 1 颜色。
+      pcall(write_model_color1, unit, color3)
+    end
+    if mesh_changed or alpha_changed then
+      pcall(write_model_alpha, unit, alpha)
+    end
   end
 end
 
-function WorldRenderHandle:_set_transform(index, unit, x_m, y_m, height_m, scale_x_m, scale_y_m, scale_z_m)
+function WorldRenderHandle:_set_transform(index, unit, position_x_units, position_y_units, position_z_units, scale_x_units, scale_y_units, scale_z_units)
   local cache = self._last_transforms[index]
-  if cache.x_m == x_m
-    and cache.y_m == y_m
-    and cache.height_m == height_m
-    and cache.scale_x_m == scale_x_m
-    and cache.scale_y_m == scale_y_m
-    and cache.scale_z_m == scale_z_m
+  if cache.x == position_x_units
+    and cache.y == position_y_units
+    and cache.z == position_z_units
+    and cache.sx == scale_x_units
+    and cache.sy == scale_y_units
+    and cache.sz == scale_z_units
   then
     return
   end
-  local unit_scale = self._factory._meters_to_units
-  local position_x_units = x_m * unit_scale
-  local position_y_units = height_m * unit_scale
-  local position_z_units = y_m * unit_scale
-  local scale_x_units = scale_x_m * unit_scale
-  local scale_y_units = scale_y_m * unit_scale
-  local scale_z_units = scale_z_m * unit_scale
   local applied_in_place = false
   if is_vector3_component_writable() then
     -- 分量可写时复用预分配向量，稳态更新只写分量，不再逐帧构造 Vector3。
@@ -1140,20 +1184,25 @@ function WorldRenderHandle:_set_transform(index, unit, x_m, y_m, height_m, scale
     if position_vector == nil or scale_vector == nil then
       error("vector3_construct_failed")
     end
-    unit.Position = position_vector
-    unit.Scale = scale_vector
+      unit.Position = position_vector
+      unit.Scale = scale_vector
   end
-  cache.x_m = x_m
-  cache.y_m = y_m
-  cache.height_m = height_m
-  cache.scale_x_m = scale_x_m
-  cache.scale_y_m = scale_y_m
-  cache.scale_z_m = scale_z_m
+  cache.x = position_x_units
+  cache.y = position_y_units
+  cache.z = position_z_units
+  cache.sx = scale_x_units
+  cache.sy = scale_y_units
+  cache.sz = scale_z_units
 end
 
 function WorldRenderHandle:update(descriptor)
-  self:_apply_mesh(descriptor)
-  self:_apply_color(descriptor)
+  local mesh_changed = self:_apply_mesh(descriptor)
+  self:_apply_color(descriptor, mesh_changed)
+  local unit_scale = self._factory._meters_to_units
+  local spec = mesh_spec_of(self._applied_mesh_id)
+  local bx = positive_base(spec.size and spec.size.x)
+  local by = positive_base(spec.size and spec.size.y)
+  local bz = positive_base(spec.size and spec.size.z)
   if descriptor.shape == "trail" or descriptor.shape == "line" then
     local origin_x_m = descriptor.origin_x_m or descriptor.x_m or 0
     local origin_y_m = descriptor.origin_y_m or descriptor.y_m or 0
@@ -1161,23 +1210,60 @@ function WorldRenderHandle:update(descriptor)
     local target_y_m = descriptor.target_y_m or origin_y_m
     local width_m = descriptor.width_m or descriptor.diameter_m or 0.45
     local height_m = descriptor.height_m or 0.5
+    local pos_y_units = height_m * unit_scale
+    local sx = width_m * unit_scale / bx
+    local sy = 0.35 * unit_scale / by
+    local sz = width_m * unit_scale / bz
     local count = #self._units
     for i = 1, count do
       local ratio = (i - 0.5) / count
       local x_m = origin_x_m + (target_x_m - origin_x_m) * ratio
       local y_m = origin_y_m + (target_y_m - origin_y_m) * ratio
-      self:_set_transform(i, self._units[i], x_m, y_m, height_m, width_m, 0.35, width_m)
+      self:_set_transform(
+        i,
+        self._units[i],
+        x_m * unit_scale,
+        pos_y_units,
+        y_m * unit_scale,
+        sx,
+        sy,
+        sz
+      )
     end
     return
   end
   local x_m = descriptor.x_m or 0
   local y_m = descriptor.y_m or 0
   local height_m = descriptor.height_m or 0
-  local scale_x_m = descriptor.scale_x_m or 1
-  local scale_y_m = descriptor.scale_y_m or 1
-  local scale_z_m = descriptor.scale_z_m or 1
+  local scale_x_m = descriptor.scale_x_m or descriptor.diameter_m or 1
+  local scale_y_m = descriptor.scale_y_m or descriptor.diameter_m or scale_x_m
+  local scale_z_m = descriptor.scale_z_m or descriptor.diameter_m or scale_x_m
+  local pos_x_units = x_m * unit_scale
+  local pos_z_units = y_m * unit_scale
+  local pos_y_units = height_m * unit_scale
+  local sx, sy, sz
+  if spec.pivot == "bottom" then
+    -- 官方食物/道具模型为底部轴心：保持模型自然长宽比，底部对齐逻辑底面 height_m - diameter/2。
+    local max_target = math.max(scale_x_m, scale_y_m, scale_z_m)
+    local max_base = math.max(bx, by, bz)
+    local uniform_scale = max_target * unit_scale / max_base
+    sx, sy, sz = uniform_scale, uniform_scale, uniform_scale
+    pos_y_units = (height_m - scale_y_m * 0.5) * unit_scale
+  elseif descriptor.shape == "ring" then
+    local thickness_m = scale_y_m
+    if thickness_m >= scale_x_m * 0.5 then
+      thickness_m = scale_x_m * 0.18
+    end
+    sx = scale_x_m * unit_scale / bx
+    sy = thickness_m * unit_scale / by
+    sz = scale_z_m * unit_scale / bz
+  else
+    sx = scale_x_m * unit_scale / bx
+    sy = scale_y_m * unit_scale / by
+    sz = scale_z_m * unit_scale / bz
+  end
   for i = 1, #self._units do
-    self:_set_transform(i, self._units[i], x_m, y_m, height_m, scale_x_m, scale_y_m, scale_z_m)
+    self:_set_transform(i, self._units[i], pos_x_units, pos_y_units, pos_z_units, sx, sy, sz)
   end
 end
 
