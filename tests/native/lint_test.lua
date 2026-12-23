@@ -201,6 +201,23 @@ describe("repo Lua syntax & Luacheck static lint", function()
     assert.are.same({}, violations, table.concat(violations, "\n"))
   end)
 
+  it("一方 Lua 禁用 goto 与标签跳转以兼容引擎 Lua 解析器", function()
+    local violations = {}
+    for _, root in ipairs({ "common", "server", "client" }) do
+      for _, path in ipairs(walk_lua_files(root)) do
+        local stripped = read_text(path)
+          :gsub("%-%-%[(=*)%[.-%]%1%]", "")
+          :gsub("%-%-[^\n]*", "")
+          :gsub('"(\\.|[^"\\])*"', '""')
+          :gsub("'(\\.|[^'\\])*'", "''")
+        if stripped:find("%f[%a]goto%f[%A]") or stripped:find("::[%w_]+%s*::") then
+          violations[#violations + 1] = path
+        end
+      end
+    end
+    assert.are.same({}, violations, table.concat(violations, ", "))
+  end)
+
   it("Luacheck 规则负例自测：精准拦截全局污染、未使用符号、只写不读状态与非宿主引擎全局", function()
     local stack = load_luacheck_stack()
 

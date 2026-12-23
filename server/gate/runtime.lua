@@ -201,29 +201,27 @@ end
 function Runtime:_deliver_command_results(transport, results)
   for i = 1, #results do
     local result = results[i]
-    if result.recipient == nil then
-      goto continue
+    if result.recipient ~= nil then
+      local fields = {
+        request_id = result.request_id,
+        entity_id = result.entity_id,
+        account_id = result.account_id,
+        mode = result.mode,
+        ok = result.ok,
+      }
+      if result.reason ~= nil then
+        fields.reason = result.reason
+      end
+      local message, message_err = Protocol.new_message(
+        Protocol.MESSAGE_TYPES.REVIVE_RESULT,
+        self:_next_seq(),
+        fields
+      )
+      if message == nil then
+        return false, message_err
+      end
+      transport.deliver(result.recipient, message)
     end
-    local fields = {
-      request_id = result.request_id,
-      entity_id = result.entity_id,
-      account_id = result.account_id,
-      mode = result.mode,
-      ok = result.ok,
-    }
-    if result.reason ~= nil then
-      fields.reason = result.reason
-    end
-    local message, message_err = Protocol.new_message(
-      Protocol.MESSAGE_TYPES.REVIVE_RESULT,
-      self:_next_seq(),
-      fields
-    )
-    if message == nil then
-      return false, message_err
-    end
-    transport.deliver(result.recipient, message)
-    ::continue::
   end
   return true
 end
