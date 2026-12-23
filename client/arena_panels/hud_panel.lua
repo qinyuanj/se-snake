@@ -34,11 +34,10 @@ local EMPTY_TEXT = ""
 ---@field set_size fun(self: ClientHudNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientHudNodeAdapter, size: integer)
 
----@class ClientHudUiFactory
+---@class ClientHudUiFactory: ClientPanelFactory
 ---@field create_label fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field create_image fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
----@field _retry_panel_writes (fun(self: ClientHudUiFactory): boolean)?
 
 ---@class ClientHudStatRow
 ---@field caption ClientHudNodeAdapter
@@ -67,6 +66,7 @@ local EMPTY_TEXT = ""
 ---@field _skill_slot_bg ClientHudNodeAdapter
 ---@field _skill_icon ClientHudNodeAdapter
 ---@field _skill_name ClientHudNodeAdapter
+---@field _projected table
 local HudPanel = {}
 HudPanel.__index = HudPanel
 
@@ -144,7 +144,7 @@ function HudPanel.new(factory)
     error("HudPanel.new 需要注入提供 create_label/create_image 的 UI 工厂", 2)
   end
   return setmetatable({
-    _factory = factory,
+    _factory = PanelRuntime.factory(factory),
     _model = HudModel.new(),
     _initialized = false,
     _frame = Layout.new_frame(),
@@ -154,6 +154,7 @@ function HudPanel.new(factory)
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
     _status_layout_ready = false,
+    _projected = { stat_texts = {}, status_texts = {} },
   }, HudPanel)
 end
 
@@ -308,6 +309,9 @@ function HudPanel:Init()
   return self
 end
 
+---@type fun(panel: ClientHudPanel)
+local project
+
 ---@param source table?
 ---@return table
 function HudPanel:Update(source)
@@ -321,7 +325,7 @@ function HudPanel:Update(source)
   if self._visible:now() == nil then
     self._visible:set(true)
   end
-  PanelRuntime.flush(self)
+  PanelRuntime.sync(self, project)
   return view
 end
 
@@ -336,14 +340,7 @@ function HudPanel:set_visible(visible)
   end
   visible = visible == true
   self._visible:set(visible)
-  if self._flushing_spoke then
-    local view = self._model:view()
-    project_stat_visibility(self, visible)
-    project_skill_visibility(self, visible, view.held_skill_name ~= nil, view.held_skill_icon)
-    project_status_visibility(self, visible, self._model:active_status_mask())
-  else
-    PanelRuntime.flush(self)
-  end
+  PanelRuntime.sync(self, project)
   return true
 end
 
@@ -368,7 +365,7 @@ function HudPanel:Relayout(sw, sh)
     return false
   end
   Spoke.batch(set_resolution, self, sw, sh)
-  return PanelRuntime.flush(self)
+  return PanelRuntime.sync(self, project)
 end
 
 local function relayout(self, sw, sh)
@@ -480,6 +477,65 @@ local function relayout(self, sw, sh)
   self._skill_name:set_font_size(caption_font)
 end
 
+local function project_text(cache, index, node, text)
+  if cache[index] ~= text and text ~= nil then
+    cache[index] = text
+    node:set_text(text)
+  end
+end
+
+local STAT_TEXT_KEYS = { "score_text", "segment_count_text", "speed_tier_text", "size_tier_text", "magnet_tier_text" }
+local STATUS_KEYS = { "speed_boots", "giantize", "vacuum", "golden_bell", "mud_swamp", "protection" }
+
+project = function(self)
+  local state = self._projected
+  local width, height = self._width:now(), self._height:now()
+  local mask = self._model:active_status_mask()
+  local layout_changed = state.width ~= width or state.height ~= height
+  if layout_changed and valid_resolution(width) and valid_resolution(height) then
+    state.width, state.height = width, height
+    relayout(self, width, height)
+  end
+  if layout_changed or state.layout_mask ~= mask then
+    state.layout_mask = mask
+    reflow_status_rows(self, mask)
+  end
+  local visible = self._visible:now() == true
+  local view = self._model:view()
+  local name, icon = view.held_skill_name, view.held_skill_icon
+  if state.visible ~= visible then
+    state.visible = visible
+    project_stat_visibility(self, visible)
+  end
+  local skill_shown = visible and name ~= nil
+  local icon_shown = skill_shown and icon ~= nil and icon ~= EMPTY_TEXT
+  if state.skill_shown ~= skill_shown or state.icon_shown ~= icon_shown then
+    state.skill_shown, state.icon_shown = skill_shown, icon_shown
+    project_skill_visibility(self, visible, name ~= nil, icon)
+  end
+  local shown_mask = visible and mask or 0
+  if state.shown_mask ~= shown_mask then
+    state.shown_mask = shown_mask
+    project_status_visibility(self, visible, mask)
+  end
+  for index, key in ipairs(STAT_TEXT_KEYS) do
+    local source = index < 3 and view or view.attributes
+    project_text(state.stat_texts, index, self._stat_rows[index].value, source[key])
+  end
+  for index, key in ipairs(STATUS_KEYS) do
+    local status = view.buffs[key] or view.debuffs[key] or view.protection
+    if status.active then
+      project_text(state.status_texts, index, self._status_rows[index].time, status.text)
+    end
+  end
+  project_text(state, "skill_name", self._skill_name, view.held_skill_name or EMPTY_TEXT)
+  icon = view.held_skill_icon
+  if icon ~= nil and state.skill_icon ~= icon then
+    state.skill_icon = icon
+    self._skill_icon:set_image(icon)
+  end
+end
+
 ---@class ClientPanelScope
 ---@field call fun(self: ClientPanelScope, epoch: any): any
 
@@ -488,49 +544,7 @@ function HudPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("HUD 面板必须已初始化、未挂接且未释放", 2)
   end
-  self._spoke_attached = true
-  self._model:attach_spoke(builder, function(index, text)
-    if not self._disposed then
-      self._stat_rows[index].value:set_text(text)
-    end
-  end, function(effect, name, icon)
-    if self._disposed then
-      return
-    end
-    project_skill_visibility(self, effect:d(self._visible) == true, name ~= nil, icon)
-    self._skill_name:set_text(name or EMPTY_TEXT)
-    if icon ~= nil then
-      self._skill_icon:set_image(icon)
-    end
-  end, function(index, text)
-    if not self._disposed and text ~= nil then
-      self._status_rows[index].time:set_text(text)
-    end
-  end, function(active_rows)
-    builder:call(Spoke.Effect.new(function(effect)
-      if not self._disposed then
-        project_status_visibility(self, effect:d(self._visible) == true, effect:d(active_rows) or 0)
-      end
-    end))
-    local layout_changed = Spoke.Trigger.new()
-    builder:call(Spoke.Effect.new(function(effect)
-      local width, height = effect:d(self._width), effect:d(self._height)
-      if not self._disposed and valid_resolution(width) and valid_resolution(height) then
-        relayout(self, width, height)
-        layout_changed:invoke()
-      end
-    end))
-    builder:call(Spoke.Effect.new(function(effect)
-      if not self._disposed then
-        reflow_status_rows(self, effect:d(active_rows) or 0)
-      end
-    end, layout_changed))
-  end)
-  builder:call(Spoke.Effect.new(function(effect)
-    if not self._disposed then
-      project_stat_visibility(self, effect:d(self._visible) == true)
-    end
-  end))
+  PanelRuntime.attach(self, builder, HudModel.observe, project)
 end
 
 ---@return table

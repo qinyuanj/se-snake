@@ -152,33 +152,9 @@ local function confirm(model, index)
   end
 end
 
-function ColorModel:attach_spoke(builder, visible, project_visibility, project_status, project_selection, project_enabled)
-  local shown = builder:call(Spoke.Memo.new(function(memo)
-    return memo:d(visible) and memo:d(self._confirmed_state) == nil
-  end))
-  local status = builder:call(Spoke.Memo.new(function(memo)
-    local pending = memo:d(self._pending_state)
-    local confirmed = memo:d(self._confirmed_state)
-    return pending and ColorConfig.STATUS_PENDING or ColorConfig.CONFIRMED_TEXT[confirmed] or ColorConfig.STATUS_PROMPT
-  end))
-  local selection = builder:call(Spoke.Memo.new(function(memo)
-    return memo:d(self._pending_state) or memo:d(self._confirmed_state)
-  end))
-  local enabled = builder:call(Spoke.Memo.new(function(memo)
-    return memo:d(shown) == true and memo:d(self._pending_state) == nil
-  end))
-  builder:call(Spoke.Effect.new(function(effect)
-    project_visibility(effect:d(shown) == true)
-  end))
-  builder:call(Spoke.Effect.new(function(effect)
-    project_status(effect:d(status) or ColorConfig.STATUS_PROMPT)
-  end))
-  builder:call(Spoke.Effect.new(function(effect)
-    project_selection(effect:d(selection))
-  end))
-  builder:call(Spoke.Effect.new(function(effect)
-    project_enabled(effect:d(enabled) == true)
-  end))
+function ColorModel:observe(effect)
+  effect:d(self._pending_state)
+  effect:d(self._confirmed_state)
 end
 
 ---@param source table?
@@ -213,6 +189,7 @@ end
 
 ---@return table
 function ColorModel:view()
+  refresh_view(self)
   return self._view
 end
 

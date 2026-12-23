@@ -2,6 +2,7 @@ local FakeHost = require("tests.support.fake_host")
 local Protocol = require("common.arena_messages.api").Protocol
 local ClientApp = require("client.gate.api")
 local UiKit = require("client.arena_panels.api")
+local Spoke = require("common.packages.spoke.api")
 
 local Tokens = UiKit.Tokens
 
@@ -461,6 +462,142 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     local missing_factory, missing_err = ClientApp.Bootstrap.create_ui_factory()
     assert.is_nil(missing_factory)
     assert.is_not_nil(missing_err)
+  end)
+
+  for _, constructor in ipairs({ "UiKit", "Bootstrap" }) do
+    it("选色文案重入同步隐藏遮罩和按钮 " .. constructor, function()
+      local ui
+      ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+      local color = constructor == "UiKit"
+        and UiKit.ColorPanel.new(assert(ClientApp.Bootstrap.create_ui_factory())):Init()
+        or assert(ClientApp.Bootstrap.create_color_panel({}))
+      local mask = require_created(ui, "color_modal_mask")
+      local button = require_created(ui, "color_4_button")
+      color:Update({ snakes = {} })
+      assert.is_true(mask.Visible)
+      assert.is_true(button.Visible)
+      local observed
+      ui.on_write = function(name, key, value)
+        if name == "color_status" and key == "Text" and value == "已提交配色，等待服务端确认" then
+          color:set_visible(false)
+          observed = { mask.Visible, button.Visible }
+        end
+      end
+      assert.is_true(color:begin_select(4, "reentrant-color"))
+      assert.are.same({ false, false }, observed)
+      assert.is_false(mask.Visible)
+      assert.is_false(button.Visible)
+      color:dispose()
+    end)
+  end
+
+  for _, transient in ipairs({ false, true }) do
+    it("HUD 积分重入同步重排，首次拒写=" .. tostring(transient), function()
+      local ui
+      ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+      local hud = assert(ClientApp.Bootstrap.create_hud())
+      local card = require_created(ui, "hud_card_bg")
+      local snake = { entity_id = 7, score = 1 }
+      local source = { local_entity_id = 7, snakes = { snake } }
+      hud:Update(source)
+      assert.are.equal(176, card.Size.x)
+      local observed, attempts
+      attempts = 0
+      ui.on_write = function(name, key, value)
+        if name == "stat_score_value" and key == "Text" and value == "2" then
+          attempts = attempts + 1
+          if transient and attempts == 1 then
+            error("宿主暂时拒绝积分")
+          end
+          local ok = hud:Relayout(1920, 1080)
+          observed = { ok, card.Size.x }
+        end
+      end
+      snake.score = 2
+      hud:Update(source)
+      if transient and attempts == 1 then
+        hud:Update(source)
+      end
+      assert.are.equal(transient and 2 or 1, attempts)
+      assert.are.same({ true, 264 }, observed)
+      assert.are.equal(264, card.Size.x)
+      assert.are.equal("2", require_created(ui, "stat_score_value").Text)
+      hud:dispose()
+    end)
+  end
+
+  it("共享工厂的选色重排成功且不重试失败或已释放的 HUD", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local factory = assert(ClientApp.Bootstrap.create_ui_factory())
+    local hud = UiKit.HudPanel.new(factory):Init()
+    local color = UiKit.ColorPanel.new(factory):Init()
+    local snake = { entity_id = 7, score = 1 }
+    local source = { local_entity_id = 7, snakes = { snake } }
+    hud:Update(source)
+    local attempts, reject = 0, true
+    ui.on_write = function(name, key, value)
+      if name == "stat_score_value" and key == "Text" and value == "2" then
+        attempts = attempts + 1
+        if reject then error("宿主拒绝积分") end
+      end
+    end
+    snake.score = 2
+    hud:Update(source)
+    assert.is_true(attempts > 0)
+    local before = attempts
+    local while_live = color:Relayout(1920, 1080)
+    hud:dispose()
+    local after_dispose = color:Relayout(1280, 720)
+    reject = false
+    color:Update({ snakes = {} })
+    assert.is_true(after_dispose)
+    assert.is_true(while_live)
+    assert.are.equal(before, attempts)
+    assert.are.equal("1", require_created(ui, "stat_score_value").Text)
+    assert.are.equal(1280, require_created(ui, "color_modal_mask").Size.x)
+    color:dispose()
+    factory:dispose()
+  end)
+
+  it("外部 Manual 树的 HUD 同值更新恢复瞬态拒写", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local factory = assert(ClientApp.Bootstrap.create_ui_factory())
+    local hud = UiKit.HudPanel.new(factory):Init()
+    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      hud:attach_spoke(builder)
+    end))
+    local snake = { entity_id = 7, score = 1 }
+    local source = { local_entity_id = 7, snakes = { snake } }
+    hud:Update(source)
+    tree:flush()
+    local score = require_created(ui, "stat_score_value")
+    assert.are.equal("1", score.Text)
+    local attempts = 0
+    ui.on_write = function(name, key, value)
+      if name == "stat_score_value" and key == "Text" and value == "2" then
+        attempts = attempts + 1
+        if attempts == 1 then error("宿主暂时拒绝积分") end
+      end
+    end
+    snake.score = 2
+    for _ = 1, 3 do
+      hud:Update(source)
+      tree:flush()
+    end
+    assert.is_nil(tree.fault)
+    assert.are.equal(2, hud:view().score)
+    assert.are.equal("2", score.Text)
+    assert.are.equal(2, attempts)
+    snake.score = 3
+    hud:Update(source)
+    tree:flush()
+    assert.are.equal("3", score.Text)
+    hud:dispose()
+    assert.is_false(tree.is_detached)
+    tree:dispose()
+    factory:dispose()
   end)
 end)
 

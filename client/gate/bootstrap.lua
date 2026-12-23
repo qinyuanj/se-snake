@@ -248,12 +248,12 @@ local function write_constructed_field(node, field, constructor, ...)
 end
 
 local function write_ui_node_field(factory, node, field, setter, ...)
-  if factory._disposed then
+  if factory._disposed or factory._writes_stopped then
     return
   end
   local pending = factory._failed_writes[node]
   local ok = pcall(setter, node, field, ...)
-  if factory._disposed then
+  if factory._disposed or factory._writes_stopped then
     return
   end
   if ok then
@@ -280,12 +280,17 @@ local function write_ui_field(adapter, field, setter, ...)
 end
 
 local function retry_factory_fields(factory)
+  if factory._retrying then
+    return
+  end
+  factory._retrying = true
   for node, pending in pairs(factory._failed_writes) do
     for field, write in pairs(pending) do
-      if factory._disposed then
-        return
+      if factory._disposed or factory._writes_stopped then
+        break
       end
-      if pcall(write.setter, node, field, table.unpack(write.args, 1, write.args.n)) then
+      local ok = pcall(write.setter, node, field, table.unpack(write.args, 1, write.args.n))
+      if ok and pending[field] == write then
         pending[field] = nil
       end
     end
@@ -293,6 +298,7 @@ local function retry_factory_fields(factory)
       factory._failed_writes[node] = nil
     end
   end
+  factory._retrying = false
 end
 
 local function retry_ui_fields(session)
@@ -725,6 +731,10 @@ end
 ---@field _cleanups ClientCleanup[]
 ---@field _session ClientBootstrapSession?
 ---@field _disposed boolean?
+---@field _writes_stopped boolean?
+---@field _retrying boolean?
+---@field _slot_key string?
+---@field _dedicated_panel boolean?
 ---@field _failed_writes table<any, table<string, { setter: function, args: table }>>
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
@@ -994,19 +1004,48 @@ function EuiUiFactory:set_layout_size(screen_width, screen_height)
   end
 end
 
-function EuiUiFactory:dispose()
-  self._disposed = true
+function EuiUiFactory:_stop_panel_writes()
+  self._writes_stopped = true
   if self._session ~= nil then
     self._session.ui_retries[self] = nil
   end
-  self._failed_writes = {}
+  for node in pairs(self._failed_writes) do
+    self._failed_writes[node] = nil
+  end
+end
+
+function EuiUiFactory:dispose()
+  self._disposed = true
+  self:_stop_panel_writes()
   release_all(self._cleanups)
   return true
 end
 
 function EuiUiFactory:_retry_panel_writes()
-  retry_factory_fields(self)
-  return not self._disposed and next(self._failed_writes) == nil
+  if self._session == nil then
+    retry_factory_fields(self)
+  end
+  return not self._writes_stopped and next(self._failed_writes) == nil
+end
+
+function EuiUiFactory:_for_panel()
+  if self._disposed then
+    error("ui_factory_disposed", 2)
+  end
+  if self._dedicated_panel then
+    return self
+  end
+  local panel_factory = setmetatable({
+    _parent = self._parent,
+    _world = self._world,
+    _layout = { width = self._layout.width, height = self._layout.height },
+    _cleanups = {},
+    _session = self._session,
+    _slot_key = self._slot_key,
+    _dedicated_panel = true,
+    _failed_writes = {},
+  }, EuiUiFactory)
+  return retain(self._cleanups, EuiUiFactory.dispose, panel_factory)
 end
 
 local function set_mesh_with_default_skin(unit, mesh_id)
@@ -1775,6 +1814,17 @@ local function project_joystick(session, visible)
   end
 end
 
+local function cancel_joystick_hide(session)
+  local factory, joystick = session.joystick_factory, session.joystick
+  local pending = factory ~= nil and joystick ~= nil and factory._failed_writes[joystick]
+  if pending and pending.Visible ~= nil and pending.Visible.args[1] == false then
+    pending.Visible = nil
+  end
+  if pending and pending.TouchEnabled ~= nil and pending.TouchEnabled.args[1] == false then
+    pending.TouchEnabled = nil
+  end
+end
+
 local function project_panel_mode(session, mode, held_skill)
   if session.active_ui_mode ~= mode then
     session.active_ui_mode = nil
@@ -1797,7 +1847,9 @@ local function project_panel_mode(session, mode, held_skill)
     session.hud_panel:set_visible(false)
   end
   if session.skill_button ~= nil then
-    session.skill_button:set_visible(hud)
+    if mode ~= MODE_HUD or hud then
+      session.skill_button:set_visible(hud)
+    end
     session.skill_button:set_disabled(not hud or held_skill == nil)
     if held_skill ~= session.skill_button_skill then
       session.skill_button_skill = held_skill
@@ -1805,7 +1857,9 @@ local function project_panel_mode(session, mode, held_skill)
       session.skill_button:set_text(skill_name and ("释放\n" .. skill_name) or "无技能")
     end
   end
-  if not hud then
+  if mode == MODE_HUD then
+    cancel_joystick_hide(session)
+  else
     project_joystick(session, false)
   end
 end
@@ -2269,11 +2323,23 @@ end
 ---@type fun(builder: ClientPanelScope, session: ClientBootstrapSession)
 local install_auto_mount
 
-local function modal_hide_pending(session)
+local UI_SLOT_MODE = {
+  hud_panel = MODE_HUD,
+  joystick = MODE_HUD,
+  skill_button = MODE_HUD,
+  color_panel = MODE_SELECT_COLOR,
+  revive_panel = MODE_REVIVE_WAITING,
+  leaderboard_panel = MODE_LEADERBOARD,
+  gm_panel = MODE_DEV_GM,
+}
+
+local function modal_hide_pending(session, mode)
   for factory in pairs(session.ui_retries) do
-    for _, pending in pairs(factory._failed_writes) do
-      if pending.Visible ~= nil and pending.Visible.args[1] == false then
-        return true
+    if factory._slot_key == nil or UI_SLOT_MODE[factory._slot_key] ~= mode then
+      for _, pending in pairs(factory._failed_writes) do
+        if pending.Visible ~= nil and pending.Visible.args[1] == false then
+          return true
+        end
       end
     end
   end
@@ -2285,7 +2351,7 @@ local function flush_ui(session)
   if tree ~= nil and tree:has_pending() then
     tree:flush()
   end
-  if active_session == session and session.project_modal and not modal_hide_pending(session) then
+  if active_session == session and session.project_modal and not modal_hide_pending(session, session.panel_mode:now()) then
     session.project_modal = false
     enter_panel_mode(session)
     if tree ~= nil and tree:has_pending() then
@@ -2830,6 +2896,7 @@ local function create_panel(parent, create)
   if factory == nil then
     return nil, err
   end
+  factory._dedicated_panel = true
   local ok, result = pcall(function()
     local panel = create(session, factory)
     if panel.dispose ~= nil then
@@ -2984,9 +3051,12 @@ install_auto_mount = function(builder, session)
   local function mount_ui(slot, parent, scope)
     local width, height = width_state:now(), height_state:now()
     local factory = scope:use(new_ui_factory(assert(resolve_ui_world(), "ui_unavailable"), parent, width, height, session))
+    factory._slot_key = slot.key
+    factory._dedicated_panel = true
     local resource, knob = slot.create(session, factory, scope)
     assert(resource, knob or "ui_slot_unavailable")
     if slot.key == "hud_panel" or slot.key == "color_panel" then
+      retain(factory._cleanups, resource.dispose, resource)
       resource:attach_spoke(scope)
       resource:set_visible(false)
     end

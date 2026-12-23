@@ -41,12 +41,11 @@ local PORTRAIT_COLUMNS = 3
 ---@field set_disabled (fun(self: ClientColorNodeAdapter, disabled: boolean))?
 ---@field on_click (fun(self: ClientColorNodeAdapter, callback: fun()))?
 
----@class ClientColorUiFactory
+---@class ClientColorUiFactory: ClientPanelFactory
 ---@field create_label fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field create_image fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field create_button fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field set_layout_size (fun(self: ClientColorUiFactory, screen_width: number, screen_height: number))?
----@field _retry_panel_writes (fun(self: ClientColorUiFactory): boolean)?
 
 ---@class ClientColorOptionNodes
 ---@field card ClientColorNodeAdapter
@@ -69,6 +68,7 @@ local PORTRAIT_COLUMNS = 3
 ---@field _frame ClientUiLayoutFrame
 ---@field _modal_rect ClientUiRect
 ---@field _options ClientColorOptionNodes[]
+---@field _projected table
 local ColorPanel = {}
 ColorPanel.__index = ColorPanel
 
@@ -119,13 +119,14 @@ function ColorPanel.new(factory, options)
     on_select = options.on_select
   end
   return setmetatable({
-    _factory = factory,
+    _factory = PanelRuntime.factory(factory),
     _model = ColorModel.new(options),
     _on_select = on_select,
     _initialized = false,
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
     _options = {},
+    _projected = {},
     _visible = Spoke.State.new(),
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
@@ -265,6 +266,9 @@ function ColorPanel:Init()
   return self
 end
 
+---@type fun(panel: ClientColorPanel)
+local project
+
 ---@param source table?
 ---@return table
 function ColorPanel:Update(source)
@@ -278,7 +282,7 @@ function ColorPanel:Update(source)
   if self._visible:now() == nil then
     self._visible:set(true)
   end
-  PanelRuntime.flush(self)
+  PanelRuntime.sync(self, project)
   return view
 end
 
@@ -296,7 +300,7 @@ function ColorPanel:begin_select(color_index, request_id)
     return false
   end
   self._visible:set(true)
-  PanelRuntime.flush(self)
+  PanelRuntime.sync(self, project)
   return true
 end
 
@@ -306,7 +310,7 @@ function ColorPanel:set_visible(visible)
   end
   assert(self._initialized, "ColorPanel 需先调用 Init")
   self._visible:set(visible == true)
-  PanelRuntime.flush(self)
+  PanelRuntime.sync(self, project)
 end
 
 ColorPanel.dispose = PanelRuntime.dispose
@@ -330,7 +334,7 @@ function ColorPanel:Relayout(sw, sh)
     return false
   end
   Spoke.batch(set_resolution, self, sw, sh)
-  return PanelRuntime.flush(self)
+  return PanelRuntime.sync(self, project)
 end
 
 local function relayout(self, sw, sh)
@@ -428,45 +432,22 @@ local function relayout(self, sw, sh)
   status_node:set_font_size(status_font)
 end
 
----@param builder ClientPanelScope
-function ColorPanel:attach_spoke(builder)
-  if not self._initialized or self._spoke_attached or self._disposed then
-    error("选色面板必须已初始化、未挂接且未释放", 2)
+project = function(self)
+  local state = self._projected
+  local width, height = self._width:now(), self._height:now()
+  if (state.width ~= width or state.height ~= height) and valid_resolution(width) and valid_resolution(height) then
+    state.width, state.height = width, height
+    relayout(self, width, height)
   end
-  self._spoke_attached = true
-  ---@type integer?
-  local previous
-  self._model:attach_spoke(builder, self._visible, function(visible)
-    if not self._disposed then
-      project_visibility(self, visible)
-    end
-  end, function(text)
-    if not self._disposed then
-      self._status:set_text(text)
-    end
-  end, function(selected)
-    if self._disposed or previous == selected then
-      return
-    end
-    if previous ~= nil then
-      local option = assert(self._options[previous])
-      local card = option.card
-      if card.set_rgba ~= nil then
-        card:set_rgba(Tokens.COLOR.CARD_CREAM)
-      end
-    end
-    previous = selected
-    if selected ~= nil then
-      local option = assert(self._options[selected])
-      local card = option.card
-      if card.set_rgba ~= nil then
-        card:set_rgba(Tokens.COLOR.CARD_SELECTED)
-      end
-    end
-  end, function(enabled)
-    if self._disposed then
-      return
-    end
+  local view = self._model:view()
+  local visible = self._visible:now() == true and view.visible
+  if state.visible ~= visible then
+    state.visible = visible
+    project_visibility(self, visible)
+  end
+  local enabled = self._visible:now() == true and view.visible and view.pending_color_index == nil
+  if state.enabled ~= enabled then
+    state.enabled = enabled
     for _, option in ipairs(self._options) do
       if option.swatch.set_disabled ~= nil then
         option.swatch:set_disabled(not enabled)
@@ -475,13 +456,38 @@ function ColorPanel:attach_spoke(builder)
         option.button:set_disabled(not enabled)
       end
     end
-  end)
-  builder:call(Spoke.Effect.new(function(effect)
-    local width, height = effect:d(self._width), effect:d(self._height)
-    if not self._disposed and valid_resolution(width) and valid_resolution(height) then
-      relayout(self, width, height)
+  end
+  local previous, selected = state.selected, view.selected_color_index
+  if previous ~= selected then
+    state.selected = selected
+    if previous ~= nil then
+      local option = assert(self._options[previous])
+      local card = option.card
+      if card.set_rgba ~= nil then
+        card:set_rgba(Tokens.COLOR.CARD_CREAM)
+      end
     end
-  end))
+    if selected ~= nil then
+      local option = assert(self._options[selected])
+      local card = option.card
+      if card.set_rgba ~= nil then
+        card:set_rgba(Tokens.COLOR.CARD_SELECTED)
+      end
+    end
+  end
+  local text = view.status_text
+  if state.text ~= text then
+    state.text = text
+    self._status:set_text(text)
+  end
+end
+
+---@param builder ClientPanelScope
+function ColorPanel:attach_spoke(builder)
+  if not self._initialized or self._spoke_attached or self._disposed then
+    error("选色面板必须已初始化、未挂接且未释放", 2)
+  end
+  PanelRuntime.attach(self, builder, ColorModel.observe, project)
 end
 
 ---@return table

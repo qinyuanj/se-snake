@@ -1876,6 +1876,45 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(revive.Visible)
   end)
 
+  it("返回战斗态时取消过期摇杆隐藏意图并恢复 HUD", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    push_known_snake_snapshot(fake, 10, 20, false, 1)
+    local joystick = assert(find_node(engine, "joystick_move"))
+    local hud = assert(find_node(engine, "hud_card_bg"))
+    local revive = assert(find_node(engine, "revive_modal_mask"))
+    local skill = assert(find_node(engine, "btn_cast_skill"))
+    assert.is_true(joystick.Visible)
+    assert.is_true(hud.Visible)
+    joystick.Visible = nil
+    local attempts = 0
+    setmetatable(joystick, {
+      __index = { Visible = true },
+      __newindex = function(node, key, value)
+        if key == "Visible" and value == false then
+          attempts = attempts + 1
+          error("引擎持续拒绝隐藏摇杆")
+        end
+        rawset(node, key, value)
+      end,
+    })
+    push_known_snake_snapshot(fake, 10, 20, false, 2, "revive")
+    assert.are.equal(1, attempts)
+    assert.is_false(joystick.TouchEnabled)
+    assert.is_false(hud.Visible)
+    assert.is_false(revive.Visible)
+    push_known_snake_snapshot(fake, 10, 20, false, 3)
+    assert.is_true(hud.Visible)
+    assert.is_true(skill.Visible)
+    assert.is_false(revive.Visible)
+    assert.is_true(joystick.Visible)
+    assert.is_true(joystick.TouchEnabled)
+    local before = attempts
+    fake:advance_frame(1 / 60)
+    assert.are.equal(before, attempts)
+  end)
+
   it("摇杆显隐与 HUD 文案写入失败后，同值快照仍重试并分发", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)

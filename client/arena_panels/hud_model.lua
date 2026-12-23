@@ -174,9 +174,6 @@ local function segment_text(value)
   return SEGMENT_TEXT[value] or tostring(value)
 end
 
----@type (fun(value: number): string)[]
-local STAT_TEXT = { score_text, segment_text, tier_text, tier_text, tier_text }
-
 ---@return ClientHudModel
 function HudModel.new()
   local attribute_backing = {}
@@ -258,15 +255,10 @@ local function update_states(model, snake)
   statuses[6]:set(math.max(0, buffs.protection_ticks or 0))
 end
 
-function HudModel:active_status_mask(memo)
+function HudModel:active_status_mask()
   local mask = 0
   for index, state in ipairs(self._statuses) do
-    local value
-    if memo ~= nil then
-      value = memo:d(state)
-    else
-      value = state:now()
-    end
+    local value = state:now()
     if value == true or (type(value) == "number" and value > 0) then
       mask = mask | (1 << (index - 1))
     end
@@ -274,33 +266,15 @@ function HudModel:active_status_mask(memo)
   return mask
 end
 
-function HudModel:attach_spoke(builder, project_stat, project_skill, project_status, project_status_mask)
-  for index, state in ipairs(self._stats) do
-    local format = assert(STAT_TEXT[index])
-    builder:call(Spoke.Effect.new(function(effect)
-      project_stat(index, format(effect:d(state)))
-    end))
+function HudModel:observe(effect)
+  effect:d(self._has_snake)
+  effect:d(self._held_skill)
+  for _, state in ipairs(self._stats) do
+    effect:d(state)
   end
-  builder:call(Spoke.Effect.new(function(effect)
-    local skill = effect:d(self._held_skill)
-    project_skill(effect, HudConfig.skill_name(skill), skill and HudConfig.SKILL_ICONS[skill])
-  end))
-  for index, state in ipairs(self._statuses) do
-    local text = builder:call(Spoke.Memo.new(function(memo)
-      local value = memo:d(state)
-      if index == 5 then
-        return value and MUD_SLOWED_TEXT or nil
-      end
-      return value > 0 and duration_text(math.ceil(value * 10 / TICK_RATE)) or nil
-    end))
-    builder:call(Spoke.Effect.new(function(effect)
-      project_status(index, effect:d(text))
-    end))
+  for _, state in ipairs(self._statuses) do
+    effect:d(state)
   end
-  local active_rows = builder:call(Spoke.Memo.new(function(memo)
-    return self:active_status_mask(memo)
-  end))
-  project_status_mask(active_rows)
 end
 
 ---@param source table?
