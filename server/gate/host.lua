@@ -942,6 +942,8 @@ local function connect_player_signals(session, epoch)
   return true
 end
 
+---@param session ServerHostSession
+---@return ServerPlayerEpoch?, string?
 local function attach_player(session, player, account_id, from_players)
   if not session_alive(session) then
     return nil, "not_mounted"
@@ -993,6 +995,8 @@ local function attach_player(session, player, account_id, from_players)
   return epoch
 end
 
+---@param session ServerHostSession
+---@return ServerPlayerEpoch?, string?
 local function command_player(session, player)
   if player == nil then
     return nil, "invalid_player"
@@ -1393,8 +1397,9 @@ local function init_session(session, builder)
   ---@cast initial_players any[]
   for _, player in ipairs(initial_players) do
     if not session.offline_players[player] and session.pending_joins[player] == nil then
-      local called, joined = pcall(join_player, session, player)
-      require_mount(session, called and joined == true, "initial_player_join_failed")
+      session.init_error = "initial_player_join_failed"
+      require_mount(session, join_player(session, player), "initial_player_join_failed")
+      session.init_error = nil
     end
   end
   return function()
