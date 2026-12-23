@@ -827,7 +827,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local skill_label = find_node(engine, "btn_cast_skill_text")
     assert.is_not_nil(skill_label)
     assert.are.equal("无技能", skill_label.Text)
-    assert.are.equal(20, skill_label.FontSize)
+    assert.are.equal(16, skill_label.FontSize)
     -- 1280×720 下右下技能键逻辑矩形为 (1168,624,80,80)，换算左下原点 y = 720 - 624 - 80 = 16。
     assert.are.same({ x = 1168, y = 16 }, skill_button.Position)
     assert.are.same({ x = 80, y = 80 }, skill_button.Size)
@@ -1072,6 +1072,50 @@ describe("真实引擎宿主接入与入口启动", function()
       assert.are.equal("无技能", skill_label.Text)
       assert.are.equal(clear_views, hud_view_calls)
       assert.are.equal(clear_writes + 1, text_writes())
+    end
+  end)
+
+  it("技能键在多画幅使用受控字阶且四字技能名宽不超过圆钮内弦", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake, { x = 1920, y = 1080 })
+    assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    local skill_button = assert(find_node(engine, "btn_cast_skill"))
+    local skill_label = assert(find_node(engine, "btn_cast_skill_text"))
+    local viewports = {
+      { 1920, 1080 },
+      { 1920, 1440 },
+      { 1920, 1199 },
+      { 2280, 1080 },
+      { 2402, 1080 },
+      { 720, 1280 },
+      { 1280, 720 },
+    }
+    for _, viewport in ipairs(viewports) do
+      engine.resolution.x = viewport[1]
+      engine.resolution.y = viewport[2]
+      for _ = 1, 30 do
+        fake:advance_frame(FIXED_STEP_S)
+      end
+      local font_size = skill_label.FontSize
+      local is_controlled = false
+      for _, token_size in pairs(UiTokens.FONT_SIZE) do
+        if font_size == token_size then
+          is_controlled = true
+          break
+        end
+      end
+      assert.is_true(is_controlled, string.format("%dx%d 字号 %s 不在 FONT_SIZE 表内", viewport[1], viewport[2], tostring(font_size)))
+      assert.is_true(font_size >= 16, "技能名字号不得低于 16px")
+      local radius = math.min(skill_button.Size.x, skill_button.Size.y) * 0.5
+      local inner_chord = 2 * math.sqrt(radius * radius - font_size * font_size)
+      local skill_width = font_size * 4
+      assert.is_true(
+        skill_width <= inner_chord,
+        string.format(
+          "%dx%d 技能名宽 %.2f 超过圆钮内弦 %.2f",
+          viewport[1], viewport[2], skill_width, inner_chord
+        )
+      )
     end
   end)
 

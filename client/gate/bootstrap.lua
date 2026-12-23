@@ -2036,7 +2036,7 @@ local function create_skill_button(session)
     text = "无技能",
     text_color = tokens.COLOR.BTN_GOLD_TEXT,
     bold = true,
-    font_size = tokens.FONT_SIZE.BUTTON,
+    font_size = tokens.FONT_SIZE.CAPTION,
     z_order = tokens.Z.HUD_ACCENT,
     disabled = true,
   })
@@ -2044,7 +2044,6 @@ local function create_skill_button(session)
     return nil
   end
   button:set_text("无技能")
-  button:set_font_size(20)
   button:set_disabled(true)
   button:set_visible(true)
   local click_conn = button:on_click(function()
