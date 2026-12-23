@@ -169,6 +169,265 @@ local function build_natural_feed_rng(
 end
 
 describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", function()
+  local function push_all(target, values)
+    for _, value in ipairs(values or {}) do
+      target[#target + 1] = value
+    end
+  end
+
+  local function scripted_rng()
+    local floats = {}
+    local ints = {}
+    local rng = {}
+    function rng:range_float(min_value, max_value)
+      local value = table.remove(floats, 1)
+      if value == nil then
+        return (min_value + max_value) * 0.5
+      end
+      assert.is_true(value >= min_value - EPSILON and value <= max_value + EPSILON)
+      return value
+    end
+    function rng:range_int(min_value, max_value)
+      local value = table.remove(ints, 1)
+      if value == nil then
+        return min_value
+      end
+      assert.is_true(value >= min_value and value <= max_value)
+      return value
+    end
+    return rng, function(new_floats, new_ints)
+      push_all(floats, new_floats)
+      push_all(ints, new_ints)
+    end
+  end
+
+  local function find_account_snake(snapshot, account_id)
+    for _, snake in ipairs(snapshot.snakes) do
+      if snake.account_id == account_id then
+        return snake
+      end
+    end
+    return nil
+  end
+
+  local function build_right_wall_victim()
+    local account_id = "acc-wall-drop"
+    local spawn_x_m = 85
+    local spawn_y_m = 50
+    local rng, enqueue = scripted_rng()
+    enqueue({ 0, spawn_x_m, spawn_y_m }, nil)
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    assert.is_true(sim:submit(account_id, enter_message(1, account_id .. ":enter"), SPAWN_TICK))
+    assert.is_true(sim:submit(
+      account_id,
+      select_color_message(2, account_id .. ":color", 5),
+      SPAWN_TICK
+    ))
+    assert.are.equal(SPAWN_TICK, sim:step())
+    sim:drain_events()
+    local victim = assert(find_account_snake(sim:snapshot(), account_id))
+    local victim_id = victim.entity_id
+
+    local positions = { [1] = spawn_x_m }
+    local pickup_kind_by_tick = {
+      [7] = Protocol.PICKUP_KINDS.SPEED_PICKUP,
+      [13] = Protocol.PICKUP_KINDS.SPEED_PICKUP,
+      [19] = Protocol.PICKUP_KINDS.SPEED_PICKUP,
+      [25] = Protocol.PICKUP_KINDS.SPEED_PICKUP,
+      [31] = Protocol.PICKUP_KINDS.FOOD5,
+    }
+    local speed_tier = 0
+    for tick = 2, 32 do
+      positions[tick] = positions[tick - 1] + Formulas.effectiveSpeedMps(
+        0, speed_tier, false, false, false
+      ) / Config.TICK_RATE
+      if pickup_kind_by_tick[tick] == Protocol.PICKUP_KINDS.SPEED_PICKUP then
+        speed_tier = speed_tier + 1
+      end
+    end
+    local natural_by_spawn_tick = {
+      [6] = { roll = 651, x_m = positions[7] },
+      [12] = { roll = 651, x_m = positions[13] },
+      [18] = { roll = 651, x_m = positions[19] },
+      [24] = { roll = 651, x_m = positions[25] },
+      [30] = { roll = FOOD5_ROLL, x_m = positions[31] },
+    }
+
+    local score_at_25
+    local last_segment_count = 1
+    for _ = 1, 600 do
+      local next_tick = sim:snapshot().tick + 1
+      local feed = natural_by_spawn_tick[next_tick]
+      if feed ~= nil then
+        enqueue({ feed.x_m, spawn_y_m }, { feed.roll })
+      end
+      sim:step()
+      local snapshot = sim:snapshot()
+      local events = sim:drain_events()
+      victim = find_account_snake(snapshot, account_id)
+      if victim == nil then
+        local death_event
+        for _, event in ipairs(events) do
+          if event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == victim_id then
+            death_event = event
+          end
+        end
+        return {
+          sim = sim,
+          victim_id = victim_id,
+          death_event = death_event,
+          segment_count = last_segment_count,
+          death_tick_events = events,
+          enqueue = enqueue,
+        }
+      end
+      last_segment_count = #victim.segments
+      if next_tick == 25 then
+        assert.are.equal(4, victim.stat_pickup_counts.speed)
+        score_at_25 = victim.score
+      elseif next_tick == 32 then
+        assert.are.equal(4, victim.stat_pickup_counts.speed)
+        assert.are.equal(score_at_25 + Config.FOOD.Food5.SCORE, victim.score)
+      end
+    end
+    error("撞墙测试蛇未在预期时间内死亡")
+  end
+
+  it("撞墙死亡全部爆出物内缩到自然安全线且墙边属性道具先拾取不撞墙死", function()
+    local case = build_right_wall_victim()
+    local sim = case.sim
+    assert.is_not_nil(case.death_event)
+    assert.are.equal("wall", case.death_event.cause)
+    local min_x = -HALF_WIDTH_M + NATURAL_MARGIN_M
+    local max_x = HALF_WIDTH_M - NATURAL_MARGIN_M
+    local min_y = -HALF_HEIGHT_M + NATURAL_MARGIN_M
+    local max_y = HALF_HEIGHT_M - NATURAL_MARGIN_M
+    local snapshot = sim:snapshot()
+    local snapshot_drops = {}
+    for _, pickup in ipairs(pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.DROP)) do
+      snapshot_drops[pickup.entity_id] = pickup
+      assert.is_true(pickup.x_m >= min_x - EPSILON and pickup.x_m <= max_x + EPSILON)
+      assert.is_true(pickup.y_m >= min_y - EPSILON and pickup.y_m <= max_y + EPSILON)
+      assert.is_true(math.abs(pickup.x_m) < HALF_WIDTH_M and math.abs(pickup.y_m) < HALF_HEIGHT_M)
+    end
+    local drop_events = {}
+    for _, event in ipairs(case.death_tick_events) do
+      if event.event_type == Protocol.EVENT_TYPES.DROP and event.source_entity_id == case.victim_id then
+        drop_events[#drop_events + 1] = event
+      end
+    end
+    for _, event in ipairs(drop_events) do
+      local item = assert(snapshot_drops[event.pickup_id])
+      assert.are.equal(item.x_m, event.x_m)
+      assert.are.equal(item.y_m, event.y_m)
+    end
+    local counts = count_drops_by_kind(drop_events)
+    local food10_count = Formulas.deathFood10DropCount(case.segment_count, 0)
+    local speed_drop_count = Formulas.statPickupDropCount(4)
+    assert.are.equal(food10_count + speed_drop_count, #drop_events)
+    assert.are.equal(food10_count, counts[Protocol.PICKUP_KINDS.FOOD10])
+    assert.are.equal(speed_drop_count, counts[Protocol.PICKUP_KINDS.SPEED_PICKUP])
+
+    local golden_angle = math.pi * (3 - math.sqrt(5))
+    local radius = Config.DROP_POOL.STAT_PICKUP_SCATTER_RADIUS_M
+    local speed_index = 0
+    for _, event in ipairs(drop_events) do
+      if event.pickup_kind == Protocol.PICKUP_KINDS.SPEED_PICKUP then
+        speed_index = speed_index + 1
+        local raw_x = case.death_event.x_m + math.cos(speed_index * golden_angle) * radius
+        local raw_y = case.death_event.y_m + math.sin(speed_index * golden_angle) * radius
+        local expected_x = math.max(min_x, math.min(max_x, raw_x))
+        assert.is_true(math.abs(event.x_m - expected_x) < EPSILON)
+        assert.is_true(math.abs(event.y_m - raw_y) < EPSILON, "安全方向上的散落偏移不应改变")
+      end
+    end
+
+    for _, permanent_speed in ipairs({ 0, Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS }) do
+      local run_case = build_right_wall_victim()
+      local run_sim = run_case.sim
+      local eater_id = "acc-eater-" .. tostring(permanent_speed)
+      assert.is_true(run_sim:set_account_context(eater_id, {
+        permanent_levels = { SPEED = permanent_speed },
+      }))
+      local run_target
+      for _, pickup in ipairs(pickups_in_pool(run_sim:snapshot(), Protocol.PICKUP_POOLS.DROP)) do
+        if pickup.pickup_kind == Protocol.PICKUP_KINDS.SPEED_PICKUP
+          and (run_target == nil or pickup.x_m < run_target.x_m)
+        then
+          run_target = pickup
+        end
+      end
+      run_target = assert(run_target)
+      local speed_step_m = Formulas.effectiveSpeedMps(permanent_speed, 0, false, false, false)
+        / Config.TICK_RATE
+      local moves_to_target = SPAWN_PROTECTION_TICKS + 1 + math.ceil(10 / speed_step_m)
+      local eater_spawn_x = run_target.x_m - moves_to_target * speed_step_m
+      local spawn_tick = run_sim:snapshot().tick + 1
+      assert.is_true(eater_spawn_x > -HALF_WIDTH_M + Config.SPAWN.BOUNDARY_MARGIN_M)
+      assert.is_true(eater_spawn_x < HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M)
+      run_case.enqueue({ 0, eater_spawn_x, run_target.y_m }, nil)
+      assert.is_true(run_sim:submit(eater_id, enter_message(1, eater_id .. ":enter"), spawn_tick))
+      assert.is_true(run_sim:submit(
+        eater_id,
+        select_color_message(2, eater_id .. ":color", 6),
+        spawn_tick
+      ))
+      assert.are.equal(spawn_tick, run_sim:step())
+      run_sim:drain_events()
+      local eater_before_run = assert(find_account_snake(run_sim:snapshot(), eater_id))
+      local speed_count_before = eater_before_run.stat_pickup_counts.speed
+
+      local picked = false
+      local eater_died = false
+      local failure_detail = ""
+      for _ = 1, moves_to_target + 20 do
+        run_sim:step()
+        local after = run_sim:snapshot()
+        local events = run_sim:drain_events()
+        local target_still_present = false
+        for _, pickup in ipairs(pickups_in_pool(after, Protocol.PICKUP_POOLS.DROP)) do
+          if pickup.entity_id == run_target.entity_id then
+            target_still_present = true
+          end
+        end
+        local matching_pickup_event = false
+        for _, event in ipairs(events) do
+          if event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == eater_before_run.entity_id then
+            eater_died = true
+            failure_detail = string.format(
+              "cause=%s death_x=%.3f target_x=%.3f target_y=%.3f tick=%d",
+              tostring(event.cause), event.x_m or -1, run_target.x_m, run_target.y_m, after.tick
+            )
+          end
+          if event.event_type == Protocol.EVENT_TYPES.PICKUP
+            and event.pickup_id == run_target.entity_id
+            and event.pickup_kind == Protocol.PICKUP_KINDS.SPEED_PICKUP
+            and event.entity_id == eater_before_run.entity_id
+          then
+            matching_pickup_event = true
+          end
+        end
+        local eater_after = find_account_snake(after, eater_id)
+        if not target_still_present then
+          assert.is_true(matching_pickup_event, "目标掉落消失必须由观察者拾取事件解释")
+          assert.is_not_nil(eater_after, "吃到目标道具的同一拍观察者必须存活")
+          assert.is_false(eater_died, "永久速度档 " .. tostring(permanent_speed) .. " 拾取前不应死亡")
+          assert.are.equal(0, eater_after.buffs.protection_ticks, "拾取时必须已无出生保护")
+          assert.are.equal(0, eater_after.stat_pickup_counts.magnet, "测试蛇不得依赖吸力")
+          local expected_gain = permanent_speed == 0 and 1 or 0
+          assert.are.equal(speed_count_before + expected_gain, eater_after.stat_pickup_counts.speed)
+          picked = true
+          break
+        end
+        assert.is_false(
+          eater_died,
+          "永久速度档 " .. tostring(permanent_speed) .. " 观察者不应撞墙死亡 " .. failure_detail
+        )
+      end
+      assert.is_true(picked, "永久速度档 " .. tostring(permanent_speed) .. " 观察者未吃到墙边属性道具")
+    end
+  end)
+
   it("最低配置阵亡立即产出 1 个 Food10，快照可观察所属池与完整过期 tick", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-drop-1")
@@ -346,16 +605,11 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     local death = death_events[1]
     assert.are.equal(death_tick, death.tick)
     assert.are.equal(dead.entity_id, death.entity_id)
-    local scatter_radius_m = Config.DROP_POOL.STAT_PICKUP_SCATTER_RADIUS_M
     for _, drop in ipairs(drops) do
       assert.is_nil(drop.cooldown_entity_id)
       assert.is_nil(drop.cooldown_ticks)
-      if drop.pickup_kind ~= Protocol.PICKUP_KINDS.FOOD10 then
-        local dx_m = drop.x_m - death.x_m
-        local dy_m = drop.y_m - death.y_m
-        local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
-        assert.is_true(distance_m <= scatter_radius_m + EPSILON)
-      end
+      assert.is_true(drop.x_m >= NATURAL_MIN_X_M - EPSILON and drop.x_m <= NATURAL_MAX_X_M + EPSILON)
+      assert.is_true(drop.y_m >= NATURAL_MIN_Y_M - EPSILON and drop.y_m <= NATURAL_MAX_Y_M + EPSILON)
     end
     local drop_events = events_of_type(events, Protocol.EVENT_TYPES.DROP)
     assert.are.equal(#drops, #drop_events)
@@ -364,7 +618,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     end
   end)
 
-  it("阵亡时头顶 SkillPickup 在蛇头位置原地爆出 1 件", function()
+  it("阵亡时头顶 SkillPickup 原地爆出 1 件并在压墙处内缩", function()
     local feed_by_tick = {
       [6] = Protocol.PICKUP_KINDS.INK_BOMB,
     }
@@ -406,8 +660,12 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
       end
     end
     assert.is_not_nil(skill_drop)
-    assert.are.equal(death.x_m, skill_drop.x_m)
-    assert.are.equal(death.y_m, skill_drop.y_m)
+    local safe_max_x = HALF_WIDTH_M - NATURAL_MARGIN_M
+    local safe_max_y = HALF_HEIGHT_M - NATURAL_MARGIN_M
+    local expected_x = math.max(-safe_max_x, math.min(safe_max_x, death.x_m))
+    local expected_y = math.max(-safe_max_y, math.min(safe_max_y, death.y_m))
+    assert.are.equal(expected_x, skill_drop.x_m)
+    assert.are.equal(expected_y, skill_drop.y_m)
     assert.are.equal(DROP_LIFETIME_TICKS, skill_drop.expires_in_ticks)
     local drop_events = events_of_type(events, Protocol.EVENT_TYPES.DROP)
     assert.are.equal(2, #drop_events)
