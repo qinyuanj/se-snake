@@ -13,7 +13,7 @@ local Spoke = require("common.packages.spoke.api")
 ---@field has_ok boolean?
 ---@field dirty boolean
 ---@field attempted_version integer?
----@field layout_height number?
+---@field root_height number?
 
 ---@class ClientPanelRuntime
 ---@field _spoke_attached boolean?
@@ -66,7 +66,7 @@ function PanelRuntime.new_projection()
   return { by_node = {}, slots = {} }
 end
 
-function PanelRuntime.expect(panel, node, method, first, second)
+function PanelRuntime.expect(panel, node, method, first, second, root_height)
   local projection = panel._projection
   local fields = projection.by_node[node]
   if fields == nil then
@@ -79,9 +79,8 @@ function PanelRuntime.expect(panel, node, method, first, second)
     fields[method] = slot
     projection.slots[#projection.slots + 1] = slot
   end
-  local layout_height = method == "set_position" and panel._layout_height or nil
-  if slot.v1 ~= first or slot.v2 ~= second or slot.layout_height ~= layout_height then
-    slot.v1, slot.v2, slot.layout_height = first, second, layout_height
+  if slot.v1 ~= first or slot.v2 ~= second or slot.root_height ~= root_height then
+    slot.v1, slot.v2, slot.root_height = first, second, root_height
     slot.vversion = slot.vversion + 1
     slot.dirty = true
   end
@@ -111,6 +110,11 @@ local function write_slot(panel, slot)
       return
     end
   until panel._disposed
+end
+
+function PanelRuntime.init_text(panel, node, text)
+  PanelRuntime.expect(panel, node, "set_text", text)
+  write_slot(panel, panel._projection.by_node[node].set_text)
 end
 
 local function reconcile(panel, retry)
@@ -208,10 +212,13 @@ function PanelRuntime.effect(panel, builder, derive)
   panel._spoke_attached = true
   panel._retry_ports = builder:ports()
   panel._retry_revision = panel._retry_state:now()
+  local first = true
   builder:call(Spoke.Effect.new(function(effect)
     if panel._disposed then return end
     local revision = effect:d(panel._retry_state)
     local retry = revision ~= panel._retry_revision
+      or (first and panel._owned_spoke_tree == nil and panel._factory._slot_key == nil)
+    first = false
     panel._retry_revision = revision
     project(panel, derive, effect, retry)
   end))

@@ -171,7 +171,7 @@ function ColorPanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "color_title")
-  title:set_text(ColorConfig.TITLE)
+  PanelRuntime.init_text(self, title, ColorConfig.TITLE)
   title:set_visible(false)
   local hint = require_node(factory:create_label("color_hint", {
     parent = modal_bg,
@@ -181,7 +181,7 @@ function ColorPanel:Init()
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "color_hint")
-  hint:set_text(ColorConfig.HINT)
+  PanelRuntime.init_text(self, hint, ColorConfig.HINT)
   hint:set_visible(false)
   local status = require_node(factory:create_label("color_status", {
     parent = modal_bg,
@@ -239,7 +239,7 @@ function ColorPanel:Init()
       z_order = Tokens.Z.MODAL_CONTENT,
       disabled = true,
     }), prefix .. "_button")
-    button:set_text(def.label)
+    PanelRuntime.init_text(self, button, def.label)
     button:set_visible(false)
     if button.set_disabled ~= nil then
       button:set_disabled(true)
@@ -385,9 +385,9 @@ local function relayout(self, sw, sh)
   if frame.modal_avail_height > panel_height then
     panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
   end
-  PanelRuntime.expect(self, self._modal_mask, "set_position", 0, 0)
   PanelRuntime.expect(self, self._modal_mask, "set_size", sw, sh)
-  PanelRuntime.expect(self, self._modal_bg, "set_position", panel_x, panel_y)
+  PanelRuntime.expect(self, self._modal_mask, "set_position", 0, 0, sh)
+  PanelRuntime.expect(self, self._modal_bg, "set_position", panel_x, panel_y, sh)
   PanelRuntime.expect(self, self._modal_bg, "set_size", panel_width, panel_height)
 
   local inner_width = math.max(1, panel_width - padding * 2)

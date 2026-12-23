@@ -812,7 +812,7 @@ describe("真实引擎宿主接入与入口启动", function()
     })
 
     fake:advance_frame(FIXED_STEP_S)
-    assert.are.same({ false, true }, visibility)
+    assert.are.same({ true, true }, visibility)
     assert.are.same({ { -1, 0 }, { 0, 0 } }, directions)
     assert.are.same(center, knob.Position)
     joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 20, y = 100 } })
@@ -1916,9 +1916,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(before, attempts)
   end)
 
-  it("宿主快照在单次树冲刷内写 HUD 积分与复活遮罩", function()
-    local engine
-    engine, restore_engine = install_fake_engine(fake)
+  local function observe_manual_flushes()
     local spawn = Spoke.SpokeTree.spawn_manual
     local flushes, depth = 0, 0
     Spoke.SpokeTree.spawn_manual = function(...)
@@ -1933,8 +1931,64 @@ describe("真实引擎宿主接入与入口启动", function()
       end
       return tree, fault
     end
+    return function() return flushes, depth end, function() Spoke.SpokeTree.spawn_manual = spawn end
+  end
+
+  it("同批阵亡与复活只在树内投影摇杆状态并停止旧方向", function()
+    local read_flush, stop_observing_spawn = observe_manual_flushes()
+    local ok, joystick, directions, knob = pcall(mount_joystick)
+    stop_observing_spawn()
+    assert.is_true(ok, tostring(joystick))
+    push_known_snake_snapshot(fake, 0, 0, false, 1)
+    local center = knob.Position
+    drag_right(joystick, 7)
+    assert.are.same({ { -1, 0 } }, directions)
+    local fields = { Visible = joystick.Visible, TouchEnabled = joystick.TouchEnabled }
+    local writes = {}
+    joystick.Visible, joystick.TouchEnabled = nil, nil
+    setmetatable(joystick, {
+      __index = fields,
+      __newindex = function(node, key, value)
+        if fields[key] ~= nil then
+          local _, depth = read_flush()
+          writes[#writes + 1] = { key, value, depth }
+          fields[key] = value
+        else
+          rawset(node, key, value)
+        end
+      end,
+    })
+    ClientApp.Bootstrap.on_message(function(message)
+      if message.seq == 2 then
+        push_known_snake_snapshot(fake, 0, 0, false, 3, "revive")
+        push_known_snake_snapshot(fake, 0, 0, false, 4)
+      end
+    end)
+    push_known_snake_snapshot(fake, 0, 0, false, 2)
+    local before = read_flush()
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.equal(before + 1, read_flush())
+    assert.are.same({}, writes)
+    assert.is_true(joystick.Visible)
+    assert.is_true(joystick.TouchEnabled)
+    assert.are.same(center, knob.Position)
+    assert.are.same({ { -1, 0 }, { 0, 0 } }, directions)
+    joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 20, y = 100 } })
+    assert.are.equal(2, #directions)
+    drag_right(joystick, 8)
+    push_known_snake_snapshot(fake, 0, 0, false, 5, "revive")
+    assert.are.equal(before + 2, read_flush())
+    assert.are.same({ { "Visible", false, 1 }, { "TouchEnabled", false, 1 } }, writes)
+    assert.is_false(joystick.Visible)
+    assert.is_false(joystick.TouchEnabled)
+  end)
+
+  it("宿主快照在单次树冲刷内写 HUD 积分与复活遮罩", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local read_flush, stop_observing_spawn = observe_manual_flushes()
     local ok, ready, err = pcall(ClientApp.Bootstrap.init, { local_account_id = "acc-1", auto_mount = true })
-    Spoke.SpokeTree.spawn_manual = spawn
+    stop_observing_spawn()
     assert.is_true(ok, tostring(ready))
     assert.is_true(ready, err)
 
@@ -1945,6 +1999,7 @@ describe("真实引擎宿主接入与入口启动", function()
       setmetatable(node, {
         __index = { [field] = value },
         __newindex = function(self, key, next_value)
+          local _, depth = read_flush()
           if key == field and next_value == target then observed[#observed + 1] = depth end
           rawset(self, key, next_value)
         end,
@@ -1953,15 +2008,15 @@ describe("真实引擎宿主接入与入口启动", function()
     end
     local score = observe("stat_score_value", "Text", "5")
     local revive = observe("revive_modal_mask", "Visible", true)
-    local before = flushes
+    local before = read_flush()
     push_known_snake_snapshot(fake, 10, 20, false, 1)
-    assert.are.equal(before + 1, flushes)
+    assert.are.equal(before + 1, read_flush())
     assert.are.same({ 1 }, score)
     push_known_snake_snapshot(fake, 10, 20, false, 2)
-    assert.are.equal(before + 1, flushes)
+    assert.are.equal(before + 1, read_flush())
     assert.are.same({ 1 }, score)
     push_known_snake_snapshot(fake, 10, 20, false, 3, "revive")
-    assert.are.equal(before + 2, flushes)
+    assert.are.equal(before + 2, read_flush())
     assert.are.same({ 1 }, revive)
   end)
 

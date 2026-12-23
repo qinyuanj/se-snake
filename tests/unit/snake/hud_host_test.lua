@@ -55,6 +55,9 @@ local function install_fake_ui(fake, resolution)
       end
       node.OnClicked = node.OnClicked or signal_stub()
       node.OnValueChanged = node.OnValueChanged or signal_stub()
+      node.OnTouchBegan = node.OnTouchBegan or signal_stub()
+      node.OnTouchMoved = node.OnTouchMoved or signal_stub()
+      node.OnTouchEnded = node.OnTouchEnded or signal_stub()
       node.Position = node.Position or { x = 0, y = 0 }
       node.Size = node.Size or { x = 0, y = 0 }
       node.RemoveFromParent = function()
@@ -415,6 +418,145 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     panel:dispose()
   end)
 
+  local function reject_initial_text(ui, persistent)
+    local attempts = { stat_score_caption = 0, color_title = 0 }
+    ui.on_write = function(name, key)
+      if key == "Text" and attempts[name] ~= nil then
+        attempts[name] = attempts[name] + 1
+        if persistent or attempts[name] == 1 then error("宿主拒绝初始文案") end
+      end
+    end
+    return attempts
+  end
+
+  local function assert_initial_text(ui, attempts)
+    assert.are.equal("积分", require_created(ui, "stat_score_caption").Text)
+    assert.are.equal("选择蛇体配色", require_created(ui, "color_title").Text)
+    assert.are.same({ stat_score_caption = 2, color_title = 2 }, attempts)
+  end
+
+  it("静态文案拒写后在公开构造返回前恢复", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1920, y = 1080 })
+    local attempts = reject_initial_text(ui)
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local color = assert(ClientApp.Bootstrap.create_color_panel())
+    assert_initial_text(ui, attempts)
+    hud:dispose()
+    color:dispose()
+  end)
+
+  it("静态文案持续拒写时公开构造回滚节点", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1920, y = 1080 })
+    local attempts = reject_initial_text(ui, true)
+    local hud, hud_err = ClientApp.Bootstrap.create_hud()
+    local color, color_err = ClientApp.Bootstrap.create_color_panel()
+    assert.is_true(hud == nil)
+    assert.is_true(color == nil)
+    assert.is_string(hud_err)
+    assert.is_string(color_err)
+    assert.are.same({ stat_score_caption = 2, color_title = 2 }, attempts)
+    assert.is_true(#ui.created > 0)
+    assert.are.equal(#ui.created, ui.removed)
+  end)
+
+  it("静态文案拒写后由宿主空闲帧补写", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1920, y = 1080 })
+    local attempts = reject_initial_text(ui)
+    assert(ClientApp.Bootstrap.init({ auto_mount = true }))
+    fake:advance_frame(1 / 60)
+    assert_initial_text(ui, attempts)
+  end)
+
+  for _, method in ipairs({ "Update", "Relayout" }) do
+    it("静态文案拒写后由自持树 " .. method .. " 补写", function()
+      local ui
+      ui, restore = install_fake_ui(fake, { x = 1920, y = 1080 })
+      local attempts = reject_initial_text(ui)
+      local factory = assert(ClientApp.Bootstrap.create_ui_factory())
+      local hud = UiKit.HudPanel.new(factory):Init()
+      local color = UiKit.ColorPanel.new(factory):Init()
+      assert.are.same({ stat_score_caption = 1, color_title = 1 }, attempts)
+      if method == "Update" then
+        hud:Update({})
+        color:Update({})
+      else
+        assert.is_true(hud:Relayout(1920, 1080))
+        assert.is_true(color:Relayout(1920, 1080))
+      end
+      assert_initial_text(ui, attempts)
+      hud:dispose()
+      color:dispose()
+      factory:dispose()
+    end)
+  end
+
+  it("静态文案拒写后由外部 Manual 树冲刷补写", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1920, y = 1080 })
+    local attempts = reject_initial_text(ui)
+    local factory = assert(ClientApp.Bootstrap.create_ui_factory())
+    local hud = UiKit.HudPanel.new(factory):Init()
+    local color = UiKit.ColorPanel.new(factory):Init()
+    assert.are.same({ stat_score_caption = 1, color_title = 1 }, attempts)
+    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      hud:attach_spoke(builder)
+      color:attach_spoke(builder)
+    end))
+    hud:Update({})
+    color:Relayout(1920, 1080)
+    assert.are.same({ stat_score_caption = 1, color_title = 1 }, attempts)
+    assert.is_true(tree:has_pending())
+    tree:flush()
+    assert_initial_text(ui, attempts)
+    assert.is_false(tree:has_pending())
+    assert.is_nil(tree.fault)
+    hud:dispose()
+    color:dispose()
+    tree:dispose()
+    factory:dispose()
+  end)
+
+  for _, case in ipairs({
+    { "HUD", ClientApp.Bootstrap.create_hud, "hud_card_bg", { x = 48, y = 680 }, {
+      hud_card_bg = { { x = 48, y = 681 } },
+      hud_status_bg = { { x = 48, y = 457 } },
+      hud_skill_bg = { { x = 1704, y = 713 } },
+    } },
+    { "选色", ClientApp.Bootstrap.create_color_panel, "color_modal_mask", { x = 0, y = 0 }, {
+      color_modal_bg = { { x = 420, y = 237 } },
+    } },
+  }) do
+    it(case[1] .. " 画幅增高一像素时只写变化的引擎坐标", function()
+      local ui
+      ui, restore = install_fake_ui(fake, { x = 1920, y = 1080 })
+      local panel = assert(case[2]())
+      panel:Update({ local_entity_id = 7, snakes = { { entity_id = 7, score = 1 } } })
+      assert.is_true(panel:Relayout(1920, 1080))
+      assert.are.same(case[4], require_created(ui, case[3]).Position)
+      local previous, writes = {}, {}
+      for _, node in ipairs(ui.created) do previous[node.Name] = node.Position end
+      for name, positions in pairs(case[5]) do
+        assert.are.same({ x = positions[1].x, y = positions[1].y - 1 }, previous[name], name)
+      end
+      ui.on_write = function(name, key, value)
+        if key == "Position" then
+          writes[name] = writes[name] or {}
+          table.insert(writes[name], value)
+        end
+      end
+      assert.is_true(panel:Relayout(1920, 1081))
+      local expected = case[5]
+      assert.are.same(expected, writes)
+      for _, node in ipairs(ui.created) do
+        assert.are.same(expected[node.Name] and expected[node.Name][1] or previous[node.Name], node.Position, node.Name)
+      end
+      panel:dispose()
+    end)
+  end
+
   it("HUD 积分 setter 重入显隐时当场隐藏所有节点", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
@@ -560,7 +702,7 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     factory:dispose()
   end)
 
-  it("外部 Manual 树的 HUD 单次冲刷恢复瞬态拒写", function()
+  it("外部 Manual 树的 HUD 再次 Update 后冲刷恢复瞬态拒写", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
     local factory = assert(ClientApp.Bootstrap.create_ui_factory())

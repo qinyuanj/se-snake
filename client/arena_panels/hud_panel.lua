@@ -105,7 +105,7 @@ local function reflow_status_rows(panel, mask)
   if active_count > 0 then
     box_h = pad * 2 + active_count * row_h + (active_count - 1) * gap
   end
-  PanelRuntime.expect(panel, panel._status_bg, "set_position", panel._status_box_x, panel._status_box_y)
+  PanelRuntime.expect(panel, panel._status_bg, "set_position", panel._status_box_x, panel._status_box_y, panel._layout_height)
   PanelRuntime.expect(panel, panel._status_bg, "set_size", panel._status_box_w, box_h)
 end
 
@@ -222,7 +222,7 @@ function HudPanel:Init()
       }),
       "stat_value_" .. key.id
     )
-    caption:set_text(key.label)
+    PanelRuntime.init_text(self, caption, key.label)
     caption:set_visible(false)
     value:set_text(EMPTY_TEXT)
     value:set_visible(false)
@@ -238,7 +238,7 @@ function HudPanel:Init()
     align_v = "center",
     z_order = Tokens.Z.HUD_CONTENT,
   }), "skill_caption")
-  skill_caption:set_text(HudConfig.SKILL_CAPTION)
+  PanelRuntime.init_text(self, skill_caption, HudConfig.SKILL_CAPTION)
   skill_caption:set_visible(false)
   local skill_slot_bg = require_node(factory:create_image("skill_slot_bg", {
     parent = skill_bg,
@@ -298,7 +298,7 @@ function HudPanel:Init()
     }), "status_time_" .. key.id)
     icon:set_image(icon_image)
     icon:set_visible(false)
-    name:set_text(key.label)
+    PanelRuntime.init_text(self, name, key.label)
     name:set_visible(false)
     time:set_text(EMPTY_TEXT)
     time:set_visible(false)
@@ -387,7 +387,7 @@ local function relayout(self, sw, sh)
   local value_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
 
   local card = frame.hud_card
-  PanelRuntime.expect(self, self._card_bg, "set_position", card.x, card.y)
+  PanelRuntime.expect(self, self._card_bg, "set_position", card.x, card.y, sh)
   PanelRuntime.expect(self, self._card_bg, "set_size", card.w, card.h)
   local inner_w = card.w - pad * 2
   local caption_width = math.max(CAPTION_MIN_WIDTH, round4(CAPTION_WIDTH * scale))
@@ -408,7 +408,7 @@ local function relayout(self, sw, sh)
   end
 
   local status = frame.hud_status
-  PanelRuntime.expect(self, self._status_bg, "set_position", status.x, status.y)
+  PanelRuntime.expect(self, self._status_bg, "set_position", status.x, status.y, sh)
   PanelRuntime.expect(self, self._status_bg, "set_size", status.w, status.h)
   local status_pad = frame.status_pad
   local status_height = frame.status_row_height
@@ -453,7 +453,7 @@ local function relayout(self, sw, sh)
   self._status_layout_ready = true
 
   local skill = frame.hud_skill
-  PanelRuntime.expect(self, self._skill_bg, "set_position", skill.x, skill.y)
+  PanelRuntime.expect(self, self._skill_bg, "set_position", skill.x, skill.y, sh)
   PanelRuntime.expect(self, self._skill_bg, "set_size", skill.w, skill.h)
   local skill_pad = pad
   local skill_caption_height = math.max(16, round4(SKILL_CAPTION_HEIGHT * scale))

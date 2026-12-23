@@ -353,9 +353,11 @@ end
 
 local function retry_ui_fields(session)
   for factory in pairs(session.ui_retries) do
-    retry_factory_fields(factory)
-    if next(factory._failed_writes) == nil then
-      session.ui_retries[factory] = nil
+    if factory ~= session.joystick_factory then
+      retry_factory_fields(factory)
+      if next(factory._failed_writes) == nil then
+        session.ui_retries[factory] = nil
+      end
     end
   end
 end
@@ -430,7 +432,19 @@ local function apply_adapter_position(adapter)
   if container_height > 0 then
     y = container_height - adapter._logical_y - adapter._height
   end
-  return write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, adapter._logical_x, y)
+  local x = adapter._logical_x
+  if not adapter._factory._panel_managed then
+    return write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, x, y)
+  end
+  local depth = adapter._position_depth or 0
+  if depth == 0 and adapter._position_x == x and adapter._position_y == y then
+    return true
+  end
+  adapter._position_depth = depth + 1
+  local ok = write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, x, y)
+  adapter._position_depth = depth
+  adapter._position_x, adapter._position_y = ok and x or nil, ok and y or nil
+  return ok
 end
 
 local function adapter_set_position(self, x, y)
@@ -1764,14 +1778,8 @@ local function write_panel_states(session, view)
   if waiting or not in_arena then
     session.panel_intent:set(nil)
   end
-  if session.active_ui_mode == MODE_HUD then
-    if (waiting or not in_arena) and session.joystick_origin_x ~= nil then
-      session.released_capture = true
-      project_joystick(session, false)
-    elseif in_arena and not waiting and session.released_capture then
-      session.released_capture = false
-      project_joystick(session, true)
-    end
+  if (waiting or not in_arena) and session.joystick_origin_x ~= nil then
+    session.release_capture:set(true)
   end
   if session.hud_panel ~= nil then
     session.hud_panel:Update(view)
@@ -1997,7 +2005,8 @@ local function create_joystick(session, factory)
     if active_session ~= session or session.input == nil then
       return
     end
-    if session.active_ui_mode ~= MODE_HUD or not joystick.Visible or session.joystick_origin_x ~= nil then
+    if session.active_ui_mode ~= MODE_HUD or not joystick.Visible or not joystick.TouchEnabled
+      or session.joystick_origin_x ~= nil or session.release_capture:now() then
       return
     end
     local bx, by = touch_xy(touch, "BeganPosition")
@@ -2012,7 +2021,7 @@ local function create_joystick(session, factory)
   local moved_connection = began_connection ~= nil and factory:connect(joystick.OnTouchMoved, function(touch)
     local origin_x = session.joystick_origin_x
     local origin_y = session.joystick_origin_y
-    if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD
+    if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD or session.release_capture:now()
       or origin_x == nil or origin_y == nil then
       return
     end
@@ -2252,7 +2261,8 @@ end
 ---@field project_modal boolean?
 ---@field active_ui_mode string?
 ---@field joystick_visible boolean?
----@field released_capture boolean?
+---@field release_capture SpokeState
+---@field joystick_retry_revision SpokeState
 ---@field ui_retries table<ClientEuiUiFactory, boolean>
 ---@field frame_counter integer
 ---@field camera_vectors table?
@@ -2344,9 +2354,21 @@ local function finish_panel_mode(session, mode)
   end
 end
 
-local function reconcile_panel_mode(session, mode, skill)
+local function reconcile_panel_mode(session, mode, skill, release_capture, retry_joystick)
   if active_session ~= session then
     return
+  end
+  if release_capture then
+    clear_joystick_touch(session)
+    session.release_capture:set(false)
+    if active_session ~= session then return end
+  end
+  local factory = session.joystick_factory
+  if retry_joystick and factory ~= nil and session.joystick_visible == (mode == MODE_HUD) then
+    retry_factory_fields(factory)
+    if next(factory._failed_writes) == nil then
+      session.ui_retries[factory] = nil
+    end
   end
   session.project_modal = true
   project_panel_mode(session, mode, skill)
@@ -2358,6 +2380,10 @@ local function drive_control(session)
   retry_ui_fields(session)
   if active_session == session then
     session.channel:drain(assert(session.consume))
+    local factory = session.joystick_factory
+    if factory ~= nil and session.ui_retries[factory] and next(factory._failed_writes) ~= nil then
+      session.joystick_retry_revision:set(session.joystick_retry_revision:now() + 1)
+    end
     if session.hud_panel ~= nil then session.hud_panel:_request_projection_retry() end
     if session.color_panel ~= nil then session.color_panel:_request_projection_retry() end
     if recheck_modal then session.modal_revision:set(session.modal_revision:now() + 1) end
@@ -2372,11 +2398,9 @@ flush_control = function(session)
     return
   end
   local previous = session.flushing
-  local released_capture = session.released_capture
   session.flushing = true
   local ok, err = pcall(drive_control, session)
   session.flushing = previous
-  session.released_capture = released_capture
   if not ok or tree.fault ~= nil then
     session.control_error = tostring(tree.fault or err)
   end
@@ -2475,9 +2499,14 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       return derive_panel_mode(memo:d(session.revive_waiting), memo:d(session.color_confirmed),
         memo:d(session.in_arena), memo:d(session.panel_intent))
     end))
+    local joystick_retry_revision = session.joystick_retry_revision:now()
     builder:call(Spoke.Effect.new("client_panel_projection", function(effect)
       effect:d(session.slots_revision)
-      reconcile_panel_mode(session, effect:d(panel_mode), effect:d(session.held_skill))
+      local revision = effect:d(session.joystick_retry_revision)
+      local retry = revision ~= joystick_retry_revision
+      joystick_retry_revision = revision
+      reconcile_panel_mode(session, effect:d(panel_mode), effect:d(session.held_skill),
+        effect:d(session.release_capture), retry)
     end))
     builder:call(Spoke.Effect.new("client_modal_visibility", function(effect)
       effect:d(session.modal_revision)
@@ -2621,6 +2650,8 @@ function Bootstrap.init(options)
     held_skill = Spoke.State.new(),
     slots_revision = Spoke.State.new(0),
     modal_revision = Spoke.State.new(0),
+    release_capture = Spoke.State.new(false),
+    joystick_retry_revision = Spoke.State.new(0),
     ui_retries = {},
     frame_counter = 0,
   }
