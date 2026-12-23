@@ -530,7 +530,7 @@ local function step_snake(state, snake, events, tick, grid)
   end
   local held_skill = snake.held_skill
   if held_skill ~= nil and IMMEDIATE_SKILLS[held_skill] then
-    Skills.cast(state, snake, held_skill, events)
+    Skills.cast(state, snake, held_skill, events, tick + 1)
   end
   local next_decision_tick = snake.ai_next_decision_tick or 0
   local decision_due = next_decision_tick == 0 or tick >= next_decision_tick
@@ -543,7 +543,7 @@ local function step_snake(state, snake, events, tick, grid)
       and not IMMEDIATE_SKILLS[attack_skill]
       and grid_should_cast(state, snake, attack_skill, grid)
     then
-      Skills.cast(state, snake, attack_skill, events)
+      Skills.cast(state, snake, attack_skill, events, tick + 1)
     end
   end
   local target = resolve_target(state, snake)

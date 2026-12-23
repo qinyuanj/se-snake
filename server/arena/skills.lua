@@ -98,16 +98,18 @@ end
 ---@param snake table
 ---@param skill string
 ---@param events SnakeEventQueue?
+---@param first_active_tick integer? 首个能观测到技能/放置物效果的玩法拍；缺省为当前拍
 ---@return boolean
-function Skills.cast(state, snake, skill, events)
+function Skills.cast(state, snake, skill, events, first_active_tick)
   if not Skills.can_cast(snake, skill) then
     return false
   end
+  local active_from_tick = first_active_tick or state.tick
   if skill == Protocol.SKILLS.MUD_SWAMP then
     return MudSwamp.cast(state, snake, events)
   end
   if skill == Protocol.SKILLS.AUTO_TURRET then
-    return AutoTurret.cast(state, snake, events)
+    return AutoTurret.cast(state, snake, events, active_from_tick)
   end
   if skill == Protocol.SKILLS.INK_BOMB then
     return AreaSkills.cast_ink_bomb(state, snake, events)
@@ -119,7 +121,7 @@ function Skills.cast(state, snake, skill, events)
     return Scalpel.cast(state, snake, events)
   end
   if skill == Protocol.SKILLS.DISGUISE_MINE then
-    return DisguiseMine.cast(state, snake, events)
+    return DisguiseMine.cast(state, snake, events, active_from_tick)
   end
   local ticks = Skills.duration_ticks(skill)
   if ticks == nil then
@@ -127,10 +129,10 @@ function Skills.cast(state, snake, skill, events)
   end
   snake.held_skill = nil
   snake[BUFF_FIELDS[skill]] = ticks
-  snake[BUFF_START_FIELDS[BUFF_FIELDS[skill]]] = state.tick
+  snake[BUFF_START_FIELDS[BUFF_FIELDS[skill]]] = active_from_tick
   local expires_field = BUFF_EXPIRES_FIELDS[BUFF_FIELDS[skill]]
   if expires_field ~= nil then
-    snake[expires_field] = state.tick + ticks
+    snake[expires_field] = active_from_tick + ticks
   end
   if events ~= nil then
     local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
@@ -159,7 +161,7 @@ function Skills.advance_buffs(state, tick)
         local start_field = BUFF_START_FIELDS[field]
         if ticks ~= nil
           and ticks > 0
-          and (tick == nil or snake[start_field] ~= tick)
+          and (tick == nil or tick > (snake[start_field] or 0))
         then
           if ticks > 1 then
             snake[field] = ticks - 1

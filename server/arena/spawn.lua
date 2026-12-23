@@ -182,7 +182,8 @@ end
 ---@param permanent_levels table?
 ---@param restore table?
 ---@param rng SnakeRng
-local function place_snake(state, snake, color_index, score, body_levels, permanent_levels, restore, rng)
+---@param first_active_tick integer?
+local function place_snake(state, snake, color_index, score, body_levels, permanent_levels, restore, rng, first_active_tick)
   snake.color_index = color_index
   snake.permanent_body_levels = body_levels
   snake.permanent_speed_levels = permanent_levels ~= nil and permanent_levels.SPEED or 0
@@ -205,8 +206,9 @@ local function place_snake(state, snake, color_index, score, body_levels, perman
   snake.golden_bell_start_tick = 0
   snake.golden_bell_expires_tick = 0
   snake.protection_ticks = SPAWN_PROTECTION_TICKS
-  snake.protection_start_tick = state.tick
-  snake.protection_expires_tick = state.tick + SPAWN_PROTECTION_TICKS
+  local protection_start_tick = first_active_tick or state.tick
+  snake.protection_start_tick = protection_start_tick
+  snake.protection_expires_tick = protection_start_tick + SPAWN_PROTECTION_TICKS
   snake.mud_slowed = false
   snake.held_skill = restore ~= nil and restore.held_skill or nil
   snake.leaving = false
@@ -260,7 +262,8 @@ end
 
 ---@param state SimulationState
 ---@param snake table
-function Spawn.place_npc(state, snake)
+---@param first_active_tick integer?
+function Spawn.place_npc(state, snake, first_active_tick)
   snake.kind = Protocol.ENTITY_KINDS.NPC
   snake.account_id = nil
   local color_index = state.npc_rng:range_int(MIN_COLOR_INDEX, MAX_COLOR_INDEX)
@@ -272,18 +275,20 @@ function Spawn.place_npc(state, snake)
     0,
     nil,
     nil,
-    state.npc_rng
+    state.npc_rng,
+    first_active_tick
   )
 end
 
 ---@param state SimulationState
+---@param first_active_tick integer?
 ---@return table?
-function Spawn.spawn_npc(state)
+function Spawn.spawn_npc(state, first_active_tick)
   local snake = state:allocate_npc_snake()
   if not snake then
     return nil
   end
-  Spawn.place_npc(state, snake)
+  Spawn.place_npc(state, snake, first_active_tick)
   return snake
 end
 
@@ -295,7 +300,7 @@ function Spawn.advance_protection(state, tick)
     if snake ~= nil
       and snake.in_use
       and snake.protection_ticks > 0
-      and (tick == nil or snake.protection_start_tick ~= tick)
+      and (tick == nil or tick > (snake.protection_start_tick or 0))
     then
       if snake.protection_ticks > 1 then
         snake.protection_ticks = snake.protection_ticks - 1

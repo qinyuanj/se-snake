@@ -83,8 +83,9 @@ end
 ---@param state SimulationState
 ---@param snake table
 ---@param events SnakeEventQueue?
+---@param first_active_tick integer?
 ---@return boolean
-function DisguiseMine.cast(state, snake, events)
+function DisguiseMine.cast(state, snake, events, first_active_tick)
   if state == nil or snake == nil then
     return false
   end
@@ -127,6 +128,7 @@ function DisguiseMine.cast(state, snake, events)
   local entity_id = state.next_entity_id
   state.next_entity_id = entity_id + 1
   snake.held_skill = nil
+  local active_from_tick = first_active_tick or state.tick
 
   placed[#placed + 1] = {
     entity_id = entity_id,
@@ -141,6 +143,8 @@ function DisguiseMine.cast(state, snake, events)
     radius_m = 0,
     remaining_ticks = DURATION_TICKS,
     activation_ticks = 0,
+    active_from_tick = active_from_tick,
+    expires_tick = active_from_tick + DURATION_TICKS,
     disguise_as = DISGUISE_AS,
   }
 
@@ -176,7 +180,7 @@ function DisguiseMine.advance(state, events, tick)
     if entity ~= nil then
       local expired = false
       if entity.kind == DISGUISE_MINE_KIND then
-        if tick == nil or entity.created_tick ~= tick then
+        if tick == nil or tick > (entity.active_from_tick or entity.created_tick) then
           entity.remaining_ticks = entity.remaining_ticks - 1
           if entity.remaining_ticks <= 0 then
             expired = true
@@ -220,7 +224,10 @@ function DisguiseMine.resolve_triggers(state, events)
     local entity = placed[read_index]
     if entity ~= nil then
       local detonated = false
-      if entity.kind == DISGUISE_MINE_KIND and entity.remaining_ticks > 0 then
+      if entity.kind == DISGUISE_MINE_KIND
+        and entity.remaining_ticks > 0
+        and (entity.expires_tick == nil or state.tick < entity.expires_tick)
+      then
         local owner_id = entity.owner_id
         local best_slot = 0
         ---@type table?
@@ -239,7 +246,6 @@ function DisguiseMine.resolve_triggers(state, events)
                 local snake = snakes[snake_slot]
                 if snake ~= nil
                   and snake.in_use
-                  and not snake.leaving
                   and snake.pending_death_cause == nil
                   and not belongs_to_owner(entity, snake.entity_id, snake.account_id)
                   and not Collision.is_invulnerable(snake, state.tick)
