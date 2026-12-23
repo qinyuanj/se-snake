@@ -685,8 +685,10 @@ end
 ---@param session ServerHostSession
 ---@param account_id string
 local function cleanup_session_player(session, account_id)
-  detach_player_connections(session, account_id)
   session.players[account_id] = nil
+  if session.purchase ~= nil then
+    session.purchase:cancel_pending(account_id)
+  end
   for _, state in pairs(session.leaderboards) do
     state.waiting[account_id] = nil
   end
@@ -694,9 +696,7 @@ local function cleanup_session_player(session, account_id)
   if session.runtime ~= nil then
     session.runtime:leave(account_id)
   end
-  if session.purchase ~= nil then
-    session.purchase:cancel_pending(account_id)
-  end
+  detach_player_connections(session, account_id)
 end
 
 ---@param session ServerHostSession
@@ -1100,7 +1100,7 @@ function Host.mount()
     commerce = build_commerce_port(commodity_service),
     show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
     arena = runtime,
-    send_receipt = function(player, fields)
+    send_receipt = function(fields)
       local receipt, msg_err = Protocol.new_message(
         fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
         runtime:next_outbound_seq(),
@@ -1109,7 +1109,7 @@ function Host.mount()
       if receipt == nil then
         return false, msg_err
       end
-      return send_to_session_player(session, player, receipt)
+      return send_to_session_player(session, session.players[fields.account_id], receipt)
     end,
   })
   session.purchase = purchase
@@ -1272,9 +1272,14 @@ function Host.mount()
           return false, "player_offline"
         end
         attach_player_connections(session, player, account_id)
+        local connections = session.player_connections[account_id]
         local ready, ready_err = account_transactions:ensure_ready(account_id)
         if not ready then
           return false, ready_err
+        end
+        if active_session ~= session or session.players[account_id] ~= player
+          or session.player_connections[account_id] ~= connections then
+          return false, "player_offline"
         end
         return runtime:receive_wire(account_id, payload)
       end)
@@ -1315,10 +1320,7 @@ function Host.mount()
         if active_session ~= session then
           return
         end
-        if session.players[account_id] ~= player then
-          return false, "player_offline"
-        end
-        return purchase:on_purchase_completed(account_id, goods_id, goods_num)
+        return purchase:on_purchase_completed(account_id, goods_id, goods_num, player)
       end)
     end)
     and track_connect(session, run_service.Heartbeat, function(delta_seconds)
@@ -1327,6 +1329,7 @@ function Host.mount()
       end
       if is_finite_number(delta_seconds) and delta_seconds > 0 then
         session.leaderboard_time_s = session.leaderboard_time_s + delta_seconds
+        purchase:advance(delta_seconds)
       end
       runtime:advance(delta_seconds)
       if active_session == session then

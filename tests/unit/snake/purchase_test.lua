@@ -41,6 +41,16 @@ local function purchase_message(seq, request_id, product)
   })
 end
 
+local function collapse_goods_queries(trace)
+  local ordered = {}
+  for _, event in ipairs(trace) do
+    if event ~= "get_goods_info" or ordered[#ordered] ~= event then
+      ordered[#ordered + 1] = event
+    end
+  end
+  return ordered
+end
+
 local function prepare_pending_body_purchase(h, request_id, balance)
   h.account_store.data["acc-1"] = {
     schema_version = ServerApp.Persistence.SCHEMA_VERSION,
@@ -114,6 +124,7 @@ local function new_harness(opts)
       return goods_map[product]
     end,
     get_goods_info = function(raw_id)
+      trace[#trace + 1] = "get_goods_info"
       local ok, info = pcall(commodity.GetGoodsInfo, commodity, raw_id)
       if not ok or info == nil then
         return nil, ok and "not_found" or tostring(info)
@@ -141,7 +152,6 @@ local function new_harness(opts)
     commerce = commerce,
     arena = {
       validate_purchase = function(_, account_id, product)
-        trace[#trace + 1] = "validate"
         return sim:validate_purchase(account_id, product)
       end,
       apply_purchase = opts.apply_purchase or function(_, account_id, product, request_id)
@@ -156,9 +166,9 @@ local function new_harness(opts)
         return sim:set_account_context(account_id, context)
       end,
     },
-    send_receipt = function(player, fields)
+    send_receipt = function(fields)
       trace[#trace + 1] = "receipt:" .. tostring(fields.ok)
-      receipts[#receipts + 1] = { player = player, fields = fields }
+      receipts[#receipts + 1] = { fields = fields }
       return true
     end,
   })
@@ -209,19 +219,19 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_true(ok)
     assert.are.equal("pending", status)
-    assert.are.same({ "validate", "charge" }, h.trace)
+    assert.are.same({ "get_goods_info", "charge" }, collapse_goods_queries(h.trace))
     assert.are.equal(0, #h.receipts)
     assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
 
-    local done_ok, done_status = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
+    local done_ok, done_status = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1, player)
     assert.is_true(done_ok)
     assert.are.equal("completed", done_status)
     assert.are.same(
-      { "validate", "charge", "validate", "persist", "apply", "sync_context", "receipt:true" },
-      h.trace
+      { "get_goods_info", "charge", "get_goods_info", "persist", "apply", "sync_context", "receipt:true" },
+      collapse_goods_queries(h.trace)
     )
     assert.are.equal(1, #h.receipts)
-    assert.are.equal(player, h.receipts[1].player)
+    assert.are.equal("acc-1", h.receipts[1].fields.account_id)
     assert.are.equal(entity_id, h.receipts[1].fields.entity_id)
     assert.is_true(h.receipts[1].fields.ok)
     assert.are.equal(1, h.receipts[1].fields.level)
@@ -269,7 +279,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_false(poor_ok)
     assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, poor_reason)
-    assert.are.same({ "validate", "receipt:false" }, h.trace)
+    assert.are.same({ "get_goods_info", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
     assert.are.equal(1, #h.receipts)
     assert.is_false(h.receipts[1].fields.ok)
@@ -293,7 +303,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_false(price_ok)
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, price_reason)
-    assert.are.same({ "validate", "receipt:false" }, h.trace)
+    assert.are.same({ "get_goods_info", "receipt:false" }, h.trace)
     assert.are.equal(0, #h.commodity.prompt_calls)
     assert.are.equal(2, #h.receipts)
     assert.is_false(h.receipts[2].fields.ok)
@@ -342,7 +352,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_false(ok)
     assert.matches("panel_unavailable", err)
-    assert.are.same({ "validate", "charge", "receipt:false" }, h.trace)
+    assert.are.same({ "get_goods_info", "charge", "receipt:false" }, h.trace)
     assert.are.equal(1, #h.receipts)
     assert.is_false(h.receipts[1].fields.ok)
     assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, h.receipts[1].fields.reason)
@@ -366,14 +376,15 @@ describe("server.gate Purchase 购买编排与幂等", function()
   it("异常商品数量完成通知不持久化不发货，合法数量仍可完成原购买", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    prepare_pending_body_purchase(h, "req-goods-num", body_price)
+    local player = prepare_pending_body_purchase(h, "req-goods-num", body_price)
 
     local invalid_goods_nums = { 0, 2, 1.5 }
     for i = 1, #invalid_goods_nums do
       local ok, err = h.purchase:on_purchase_completed(
         "acc-1",
         h.goods_map.SNAKE_BODY,
-        invalid_goods_nums[i]
+        invalid_goods_nums[i],
+        player
       )
       assert.is_false(ok)
       assert.are.equal("invalid_goods_num", err)
@@ -383,16 +394,16 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
 
-    assert.is_true(h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1))
+    assert.is_true(h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1, player))
     assert.are.equal(1, #h.receipts)
     assert.is_true(h.receipts[1].fields.ok)
     assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
   end)
 
-  it("付后复核失败不持久化不发货不发成功回执，并保留人工复核", function()
+  it("永久强化付后复核允许已复活账号同步等级", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    prepare_pending_body_purchase(h, "req-post-charge-invalid", body_price)
+    local player = prepare_pending_body_purchase(h, "req-body-after-revive", body_price)
 
     local waiting_snap = h.sim:snapshot("acc-1")
     for _ = 1, waiting_snap.local_player.revive.remaining_ticks do
@@ -404,25 +415,17 @@ describe("server.gate Purchase 购买编排与幂等", function()
     })))
     h.sim:step()
 
-    local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, err)
-    assert.are.equal(0, #h.receipts)
+    local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1, player)
+    assert.is_true(ok)
+    assert.are.equal("completed", err)
+    assert.are.equal(1, #h.receipts)
+    assert.is_true(h.receipts[1].fields.ok)
     assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
-    assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(1, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
     local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
     assert.is_false(retry_ok)
-    assert.are.equal("pending_not_retryable", retry_err)
-    local saw_post_charge_invalid = false
-    for _, entry in ipairs(h.purchase:get_errors()) do
-      if entry.stage == "post_charge_invalid"
-        and entry.error == Protocol.REJECTION_REASONS.INVALID_STATE
-      then
-        saw_post_charge_invalid = true
-      end
-    end
-    assert.is_true(saw_post_charge_invalid)
+    assert.are.equal("no_pending_purchase", retry_err)
   end)
 
   it("落盘并应用后上下文同步失败时不发成功回执且保留人工复核", function()
@@ -432,15 +435,17 @@ describe("server.gate Purchase 购买编排与幂等", function()
       end,
     })
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    prepare_pending_body_purchase(h, "req-sync-context-failed", body_price)
+    local player = prepare_pending_body_purchase(h, "req-sync-context-failed", body_price)
 
-    local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
+    local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1, player)
     assert.is_false(ok)
     assert.are.equal("not_mounted", err)
-    assert.are.equal(0, #h.receipts)
+    assert.are.equal(1, #h.receipts)
+    assert.is_false(h.receipts[1].fields.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, h.receipts[1].fields.reason)
     local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
     assert.is_false(retry_ok)
-    assert.are.equal("pending_not_retryable", retry_err)
+    assert.are.equal("no_pending_purchase", retry_err)
     local saw_sync_error = false
     for _, entry in ipairs(h.purchase:get_errors()) do
       if entry.stage == "sync_context" and entry.error == "not_mounted" then
@@ -487,7 +492,8 @@ describe("server.gate Purchase 购买编排与幂等", function()
     local done_ok, done_status = h.purchase:on_purchase_completed(
       "acc-exact",
       h.goods_map.SNAKE_BODY,
-      1
+      1,
+      player
     )
     assert.is_true(done_ok)
     assert.are.equal("completed", done_status)
@@ -503,8 +509,8 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(0, h.sim:snapshot("acc-exact").local_player.gold_beans)
     assert.are.equal(1, h.sim:snapshot("acc-exact").local_player.upgrades.SNAKE_BODY)
     assert.are.same(
-      { "validate", "charge", "validate", "persist", "apply", "sync_context", "receipt:true" },
-      h.trace
+      { "get_goods_info", "charge", "get_goods_info", "persist", "apply", "sync_context", "receipt:true" },
+      collapse_goods_queries(h.trace)
     )
   end)
 end)
