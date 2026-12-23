@@ -124,6 +124,7 @@ function LeaderboardModel.new()
   end
   local backing = {
     visible = true,
+    selected_board = BOARDS.KILLS,
     boards = ReadOnly.wrap(board_views),
     boards_by_id = ReadOnly.wrap(board_views_by_id),
     platform_boards = ReadOnly.wrap(platform_views),
@@ -142,8 +143,12 @@ function LeaderboardModel:set_visible(visible)
   return self._view
 end
 
+function LeaderboardModel:set_selected(board_id)
+  self._backing.selected_board = board_id
+end
+
 ---@param message table?
----@return boolean, string?
+---@return boolean, string?, boolean?
 function LeaderboardModel:apply_message(message)
   if type(message) ~= "table" then
     return false, ERRORS.INVALID_PAYLOAD
@@ -201,9 +206,7 @@ function LeaderboardModel:apply_message(message)
 
   local entries = state.entries
   local old_count = #entries
-  for i = 1, old_count do
-    entries[i] = nil
-  end
+  local changed = false
   local accepted = 0
   local pool_backings = state.pool_backings
   local pool_views = state.pool_views
@@ -212,32 +215,43 @@ function LeaderboardModel:apply_message(message)
     if raw.kind ~= NPC_KIND then
       accepted = accepted + 1
       local entry = pool_backings[accepted]
+      local display = raw.display_name or raw.account_id
+      if accepted <= LeaderboardConfig.MAX_VISIBLE_ENTRIES
+        and (accepted > old_count or entry.rank ~= raw.rank or entry.value ~= raw.value
+          or entry.display_text ~= display) then
+        changed = true
+      end
       entry.rank = raw.rank
       entry.account_id = raw.account_id
       entry.value = raw.value
       entry.rank_text = number_text(raw.rank)
       entry.value_text = number_text(raw.value)
-      entry.display_text = raw.display_name or raw.account_id
+      entry.display_text = display
       entries[accepted] = pool_views[accepted]
     end
   end
+  for i = accepted + 1, old_count do
+    entries[i] = nil
+  end
+  changed = changed or math.min(old_count, LeaderboardConfig.MAX_VISIBLE_ENTRIES)
+    ~= math.min(accepted, LeaderboardConfig.MAX_VISIBLE_ENTRIES)
   state.backing.data_version = data_version
   state.backing.entry_count = accepted
   state.backing.has_data = true
-  return true, nil
+  return true, nil, changed
 end
 
 ---@param source table?
----@return table
-function LeaderboardModel:update(source)
+---@return boolean
+function LeaderboardModel.is_message(source)
   if type(source) == "table" then
     if source.type == MESSAGE_TYPES.LEADERBOARD
       or (source.type == nil and source.board ~= nil and source.entries ~= nil)
     then
-      self:apply_message(source)
+      return true
     end
   end
-  return self._view
+  return false
 end
 
 ---@return table
