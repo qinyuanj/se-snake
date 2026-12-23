@@ -2440,6 +2440,30 @@ describe("真实引擎宿主接入与入口启动", function()
 
     local cases = {
       {
+        name = "GetPlayers 属性读取抛错",
+        code = "players_unavailable",
+        arrange = function()
+          local original = fake.services.Players
+          fake.services.Players = setmetatable({}, { __index = function(_, key)
+            if key == "GetPlayers" then error("players property fault") end
+            return original[key]
+          end })
+          return function() fake.services.Players = original end
+        end,
+      },
+      {
+        name = "Task.Spawn 属性读取抛错",
+        code = "task_service_unavailable",
+        arrange = function()
+          local original = fake.services.Task
+          fake.services.Task = setmetatable({}, { __index = function(_, key)
+            if key == "Spawn" then error("task property fault") end
+            return original[key]
+          end })
+          return function() fake.services.Task = original end
+        end,
+      },
+      {
         name = "初始在线玩家读档 Task:Spawn 抛错",
         code = "initial_player_join_failed",
         arrange = function()
@@ -2554,6 +2578,25 @@ describe("真实引擎宿主接入与入口启动", function()
         end,
       },
     }
+
+    for _, method in ipairs({ "FireClient", "FireAllClients" }) do
+      cases[#cases + 1] = {
+        name = method .. " 属性读取抛错",
+        code = "remote_event_unavailable",
+        arrange = function()
+          local remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+          local original = remote[method]
+          remote[method] = nil
+          setmetatable(remote, { __index = function(_, key)
+            if key == method then error("remote property fault") end
+          end })
+          return function()
+            setmetatable(remote, nil)
+            remote[method] = original
+          end
+        end,
+      }
+    end
 
     for index = 1, #cases do
       local case = cases[index]

@@ -1273,7 +1273,7 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.is_nil(revives_store.data["acc-1"])
   end)
 
-  it("异步榜单补写按派发纪元筛掉被顶号玩家并保留同拍其他增量", function()
+  local function check_deferred_leaderboard_leave(target)
     local tasks = install_deferred_task_queue(fake)
     local account_store = fake:account_store()
     local revives_store = fake:ordered_store("snake_revives")
@@ -1334,8 +1334,13 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
     assert.are.equal(0, account_store.data["acc-2"].lifetime_revive_count)
 
-    local replacement = fake:add_player(fake:make_player("acc-1"))
-    assert.are.equal(1, replacement.LoseClient:listener_count())
+    if target == "离场" then
+      fake:remove_player(player_1)
+    else
+      local replacement = fake:add_player(fake:make_player("acc-1"))
+      assert.are.equal(1, replacement.LoseClient:listener_count())
+    end
+    assert.are.equal(0, player_1.LoseClient:listener_count())
     assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-2"))
     assert.are.equal(1, tasks.flush())
     assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
@@ -1352,7 +1357,13 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.same({
       { rank = 1, account_id = "acc-2", value = 1 },
     }, message.entries)
-  end)
+  end
+
+  for _, target in ipairs({ "离场", "顶号" }) do
+    it("异步榜单补写按派发纪元筛掉被" .. target .. "玩家并保留同拍其他增量", function()
+      check_deferred_leaderboard_leave(target)
+    end)
+  end
 
   it("离场后的延迟普通指令不得恢复在线资格并放行后续榜单写回", function()
     local tasks = install_deferred_task_queue(fake)
@@ -2052,6 +2063,42 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     buy(5, "after-timeout", Protocol.UPGRADES.SPEED)
     assert.are.equal(2, #calls)
     assert.are.equal("speed", calls[2].raw_goods_id)
+  end)
+
+  it("快照发送重入心跳时间计入购买超时钟", function()
+    local _, player = spawn_waiting_player(0, 0)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "reentrant-timeout", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    local calls = fake.commodity_service.prompt_calls
+    assert.are.equal(1, #calls)
+    -- 支付面板展示时间加五秒宽限期，离超时只差 0.15 秒。
+    fake:advance_time(calls[1].show_time + 5 - 0.15)
+    assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    snapshots.FireClient = function(self, target, payload)
+      snapshots.FireClient = send
+      send(self, target, payload)
+      fake.heartbeat:Fire(SNAPSHOT_STEP_S)
+    end
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local receipts = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(1, #receipts)
+    assert.are.equal(player, receipts[1].player)
+    local receipt = assert(Protocol.decode_payload(receipts[1].payload))
+    assert.are.equal("reentrant-timeout", receipt.request_id)
+    assert.are.equal(Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT, receipt.reason)
+    assert.is_false(receipt.ok)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
+      request_id = "reentrant-next", product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(2, #calls)
+    assert.are.equal("speed", calls[2].raw_goods_id)
+    fake.commodity_service:complete_purchase("speed", 1, player)
+    assert.are.equal(2, #receipts)
+    assert.are.equal("reentrant-next", assert(Protocol.decode_payload(receipts[2].payload)).request_id)
+    assert.is_true(assert(Protocol.decode_payload(receipts[2].payload)).ok)
   end)
 
   it("付款超时回执恢复商城和付费复活按钮并允许原地再买", function()

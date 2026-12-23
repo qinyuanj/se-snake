@@ -118,6 +118,260 @@ describe("server.gate Host 会话与玩家归属", function()
     assert.are.equal("acc-1", assert(Helpers.latest_snapshot_for(fake, first)).local_player.account_id)
   end)
 
+  for _, fault in ipairs({ "Connect", "Spawn" }) do
+    it("GetPlayers 重入加入的初始玩家失败时整根回滚：" .. fault, function()
+      local player = fake.players_service:add_online(fake.local_player)
+      local get = fake.players_service.GetPlayers
+      fake.players_service.GetPlayers = function(self)
+        self.PlayerAdded:Fire(player)
+        -- 同时覆盖通知已到但枚举尚未包含该玩家的情况。
+        return fault == "Connect" and get(self) or {}
+      end
+      local connect = player.LoseClient.Connect
+      local spawn = fake.task_service.Spawn
+      if fault == "Connect" then
+        player.LoseClient.Connect = function() error("initial connect fault") end
+      else
+        fake.task_service.Spawn = function() error("initial spawn fault") end
+      end
+      local remotes = {}
+      local new_remote = fake.RemoteEvent.New
+      fake.RemoteEvent.New = function(name)
+        local remote = new_remote(name)
+        remotes[#remotes + 1] = remote
+        remote.Destroy = function() fake.remote_events[name] = nil end
+        return remote
+      end
+
+      local ok, err = Host.mount()
+      assert.is_false(ok)
+      assert.are.equal("initial_player_join_failed", err)
+      assert.are.same({}, fake.remote_events)
+      assert.are.equal(0, player.LoseClient:listener_count())
+      assert.are.equal(0, fake.heartbeat:listener_count())
+      assert.are.equal(0, fake.players_service.PlayerAdded:listener_count())
+      assert.are.equal(0, fake.players_service.PlayerRemoving:listener_count())
+      assert.are.equal(0, fake.commodity_service.GoodsPurchaseCompleted:listener_count())
+      assert.is_true(#remotes > 0)
+      for _, remote in ipairs(remotes) do
+        assert.are.equal(0, remote.OnServerEvent:listener_count())
+      end
+      player.LoseClient.Connect = connect
+      fake.task_service.Spawn = spawn
+      assert.is_true(Host.mount())
+      assert.are.equal(1, player.LoseClient:listener_count())
+      assert.are.equal("loaded", Host.get_account_status("acc-1"))
+      enter(fake, player, 1, 3)
+      fake:advance_time(SNAPSHOT_STEP)
+      assert.are.equal("acc-1", assert(Helpers.latest_snapshot_for(fake, player)).local_player.account_id)
+    end)
+  end
+
+  it("GetPlayers 重入通知后又离场的玩家不会初始接入", function()
+    local player = fake.players_service:add_online(fake.local_player)
+    fake.players_service.GetPlayers = function(self)
+      self.PlayerAdded:Fire(player)
+      fake:remove_player(player)
+      return { player }
+    end
+    assert.is_true(Host.mount())
+    assert.are.equal(0, player.LoseClient:listener_count())
+    assert.are.equal("unloaded", Host.get_account_status("acc-1"))
+    local ok, err = Host.load_account(player)
+    assert.is_false(ok)
+    assert.are.equal("player_offline", err)
+  end)
+
+  it("重复加入通知后 LoseClient 撤销资格且旧命令不能复活玩家", function()
+    local player = fake.players_service:add_online(fake.local_player)
+    local observer = fake.players_service:add_online(fake:make_player("acc-2"))
+    local connections = observe_connections(player.LoseClient)
+    assert.is_true(Host.mount())
+    enter(fake, player, 1, 3)
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    snapshots.FireClient = function(self, target, payload)
+      send(self, target, payload)
+      if target == player then
+        snapshots.FireClient = send
+        fake.players_service.PlayerAdded:Fire(player)
+        player.LoseClient:Fire()
+      end
+    end
+    fake:advance_time(SNAPSHOT_STEP)
+    enter(fake, player, 10, 3)
+    local ok, err = Host.load_account(player)
+    assert.is_false(ok)
+    assert.are.equal("player_offline", err)
+    fake.sent[Protocol.CHANNELS.SNAPSHOT] = nil
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.are.equal(1, #connections)
+    assert.are.equal(1, connections[1].releases)
+    assert.are.equal(0, player.LoseClient:listener_count())
+    assert.is_nil(Helpers.latest_snapshot_for(fake, player))
+    assert.is_nil(Helpers.find_snake_by_account(assert(Helpers.latest_snapshot_for(fake, observer)), "acc-1"))
+  end)
+
+  for _, entry in ipairs({ "load_account", "ENTER_ROOM" }) do
+    it("最新加入声明先兼容接入后旧排队任务不清购买回执：" .. entry, function()
+      local observer = fake.players_service:add_online(fake.local_player)
+      local old = fake:make_player("acc-2")
+      local latest = fake:make_player("acc-2")
+      local connections = observe_connections(latest.LoseClient)
+      assert.is_true(Host.mount())
+      local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+      local send = snapshots.FireClient
+      local revive = fake:remote(Protocol.CHANNELS.REVIVE)
+      local send_receipt = revive.FireClient
+      revive.FireClient = function() error("receipt send fault") end
+      local old_loaded, old_err, latest_loaded
+      local receipt_error
+      snapshots.FireClient = function(self, target, payload)
+        snapshots.FireClient = send
+        send(self, target, payload)
+        fake:add_player(old)
+        fake:add_player(latest)
+        old_loaded, old_err = Host.load_account(old)
+        if entry == "load_account" then
+          latest_loaded = Host.load_account(latest)
+        end
+        enter(fake, latest, 1, 3)
+        Helpers.send_command_as(fake, latest, assert(Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+          request_id = "queued-receipt", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+        })))
+        for _, failure in ipairs(Host.get_account_errors().purchase) do
+          if failure.stage == "send_receipt" and failure.request_id == "queued-receipt" then
+            receipt_error = failure
+          end
+        end
+      end
+      fake:advance_time(SNAPSHOT_STEP)
+      assert.is_false(old_loaded)
+      assert.are.equal("player_offline", old_err)
+      if entry == "load_account" then
+        assert.is_true(latest_loaded)
+      end
+      assert.is_not_nil(receipt_error)
+      assert.are.equal(0, old.LoseClient:listener_count())
+      assert.are.equal(1, #connections)
+      assert.are.equal(0, connections[1].releases)
+      revive.FireClient = send_receipt
+      fake:advance_time(1.1)
+      local receipts = fake:outbound(Protocol.CHANNELS.REVIVE)
+      assert.are.equal(1, #receipts)
+      assert.are.equal(latest, receipts[1].player)
+      local receipt = assert(Protocol.decode_payload(receipts[1].payload))
+      assert.are.equal("queued-receipt", receipt.request_id)
+      assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipt.reason)
+      assert.are.equal(3, assert(Helpers.find_snake_by_account(
+        Helpers.latest_snapshot_for(fake, latest), "acc-2")).color_index)
+      assert.is_not_nil(Helpers.latest_snapshot_for(fake, observer))
+    end)
+  end
+
+  for _, entry in ipairs({ "load_account", "ENTER_ROOM" }) do
+    it("运行期 Connect 失败后在线玩家可以重新接入：" .. entry, function()
+      assert.is_true(Host.mount())
+      local player = fake.local_player
+      local connect = player.LoseClient.Connect
+      player.LoseClient.Connect = function() error("transient connect fault") end
+      fake:add_player(player)
+      assert.are.equal(0, player.LoseClient:listener_count())
+      player.LoseClient.Connect = connect
+      if entry == "load_account" then
+        assert.is_true(Host.load_account(player))
+      end
+      enter(fake, player, 1, 3)
+      fake:advance_time(SNAPSHOT_STEP)
+      assert.are.equal(1, player.LoseClient:listener_count())
+      assert.are.equal(3, assert(Helpers.find_snake_by_account(
+        Helpers.latest_snapshot_for(fake, player), "acc-1")).color_index)
+    end)
+  end
+
+  it("唯一账号心跳内顶号的空档不向全网广播快照", function()
+    local player = fake.players_service:add_online(fake.local_player)
+    local replacement = fake:make_player("acc-1")
+    assert.is_true(Host.mount())
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    snapshots.FireClient = function(self, target, payload)
+      snapshots.FireClient = send
+      send(self, target, payload)
+      fake:add_player(replacement)
+    end
+    fake:advance_time(2 * SNAPSHOT_STEP)
+    local packets = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+    assert.are.equal(1, #packets)
+    assert.are.equal(player, packets[1].player)
+    assert.are.equal(0, player.LoseClient:listener_count())
+    assert.are.equal(1, replacement.LoseClient:listener_count())
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.are.equal(2, #packets)
+    assert.are.equal(replacement, packets[2].player)
+    assert.are.equal(9, assert(Protocol.decode(packets[2].payload)).tick)
+  end)
+
+  it("快照发送重入心跳累计六拍并按序送达两次快照", function()
+    local player = fake.players_service:add_online(fake.local_player)
+    assert.is_true(Host.mount())
+    enter(fake, player, 1, 3)
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    snapshots.FireClient = function(self, target, payload)
+      snapshots.FireClient = send
+      send(self, target, payload)
+      fake.heartbeat:Fire(SNAPSHOT_STEP)
+    end
+    fake:advance_time(SNAPSHOT_STEP)
+    local packets = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+    assert.are.equal(2, #packets)
+    assert.are.equal(player, packets[1].player)
+    assert.are.equal(player, packets[2].player)
+    assert.are.equal(3, assert(Protocol.decode(packets[1].payload)).tick)
+    assert.are.equal(6, assert(Protocol.decode(packets[2].payload)).tick)
+  end)
+
+  it("重入心跳时间计入榜单失败后的刷新冷却", function()
+    local player = fake.players_service:add_online(fake.local_player)
+    local store = fake:ordered_store("snake_kills")
+    local get = store.GetSortedAsync
+    local attempts = 0
+    local failing = true
+    store.GetSortedAsync = function(self, ...)
+      attempts = attempts + 1
+      if failing then
+        error("transient board fault")
+      end
+      return get(self, ...)
+    end
+    assert.is_true(Host.mount())
+    enter(fake, player, 1, 3)
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.is_true(attempts > 0)
+    local failed_attempts = attempts
+    failing = false
+    fake:advance_time(Host.LEADERBOARD.REFRESH_COOLDOWN_S - 0.15)
+    assert.are.equal(failed_attempts, attempts)
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    snapshots.FireClient = function(self, target, payload)
+      snapshots.FireClient = send
+      send(self, target, payload)
+      fake.heartbeat:Fire(SNAPSHOT_STEP)
+    end
+    fake:advance_time(SNAPSHOT_STEP)
+    assert.are.equal(failed_attempts + 1, attempts)
+    local received = 0
+    for _, packet in ipairs(fake:outbound(Protocol.CHANNELS.LEADERBOARD)) do
+      if assert(Protocol.decode_payload(packet.payload)).board == KILLS then
+        assert.are.equal(player, packet.player)
+        received = received + 1
+      end
+    end
+    assert.are.equal(1, received)
+  end)
+
   it("顶号移到发送序列尾且旧对象的离场、GM 和档案入口不能抢回归属", function()
     Kernel.DevConfig.GM_ENABLED = true
     local first = fake.players_service:add_online(fake.local_player)

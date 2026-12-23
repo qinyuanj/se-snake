@@ -88,14 +88,15 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@field tree SpokeTreeInstance?
 ---@field ports any
 ---@field control_queue fun()[]
----@field pending_joins table<any, table>
+---@field pending_joins table<string, ServerJoinIntent>
+---@field initial_joins ServerJoinIntent[]?
 ---@field control_ready boolean
 ---@field flushing boolean
 ---@field in_frame boolean
+---@field pending_delta_s number
 ---@field attaching integer
 ---@field cancelled boolean
 ---@field init_error string?
----@field control_error any
 ---@field gm_seq integer
 ---@field leaderboards table<string, table>
 ---@field leaderboard_time_s number
@@ -107,6 +108,10 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@field ready boolean
 ---@field connections any[]
 ---@field is_current fun(): boolean
+
+---@class ServerJoinIntent
+---@field account_id string
+---@field player any
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -154,6 +159,7 @@ local function member(object, key)
   if ok then
     return value
   end
+  return nil
 end
 
 local function call_method(object, key, ...)
@@ -165,6 +171,7 @@ local function get_game_service(service_name)
   if ok then
     return service
   end
+  return nil
 end
 
 local function resolve_account_id(player)
@@ -175,6 +182,7 @@ local function resolve_account_id(player)
       return Kernel.AccountToken.encode(value)
     end
   end
+  return nil
 end
 
 local function track_connect(builder, signal, callback)
@@ -188,13 +196,17 @@ local function track_connect(builder, signal, callback)
   return true
 end
 
+local function report_control_error(err)
+  pcall(print, "server host control", err)
+end
+
 local function drain_control(session)
   local queue = session.control_queue
   local index = 1
   while index <= #queue and active_session == session do
     local ok, err = pcall(queue[index])
     if not ok then
-      session.control_error = err
+      report_control_error(err)
     end
     index = index + 1
   end
@@ -211,7 +223,9 @@ local function flush_control(session)
   end
   session.flushing = true
   local ok, err = pcall(tree.flush, tree)
-  session.control_error = tree.fault or (not ok and err or nil)
+  if tree.fault ~= nil or not ok then
+    report_control_error(tree.fault or err)
+  end
   if session.control_ready then
     session.control_ready = false
     drain_control(session)
@@ -400,6 +414,7 @@ local function online_raw_name(session, account_id)
       return name
     end
   end
+  return nil
 end
 
 local function leaderboard_payload(session, cache)
@@ -738,14 +753,24 @@ local function remove_player_order(session, account_id)
   end
 end
 
-local function revoke_player(session, epoch)
+local function revoke_join(session, player, account_id)
+  local intent = session.pending_joins[account_id]
+  if intent ~= nil and intent.player == player then
+    session.pending_joins[account_id] = nil
+  end
+  session.offline_players[player] = true
+end
+
+local function revoke_player(session, epoch, offline)
   local account_id = epoch.account_id
   if session.players[account_id] ~= epoch then
     return
   end
   session.players[account_id] = nil
   session.player_objects[epoch.player] = nil
-  session.offline_players[epoch.player] = true
+  if offline then
+    revoke_join(session, epoch.player, account_id)
+  end
   session.purchase:cancel_pending(account_id)
   session.persistence:cancel_load(account_id)
   for _, state in pairs(session.leaderboards) do
@@ -755,9 +780,9 @@ local function revoke_player(session, epoch)
   session.runtime:leave(account_id)
 end
 
-local function cleanup_session_player(session, epoch)
+local function cleanup_session_player(session, epoch, offline)
   if owns_player(session, epoch) then
-    revoke_player(session, epoch)
+    revoke_player(session, epoch, offline)
     session.player_dock:drop(epoch.account_id)
   end
 end
@@ -888,7 +913,7 @@ local PlayerEpoch = Spoke.Epoch.extend("OnlinePlayer", {
   auto_arm_tick_after_init = false,
   init = function(epoch, builder)
     builder:on_cleanup(function()
-      revoke_player(epoch.session, epoch)
+      revoke_player(epoch.session, epoch, true)
     end)
     builder:on_cleanup(function()
       for index = #epoch.connections, 1, -1 do
@@ -919,7 +944,7 @@ local function connect_player_signals(session, epoch)
     return true
   end
   if lose_client ~= nil and not connect_player_signal(session, epoch, lose_client, function()
-    cleanup_session_player(session, epoch)
+    cleanup_session_player(session, epoch, true)
     flush_control(session)
   end) then
     return false
@@ -942,30 +967,54 @@ local function connect_player_signals(session, epoch)
 end
 
 ---@param session ServerHostSession
----@return ServerPlayerEpoch?, string?
-local function attach_player(session, player, account_id, from_players)
+---@return ServerJoinIntent?, string?
+local function declare_join(session, player, account_id, from_players)
   if not session_alive(session) then
     return nil, "not_mounted"
+  end
+  local intent = session.pending_joins[account_id]
+  if intent ~= nil and intent.player == player then
+    if not from_players then
+      return intent
+    end
+    return nil
+  end
+  local current = session.players[account_id]
+  if from_players and current ~= nil and current.player == player then
+    return nil
+  end
+  if not from_players and (intent ~= nil or current ~= nil or session.offline_players[player]) then
+    return nil, "player_offline"
+  end
+  if intent ~= nil then
+    revoke_join(session, intent.player, account_id)
+  end
+  intent = { account_id = account_id, player = player }
+  session.pending_joins[account_id] = intent
+  session.offline_players[player] = nil
+  return intent
+end
+
+---@param session ServerHostSession
+---@param intent ServerJoinIntent
+---@return ServerPlayerEpoch?, string?
+local function attach_player(session, intent)
+  local account_id, player = intent.account_id, intent.player
+  if not session_alive(session) or session.pending_joins[account_id] ~= intent then
+    return nil, "player_offline"
   end
   local current = session.players[account_id]
   if current ~= nil and current.player == player then
     return current
   end
-  if not from_players and (current ~= nil or session.offline_players[player]) then
-    return nil, "player_offline"
-  end
   if current ~= nil then
-    cleanup_session_player(session, current)
-    if not session_alive(session) then
-      return nil, "not_mounted"
-    end
-    -- Disconnect 期间可能已同步接入同账号的下一位玩家。
-    local replacement = session.players[account_id]
-    if replacement ~= nil then
-      if replacement.player == player then
-        return replacement
-      end
+    cleanup_session_player(session, current, true)
+    if not session_alive(session) or session.pending_joins[account_id] ~= intent then
       return nil, "player_offline"
+    end
+    current = session.players[account_id]
+    if current ~= nil then
+      return current
     end
   end
   ---@type ServerPlayerEpoch
@@ -978,19 +1027,24 @@ local function attach_player(session, player, account_id, from_players)
   epoch.is_current = function()
     return epoch.ready and owns_player(session, epoch)
   end
-  session.offline_players[player] = nil
   session.players[account_id] = epoch
   session.player_objects[player] = epoch
   session.player_order[#session.player_order + 1] = account_id
-  session.player_dock:call(account_id, epoch)
-  if not connect_player_signals(session, epoch) then
-    cleanup_session_player(session, epoch)
+  local installed = pcall(session.player_dock.call, session.player_dock, account_id, epoch)
+  if not installed or not connect_player_signals(session, epoch) then
+    if session.pending_joins[account_id] == intent then
+      session.pending_joins[account_id] = nil
+    end
+    cleanup_session_player(session, epoch, false)
     return nil, "player_connect_failed"
   end
   if not owns_player(session, epoch) then
     return nil, "player_offline"
   end
   epoch.ready = true
+  if session.pending_joins[account_id] == intent then
+    session.pending_joins[account_id] = nil
+  end
   return epoch
 end
 
@@ -1008,7 +1062,11 @@ local function command_player(session, player)
   if account_id == nil then
     return nil, "invalid_player"
   end
-  return attach_player(session, player, account_id, false)
+  local intent, err = declare_join(session, player, account_id, false)
+  if intent == nil then
+    return nil, err
+  end
+  return attach_player(session, intent)
 end
 
 local function require_mount(session, condition, code)
@@ -1068,19 +1126,16 @@ local function reload_player(session, epoch)
   end)
 end
 
-local function join_player(session, player, account_id)
-  account_id = account_id or resolve_account_id(player)
-  if account_id == nil then
-    return true
-  end
-  local epoch, err = attach_player(session, player, account_id, true)
+---@param intent ServerJoinIntent
+local function join_player(session, intent)
+  local epoch, err = attach_player(session, intent)
   if epoch == nil then
-    return err == "player_offline"
+    return err == "player_offline", err
   end
-  if epoch.is_current() and session.account_transactions:needs_load(account_id) then
+  if epoch.is_current() and session.account_transactions:needs_load(intent.account_id) then
     local _, load_err = reload_player(session, epoch)
     if load_err == "host_task_failed" then
-      return false
+      return false, load_err
     end
   end
   return true
@@ -1090,6 +1145,9 @@ local function snapshot_and_broadcast(session)
   local runtime = session.runtime
   local order = session.player_order
   if #order == 0 then
+    if next(session.pending_joins) ~= nil then
+      return true, nil
+    end
     local wire, wire_err = runtime:snapshot_wire(nil)
     if wire == nil then
       return false, wire_err
@@ -1121,9 +1179,10 @@ local function snapshot_and_broadcast(session)
 end
 
 local function advance_frame(session, delta_seconds)
-  if is_finite_number(delta_seconds) and delta_seconds > 0 then
-    session.leaderboard_time_s = session.leaderboard_time_s + delta_seconds
-    pcall(session.purchase.advance, session.purchase, delta_seconds)
+  session.leaderboard_time_s = session.leaderboard_time_s + delta_seconds
+  local ok, err = pcall(session.purchase.advance, session.purchase, delta_seconds)
+  if not ok then
+    report_control_error(err)
   end
   if active_session == session then
     session.runtime:advance(delta_seconds)
@@ -1141,25 +1200,29 @@ local function connect_session_signals(session, builder, added, removing, comman
     if not session_alive(session) or player == nil then
       return
     end
-    if session.pending_joins[player] ~= nil then
-      return
-    end
     local account_id = resolve_account_id(player)
     if account_id == nil or not session_alive(session) then
       return
     end
-    session.attaching = session.attaching + 1
-    local join = {}
-    session.pending_joins[player] = join
-    enqueue_control(session, function()
-      if session.pending_joins[player] == join then
-        session.pending_joins[player] = nil
-        join_player(session, player, account_id)
-      end
-    end)
     local previous = session.players[account_id]
+    local intent = declare_join(session, player, account_id, true)
+    if intent == nil then
+      return
+    end
+    session.attaching = session.attaching + 1
+    local initial_joins = session.initial_joins
+    if initial_joins ~= nil then
+      initial_joins[#initial_joins + 1] = intent
+    else
+      enqueue_control(session, function()
+        local ok, err = join_player(session, intent)
+        if not ok then
+          report_control_error(err)
+        end
+      end)
+    end
     if previous ~= nil and previous.player ~= player then
-      cleanup_session_player(session, previous)
+      cleanup_session_player(session, previous, true)
     end
     session.attaching = session.attaching - 1
     flush_control(session)
@@ -1169,11 +1232,16 @@ local function connect_session_signals(session, builder, added, removing, comman
     if not session_alive(session) or player == nil then
       return
     end
-    session.pending_joins[player] = nil
-    session.offline_players[player] = true
     local epoch = session.player_objects[player]
     if epoch ~= nil then
-      cleanup_session_player(session, epoch)
+      cleanup_session_player(session, epoch, true)
+    else
+      local account_id = resolve_account_id(player)
+      if account_id ~= nil then
+        revoke_join(session, player, account_id)
+      else
+        session.offline_players[player] = true
+      end
     end
     flush_control(session)
   end
@@ -1236,15 +1304,23 @@ local function connect_session_signals(session, builder, added, removing, comman
       end
     end)
     and track_connect(builder, heartbeat, function(delta_seconds)
-      if active_session ~= session or session.in_frame then
+      if active_session ~= session or not is_finite_number(delta_seconds) or delta_seconds <= 0 then
+        return
+      end
+      session.pending_delta_s = session.pending_delta_s + delta_seconds
+      if session.in_frame then
         return
       end
       session.in_frame = true
-      local ok, err = pcall(advance_frame, session, delta_seconds)
-      session.in_frame = false
-      if not ok then
-        session.control_error = err
+      while active_session == session and session.pending_delta_s > 0 do
+        local delta = session.pending_delta_s
+        session.pending_delta_s = 0
+        local ok, err = pcall(advance_frame, session, delta)
+        if not ok then
+          report_control_error(err)
+        end
       end
+      session.in_frame = false
       flush_control(session)
     end)
 end
@@ -1398,13 +1474,27 @@ local function init_session(session, builder)
   local collected, initial_players = pcall(collect_online_players, online_players)
   require_mount(session, collected, "get_players_failed")
   ---@cast initial_players any[]
+  session.init_error = "initial_player_join_failed"
   for _, player in ipairs(initial_players) do
-    if not session.offline_players[player] and session.pending_joins[player] == nil then
-      session.init_error = "initial_player_join_failed"
-      require_mount(session, join_player(session, player), "initial_player_join_failed")
-      session.init_error = nil
+    local account_id = resolve_account_id(player)
+    if account_id ~= nil and not session.offline_players[player] and session.player_objects[player] == nil then
+      local intent = session.pending_joins[account_id]
+      if intent == nil then
+        intent = declare_join(session, player, account_id, true)
+      end
+      if intent ~= nil and intent.player == player then
+        require_mount(session, join_player(session, intent), "initial_player_join_failed")
+      end
     end
   end
+  local initial_joins = assert(session.initial_joins)
+  local index = 1
+  while index <= #initial_joins do
+    require_mount(session, join_player(session, initial_joins[index]), "initial_player_join_failed")
+    index = index + 1
+  end
+  session.initial_joins = nil
+  session.init_error = nil
   return function()
     session.control_ready = true
   end
@@ -1436,7 +1526,9 @@ function Host.mount()
     outbound = {},
     control_queue = {},
     pending_joins = {},
+    initial_joins = {},
     attaching = 0,
+    pending_delta_s = 0,
     gm_seq = 0,
     leaderboard_time_s = 0,
   }
@@ -1580,7 +1672,11 @@ function Host.broadcast(message)
   if remote == nil then
     return false, err
   end
-  return fire_remote(session, remote, "FireAllClients", envelope)
+  local ok, send_err = fire_remote(session, remote, "FireAllClients", envelope)
+  if not ok then
+    return false, send_err
+  end
+  return true
 end
 
 ---@param player any
