@@ -101,7 +101,6 @@ local function status_of(view, row)
   return nil
 end
 
----按整体显隐与模型最新状态投影状态卡：底板与各行图标/名称/时间同一时刻决定可见性。
 ---@param panel ClientHudPanel
 ---@param view table
 local function project_status_rows(panel, view)
