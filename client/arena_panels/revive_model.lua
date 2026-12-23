@@ -126,6 +126,36 @@ end
 local ReviveModel = {}
 ReviveModel.__index = ReviveModel
 
+ReviveModel.countdown_text = countdown_text
+ReviveModel.price_text = price_text_of
+ReviveModel.level_text = level_text_of
+
+function ReviveModel.mode_available(id, allowed, remaining_ticks)
+  return allowed and (id ~= FREE_MODE or remaining_ticks == 0)
+end
+
+function ReviveModel.mode_status(id, allowed, available, pending, remaining_ticks)
+  if pending then return ReviveConfig.STATUS_PENDING end
+  if available then return ReviveConfig.STATUS_READY end
+  if id == FREE_MODE and allowed and remaining_ticks > 0 then return ReviveConfig.STATUS_WAITING end
+  return ReviveConfig.STATUS_UNAVAILABLE
+end
+
+function ReviveModel.shop_status(visible, at_max, pending, unavailable)
+  if at_max then return ReviveConfig.STATUS_MAX_LEVEL end
+  if pending then return ReviveConfig.STATUS_PENDING end
+  if visible and not unavailable then return ReviveConfig.STATUS_BUY end
+  return ReviveConfig.STATUS_UNAVAILABLE
+end
+
+function ReviveModel.shop_enabled(visible, at_max, pending, unavailable)
+  return visible and not at_max and not pending and not unavailable
+end
+
+function ReviveModel:allows_mode(id)
+  return self._mode_server_allowed[id] == true
+end
+
 local function refresh_mode_entries(model)
   local backing = model._backing
   local visible = backing.visible
@@ -138,24 +168,13 @@ local function refresh_mode_entries(model)
     local id = row.id
     local entry = model._mode_backings[id]
     local allowed = visible and server_allowed[id] == true
-    local available = allowed
-    if id == FREE_MODE then
-      available = allowed and remaining_ticks == 0
-    end
+    local available = ReviveModel.mode_available(id, allowed, remaining_ticks)
     local pending = pending_mode == id
     local enabled = available and not any_pending
     entry.available = available
     entry.pending = pending
     entry.enabled = enabled
-    if pending then
-      entry.status_text = ReviveConfig.STATUS_PENDING
-    elseif available then
-      entry.status_text = ReviveConfig.STATUS_READY
-    elseif id == FREE_MODE and allowed and remaining_ticks > 0 then
-      entry.status_text = ReviveConfig.STATUS_WAITING
-    else
-      entry.status_text = ReviveConfig.STATUS_UNAVAILABLE
-    end
+    entry.status_text = ReviveModel.mode_status(id, allowed, available, pending, remaining_ticks)
   end
 end
 
@@ -166,16 +185,8 @@ local function refresh_shop_entry(model, id)
   local at_max_level = entry.at_max_level
   entry.pending = pending
   entry.grayed = at_max_level
-  entry.enabled = visible and not at_max_level and not pending and not entry.unavailable
-  if at_max_level then
-    entry.status_text = ReviveConfig.STATUS_MAX_LEVEL
-  elseif pending then
-    entry.status_text = ReviveConfig.STATUS_PENDING
-  elseif visible and not entry.unavailable then
-    entry.status_text = ReviveConfig.STATUS_BUY
-  else
-    entry.status_text = ReviveConfig.STATUS_UNAVAILABLE
-  end
+  entry.enabled = ReviveModel.shop_enabled(visible, at_max_level, pending, entry.unavailable)
+  entry.status_text = ReviveModel.shop_status(visible, at_max_level, pending, entry.unavailable)
 end
 
 local function refresh_all_shop_entries(model)
@@ -252,6 +263,7 @@ function ReviveModel.new()
 
   local backing = {
     visible = false,
+    session_revive_count = 0,
     remaining_ticks = 0,
     total_ticks = 0,
     countdown_text = COUNTDOWN_TEXT[0],
@@ -294,6 +306,8 @@ function ReviveModel:update(source)
     if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
       self._revive_confirmed_tick = nil
       backing.visible = false
+      backing.session_revive_count = 0
+      if was_visible then backing.feedback_text = ReviveConfig.STATUS_EMPTY end
       backing.total_ticks = 0
       set_countdown(backing, 0)
       for i = 1, #MODE_ROWS do
@@ -305,6 +319,7 @@ function ReviveModel:update(source)
     return self._view
   end
 
+  backing.session_revive_count = local_player.session_revive_count or 0
   if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
     self._revive_confirmed_tick = nil
     local revive = local_player.revive
@@ -368,7 +383,7 @@ function ReviveModel:update(source)
   end
 
   refresh_mode_entries(self)
-  if backing.visible and not was_visible then
+  if backing.visible ~= was_visible then
     backing.feedback_text = ReviveConfig.STATUS_EMPTY
   end
   return self._view
@@ -461,7 +476,8 @@ function ReviveModel:apply_revive_result(receipt)
   end
   local mode = receipt.mode
   local request_id = receipt.request_id
-  if mode ~= self._pending_revive_mode or request_id ~= self._pending_revive_request_id then
+  if not valid_request_id(request_id) or mode ~= self._pending_revive_mode
+    or request_id ~= self._pending_revive_request_id then
     return false
   end
   self._pending_revive_mode = nil

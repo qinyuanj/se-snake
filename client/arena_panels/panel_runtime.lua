@@ -112,9 +112,13 @@ local function write_slot(panel, slot)
   until panel._disposed
 end
 
+function PanelRuntime.init_field(panel, node, method, value)
+  PanelRuntime.expect(panel, node, method, value)
+  write_slot(panel, panel._projection.by_node[node][method])
+end
+
 function PanelRuntime.init_text(panel, node, text)
-  PanelRuntime.expect(panel, node, "set_text", text)
-  write_slot(panel, panel._projection.by_node[node].set_text)
+  PanelRuntime.init_field(panel, node, "set_text", text)
 end
 
 local function reconcile(panel, retry)
@@ -172,9 +176,18 @@ local function project(panel, derive, input, retry)
   end
 end
 
+local function flush_owned(panel, tree)
+  local previous = panel._in_own_flush
+  panel._in_own_flush = true
+  local ok, err = pcall(tree.flush, tree)
+  panel._in_own_flush = previous
+  if not ok or tree.fault ~= nil then error(tostring(tree.fault or err), 0) end
+end
+
 function PanelRuntime.sync(panel, fallback)
   if panel._disposed then return false end
   if panel._in_projection or panel._in_own_flush then
+    if fallback == nil then return true end
     project(panel, fallback, nil, true)
     return PanelRuntime.clean(panel)
   end
@@ -190,13 +203,16 @@ function PanelRuntime.sync(panel, fallback)
     if panel._factory._slot_key == nil then PanelRuntime.request_retry(panel) end
     return true
   end
-  if panel._projection_error ~= nil then PanelRuntime.request_retry(panel) end
+  if fallback == nil or panel._projection_error ~= nil then PanelRuntime.request_retry(panel) end
   if tree:has_pending() then
-    local previous = panel._in_own_flush
-    panel._in_own_flush = true
-    local ok, err = pcall(tree.flush, tree)
-    panel._in_own_flush = previous
-    if not ok or tree.fault ~= nil then error(tostring(tree.fault or err), 0) end
+    flush_owned(panel, tree)
+  end
+  if fallback == nil then
+    if not PanelRuntime.clean(panel) and not panel._disposed then
+      PanelRuntime.request_retry(panel)
+      if tree:has_pending() then flush_owned(panel, tree) end
+    end
+    return PanelRuntime.clean(panel)
   end
   if not PanelRuntime.clean(panel) and not panel._disposed and panel._projection_error == nil then
     local previous = panel._in_projection
