@@ -18,7 +18,6 @@ local channels = Protocol.CHANNELS
 ---@field _pending table[]
 ---@field _head integer
 ---@field _tail integer
----@field _last_snapshot_wire string?
 local Channel = {}
 Channel.__index = Channel
 
@@ -108,10 +107,6 @@ function Channel:receive_wire(wire, expected_channel)
   end
   local encoded, unwrap_err = Protocol.unwrap_payload(wire)
   if encoded == nil then return nil, unwrap_err end
-  -- 快照序号门禁已拒绝完全相同的重放；只缓存最近一份已校验线报文。
-  if expected_channel == channels.SNAPSHOT and encoded == self._last_snapshot_wire then
-    return nil, "stale_snapshot"
-  end
   local message, decode_err = Protocol.decode(encoded)
   if message == nil then
     return nil, decode_err
@@ -119,7 +114,6 @@ function Channel:receive_wire(wire, expected_channel)
   if message.channel ~= expected_channel then
     return nil, Protocol.ERRORS.CHANNEL_MISMATCH
   end
-  if expected_channel == channels.SNAPSHOT then self._last_snapshot_wire = encoded end
   return message
 end
 
@@ -208,7 +202,6 @@ function Channel:dispose()
     return true
   end
   self._disposed = true
-  self._last_snapshot_wire = nil
   self._listeners = {}
   self._listener_order = {}
   self._next_listener_id = 0

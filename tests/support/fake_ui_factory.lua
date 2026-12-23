@@ -1,4 +1,6 @@
 -- 离线 UI 节点工厂替身：支持真实父子嵌套、九宫格钳制、触控状态与引擎左下角坐标换算校验。
+local Signal = require("tests.support.fake_services").Signal
+
 local FakeNode = {}
 FakeNode.__index = FakeNode
 
@@ -53,7 +55,6 @@ local function new_node(factory, kind, name, parent)
     set_position_calls = 0,
     set_size_calls = 0,
     set_font_size_calls = 0,
-    _on_click = nil,
     disposed = false,
   }, FakeNode)
   if parent ~= nil then
@@ -181,7 +182,9 @@ function FakeNode:set_font_size(size)
 end
 
 function FakeNode:on_click(callback)
-  self._on_click = callback
+  if self.OnClicked == nil then self.OnClicked = Signal.new() end
+  self.OnClicked:Connect(callback)
+  return true
 end
 
 function FakeNode:is_effectively_visible()
@@ -235,8 +238,8 @@ function FakeNode:simulate_click()
   if self.Disabled or not self.TouchEnabled or not self:is_effectively_visible() then
     return false
   end
-  if self._on_click ~= nil then
-    self._on_click()
+  if self.OnClicked ~= nil then
+    self.OnClicked:Fire()
     return true
   end
   return false

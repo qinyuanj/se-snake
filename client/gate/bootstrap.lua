@@ -654,7 +654,7 @@ EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
 
 function EuiButtonAdapter:on_click(callback)
-  return self._factory:connect(self._node.OnClicked, callback)
+  return self._factory:connect(self._node.OnClicked, callback) ~= nil
 end
 
 ---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
@@ -2111,7 +2111,7 @@ local function create_skill_button(session, factory)
     end
     session.input:cast_skill(held_skill)
   end)
-  if click_conn == nil then
+  if not click_conn then
     return nil
   end
   return button
@@ -2149,7 +2149,7 @@ local function create_leaderboard_toggle(session, factory)
     session.panel_intent:set(mode ~= MODE_LEADERBOARD and MODE_LEADERBOARD or nil)
     flush_control(session)
   end)
-  if click_conn == nil then
+  if not click_conn then
     return nil
   end
   return button
@@ -2884,8 +2884,8 @@ end
 local function create_leaderboard_panel(session, factory, scope)
   local panel = UiKit.LeaderboardPanel.new(factory)
   panel:Init()
-  -- 手动实例保留榜单订阅，显隐由调用方控制。自动挂载时初始隐藏，避免双遮罩。
-  if scope == nil and session ~= nil and session.leaderboard_panel ~= nil then
+  -- 会话内手动实例默认隐藏，保留榜单订阅，后续显隐由调用方控制。
+  if scope == nil and session ~= nil then
     panel:set_visible(false)
   end
   if session ~= nil then

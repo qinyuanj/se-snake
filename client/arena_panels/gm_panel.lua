@@ -25,6 +25,7 @@ local MIN_FONT_SIZE = 12
 ---@class ClientGmNodeAdapter
 ---@field set_text fun(self: ClientGmNodeAdapter, text: string)
 ---@field set_visible fun(self: ClientGmNodeAdapter, visible: boolean)
+---@field set_disabled fun(self: ClientGmNodeAdapter, disabled: boolean)
 ---@field set_position fun(self: ClientGmNodeAdapter, x: number, y: number)
 ---@field set_size fun(self: ClientGmNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientGmNodeAdapter, size: integer)
@@ -51,6 +52,7 @@ local MIN_FONT_SIZE = 12
 ---@field button ClientGmNodeAdapter
 ---@field page ClientGmNodeAdapter
 ---@field controls ClientGmNodeAdapter[]
+---@field actions ClientGmNodeAdapter[]
 
 ---@class ClientGmPanel: ClientPanelRuntime
 ---@field _on_open (fun(open: boolean))?
@@ -100,10 +102,11 @@ local function require_node(node, name)
 end
 
 ---@param panel ClientGmPanel
+---@param tab_id string
 ---@param fields table
-local function emit(panel, fields)
+local function emit(panel, tab_id, fields)
   local handler = panel._on_command
-  if handler == nil or panel._disposed or not panel._model.open:now() then
+  if handler == nil or panel._disposed or not panel._model.open:now() or panel._model.tab:now() ~= tab_id then
     return
   end
   handler(fields)
@@ -322,12 +325,13 @@ function GmPanel:Init()
       z_order = Tokens.Z.PANEL_BG,
     }), page_name)
     PanelRuntime.init_field(self, page, "set_visible", false)
-    local controls = {}
+    local controls, actions = {}, {}
     local view = {
       id = tab_id,
       button = tab_button,
       page = page,
       controls = controls,
+      actions = actions,
     }
 
     if tab_id == "attr" then
@@ -370,10 +374,10 @@ function GmPanel:Init()
         )
         local action = attr_def.action
         minus:on_click(function()
-          emit(self, { action = action, value = -1 })
+          emit(self, tab_id, { action = action, value = -1 })
         end)
         plus:on_click(function()
-          emit(self, { action = action, value = 1 })
+          emit(self, tab_id, { action = action, value = 1 })
         end)
         attr_rows[#attr_rows + 1] = {
           label = label,
@@ -383,8 +387,8 @@ function GmPanel:Init()
         }
         track(controls, label)
         track(controls, value)
-        track(controls, minus)
-        track(controls, plus)
+        track(actions, minus)
+        track(actions, plus)
       end
       local attr_max = make_button(
         self,
@@ -398,12 +402,12 @@ function GmPanel:Init()
         for k = 1, #attrs_cfg do
           local item = attrs_cfg[k]
           ---@cast item ClientGmAttrDef
-          emit(self, { action = item.max_action })
+          emit(self, tab_id, { action = item.max_action })
         end
       end)
       self._attr_rows = attr_rows
       self._attr_max = attr_max
-      track(controls, attr_max)
+      track(actions, attr_max)
     elseif tab_id == "body" then
       local score_label = make_label(
         self,
@@ -446,13 +450,13 @@ function GmPanel:Init()
         Tokens.COLOR.GM_TEXT
       )
       score_minus:on_click(function()
-        emit(self, { action = "score.delta", value = -100 })
+        emit(self, tab_id, { action = "score.delta", value = -100 })
       end)
       score_plus:on_click(function()
-        emit(self, { action = "score.delta", value = 100 })
+        emit(self, tab_id, { action = "score.delta", value = 100 })
       end)
       score_set:on_click(function()
-        emit(self, { action = "score.set", value = 9999 })
+        emit(self, tab_id, { action = "score.set", value = 9999 })
       end)
       local segment_label = make_label(
         self,
@@ -479,9 +483,9 @@ function GmPanel:Init()
       self._body_segment_value = segment_value
       track(controls, score_label)
       track(controls, score_value)
-      track(controls, score_minus)
-      track(controls, score_plus)
-      track(controls, score_set)
+      track(actions, score_minus)
+      track(actions, score_plus)
+      track(actions, score_set)
       track(controls, segment_label)
       track(controls, segment_value)
     elseif tab_id == "skill" then
@@ -499,10 +503,10 @@ function GmPanel:Init()
         )
         local skill_id = skill_def.id
         button:on_click(function()
-          emit(self, { action = "skill.grant", skill = skill_id })
+          emit(self, tab_id, { action = "skill.grant", skill = skill_id })
         end)
         skill_buttons[#skill_buttons + 1] = button
-        track(controls, button)
+        track(actions, button)
       end
       local skill_clear = make_button(
         self,
@@ -513,11 +517,11 @@ function GmPanel:Init()
         Tokens.COLOR.GM_NEG
       )
       skill_clear:on_click(function()
-        emit(self, { action = "skill.clear" })
+        emit(self, tab_id, { action = "skill.clear" })
       end)
       self._skill_buttons = skill_buttons
       self._skill_clear = skill_clear
-      track(controls, skill_clear)
+      track(actions, skill_clear)
     elseif tab_id == "immortal" then
       local immortal_label = make_label(
         self,
@@ -544,17 +548,17 @@ function GmPanel:Init()
         Tokens.COLOR.GM_NEG
       )
       immortal_on:on_click(function()
-        emit(self, { action = "immortal.on", value = 10 })
+        emit(self, tab_id, { action = "immortal.on", value = 10 })
       end)
       immortal_off:on_click(function()
-        emit(self, { action = "immortal.off" })
+        emit(self, tab_id, { action = "immortal.off" })
       end)
       self._immortal_label = immortal_label
       self._immortal_on = immortal_on
       self._immortal_off = immortal_off
       track(controls, immortal_label)
-      track(controls, immortal_on)
-      track(controls, immortal_off)
+      track(actions, immortal_on)
+      track(actions, immortal_off)
     elseif tab_id == "quick" then
       local quick_buttons = {}
       for j = 1, #quick_cfg do
@@ -574,14 +578,15 @@ function GmPanel:Init()
         )
         local action = quick_def.action
         button:on_click(function()
-          emit(self, { action = action })
+          emit(self, tab_id, { action = action })
         end)
         quick_buttons[#quick_buttons + 1] = button
-        track(controls, button)
+        track(actions, button)
       end
       self._quick_buttons = quick_buttons
     end
 
+    for _, button in ipairs(actions) do PanelRuntime.init_field(self, button, "set_disabled", true) end
     tab_views[#tab_views + 1] = view
   end
   self._tab_views = tab_views
@@ -938,6 +943,10 @@ function GmPanel:attach_spoke(builder)
       expect(panel, view.button, "set_text_color", active and Tokens.COLOR.GM_TEXT or Tokens.COLOR.GM_SUB)
       expect(panel, view.page, "set_visible", visible)
       for _, node in ipairs(view.controls) do expect(panel, node, "set_visible", visible) end
+      for _, button in ipairs(view.actions) do
+        expect(panel, button, "set_visible", visible)
+        expect(panel, button, "set_disabled", not visible)
+      end
     end
     expect(panel, panel._status, "set_text", effect:d(status))
     expect(panel, panel._body_score_value, "set_text", effect:d(stats[1]))

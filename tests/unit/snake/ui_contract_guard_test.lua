@@ -515,7 +515,7 @@ local function project_full_state(state, sw, sh)
 end
 
 describe("全态 UI 几何与 Token 守卫", function()
-  it("HUD 与选色使用 Memo 投影，宿主冲刷只有统一出口", function()
+  it("HUD、选色、榜单和 DevGM 使用 Memo 投影，宿主冲刷只有统一出口", function()
     for _, path in ipairs({ PANEL_FILES[1], PANEL_FILES[2], PANEL_FILES[3], PANEL_FILES[5] }) do
       local source = read_text(path)
       assert.is_truthy(source:find("Spoke.Memo.new", 1, true), path)

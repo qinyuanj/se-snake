@@ -45,7 +45,7 @@ local MIN_FONT_SIZE = 12
 ---@field set_size fun(self: ClientLeaderboardNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientLeaderboardNodeAdapter, size: integer)
 ---@field set_rgba fun(self: ClientLeaderboardNodeAdapter, rgba: table)
----@field on_click fun(self: ClientLeaderboardNodeAdapter, callback: fun())
+---@field on_click fun(self: ClientLeaderboardNodeAdapter, callback: fun()): boolean
 
 ---@class ClientLeaderboardUiFactory: ClientPanelFactory
 ---@field create_button fun(self: ClientLeaderboardUiFactory, name: string, options: table?): ClientLeaderboardNodeAdapter?
@@ -203,14 +203,16 @@ function LeaderboardPanel:Init()
     }), name)
     PanelRuntime.init_text(self, button, text)
     PanelRuntime.init_field(self, button, "set_visible", false)
-    button:on_click(function()
+    if not button:on_click(function()
       if self._disposed or not self._visible:now() then return end
       self._selected:set(id)
       self._model:set_selected(id)
       PanelRuntime.sync(self)
       local flush = factory._flush_panel
       if flush ~= nil then flush(factory) end
-    end)
+    end) then
+      error("UI 工厂绑定榜签失败: " .. name, 2)
+    end
     self._tabs[#self._tabs + 1] = { id = id, button = button }
   end
   for _, definition in ipairs(BOARDS) do add_tab(definition.id, definition.title) end
@@ -599,10 +601,10 @@ local function relayout(self, sw, sh, fitting_rows)
   expect(self, title_node, "set_position", content_x, title_y)
   local title_width = math.floor(inner_width / 4)
   expect(self, title_node, "set_size", title_width, title_height)
-  local tab_gap = math.max(4, round4(COLUMN_GAP * scale))
-  local tab_width = math.floor((inner_width - title_width - tab_gap * #self._tabs) / #self._tabs)
+  local tab_width = math.floor((inner_width - title_width - column_gap * #self._tabs) / #self._tabs)
+  local first_tab_x = content_x + title_width + column_gap
   for index, tab in ipairs(self._tabs) do
-    expect(self, tab.button, "set_position", content_x + title_width + tab_gap + (index - 1) * (tab_width + tab_gap), title_y)
+    expect(self, tab.button, "set_position", first_tab_x + (index - 1) * (tab_width + column_gap), title_y)
     expect(self, tab.button, "set_size", tab_width, title_height)
     expect(self, tab.button, "set_font_size", subtitle_font)
   end

@@ -30,26 +30,27 @@ end
 
 ---@param open boolean
 function GmModel:set_open(open)
-  self.open:set(open == true)
+  local expanded = open == true
+  self._backing.open = expanded
+  self.open:set(expanded)
 end
 
 ---@param tab_id string
 function GmModel:set_tab(tab_id)
+  self._backing.tab = tab_id
   self.tab:set(tab_id)
 end
 
 ---@param status string
 function GmModel:set_status(status)
   if type(status) == "string" and #status > 0 then
+    self._backing.status = status
     self.status:set(status)
   end
 end
 
 ---@return table
 function GmModel:view()
-  self._backing.open = self.open:now()
-  self._backing.tab = self.tab:now()
-  self._backing.status = self.status:now()
   return self._view
 end
 
