@@ -515,6 +515,19 @@ local function project_full_state(state, sw, sh)
 end
 
 describe("全态 UI 几何与 Token 守卫", function()
+  it("HUD 与选色 Memo 派生及宿主单次冲刷契约", function()
+    for _, path in ipairs({ PANEL_FILES[1], PANEL_FILES[2] }) do
+      local source = read_text(path)
+      assert.is_truthy(source:find("Spoke.Memo.new", 1, true), path)
+      assert.is_truthy(source:find("PanelRuntime.effect", 1, true), path)
+    end
+    local source = read_text("client/gate/bootstrap.lua")
+    local _, flushes = source:gsub("tree:flush%(%s*%)", "")
+    local _, exits = source:gsub("flush_ui%(session%)", "")
+    assert.are.equal(1, flushes)
+    assert.are.equal(2, exits)
+  end)
+
   it("面板层零裸 Color.New、零未核验资源 URI、零 EUIFrame", function()
     local violations = {}
     for _, path in ipairs(PANEL_FILES) do

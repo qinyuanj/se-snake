@@ -174,6 +174,19 @@ local function segment_text(value)
   return SEGMENT_TEXT[value] or tostring(value)
 end
 
+local STAT_FORMATTERS = { score_text, segment_text, tier_text, tier_text, tier_text }
+
+function HudModel.stat_text(index, value)
+  return STAT_FORMATTERS[index](value)
+end
+
+function HudModel.status_text(index, value)
+  if index == 5 then
+    return value and MUD_SLOWED_TEXT or MUD_CLEAR_TEXT
+  end
+  return value > 0 and duration_text(math.ceil(value * 10 / TICK_RATE)) or ""
+end
+
 ---@return ClientHudModel
 function HudModel.new()
   local attribute_backing = {}
@@ -264,17 +277,6 @@ function HudModel:active_status_mask()
     end
   end
   return mask
-end
-
-function HudModel:observe(effect)
-  effect:d(self._has_snake)
-  effect:d(self._held_skill)
-  for _, state in ipairs(self._stats) do
-    effect:d(state)
-  end
-  for _, state in ipairs(self._statuses) do
-    effect:d(state)
-  end
 end
 
 ---@param source table?

@@ -62,6 +62,17 @@ local function find_local_snake(source, local_account_id)
   return nil
 end
 
+local function selected_color(pending, confirmed)
+  return pending or confirmed
+end
+
+local function status_text(pending, confirmed)
+  if pending ~= nil then
+    return ColorConfig.STATUS_PENDING
+  end
+  return confirmed and ColorConfig.CONFIRMED_TEXT[confirmed] or ColorConfig.STATUS_PROMPT
+end
+
 local function refresh_view(model)
   local backing = model._backing
   local pending = model._pending_state:now()
@@ -71,19 +82,10 @@ local function refresh_view(model)
   end
   backing.pending_color_index = pending
   backing.confirmed_color_index = confirmed
-  local selected = pending
-  if selected == nil then
-    selected = confirmed
-  end
+  local selected = selected_color(pending, confirmed)
   backing.selected_color_index = selected
   backing.visible = confirmed == nil
-  if pending ~= nil then
-    backing.status_text = ColorConfig.STATUS_PENDING
-  elseif confirmed ~= nil then
-    backing.status_text = ColorConfig.CONFIRMED_TEXT[confirmed]
-  else
-    backing.status_text = ColorConfig.STATUS_PROMPT
-  end
+  backing.status_text = status_text(pending, confirmed)
   local enabled = backing.visible and pending == nil
   for i = 1, COLOR_COUNT do
     local entry = model._color_backings[i]
@@ -101,6 +103,8 @@ end
 ---@field _confirmed_state SpokeState
 local ColorModel = {}
 ColorModel.__index = ColorModel
+ColorModel.selected_color = selected_color
+ColorModel.status_text = status_text
 
 ---@param options table?
 ---@return ClientColorModel
@@ -150,11 +154,6 @@ local function confirm(model, index)
   if model._pending_state:now() == index then
     model._pending_state:set(nil)
   end
-end
-
-function ColorModel:observe(effect)
-  effect:d(self._pending_state)
-  effect:d(self._confirmed_state)
 end
 
 ---@param source table?

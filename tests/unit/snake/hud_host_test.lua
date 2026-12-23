@@ -560,7 +560,7 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     factory:dispose()
   end)
 
-  it("外部 Manual 树的 HUD 同值更新恢复瞬态拒写", function()
+  it("外部 Manual 树的 HUD 单次冲刷恢复瞬态拒写", function()
     local ui
     ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
     local factory = assert(ClientApp.Bootstrap.create_ui_factory())
@@ -574,18 +574,18 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     tree:flush()
     local score = require_created(ui, "stat_score_value")
     assert.are.equal("1", score.Text)
-    local attempts = 0
+    local attempts, reject = 0, true
     ui.on_write = function(name, key, value)
       if name == "stat_score_value" and key == "Text" and value == "2" then
         attempts = attempts + 1
-        if attempts == 1 then error("宿主暂时拒绝积分") end
+        if reject then error("宿主暂时拒绝积分") end
       end
     end
     snake.score = 2
-    for _ = 1, 3 do
-      hud:Update(source)
-      tree:flush()
-    end
+    assert.are.equal(2, hud:Update(source).score)
+    assert.are.equal("1", score.Text)
+    reject = false
+    tree:flush()
     assert.is_nil(tree.fault)
     assert.are.equal(2, hud:view().score)
     assert.are.equal("2", score.Text)
@@ -598,6 +598,116 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.is_false(tree.is_detached)
     tree:dispose()
     factory:dispose()
+  end)
+
+  it("HUD 拒写的旧积分不得覆盖重入的新积分", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local score = require_created(ui, "stat_score_value")
+    local source = { local_entity_id = 7, snakes = { { entity_id = 7, score = 1 } } }
+    hud:Update(source)
+    local attempts, inner = 0, nil
+    ui.on_write = function(name, field, value)
+      if name == "stat_score_value" and field == "Text" and value == "2" then
+        attempts = attempts + 1
+        if attempts == 1 then
+          source.snakes[1].score = 3
+          hud:Update(source)
+          inner = score.Text
+          error("宿主拒绝旧积分")
+        end
+      end
+    end
+    source.snakes[1].score = 2
+    hud:Update(source)
+    assert.are.equal("3", inner)
+    assert.are.equal("3", score.Text)
+    hud:Update(source)
+    assert.are.equal("3", score.Text)
+    assert.are.equal(3, hud:view().score)
+    assert.are.equal(1, attempts)
+    hud:dispose()
+  end)
+
+  it("HUD 成功的旧积分 setter 返回后恢复重入的新积分", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local score = require_created(ui, "stat_score_value")
+    local source = { local_entity_id = 7, snakes = { { entity_id = 7, score = 1 } } }
+    hud:Update(source)
+    local inner
+    ui.on_write = function(name, field, value)
+      if name == "stat_score_value" and field == "Text" and value == "2" then
+        source.snakes[1].score = 3
+        hud:Update(source)
+        inner = score.Text
+      end
+    end
+    source.snakes[1].score = 2
+    hud:Update(source)
+    assert.are.equal("3", inner)
+    assert.are.equal("3", score.Text)
+    assert.are.equal(3, hud:view().score)
+    hud:dispose()
+  end)
+
+  it("HUD 尺寸 setter 重入重排后保留最新几何", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local card = require_created(ui, "hud_card_bg")
+    local observed
+    ui.on_write = function(name, field, value)
+      if name == "hud_card_bg" and field == "Size" and value.x == 264 then
+        observed = { hud:Relayout(720, 1280), card.Size.x }
+      end
+    end
+    assert.is_true(hud:Relayout(1920, 1080))
+    assert.are.same({ true, 144 }, observed)
+    assert.are.equal(144, card.Size.x)
+    assert.is_true(hud:Relayout(720, 1280))
+    assert.are.equal(144, card.Size.x)
+    hud:dispose()
+  end)
+
+  it("HUD 和选色跨面板重入显隐时收敛到最新期望", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local color = assert(ClientApp.Bootstrap.create_color_panel())
+    hud:Update({ snakes = {} })
+    color:Update({ snakes = {} })
+    local card = require_created(ui, "hud_card_bg")
+    local score = require_created(ui, "stat_score_value")
+    local mask = require_created(ui, "color_modal_mask")
+    local calls = 0
+    ui.on_write = function(name, field, value)
+      if field == "Visible" and value == false then
+        if name == "hud_card_bg" then
+          calls = calls + 1
+          color:set_visible(false)
+        elseif name == "color_modal_mask" then
+          calls = calls + 1
+          hud:set_visible(true)
+        end
+      end
+    end
+    hud:set_visible(false)
+    assert.are.equal(2, calls)
+    assert.is_true(card.Visible)
+    assert.is_true(score.Visible)
+    assert.is_false(mask.Visible)
+    hud:set_visible(true)
+    assert.is_true(card.Visible)
+    assert.is_true(score.Visible)
+    ui.on_write = nil
+    hud:set_visible(false)
+    assert.is_false(card.Visible)
+    assert.is_false(score.Visible)
+    hud:dispose()
+    color:dispose()
   end)
 end)
 

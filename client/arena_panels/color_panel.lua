@@ -60,6 +60,8 @@ local PORTRAIT_COLUMNS = 3
 ---@field _visible SpokeState
 ---@field _width SpokeState
 ---@field _height SpokeState
+---@field _layout_width number?
+---@field _layout_height number?
 ---@field _modal_mask ClientColorNodeAdapter
 ---@field _modal_bg ClientColorNodeAdapter
 ---@field _title ClientColorNodeAdapter
@@ -68,7 +70,6 @@ local PORTRAIT_COLUMNS = 3
 ---@field _frame ClientUiLayoutFrame
 ---@field _modal_rect ClientUiRect
 ---@field _options ClientColorOptionNodes[]
----@field _projected table
 local ColorPanel = {}
 ColorPanel.__index = ColorPanel
 
@@ -89,17 +90,17 @@ end
 ---@param panel ClientColorPanel
 ---@param visible boolean
 local function project_visibility(panel, visible)
-  panel._modal_mask:set_visible(visible)
-  panel._modal_bg:set_visible(visible)
-  panel._title:set_visible(visible)
-  panel._hint:set_visible(visible)
-  panel._status:set_visible(visible)
+  PanelRuntime.expect(panel, panel._modal_mask, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._modal_bg, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._title, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._hint, "set_visible", visible)
+  PanelRuntime.expect(panel, panel._status, "set_visible", visible)
   local options = panel._options
   for i = 1, #options do
     local option = options[i]
-    option.card:set_visible(visible)
-    option.swatch:set_visible(visible)
-    option.button:set_visible(visible)
+    PanelRuntime.expect(panel, option.card, "set_visible", visible)
+    PanelRuntime.expect(panel, option.swatch, "set_visible", visible)
+    PanelRuntime.expect(panel, option.button, "set_visible", visible)
   end
 end
 
@@ -126,7 +127,9 @@ function ColorPanel.new(factory, options)
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
     _options = {},
-    _projected = {},
+    _projection = PanelRuntime.new_projection(),
+    _revision = 0,
+    _retry_state = Spoke.State.new(0),
     _visible = Spoke.State.new(),
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
@@ -382,22 +385,22 @@ local function relayout(self, sw, sh)
   if frame.modal_avail_height > panel_height then
     panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
   end
-  self._modal_mask:set_position(0, 0)
-  self._modal_mask:set_size(sw, sh)
-  self._modal_bg:set_position(panel_x, panel_y)
-  self._modal_bg:set_size(panel_width, panel_height)
+  PanelRuntime.expect(self, self._modal_mask, "set_position", 0, 0)
+  PanelRuntime.expect(self, self._modal_mask, "set_size", sw, sh)
+  PanelRuntime.expect(self, self._modal_bg, "set_position", panel_x, panel_y)
+  PanelRuntime.expect(self, self._modal_bg, "set_size", panel_width, panel_height)
 
   local inner_width = math.max(1, panel_width - padding * 2)
   local title_y = padding
   local title_node = self._title
-  title_node:set_position(padding, title_y)
-  title_node:set_size(inner_width, title_height)
-  title_node:set_font_size(title_font)
+  PanelRuntime.expect(self, title_node, "set_position", padding, title_y)
+  PanelRuntime.expect(self, title_node, "set_size", inner_width, title_height)
+  PanelRuntime.expect(self, title_node, "set_font_size", title_font)
   local hint_y = title_y + title_height
   local hint_node = self._hint
-  hint_node:set_position(padding, hint_y)
-  hint_node:set_size(inner_width, hint_height)
-  hint_node:set_font_size(hint_font)
+  PanelRuntime.expect(self, hint_node, "set_position", padding, hint_y)
+  PanelRuntime.expect(self, hint_node, "set_size", inner_width, hint_height)
+  PanelRuntime.expect(self, hint_node, "set_font_size", hint_font)
 
   local grid_y = hint_y + hint_height + section_gap
   local cell_width = math.floor((inner_width - cell_gap * (columns - 1)) / columns)
@@ -414,72 +417,60 @@ local function relayout(self, sw, sh)
     local row = math.floor(zero_based / columns)
     local cell_x = padding + column * (cell_width + cell_gap)
     local cell_y = grid_y + row * (cell_height + cell_gap)
-    option.card:set_position(cell_x, cell_y)
-    option.card:set_size(cell_width, cell_height)
+    PanelRuntime.expect(self, option.card, "set_position", cell_x, cell_y)
+    PanelRuntime.expect(self, option.card, "set_size", cell_width, cell_height)
     local swatch_y = math.floor((cell_height - swatch_size) * 0.5)
     local button_y = math.floor((cell_height - button_height) * 0.5)
-    option.swatch:set_position(card_pad, swatch_y)
-    option.swatch:set_size(swatch_size, swatch_size)
-    option.button:set_position(card_pad + swatch_size + swatch_gap, button_y)
-    option.button:set_size(button_width, button_height)
-    option.button:set_font_size(button_font)
+    PanelRuntime.expect(self, option.swatch, "set_position", card_pad, swatch_y)
+    PanelRuntime.expect(self, option.swatch, "set_size", swatch_size, swatch_size)
+    PanelRuntime.expect(self, option.button, "set_position", card_pad + swatch_size + swatch_gap, button_y)
+    PanelRuntime.expect(self, option.button, "set_size", button_width, button_height)
+    PanelRuntime.expect(self, option.button, "set_font_size", button_font)
   end
 
   local status_y = panel_height - padding - status_height
   local status_node = self._status
-  status_node:set_position(padding, status_y)
-  status_node:set_size(inner_width, status_height)
-  status_node:set_font_size(status_font)
+  PanelRuntime.expect(self, status_node, "set_position", padding, status_y)
+  PanelRuntime.expect(self, status_node, "set_size", inner_width, status_height)
+  PanelRuntime.expect(self, status_node, "set_font_size", status_font)
+end
+
+local function modal_visible(visible, confirmed)
+  return visible == true and confirmed == nil
+end
+
+local function derive_layout(self)
+  local width, height = self._width:now(), self._height:now()
+  if (self._layout_width ~= width or self._layout_height ~= height) and valid_resolution(width) and valid_resolution(height) then
+    relayout(self, width, height)
+    self._layout_width, self._layout_height = width, height
+  end
+end
+
+local function derive_content(self)
+  local pending, confirmed = self._model._pending_state:now(), self._model._confirmed_state:now()
+  local visible = modal_visible(self._visible:now(), confirmed)
+  project_visibility(self, visible)
+  local disabled = not visible or pending ~= nil
+  local selected = ColorModel.selected_color(pending, confirmed)
+  for index, option in ipairs(self._options) do
+    if option.swatch.set_disabled ~= nil then
+      PanelRuntime.expect(self, option.swatch, "set_disabled", disabled)
+    end
+    if option.button.set_disabled ~= nil then
+      PanelRuntime.expect(self, option.button, "set_disabled", disabled)
+    end
+    if option.card.set_rgba ~= nil then
+      local rgba = index == selected and Tokens.COLOR.CARD_SELECTED or Tokens.COLOR.CARD_CREAM
+      PanelRuntime.expect(self, option.card, "set_rgba", rgba)
+    end
+  end
+  PanelRuntime.expect(self, self._status, "set_text", ColorModel.status_text(pending, confirmed))
 end
 
 project = function(self)
-  local state = self._projected
-  local width, height = self._width:now(), self._height:now()
-  if (state.width ~= width or state.height ~= height) and valid_resolution(width) and valid_resolution(height) then
-    state.width, state.height = width, height
-    relayout(self, width, height)
-  end
-  local view = self._model:view()
-  local visible = self._visible:now() == true and view.visible
-  if state.visible ~= visible then
-    state.visible = visible
-    project_visibility(self, visible)
-  end
-  local enabled = self._visible:now() == true and view.visible and view.pending_color_index == nil
-  if state.enabled ~= enabled then
-    state.enabled = enabled
-    for _, option in ipairs(self._options) do
-      if option.swatch.set_disabled ~= nil then
-        option.swatch:set_disabled(not enabled)
-      end
-      if option.button.set_disabled ~= nil then
-        option.button:set_disabled(not enabled)
-      end
-    end
-  end
-  local previous, selected = state.selected, view.selected_color_index
-  if previous ~= selected then
-    state.selected = selected
-    if previous ~= nil then
-      local option = assert(self._options[previous])
-      local card = option.card
-      if card.set_rgba ~= nil then
-        card:set_rgba(Tokens.COLOR.CARD_CREAM)
-      end
-    end
-    if selected ~= nil then
-      local option = assert(self._options[selected])
-      local card = option.card
-      if card.set_rgba ~= nil then
-        card:set_rgba(Tokens.COLOR.CARD_SELECTED)
-      end
-    end
-  end
-  local text = view.status_text
-  if state.text ~= text then
-    state.text = text
-    self._status:set_text(text)
-  end
+  derive_layout(self)
+  derive_content(self)
 end
 
 ---@param builder ClientPanelScope
@@ -487,7 +478,25 @@ function ColorPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("选色面板必须已初始化、未挂接且未释放", 2)
   end
-  PanelRuntime.attach(self, builder, ColorModel.observe, project)
+  local visible = builder:call(Spoke.Memo.new(function(memo)
+    return modal_visible(memo:d(self._visible), memo:d(self._model._confirmed_state))
+  end))
+  local selected = builder:call(Spoke.Memo.new(function(memo)
+    return ColorModel.selected_color(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
+  end))
+  local text = builder:call(Spoke.Memo.new(function(memo)
+    return ColorModel.status_text(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
+  end))
+  PanelRuntime.effect(self, builder, function(effect)
+    effect:d(self._width)
+    effect:d(self._height)
+  end, project, derive_layout)
+  PanelRuntime.effect(self, builder, function(effect)
+    effect:d(visible)
+    effect:d(selected)
+    effect:d(text)
+  end, project, derive_content)
+  PanelRuntime.attach(self, builder, project)
 end
 
 ---@return table

@@ -243,40 +243,88 @@ local function write_engine_field(node, field, value)
   node[field] = value
 end
 
-local function write_constructed_field(node, field, constructor, ...)
-  node[field] = constructor(...)
+local function write_constructed_field(node, field, constructor, first, second, third, fourth)
+  if fourth ~= nil then
+    node[field] = constructor(first, second, third, fourth)
+  elseif third ~= nil then
+    node[field] = constructor(first, second, third)
+  else
+    node[field] = constructor(first, second)
+  end
 end
 
-local function write_ui_node_field(factory, node, field, setter, ...)
-  if factory._disposed or factory._writes_stopped then
-    return
-  end
+local function apply_ui_slot(factory, node, field, slot)
+  local revision = slot.revision
   local pending = factory._failed_writes[node]
-  local ok = pcall(setter, node, field, ...)
-  if factory._disposed or factory._writes_stopped then
-    return
+  if pending ~= nil then
+    pending[field] = nil
+    if next(pending) == nil then
+      factory._failed_writes[node] = nil
+    end
   end
+  local previous = slot.in_flight
+  slot.in_flight = revision
+  local ok = pcall(slot.setter, node, field, slot.first, slot.second, slot.third, slot.fourth, slot.fifth)
+  slot.in_flight = previous
+  if factory._disposed or factory._writes_stopped then
+    return false
+  end
+  if revision ~= slot.revision then
+    if ok then
+      slot.clean = false
+      return apply_ui_slot(factory, node, field, slot)
+    end
+    return slot.clean
+  end
+  slot.clean = ok
+  pending = factory._failed_writes[node]
   if ok then
     if pending ~= nil then
       pending[field] = nil
-      if next(pending) == nil then
-        factory._failed_writes[node] = nil
-      end
+      if next(pending) == nil then factory._failed_writes[node] = nil end
     end
-    return
+  else
+    if pending == nil then
+      pending = {}
+      factory._failed_writes[node] = pending
+    end
+    pending[field] = slot
+    if factory._session ~= nil then
+      factory._session.ui_retries[factory] = true
+    end
   end
-  if pending == nil then
-    pending = {}
-    factory._failed_writes[node] = pending
+  return ok
+end
+
+local function write_ui_node_field(factory, node, field, setter, first, second, third, fourth, fifth)
+  if factory._disposed or factory._writes_stopped then
+    return false
   end
-  pending[field] = { setter = setter, args = table.pack(...) }
-  if factory._session ~= nil then
-    factory._session.ui_retries[factory] = true
+  local fields = factory._write_slots[node]
+  if fields == nil then
+    fields = {}
+    factory._write_slots[node] = fields
   end
+  local slot = fields[field]
+  if slot == nil then
+    slot = { revision = 0 }
+    fields[field] = slot
+  end
+  if slot.setter == setter and slot.first == first and slot.second == second and slot.third == third
+    and slot.fourth == fourth and slot.fifth == fifth then
+    if slot.clean or slot.in_flight == slot.revision then
+      return true
+    end
+  else
+    slot.revision = slot.revision + 1
+    slot.setter, slot.first, slot.second, slot.third, slot.fourth, slot.fifth = setter, first, second, third, fourth, fifth
+    slot.clean = false
+  end
+  return apply_ui_slot(factory, node, field, slot)
 end
 
 local function write_ui_field(adapter, field, setter, ...)
-  write_ui_node_field(adapter._factory, adapter._node, field, setter, ...)
+  return write_ui_node_field(adapter._factory, adapter._node, field, setter, ...)
 end
 
 local function retry_factory_fields(factory)
@@ -284,18 +332,15 @@ local function retry_factory_fields(factory)
     return
   end
   factory._retrying = true
-  for node, pending in pairs(factory._failed_writes) do
-    for field, write in pairs(pending) do
+  for node, fields in pairs(factory._write_slots) do
+    for field, slot in pairs(fields) do
       if factory._disposed or factory._writes_stopped then
         break
       end
-      local ok = pcall(write.setter, node, field, table.unpack(write.args, 1, write.args.n))
-      if ok and pending[field] == write then
-        pending[field] = nil
+      local pending = factory._failed_writes[node]
+      if pending ~= nil and pending[field] == slot then
+        apply_ui_slot(factory, node, field, slot)
       end
-    end
-    if next(pending) == nil then
-      factory._failed_writes[node] = nil
     end
   end
   factory._retrying = false
@@ -341,28 +386,13 @@ end
 
 ---@param adapter table
 ---@param field string
----@param cache_key string
 ---@param rgba table?
-local function apply_adapter_color(adapter, field, cache_key, rgba)
+local function apply_adapter_color(adapter, field, rgba)
   if type(rgba) ~= "table" then
     return
   end
-  local cached = adapter[cache_key]
-  if same_rgba(cached, rgba) then
-    return
-  end
-  if Color == nil or Color.New == nil then
-    return
-  end
-  write_ui_field(adapter, field, write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
-  if cached == nil then
-    adapter[cache_key] = { rgba[1], rgba[2], rgba[3], rgba[4] or 255 }
-  else
-    cached[1] = rgba[1]
-    cached[2] = rgba[2]
-    cached[3] = rgba[3]
-    cached[4] = rgba[4] or 255
-  end
+  if Color == nil or Color.New == nil then return end
+  return write_ui_field(adapter, field, write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
 end
 
 ---@param adapter table
@@ -371,16 +401,11 @@ local function adapter_apply_stretch(adapter)
   if stretch == nil then
     return
   end
-  if adapter._stretch_w == adapter._width and adapter._stretch_h == adapter._height then
-    return
-  end
   if Vector4 ~= nil and Vector4.New ~= nil then
     -- SE 的 StretchArea 默认按比例解释，Token 的九宫格边距使用像素。
     write_ui_field(adapter, "StretchAreaPercentEnabled", write_engine_field, false)
     write_ui_field(adapter, "StretchArea", write_constructed_field, to_engine_stretch,
       stretch, adapter._width, adapter._height)
-    adapter._stretch_w = adapter._width
-    adapter._stretch_h = adapter._height
   end
 end
 
@@ -399,12 +424,7 @@ local function apply_adapter_position(adapter)
   if container_height > 0 then
     y = container_height - adapter._logical_y - adapter._height
   end
-  if adapter._engine_x == adapter._logical_x and adapter._engine_y == y then
-    return
-  end
-  write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, adapter._logical_x, y)
-  adapter._engine_x = adapter._logical_x
-  adapter._engine_y = y
+  return write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, adapter._logical_x, y)
 end
 
 local function adapter_set_position(self, x, y)
@@ -414,14 +434,9 @@ local function adapter_set_position(self, x, y)
 end
 
 local function adapter_set_size(self, width, height)
-  local size_changed = self._node_w ~= width or self._node_h ~= height
   self._width = width
   self._height = height
-  if size_changed then
-    write_ui_field(self, "Size", write_constructed_field, Vector2.New, width, height)
-    self._node_w = width
-    self._node_h = height
-  end
+  write_ui_field(self, "Size", write_constructed_field, Vector2.New, width, height)
   adapter_apply_stretch(self)
   apply_adapter_position(self)
   local children = self._children
@@ -431,7 +446,7 @@ local function adapter_set_size(self, width, height)
       -- 铺满父容器的子节点（按钮文字标签）必须跟随父级尺寸，
       -- 否则重排后文字框与按钮底板尺寸脱节。
       if child._fill_parent == true then
-        adapter_set_size(child, width, height)
+        adapter_set_size(child, self._width, self._height)
       else
         apply_adapter_position(child)
       end
@@ -448,119 +463,60 @@ end
 ---@field _logical_y number
 ---@field _width number
 ---@field _height number
----@field _engine_x number?
----@field _engine_y number?
----@field _node_w number?
----@field _node_h number?
----@field _text string?
----@field _image string?
----@field _font_size number?
 ---@field _visible boolean?
----@field _touch_enabled boolean?
----@field _opacity number?
----@field _z_order number?
----@field _applied_color_rgba table?
----@field _applied_text_color_rgba table?
 ---@field _stretch table?
----@field _stretch_w number?
----@field _stretch_h number?
 ---@field _fill_parent boolean?
 local EuiNodeAdapter = {}
 EuiNodeAdapter.__index = EuiNodeAdapter
 
 function EuiNodeAdapter:set_text(text)
-  if self._text == text then
-    return
-  end
-  write_ui_field(self, "Text", write_engine_field, text)
-  self._text = text
+  return write_ui_field(self, "Text", write_engine_field, text)
 end
 
 function EuiNodeAdapter:set_image(image)
-  if self._image == image then
-    return
-  end
-  write_ui_field(self, "Image", write_engine_field, image)
-  self._image = image
+  return write_ui_field(self, "Image", write_engine_field, image)
 end
 
 function EuiNodeAdapter:set_color(r, g, b)
-  if Color == nil or Color.New == nil then
-    return
-  end
-  local cached = self._applied_color_rgba
-  if cached ~= nil and cached[1] == r and cached[2] == g and cached[3] == b and cached[4] == 255 then
-    return
-  end
-  write_ui_field(self, "Color", write_constructed_field, Color.New, r, g, b, 255)
-  if cached == nil then
-    self._applied_color_rgba = { r, g, b, 255 }
-  else
-    cached[1] = r
-    cached[2] = g
-    cached[3] = b
-    cached[4] = 255
-  end
+  if Color == nil or Color.New == nil then return end
+  return write_ui_field(self, "Color", write_constructed_field, Color.New, r, g, b, 255)
 end
 
 ---@param rgba table?
 function EuiNodeAdapter:set_rgba(rgba)
-  apply_adapter_color(self, "Color", "_applied_color_rgba", rgba)
+  apply_adapter_color(self, "Color", rgba)
 end
 
 ---@param rgba table?
 function EuiNodeAdapter:set_text_color(rgba)
-  apply_adapter_color(self, "TextColor", "_applied_text_color_rgba", rgba)
+  apply_adapter_color(self, "TextColor", rgba)
 end
 
 ---@param opacity number?
 function EuiNodeAdapter:set_opacity(opacity)
-  if type(opacity) ~= "number" then
-    return
-  end
-  if self._opacity == opacity then
-    return
-  end
-  write_ui_field(self, "Opacity", write_engine_field, opacity)
-  self._opacity = opacity
+  if type(opacity) ~= "number" then return end
+  return write_ui_field(self, "Opacity", write_engine_field, opacity)
 end
 
 ---@param z_order number?
 function EuiNodeAdapter:set_z_order(z_order)
-  if type(z_order) ~= "number" then
-    return
-  end
-  if self._z_order == z_order then
-    return
-  end
-  write_ui_field(self, "LocalZOrder", write_engine_field, z_order)
-  self._z_order = z_order
+  if type(z_order) ~= "number" then return end
+  return write_ui_field(self, "LocalZOrder", write_engine_field, z_order)
 end
 
 ---@param stretch table?
 function EuiNodeAdapter:set_stretch(stretch)
   self._stretch = stretch
-  self._stretch_w = nil
-  self._stretch_h = nil
   adapter_apply_stretch(self)
 end
 
 ---@param disabled boolean
 function EuiNodeAdapter:set_disabled(disabled)
-  local touch_enabled = disabled ~= true
-  if self._touch_enabled == touch_enabled then
-    return
-  end
-  write_ui_field(self, "TouchEnabled", write_engine_field, touch_enabled)
-  self._touch_enabled = touch_enabled
+  return write_ui_field(self, "TouchEnabled", write_engine_field, disabled ~= true)
 end
 
 function EuiNodeAdapter:set_visible(visible)
-  if self._visible == visible then
-    return
-  end
-  write_ui_field(self, "Visible", write_engine_field, visible)
-  self._visible = visible
+  return write_ui_field(self, "Visible", write_engine_field, visible)
 end
 
 ---@param callback fun()
@@ -573,11 +529,7 @@ EuiNodeAdapter.set_position = adapter_set_position
 EuiNodeAdapter.set_size = adapter_set_size
 
 function EuiNodeAdapter:set_font_size(size)
-  if self._font_size == size then
-    return
-  end
-  write_ui_field(self, "FontSize", write_engine_field, size)
-  self._font_size = size
+  return write_ui_field(self, "FontSize", write_engine_field, size)
 end
 
 ---宿主按钮适配器：底板是 EUIImage 色块，文案是挂在底板下的子 EUITextLabel。
@@ -596,20 +548,11 @@ end
 ---@field _logical_y number
 ---@field _width number
 ---@field _height number
----@field _engine_x number?
----@field _engine_y number?
----@field _node_w number?
----@field _node_h number?
 ---@field _visible boolean?
----@field _touch_enabled boolean?
----@field _z_order number?
 ---@field _stretch table?
----@field _stretch_w number?
----@field _stretch_h number?
 ---@field _normal_rgba table?
 ---@field _press_rgba table?
 ---@field _disable_rgba table?
----@field _applied_color_rgba table?
 ---@field _disabled boolean
 local EuiButtonAdapter = {}
 EuiButtonAdapter.__index = EuiButtonAdapter
@@ -621,31 +564,16 @@ function EuiButtonAdapter:set_text(text)
 end
 
 function EuiButtonAdapter:set_visible(visible)
-  if self._visible == visible then
-    return
-  end
   self._visible = visible
   write_ui_field(self, "Visible", write_engine_field, visible)
-  if self._label ~= nil then
-    self._label:set_visible(visible)
-  end
+  if self._label ~= nil then self._label:set_visible(self._visible) end
 end
 
 function EuiButtonAdapter:set_disabled(disabled)
-  local is_disabled = disabled == true
-  if self._disabled == is_disabled then
-    return
-  end
-  self._disabled = is_disabled
-  local touch_enabled = not is_disabled
-  if self._touch_enabled ~= touch_enabled then
-    self._touch_enabled = touch_enabled
-    write_ui_field(self, "TouchEnabled", write_engine_field, touch_enabled)
-  end
-  local rgba = is_disabled and self._disable_rgba or self._normal_rgba
-  if rgba ~= nil then
-    apply_adapter_color(self, "Color", "_applied_color_rgba", rgba)
-  end
+  self._disabled = disabled == true
+  write_ui_field(self, "TouchEnabled", write_engine_field, not self._disabled)
+  local rgba = self._disabled and self._disable_rgba or self._normal_rgba
+  if rgba ~= nil then apply_adapter_color(self, "Color", rgba) end
 end
 
 ---@param rgba table?
@@ -659,7 +587,7 @@ function EuiButtonAdapter:set_rgba(rgba)
   end
   self._normal_rgba = copied
   if not self._disabled then
-    apply_adapter_color(self, "Color", "_applied_color_rgba", copied)
+    apply_adapter_color(self, "Color", copied)
   end
 end
 
@@ -672,21 +600,12 @@ end
 
 ---@param z_order number?
 function EuiButtonAdapter:set_z_order(z_order)
-  if type(z_order) ~= "number" then
-    return
-  end
-  if self._z_order == z_order then
-    return
-  end
-  self._z_order = z_order
-  write_ui_field(self, "LocalZOrder", write_engine_field, z_order)
+  if type(z_order) == "number" then return write_ui_field(self, "LocalZOrder", write_engine_field, z_order) end
 end
 
 ---@param stretch table?
 function EuiButtonAdapter:set_stretch(stretch)
   self._stretch = stretch
-  self._stretch_w = nil
-  self._stretch_h = nil
   adapter_apply_stretch(self)
 end
 
@@ -713,13 +632,13 @@ local function bind_button_press(adapter)
   local factory = adapter._factory
   factory:connect(node.OnTouchBegan, function()
     if not adapter._disabled and adapter._press_rgba ~= nil then
-      apply_adapter_color(adapter, "Color", "_applied_color_rgba", adapter._press_rgba)
+      apply_adapter_color(adapter, "Color", adapter._press_rgba)
     end
   end)
   factory:connect(node.OnTouchEnded, function()
     local rgba = adapter._disabled and adapter._disable_rgba or adapter._normal_rgba
     if rgba ~= nil then
-      apply_adapter_color(adapter, "Color", "_applied_color_rgba", rgba)
+      apply_adapter_color(adapter, "Color", rgba)
     end
   end)
 end
@@ -735,7 +654,8 @@ end
 ---@field _retrying boolean?
 ---@field _slot_key string?
 ---@field _dedicated_panel boolean?
----@field _failed_writes table<any, table<string, { setter: function, args: table }>>
+---@field _failed_writes table<any, table<string, table>>
+---@field _write_slots table<any, table<string, table>>
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
 
@@ -775,6 +695,34 @@ local function attach_child(parent_adapter, child)
   children[#children + 1] = child
 end
 
+local function seed_ui_fields(factory, node, initial)
+  local function seed(field, setter, first, second, third, fourth, fifth)
+    if first == nil then return end
+    factory._write_slots[node][field] = {
+      revision = 0, clean = true, setter = setter,
+      first = first, second = second, third = third, fourth = fourth, fifth = fifth,
+    }
+  end
+  factory._write_slots[node] = {}
+  seed("Position", write_constructed_field, Vector2.New, 0, 0)
+  seed("Size", write_constructed_field, Vector2.New, 0, 0)
+  seed("Visible", write_engine_field, initial.visible == true)
+  seed("TouchEnabled", write_engine_field, initial.touch_enabled == true)
+  seed("Text", write_engine_field, initial.text)
+  seed("Image", write_engine_field, initial.image)
+  seed("FontSize", write_engine_field, initial.font_size)
+  seed("Opacity", write_engine_field, initial.opacity)
+  seed("LocalZOrder", write_engine_field, initial.z_order)
+  local rgba = initial.color or initial.applied_color
+  if rgba ~= nil and Color ~= nil then
+    seed("Color", write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
+  end
+  rgba = initial.text_color
+  if rgba ~= nil and Color ~= nil then
+    seed("TextColor", write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
+  end
+end
+
 ---@param factory table
 ---@param node any
 ---@param parent_adapter table?
@@ -785,6 +733,7 @@ local function wrap_eui_node(factory, node, parent_adapter, initial)
     return nil
   end
   initial = initial or {}
+  seed_ui_fields(factory, node, initial)
   local adapter = setmetatable({
     _factory = factory,
     _node = node,
@@ -794,19 +743,7 @@ local function wrap_eui_node(factory, node, parent_adapter, initial)
     _logical_y = 0,
     _width = 0,
     _height = 0,
-    _engine_x = 0,
-    _engine_y = 0,
-    _node_w = 0,
-    _node_h = 0,
-    _text = initial.text,
-    _image = initial.image,
-    _font_size = initial.font_size,
     _visible = initial.visible == true,
-    _touch_enabled = initial.touch_enabled == true,
-    _opacity = initial.opacity,
-    _z_order = initial.z_order,
-    _applied_color_rgba = copy_rgba(initial.color),
-    _applied_text_color_rgba = copy_rgba(initial.text_color),
     _stretch = nil,
   }, EuiNodeAdapter)
   attach_child(parent_adapter, adapter)
@@ -824,6 +761,7 @@ local function wrap_eui_button(factory, node, parent_adapter, stretch, initial)
     return nil
   end
   initial = initial or {}
+  seed_ui_fields(factory, node, initial)
   local adapter = setmetatable({
     _factory = factory,
     _node = node,
@@ -833,18 +771,11 @@ local function wrap_eui_button(factory, node, parent_adapter, stretch, initial)
     _logical_y = 0,
     _width = 0,
     _height = 0,
-    _engine_x = 0,
-    _engine_y = 0,
-    _node_w = 0,
-    _node_h = 0,
     _visible = initial.visible == true,
-    _touch_enabled = initial.touch_enabled == true,
-    _z_order = initial.z_order,
     _stretch = stretch,
     _normal_rgba = copy_rgba(initial.normal_color),
     _press_rgba = copy_rgba(initial.press_color),
     _disable_rgba = copy_rgba(initial.disable_color),
-    _applied_color_rgba = copy_rgba(initial.applied_color),
     _disabled = initial.disabled == true,
   }, EuiButtonAdapter)
   attach_child(parent_adapter, adapter)
@@ -1021,11 +952,13 @@ function EuiUiFactory:dispose()
   return true
 end
 
-function EuiUiFactory:_retry_panel_writes()
-  if self._session == nil then
-    retry_factory_fields(self)
-  end
+function EuiUiFactory:_panel_writes_clean()
   return not self._writes_stopped and next(self._failed_writes) == nil
+end
+
+function EuiUiFactory:_retry_panel_writes()
+  retry_factory_fields(self)
+  return self:_panel_writes_clean()
 end
 
 function EuiUiFactory:_for_panel()
@@ -1044,6 +977,7 @@ function EuiUiFactory:_for_panel()
     _slot_key = self._slot_key,
     _dedicated_panel = true,
     _failed_writes = {},
+    _write_slots = {},
   }, EuiUiFactory)
   return retain(self._cleanups, EuiUiFactory.dispose, panel_factory)
 end
@@ -1817,10 +1751,10 @@ end
 local function cancel_joystick_hide(session)
   local factory, joystick = session.joystick_factory, session.joystick
   local pending = factory ~= nil and joystick ~= nil and factory._failed_writes[joystick]
-  if pending and pending.Visible ~= nil and pending.Visible.args[1] == false then
+  if pending and pending.Visible ~= nil and pending.Visible.first == false then
     pending.Visible = nil
   end
-  if pending and pending.TouchEnabled ~= nil and pending.TouchEnabled.args[1] == false then
+  if pending and pending.TouchEnabled ~= nil and pending.TouchEnabled.first == false then
     pending.TouchEnabled = nil
   end
 end
@@ -1864,8 +1798,7 @@ local function project_panel_mode(session, mode, held_skill)
   end
 end
 
-local function enter_panel_mode(session)
-  local mode = session.panel_mode:now()
+local function enter_panel_mode(session, mode)
   if mode == MODE_HUD then
     if session.hud_panel ~= nil then
       session.hud_panel:set_visible(true)
@@ -2279,7 +2212,10 @@ end
 ---@field revive_waiting SpokeState
 ---@field panel_intent SpokeState
 ---@field panel_mode SpokeMemo?
----@field slots_changed SpokeTrigger
+---@field slots_revision SpokeState
+---@field projected_slots_revision integer?
+---@field projected_mode string?
+---@field projected_skill string?
 ---@field consume (fun(message: table))?
 ---@field project_modal boolean?
 ---@field active_ui_mode string?
@@ -2335,9 +2271,9 @@ local UI_SLOT_MODE = {
 
 local function modal_hide_pending(session, mode)
   for factory in pairs(session.ui_retries) do
-    if factory._slot_key == nil or UI_SLOT_MODE[factory._slot_key] ~= mode then
+    if factory._slot_key ~= nil and UI_SLOT_MODE[factory._slot_key] ~= mode then
       for _, pending in pairs(factory._failed_writes) do
-        if pending.Visible ~= nil and pending.Visible.args[1] == false then
+        if pending.Visible ~= nil and pending.Visible.first == false then
           return true
         end
       end
@@ -2351,22 +2287,53 @@ local function flush_ui(session)
   if tree ~= nil and tree:has_pending() then
     tree:flush()
   end
-  if active_session == session and session.project_modal and not modal_hide_pending(session, session.panel_mode:now()) then
-    session.project_modal = false
-    enter_panel_mode(session)
-    if tree ~= nil and tree:has_pending() then
-      tree:flush()
-    end
+end
+
+local function derive_panel_mode(waiting, confirmed, in_arena, intent)
+  if waiting then
+    return MODE_REVIVE_WAITING
+  elseif not confirmed then
+    return MODE_SELECT_COLOR
+  elseif in_arena then
+    return intent or MODE_HUD
   end
+end
+
+local function finish_panel_mode(session, mode)
+  if active_session == session and session.project_modal and not modal_hide_pending(session, mode) then
+    session.project_modal = false
+    enter_panel_mode(session, mode)
+  end
+end
+
+local function reconcile_panel_mode(session, mode, skill, slots_revision)
+  if active_session ~= session then
+    return
+  end
+  if session.projected_mode ~= mode or session.projected_skill ~= skill
+    or session.projected_slots_revision ~= slots_revision then
+    session.projected_mode = mode
+    session.projected_skill = skill
+    session.projected_slots_revision = slots_revision
+    project_panel_mode(session, mode, skill)
+    session.project_modal = true
+  end
+  finish_panel_mode(session, mode)
+end
+
+local function reconcile_current_mode(session)
+  local mode = derive_panel_mode(session.revive_waiting:now(), session.color_confirmed:now(),
+    session.in_arena:now(), session.panel_intent:now())
+  reconcile_panel_mode(session, mode, session.held_skill:now(), session.slots_revision:now())
 end
 
 local function drive_control(session)
   retry_ui_fields(session)
-  flush_ui(session)
   if active_session == session then
     session.channel:drain(assert(session.consume))
-    flush_ui(session)
   end
+  reconcile_current_mode(session)
+  flush_ui(session)
 end
 
 ---@param session ClientBootstrapSession
@@ -2473,21 +2440,12 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
     session.input = input
 
     session.panel_mode = builder:call(Spoke.Memo.new("client_panel_mode", function(memo)
-      if memo:d(session.revive_waiting) then
-        return MODE_REVIVE_WAITING
-      end
-      if not memo:d(session.color_confirmed) then
-        return MODE_SELECT_COLOR
-      end
-      if memo:d(session.in_arena) then
-        return memo:d(session.panel_intent) or MODE_HUD
-      end
-      return nil
+      return derive_panel_mode(memo:d(session.revive_waiting), memo:d(session.color_confirmed),
+        memo:d(session.in_arena), memo:d(session.panel_intent))
     end))
     builder:call(Spoke.Effect.new("client_panel_projection", function(effect)
-      project_panel_mode(session, effect:d(session.panel_mode), effect:d(session.held_skill))
-      session.project_modal = true
-    end, session.slots_changed))
+      reconcile_panel_mode(session, effect:d(session.panel_mode), effect:d(session.held_skill), effect:d(session.slots_revision))
+    end))
     local function dispatch(message)
       session.channel:dispatch(message)
     end
@@ -2577,7 +2535,7 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
         and session.revive_panel ~= nil and session.revive_panel:apply_receipt(message) then
         session.revive_waiting:set(session.revive_panel:view().visible)
       end
-      flush_ui(session)
+      reconcile_current_mode(session)
       session.channel:publish(message)
     end
   end,
@@ -2617,7 +2575,7 @@ function Bootstrap.init(options)
     revive_waiting = Spoke.State.new(false),
     panel_intent = Spoke.State.new(),
     held_skill = Spoke.State.new(),
-    slots_changed = Spoke.Trigger.new(),
+    slots_revision = Spoke.State.new(0),
     ui_retries = {},
     frame_counter = 0,
   }
@@ -2767,6 +2725,7 @@ local function new_ui_factory(world, parent, width, height, auto_session)
     _cleanups = {},
     _session = auto_session,
     _failed_writes = {},
+    _write_slots = {},
   }, EuiUiFactory)
 end
 
@@ -3153,7 +3112,7 @@ install_auto_mount = function(builder, session)
             end
           end
           Spoke.batch(write_panel_states, session, assert(session.arena_view):view())
-          session.slots_changed:invoke()
+          session.slots_revision:set(session.slots_revision:now() + 1)
         end
       end
       if remaining == 0 and session.visual_attached then

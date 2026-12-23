@@ -211,6 +211,34 @@ local function mount_panel(panel)
 end
 
 describe("client.arena_panels HUD 面板", function()
+  it("HUD 底板 setter 重入同面板显隐后立即收敛", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory):Init()
+    local tree = mount_panel(panel)
+    panel:Update(make_view(make_snake({ score = 1 })))
+    tree:flush()
+    local card = node(factory, "hud_card_bg")
+    local score = node(factory, "stat_score_value")
+    local setter = card.set_visible
+    local calls = 0
+    function card:set_visible(visible)
+      if not visible and calls == 0 then
+        calls = calls + 1
+        panel:set_visible(true)
+      end
+      setter(self, visible)
+    end
+    panel:set_visible(false)
+    assert.are.equal(1, calls)
+    assert.is_true(card.Visible)
+    assert.is_true(score.Visible)
+    panel:set_visible(false)
+    assert.is_false(card.Visible)
+    assert.is_false(score.Visible)
+    panel:dispose()
+    tree:dispose()
+  end)
+
   it("原生 HUD 构造链同步写入几何与积分，释放后停止投影", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory):Init()
