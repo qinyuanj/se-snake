@@ -686,4 +686,31 @@ describe("server.gate Persistence 持久化端口与重试", function()
     assert.is_true(kills_after_revive_ok)
     assert.are.equal(2, kills_after_revive.data_version)
   end)
+
+  it("read_leaderboard 跳过不符合协议 token 字符集的历史脏键且快照可直接编码", function()
+    local ds = FakeServices.DataStoreService.new()
+    local account_store = ds:GetDataStore("snake_accounts", "global")
+    local kills_store = ds:GetOrderedDataStore("snake_kills", "global")
+    local revives_store = ds:GetOrderedDataStore("snake_revives", "global")
+    kills_store.data["aV4hRPE8g+TBOOTX"] = 99
+    kills_store.data["has space"] = 88
+    kills_store.data["bad/slash"] = 77
+    kills_store.data["_b64_YVY0aFJQRThnK1RCT09UWA"] = 10
+    kills_store.data["acc-clean"] = 5
+
+    local persistence = ServerApp.Persistence.new({
+      account_store = make_account_port(account_store),
+      kills_store = make_ordered_port(kills_store),
+      revives_store = make_ordered_port(revives_store),
+      max_retries = 1,
+    })
+    local ok, snapshot, err = persistence:read_leaderboard(Protocol.LEADERBOARD_BOARDS.KILLS, 10)
+    assert.is_true(ok, tostring(err))
+    assert.are.same({
+      { rank = 1, account_id = "_b64_YVY0aFJQRThnK1RCT09UWA", value = 10 },
+      { rank = 2, account_id = "acc-clean", value = 5 },
+    }, snapshot.entries)
+    local message = assert(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, snapshot))
+    assert.is_string(assert(Protocol.encode(message)))
+  end)
 end)

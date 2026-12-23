@@ -1608,6 +1608,9 @@ local function sync_visible_panels(session)
     local revive_view = session.revive_panel:view()
     revive_visible = revive_view ~= nil and revive_view.visible == true
   end
+  if color_visible or revive_visible then
+    session.leaderboard_visible = false
+  end
   -- 进房等待态与阵亡等待态都不是"在场"状态：常驻 HUD、技能键与摇杆整体隐藏，
   -- 避免玩家在未入场时看到满屏零值或点到无效控件。
   local in_arena = not color_visible and not revive_visible
@@ -2014,7 +2017,7 @@ local function create_leaderboard_toggle(session)
     bold = true,
     font_size = tokens.FONT_SIZE.BUTTON,
     stretch = tokens.STRETCH.BUTTON,
-    z_order = tokens.Z.HUD_CONTENT,
+    z_order = tokens.Z.MODAL_LABEL,
   })
   if button == nil then
     return nil

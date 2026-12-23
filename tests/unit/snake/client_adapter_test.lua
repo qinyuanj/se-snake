@@ -209,8 +209,13 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     assert.is_true(ServerApp.Host.mount())
     assert.is_true(ClientApp.Bootstrap.init())
     local received = {}
+    local leaderboard_received = {}
     ClientApp.Bootstrap.on_message(function(message)
-      received[#received + 1] = message
+      if message.type == Protocol.MESSAGE_TYPES.LEADERBOARD then
+        leaderboard_received[#leaderboard_received + 1] = message
+      else
+        received[#received + 1] = message
+      end
     end)
 
     local request = enter_room_message(1, "enter-e2e")
@@ -233,6 +238,7 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     assert.are.equal(1, player_count(received[3]))
     assert.are.equal("acc-1", received[3].snakes[1].account_id)
     assert.are.equal(7, received[3].snakes[1].color_index)
+    assert.is_true(#leaderboard_received >= 2, "选色确认后应收到人屠榜与复活榜自动推送")
 
     local mismatched_wire = assert(valid_wire:gsub('"version":2', '"version":3', 1))
     assert.are_not.equal(valid_wire, mismatched_wire)

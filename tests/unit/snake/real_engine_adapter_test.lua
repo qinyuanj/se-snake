@@ -2076,6 +2076,9 @@ describe("真实引擎宿主接入与入口启动", function()
     end
 
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
+    assert.is_true(ServerApp.Host.mount())
+    fake:add_player(fake.local_player)
+    enter_and_select(fake, 3)
     local leader_titles = {}
     for i = 1, #engine.nodes do
       if engine.nodes[i].Name == "btn_toggle_leaderboard" then

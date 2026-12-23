@@ -13,6 +13,7 @@ local MAX_ENTRIES = LIMITS.MAX_LEADERBOARD_ENTRIES
 local MAX_RANK = LIMITS.MAX_RANK
 local MAX_SCORE = LIMITS.MAX_SCORE
 local MAX_ACCOUNT_ID_BYTES = LIMITS.MAX_ACCOUNT_ID_BYTES
+local MAX_DISPLAY_NAME_BYTES = LIMITS.MAX_DISPLAY_NAME_BYTES
 local NUMBER_PRECOMPUTE_MAX = 256
 
 local NUMBER_TEXT = {}
@@ -60,6 +61,7 @@ local function build_board_state(definition)
       value = 0,
       rank_text = "",
       value_text = "",
+      display_text = "",
     }
     pool_backings[i] = entry
     pool_views[i] = ReadOnly.wrap(entry)
@@ -187,6 +189,14 @@ function LeaderboardModel:apply_message(message)
     if raw.kind ~= nil and raw.kind ~= PLAYER_KIND and raw.kind ~= NPC_KIND then
       return false, ERRORS.INVALID_FIELD
     end
+    if raw.display_name ~= nil
+      and (type(raw.display_name) ~= "string"
+        or #raw.display_name < 1
+        or #raw.display_name > MAX_DISPLAY_NAME_BYTES
+        or raw.display_name:find("\0", 1, true) ~= nil)
+    then
+      return false, ERRORS.INVALID_FIELD
+    end
   end
 
   local entries = state.entries
@@ -207,6 +217,7 @@ function LeaderboardModel:apply_message(message)
       entry.value = raw.value
       entry.rank_text = number_text(raw.rank)
       entry.value_text = number_text(raw.value)
+      entry.display_text = raw.display_name or raw.account_id
       entries[accepted] = pool_views[accepted]
     end
   end

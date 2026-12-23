@@ -130,7 +130,7 @@ local function apply_view(panel, view)
       local entry = entries[r]
       if entry ~= nil and r <= visible_rows then
         row.rank:set_text(entry.rank_text)
-        row.player:set_text(entry.account_id)
+        row.player:set_text(entry.display_text)
         row.value:set_text(entry.value_text)
         row.rank:set_visible(visible)
         row.player:set_visible(visible)
@@ -473,7 +473,11 @@ function LeaderboardPanel:Relayout(sw, sh)
   local modal = Layout.modal_frame(frame, design_width, DESIGN_HEIGHT, self._modal_rect)
   local panel_width = math.max(1, modal.w)
   local padding = math.max(16, round4(PANEL_PADDING * scale))
-  local inner_width = math.max(1, panel_width - padding * 2)
+  local stretch = Tokens.STRETCH.MODAL_PANEL
+  local inset_x = math.max(padding, stretch.left)
+  local inset_top = math.max(padding, stretch.top)
+  local inset_bottom = math.max(padding, stretch.bottom)
+  local inner_width = math.max(1, panel_width - inset_x * 2)
 
   local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
   local subtitle_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
@@ -501,14 +505,14 @@ function LeaderboardPanel:Relayout(sw, sh)
 
   -- 按模态可用安全高度反算可见行数与行高：行高有可读下限，装不下的低位名次直接不显示，
   -- 保证满数据时面板与平台卡都不越出安全区。
-  local non_board_height = padding * 2
+  local non_board_height = inset_top + inset_bottom
     + title_height
     + subtitle_height
     + section_gap * 2
     + platform_title_height
     + platform_card_gap
     + platform_cards_height
-  local avail_boards_h = math.max(120, frame.modal_avail_height - non_board_height)
+  local avail_boards_h = math.max(0, frame.modal_avail_height - non_board_height)
   local max_single_board_h = portrait
     and math.floor((avail_boards_h - board_gap) * 0.5)
     or avail_boards_h
@@ -552,8 +556,8 @@ function LeaderboardPanel:Relayout(sw, sh)
   local has_bg = self._modal_bg ~= nil
   local origin_x = has_bg and 0 or panel_x
   local origin_y = has_bg and 0 or panel_y
-  local content_x = origin_x + padding
-  local title_y = origin_y + padding
+  local content_x = origin_x + inset_x
+  local title_y = origin_y + inset_top
   local title_node = self._title
   title_node:set_position(content_x, title_y)
   title_node:set_size(inner_width, title_height)

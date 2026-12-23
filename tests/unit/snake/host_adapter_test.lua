@@ -380,12 +380,14 @@ describe("server.gate Host 宿主适配", function()
     fake:advance_time(FIXED_STEP_S)
 
     local timeline = {}
+    local all_seqs = {}
     local triggered_tick3 = false
 
     local function record_delivery(channel, envelope)
       local outbound = fake:outbound(channel)
       local last = outbound[#outbound]
       local decoded = assert(Protocol.decode_payload(envelope))
+      all_seqs[#all_seqs + 1] = decoded.seq
       timeline[#timeline + 1] = {
         channel = channel,
         player = last.player,
@@ -417,6 +419,10 @@ describe("server.gate Host 宿主适配", function()
           mode = Protocol.REVIVE_MODES.FREE,
         }))
       end
+    end)
+    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Connect(function(envelope)
+      local decoded = assert(Protocol.decode_payload(envelope))
+      all_seqs[#all_seqs + 1] = decoded.seq
     end)
 
     send_command_as(fake, player1, select_color_message(2, "batch-color-p1", 3))
@@ -472,8 +478,9 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(player2, timeline[8].player)
     assert.are.equal(6, timeline[8].message.tick)
 
-    for i = 1, #timeline do
-      assert.are.equal(i, timeline[i].message.seq)
+    assert.is_true(#all_seqs > #timeline, "选色确认应额外产出榜单推送并纳入全局序号检查")
+    for i = 1, #all_seqs do
+      assert.are.equal(i, all_seqs[i])
     end
   end)
 
