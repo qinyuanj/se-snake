@@ -116,8 +116,8 @@ local function retain(cleanups, release, resource)
 end
 
 ---@param cleanups ClientCleanup[]
-local function release_after(cleanups, retained_count)
-  for index = #cleanups, retained_count + 1, -1 do
+local function release_all(cleanups)
+  for index = #cleanups, 1, -1 do
     local cleanup = cleanups[index]
     cleanups[index] = nil
     pcall(cleanup.release, cleanup.resource)
@@ -923,7 +923,7 @@ function EuiUiFactory:set_layout_size(screen_width, screen_height)
 end
 
 function EuiUiFactory:dispose()
-  release_after(self._cleanups, 0)
+  release_all(self._cleanups)
   return true
 end
 
@@ -1449,6 +1449,22 @@ local function resolve_eui_manager()
   return manager
 end
 
+local function get_ui_root(manager)
+  return manager:GetRootNode()
+end
+
+local function resolve_ui_root()
+  local manager = resolve_eui_manager()
+  if manager == nil then
+    return nil, "eui_manager_unavailable"
+  end
+  local ok, root = pcall(get_ui_root, manager)
+  if not ok or root == nil then
+    return nil, "ui_root_unavailable"
+  end
+  return root
+end
+
 ---@return string?
 local function resolve_local_account_id()
   local players = get_game_service("Players")
@@ -1716,90 +1732,12 @@ local function sync_visible_panels(session)
 end
 
 ---@param session ClientBootstrapSession
----@param screen_width number
----@param screen_height number
-local function relayout_mobile_controls(session, screen_width, screen_height)
-  if not valid_resolution(screen_width) or not valid_resolution(screen_height) then
-    return false
-  end
-  -- 摇杆、技能键与榜单开关的几何全部取自 ui_layout 单一真源，避免两处常量各自漂移。
-  local frame = session.ui_frame
-  if frame == nil then
-    frame = UiKit.Layout.new_frame()
-    session.ui_frame = frame
-  end
-  if not UiKit.Layout.compute_into(screen_width, screen_height, frame) then
-    return false
-  end
-  local joystick = frame.joystick
-  if session.joystick ~= nil then
-    -- 触控底盘采用引擎左下角原点，由逻辑左上角换算 y_eui = screen_height - y - h。
-    session.joystick.Position = Vector2.New(joystick.x, screen_height - joystick.y - joystick.h)
-    session.joystick.Size = Vector2.New(joystick.w, joystick.h)
-    session.joystick_size = joystick.w
-    if session.joystick_knob ~= nil then
-      session.joystick_knob.Size = Vector2.New(joystick.w * 0.36, joystick.h * 0.36)
-    end
-    set_knob_offset(session.joystick_knob, joystick.w, 0, 0)
-  end
-  local skill = frame.skill_button
-  if session.skill_button ~= nil then
-    session.skill_button:set_position(
-      skill.x,
-      skill.y
-    )
-    session.skill_button:set_size(skill.w, skill.h)
-  end
-  local toggle = frame.leaderboard_toggle
-  if session.leaderboard_toggle ~= nil then
-    session.leaderboard_toggle:set_position(toggle.x, toggle.y)
-    session.leaderboard_toggle:set_size(toggle.w, toggle.h)
-  end
-  return true
-end
-
----@param session ClientBootstrapSession
----@param screen_width number
----@param screen_height number
-local function relayout_session_panels(session, screen_width, screen_height)
-  if not valid_resolution(screen_width) or not valid_resolution(screen_height) then
-    return false
-  end
-  session.ui_layout.width = screen_width
-  session.ui_layout.height = screen_height
-  if session.hud_panel ~= nil then
-    session.hud_panel:Relayout(screen_width, screen_height)
-  end
-  if session.color_panel ~= nil then
-    session.color_panel:Relayout(screen_width, screen_height)
-  end
-  if session.revive_panel ~= nil then
-    session.revive_panel:Relayout(screen_width, screen_height)
-  end
-  if session.leaderboard_panel ~= nil then
-    session.leaderboard_panel:Relayout(screen_width, screen_height)
-  end
-  if session.gm_panel ~= nil then
-    session.gm_panel:Relayout(screen_width, screen_height)
-  end
-  relayout_mobile_controls(session, screen_width, screen_height)
-  return true
-end
-
----@param session ClientBootstrapSession
----@param force boolean?
----@return boolean
-local function refresh_resolution(session, force)
+local function refresh_resolution(session)
   local width, height = read_device_resolution()
-  if width == nil or height == nil then
-    return false
+  if width ~= nil and height ~= nil then
+    session.screen_width:set(width)
+    session.screen_height:set(height)
   end
-  local layout = session.ui_layout
-  if force or width ~= layout.width or height ~= layout.height then
-    relayout_session_panels(session, width, height)
-    return true
-  end
-  return false
 end
 
 local function read_touch_field(value, key)
@@ -1877,25 +1815,12 @@ local function screen_drag_to_world_direction(dx, dy)
 end
 
 ---@param session ClientBootstrapSession
----@return any?
-local function create_joystick(session)
-  local world = resolve_world_for_create()
-  local manager = resolve_eui_manager()
-  if world == nil
-    or manager == nil
-    or type(manager.GetRootNode) ~= "function"
-    or Vector2 == nil
-  then
-    return nil
-  end
-  local root_ok, root = pcall(manager.GetRootNode, manager)
-  if not root_ok or root == nil then
-    return nil
-  end
+---@return any joystick, any knob
+local function create_joystick(session, factory)
   -- SE 当前 EUIJoystick 不显示也不接收触摸，触摸盘改用可绘制、可命中的 EUIImage。
   local size = UiKit.Layout.JOYSTICK_MIN_SIZE
-  local ok, joystick = pcall(world.CreateUnit, world, "EUIImage", {
-    Parent = root,
+  local joystick = factory:_create_unit("EUIImage", {
+    Parent = factory._parent,
     Name = "joystick_move",
     Image = "official://image/11018",
     Color = to_engine_color({ 70, 130, 180, 255 }),
@@ -1905,11 +1830,8 @@ local function create_joystick(session)
     SwallowTouchEnabled = true,
     LocalZOrder = UiKit.Tokens.Z.PANEL_BG,
   })
-  if not ok or joystick == nil then
-    return nil
-  end
-  retain(session.cleanups, dispose_node, joystick)
-  local knob_ok, knob = pcall(world.CreateUnit, world, "EUIImage", {
+  assert(joystick, "joystick_unavailable")
+  local knob = factory:_create_unit("EUIImage", {
     Parent = joystick,
     Name = "joystick_move_knob",
     Image = "official://image/11018",
@@ -1919,10 +1841,7 @@ local function create_joystick(session)
     TouchEnabled = false,
     SwallowTouchEnabled = false,
   })
-  if not knob_ok or knob == nil then
-    return nil
-  end
-  retain(session.cleanups, dispose_node, knob)
+  assert(knob, "joystick_knob_unavailable")
   local props_ok = pcall(function()
     joystick.Anchor = Vector2.New(0, 0)
     joystick.Position = Vector2.New(0, 0)
@@ -1937,7 +1856,7 @@ local function create_joystick(session)
     return nil
   end
 
-  local began_connection = safe_connect_client(joystick.OnTouchBegan, function(touch)
+  local began_connection = factory:connect(joystick.OnTouchBegan, function(touch)
     if active_session ~= session or session.input == nil then
       return
     end
@@ -1953,8 +1872,7 @@ local function create_joystick(session)
     session.joystick_origin_y = by
     set_knob_offset(knob, session.joystick_size or size, 0, 0)
   end)
-  retain(session.cleanups, disconnect_local, began_connection)
-  local moved_connection = began_connection ~= nil and safe_connect_client(joystick.OnTouchMoved, function(touch)
+  local moved_connection = began_connection ~= nil and factory:connect(joystick.OnTouchMoved, function(touch)
     local origin_x = session.joystick_origin_x
     local origin_y = session.joystick_origin_y
     if active_session ~= session or session.input == nil or origin_x == nil or origin_y == nil then
@@ -1980,8 +1898,7 @@ local function create_joystick(session)
     session.input:set_direction(world_dx, world_dz)
     set_knob_offset(knob, current_size, dx * radius, dy * radius)
   end) or nil
-  retain(session.cleanups, disconnect_local, moved_connection)
-  local ended_connection = moved_connection ~= nil and safe_connect_client(joystick.OnTouchEnded, function(touch)
+  local ended_connection = moved_connection ~= nil and factory:connect(joystick.OnTouchEnded, function(touch)
     if active_session ~= session or session.input == nil then
       return
     end
@@ -1990,15 +1907,8 @@ local function create_joystick(session)
     end
     clear_joystick_touch(session)
   end) or nil
-  retain(session.cleanups, disconnect_local, ended_connection)
-
-  if began_connection == nil or moved_connection == nil or ended_connection == nil then
-    return nil
-  end
-  session.joystick = joystick
-  session.joystick_knob = knob
-  session.joystick_size = size
-  return joystick
+  assert(ended_connection, "joystick_touch_unavailable")
+  return joystick, knob
 end
 
 local function disable_unused_core_gui()
@@ -2021,11 +1931,7 @@ end
 
 ---@param session ClientBootstrapSession
 ---@return table?
-local function create_skill_button(session)
-  local factory = Bootstrap.create_ui_factory(nil)
-  if factory == nil then
-    return nil
-  end
+local function create_skill_button(session, factory)
   local tokens = UiKit.Tokens
   local button = factory:create_button("btn_cast_skill", {
     image = tokens.ASSET.SKILL_BTN,
@@ -2056,18 +1962,12 @@ local function create_skill_button(session)
   if click_conn == nil then
     return nil
   end
-  session.skill_button = button
-  relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   return button
 end
 
 ---@param session ClientBootstrapSession
 ---@return table?
-local function create_leaderboard_toggle(session)
-  local factory = Bootstrap.create_ui_factory(nil)
-  if factory == nil then
-    return nil
-  end
+local function create_leaderboard_toggle(session, factory)
   local tokens = UiKit.Tokens
   local button = factory:create_button("btn_toggle_leaderboard", {
     image = tokens.ASSET.ROUND_RECT,
@@ -2098,26 +1998,15 @@ local function create_leaderboard_toggle(session)
   if click_conn == nil then
     return nil
   end
-  session.leaderboard_toggle = button
-  relayout_mobile_controls(session, session.ui_layout.width, session.ui_layout.height)
   return button
 end
 
----创建开发期 GM 抽屉面板；生产构建（开关关闭）直接返回 nil，不产生任何 GM 节点。
 ---@param session ClientBootstrapSession
----@param parent any?
 ---@return table?, string?
-local function create_gm_panel(session, parent)
-  if not dev_gm_enabled() then
-    return nil
-  end
-  local factory = Bootstrap.create_ui_factory(parent)
-  if factory == nil then
-    return nil
-  end
-  ---@type table?
-  local panel = nil
-  panel = UiKit.GmPanel.new(factory, {
+local function create_gm_panel(session, factory)
+  ---@type ClientGmPanel?
+  local panel
+  local created = UiKit.GmPanel.new(factory, {
     on_command = function(fields)
       if active_session ~= session or panel == nil then
         return
@@ -2131,10 +2020,8 @@ local function create_gm_panel(session, parent)
       end
     end,
   })
-  local init_ok, init_err = pcall(panel.Init, panel)
-  if not init_ok then
-    return nil, tostring(init_err)
-  end
+  panel = created
+  created:Init()
   local listener = session.channel:on_message(function(message)
     if active_session ~= session or panel == nil then
       return
@@ -2154,77 +2041,10 @@ local function create_gm_panel(session, parent)
       end
     end
   end, Protocol.CHANNELS.EVENT)
-  retain(session.cleanups, dispose_listener, listener)
-  return panel
+  retain(factory._cleanups, dispose_listener, listener)
+  return created
 end
 
--- 单步挂载隔离：任一步失败时回收本步新增的工厂节点、面板监听与连接，避免重试累积半成品。
----@param session ClientBootstrapSession
----@param fn function
----@param arg any
----@return any?
-local function run_mount_step(session, fn, arg)
-  local retained_count = #session.cleanups
-  local ok, result = pcall(fn, arg)
-  if ok and result ~= nil then
-    return result
-  end
-  release_after(session.cleanups, retained_count)
-  return nil
-end
-
----@param session ClientBootstrapSession
-local function is_auto_mount_complete(session)
-  return session.hud_panel ~= nil
-    and session.color_panel ~= nil
-    and session.revive_panel ~= nil
-    and session.leaderboard_panel ~= nil
-    and session.joystick ~= nil
-    and session.skill_button ~= nil
-    and session.leaderboard_toggle ~= nil
-    and session.visual_attached
-    and (not dev_gm_enabled() or session.gm_panel ~= nil)
-end
-
----@param session ClientBootstrapSession
-local function auto_mount_session(session)
-  pcall(disable_unused_core_gui)
-  if session.leaderboard_panel == nil then
-    session.leaderboard_panel = run_mount_step(session, Bootstrap.create_leaderboard_panel, nil)
-  end
-  if session.hud_panel == nil then
-    session.hud_panel = run_mount_step(session, Bootstrap.create_hud, nil)
-  end
-  if session.color_panel == nil then
-    session.color_panel = run_mount_step(session, Bootstrap.create_color_panel, nil)
-  end
-  if session.revive_panel == nil then
-    session.revive_panel = run_mount_step(session, Bootstrap.create_revive_panel, nil)
-  end
-  if not session.visual_attached then
-    run_mount_step(session, Bootstrap.attach_visual_factory, nil)
-  end
-  if session.joystick == nil then
-    run_mount_step(session, create_joystick, session)
-  end
-  if session.skill_button == nil then
-    session.skill_button = run_mount_step(session, create_skill_button, session)
-  end
-  if session.leaderboard_toggle == nil then
-    session.leaderboard_toggle = run_mount_step(session, create_leaderboard_toggle, session)
-  end
-  if session.gm_panel == nil then
-    session.gm_panel = run_mount_step(session, create_gm_panel, session)
-  end
-  -- 面板在 Bootstrap.init 的首次重排之后才创建，必须再跑一次全量重排，
-  -- 否则 GM 抽屉等后建面板永远停在 0x0 几何上。
-  local relayout_ok = true
-  if valid_resolution(session.ui_layout.width) and valid_resolution(session.ui_layout.height) then
-    relayout_ok = pcall(relayout_session_panels, session, session.ui_layout.width, session.ui_layout.height)
-  end
-  local sync_ok = pcall(sync_visible_panels, session)
-  return relayout_ok and sync_ok and is_auto_mount_complete(session)
-end
 
 ---@class ClientBootstrapConnection
 ---@field Disconnect fun(self: ClientBootstrapConnection)
@@ -2249,8 +2069,11 @@ end
 ---@field input ClientInput?
 ---@field visual_attached boolean
 ---@field local_account_id string?
----@field ui_layout { width: number, height: number }
----@field ui_frame table?
+---@field screen_width SpokeState
+---@field screen_height SpokeState
+---@field waiting_for_room? SpokeState
+---@field poll_mount (fun(delta_seconds: number))?
+---@field retry_enter (fun(delta_seconds: number))?
 ---@field hud_panel table?
 ---@field color_panel table?
 ---@field revive_panel table?
@@ -2269,11 +2092,6 @@ end
 ---@field leaderboard_toggle table?
 ---@field held_skill string?
 ---@field leaderboard_visible boolean
----@field auto_enter_room boolean
----@field auto_mount_ui boolean
----@field auto_mount_done boolean
----@field ui_mount_retry_cooldown_s number
----@field enter_room_elapsed_s number
 ---@field frame_counter integer
 ---@field camera_vectors table?
 
@@ -2302,6 +2120,17 @@ local function dispose_arena_view(arena_view)
 end
 
 ---@param session ClientBootstrapSession
+local function finish_enter_room(session)
+  local arena_view = session.arena_view
+  if session.waiting_for_room ~= nil and arena_view ~= nil and arena_view:view().local_player ~= nil then
+    session.waiting_for_room:set(false)
+  end
+end
+
+---@type fun(builder: SpokeEffectBuilder, session: ClientBootstrapSession)
+local install_auto_mount
+
+---@param session ClientBootstrapSession
 local function flush_control(session)
   local tree = session.tree
   if tree == nil or session.in_frame or session.flushing or not tree:has_pending() then
@@ -2318,31 +2147,19 @@ end
 ---@param session ClientBootstrapSession
 local function advance(session, delta_seconds)
   local valid_delta = is_finite_number(delta_seconds)
-  if session.ui_mount_retry_cooldown_s > 0 and valid_delta and delta_seconds > 0 then
-    session.ui_mount_retry_cooldown_s = math.max(0, session.ui_mount_retry_cooldown_s - delta_seconds)
-  end
   if session.local_account_id == nil then
     local resolved_account_id = resolve_local_account_id()
     if resolved_account_id ~= nil then
       session.local_account_id = resolved_account_id
       if session.arena_view ~= nil then
         session.arena_view:set_local_account_id(resolved_account_id)
+        finish_enter_room(session)
       end
     end
   end
-  if session.auto_mount_ui and not session.auto_mount_done and session.ui_mount_retry_cooldown_s <= 0 then
-    if not session.visual_attached then
-      run_mount_step(session, Bootstrap.attach_visual_factory, nil)
-    end
-    if resolve_eui_manager() ~= nil then
-      local mount_ok = auto_mount_session(session)
-      session.auto_mount_done = mount_ok
-      if mount_ok then
-        pcall(refresh_resolution, session, true)
-      else
-        session.ui_mount_retry_cooldown_s = UI_MOUNT_RETRY_INTERVAL_S
-      end
-    end
+  local startup_delta = valid_delta and math.max(0, delta_seconds) or 0
+  if session.poll_mount ~= nil then
+    session.poll_mount(startup_delta)
   end
   if valid_delta and session.arena_view ~= nil then
     session.arena_view:advance(delta_seconds)
@@ -2350,24 +2167,14 @@ local function advance(session, delta_seconds)
   if valid_delta and session.input ~= nil then
     session.input:advance(delta_seconds)
   end
-  if session.auto_enter_room
-    and session.arena_view ~= nil
-    and session.input ~= nil
-    and session.arena_view:view().local_player == nil
-  then
-    if valid_delta then
-      session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
-    end
-    if session.enter_room_elapsed_s >= ENTER_ROOM_RETRY_INTERVAL_S then
-      session.enter_room_elapsed_s = 0
-      pcall(session.input.enter_room, session.input)
-    end
+  if session.retry_enter ~= nil then
+    session.retry_enter(startup_delta)
   end
   pcall(sync_camera, session)
   session.frame_counter = session.frame_counter + 1
   if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
     session.frame_counter = 0
-    pcall(refresh_resolution, session, false)
+    pcall(refresh_resolution, session)
   end
 end
 
@@ -2428,6 +2235,7 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
     local ports = builder:ports()
     local function dispatch(message)
       if message.channel == Protocol.CHANNELS.SNAPSHOT then
+        finish_enter_room(session)
         pcall(sync_visible_panels, session)
       end
       session.channel:dispatch(message)
@@ -2464,7 +2272,7 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
         pcall(clear_joystick_touch, session)
         active_session = nil
       end
-      release_after(session.cleanups, 0)
+      release_all(session.cleanups)
       session.tree = nil
       session.arena_view = nil
       session.input = nil
@@ -2482,11 +2290,24 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       session.camera_vectors = nil
     end)
     active_session = session
-    pcall(refresh_resolution, session, true)
-    if session.auto_mount_ui then
-      session.auto_mount_done = auto_mount_session(session)
-      local enter_ok, err = input:enter_room()
-      require_mount(enter_ok and input or nil, err or "enter_room_failed")
+    pcall(refresh_resolution, session)
+    if root.options.auto_mount == true then
+      install_auto_mount(builder, session)
+      local waiting = Spoke.State.new(true)
+      session.waiting_for_room = waiting
+      builder:call(Spoke.Phase.new("enter_room", waiting, function(phase)
+        local elapsed = 0
+        session.retry_enter = function(delta_seconds)
+          elapsed = elapsed + delta_seconds
+          if elapsed >= ENTER_ROOM_RETRY_INTERVAL_S and waiting:now() then
+            elapsed = 0
+            input:enter_room()
+          end
+        end
+        phase:on_cleanup(function()
+          session.retry_enter = nil
+        end)
+      end))
     end
 
     local function consume(message)
@@ -2526,20 +2347,15 @@ function Bootstrap.init(options)
     return false, "run_service_unavailable"
   end
   options = type(options) == "table" and options or {}
-  local auto_mount = options.auto_mount == true
   ---@type ClientBootstrapSession
   local session = {
     channel = channel,
     cleanups = {},
     visual_attached = false,
-    ui_layout = { width = 0, height = 0 },
+    screen_width = Spoke.State.new(0),
+    screen_height = Spoke.State.new(0),
     gm_seq = 0,
     leaderboard_visible = false,
-    auto_enter_room = auto_mount,
-    auto_mount_ui = auto_mount,
-    auto_mount_done = false,
-    ui_mount_retry_cooldown_s = 0,
-    enter_room_elapsed_s = 0,
     frame_counter = 0,
   }
   local root = ClientSessionRoot.new()
@@ -2561,6 +2377,13 @@ function Bootstrap.init(options)
   if session.control_error ~= nil then
     Bootstrap.dispose()
     return false, session.control_error
+  end
+  if options.auto_mount == true then
+    local enter_ok, err = assert(session.input):enter_room()
+    if not enter_ok then
+      Bootstrap.dispose()
+      return false, err or "enter_room_failed"
+    end
   end
   return true
 end
@@ -2664,65 +2487,51 @@ function Bootstrap.send_gm(fields)
 end
 
 -- 生产 EggyUI 普通控件创建入口只留在宿主适配层；面板只接收节点适配器。
----@param parent any?
----@return table?, string?
-function Bootstrap.create_ui_factory(parent)
+local function resolve_ui_world()
   local world = resolve_world_for_create()
-  if game == nil or world == nil or Vector2 == nil then
+  if game == nil or world == nil or type(world.CreateUnit) ~= "function" or Vector2 == nil then
+    return nil
+  end
+  return world
+end
+
+---@return ClientEuiUiFactory
+local function new_ui_factory(world, parent, width, height)
+  return setmetatable({
+    _parent = parent,
+    _world = world,
+    _layout = { width = width, height = height },
+    _cleanups = {},
+  }, EuiUiFactory)
+end
+
+---@param parent any?
+---@return ClientEuiUiFactory?, string?
+function Bootstrap.create_ui_factory(parent)
+  local world = resolve_ui_world()
+  if world == nil then
     return nil, "ui_unavailable"
   end
-  local root = parent
-  local eui_manager = resolve_eui_manager()
-  if root == nil then
-    if eui_manager == nil then
-      return nil, "eui_manager_unavailable"
-    end
-    local ok, resolved_root = pcall(eui_manager.GetRootNode, eui_manager)
-    if not ok then
-      return nil, "ui_root_unavailable"
-    end
-    root = resolved_root
-    if root == nil then
-      return nil, "ui_root_unavailable"
+  if parent == nil then
+    local err
+    parent, err = resolve_ui_root()
+    if parent == nil then
+      return nil, err
     end
   end
   local session = active_session
-  local layout
-  if session ~= nil then
-    layout = session.ui_layout
-  else
-    layout = { width = 0, height = 0 }
-  end
   local width, height = read_device_resolution()
-  if width ~= nil then
-    layout.width = width
-    layout.height = height
-  end
-  local factory = setmetatable({
-    _parent = root,
-    _world = world,
-    _layout = layout,
-    _cleanups = {},
-  }, EuiUiFactory)
+  local factory = new_ui_factory(world, parent,
+    width or (session and session.screen_width:now()) or 0,
+    height or (session and session.screen_height:now()) or 0)
   if session ~= nil then
     retain(session.cleanups, EuiUiFactory.dispose, factory)
   end
   return factory
 end
 
----@param panel table
----@param session ClientBootstrapSession?
-local function layout_and_sync_panel(panel, session)
-  local width, height = read_device_resolution()
-  if width == nil and session ~= nil and valid_resolution(session.ui_layout.width) then
-    width = session.ui_layout.width
-    height = session.ui_layout.height
-  end
-  if width ~= nil then
-    if session ~= nil then
-      session.ui_layout.width = width
-      session.ui_layout.height = height
-    end
+local function layout_and_sync_panel(panel, session, width, height)
+  if valid_resolution(width) and valid_resolution(height) then
     panel:Relayout(width, height)
   end
   if session ~= nil and session.arena_view ~= nil then
@@ -2730,33 +2539,16 @@ local function layout_and_sync_panel(panel, session)
   end
 end
 
----@param parent any?
----@return table?, string?
-function Bootstrap.create_hud(parent)
-  local factory, err = Bootstrap.create_ui_factory(parent)
-  if factory == nil then
-    return nil, err
-  end
+local function create_hud(_, factory)
   local panel = UiKit.HudPanel.new(factory)
-  local init_ok, init_err = pcall(panel.Init, panel)
-  if not init_ok then
-    return nil, tostring(init_err)
-  end
-  layout_and_sync_panel(panel, active_session)
+  panel:Init()
   return panel
 end
 
----@param parent any?
----@return table?, string?
-function Bootstrap.create_color_panel(parent)
-  local factory, err = Bootstrap.create_ui_factory(parent)
-  if factory == nil then
-    return nil, err
-  end
-  local session = active_session
-  ---@type table?
+local function create_color_panel(session, factory)
+  ---@type ClientColorPanel?
   local panel
-  panel = UiKit.ColorPanel.new(factory, {
+  local created = UiKit.ColorPanel.new(factory, {
     on_select = function(color_index)
       if session == nil or active_session ~= session or session.input == nil then
         return
@@ -2767,27 +2559,14 @@ function Bootstrap.create_color_panel(parent)
       end
     end,
   })
-  local init_ok, init_err = pcall(panel.Init, panel)
-  if not init_ok then
-    return nil, tostring(init_err)
-  end
-  layout_and_sync_panel(panel, session)
-  return panel
+  panel = created
+  created:Init()
+  return created
 end
 
----@param parent any?
----@return table?, string?
-function Bootstrap.create_leaderboard_panel(parent)
-  local factory, err = Bootstrap.create_ui_factory(parent)
-  if factory == nil then
-    return nil, err
-  end
-  local session = active_session
+local function create_leaderboard_panel(session, factory)
   local panel = UiKit.LeaderboardPanel.new(factory)
-  local init_ok, init_err = pcall(panel.Init, panel)
-  if not init_ok then
-    return nil, tostring(init_err)
-  end
+  panel:Init()
   if session ~= nil then
     local listener = session.channel:on_message(function(message)
       if active_session ~= session then
@@ -2795,23 +2574,15 @@ function Bootstrap.create_leaderboard_panel(parent)
       end
       panel:apply_message(message)
     end, Protocol.CHANNELS.LEADERBOARD)
-    retain(session.cleanups, dispose_listener, listener)
+    retain(factory._cleanups, dispose_listener, listener)
   end
-  layout_and_sync_panel(panel, session)
   return panel
 end
 
----@param parent any?
----@return table?, string?
-function Bootstrap.create_revive_panel(parent)
-  local factory, err = Bootstrap.create_ui_factory(parent)
-  if factory == nil then
-    return nil, err
-  end
-  local session = active_session
-  ---@type table?
+local function create_revive_panel(session, factory)
+  ---@type ClientRevivePanel?
   local panel
-  panel = UiKit.RevivePanel.new(factory, {
+  local created = UiKit.RevivePanel.new(factory, {
     on_revive = function(mode)
       if session == nil or active_session ~= session or session.input == nil then
         return
@@ -2831,21 +2602,52 @@ function Bootstrap.create_revive_panel(parent)
       end
     end,
   })
-  local init_ok, init_err = pcall(panel.Init, panel)
-  if not init_ok then
-    return nil, tostring(init_err)
-  end
+  panel = created
+  created:Init()
   if session ~= nil then
     local listener = session.channel:on_message(function(message)
       if active_session ~= session then
         return
       end
-      panel:apply_receipt(message)
+      created:apply_receipt(message)
     end, Protocol.CHANNELS.REVIVE)
-    retain(session.cleanups, dispose_listener, listener)
+    retain(factory._cleanups, dispose_listener, listener)
   end
-  layout_and_sync_panel(panel, session)
+  return created
+end
+
+local function create_panel(parent, create)
+  local factory, err = Bootstrap.create_ui_factory(parent)
+  if factory == nil then
+    return nil, err
+  end
+  local session = active_session
+  local ok, panel = pcall(function()
+    local result = create(session, factory)
+    layout_and_sync_panel(result, session, factory._layout.width, factory._layout.height)
+    return result
+  end)
+  if not ok then
+    factory:dispose()
+    return nil, tostring(panel)
+  end
   return panel
+end
+
+function Bootstrap.create_hud(parent)
+  return create_panel(parent, create_hud)
+end
+
+function Bootstrap.create_color_panel(parent)
+  return create_panel(parent, create_color_panel)
+end
+
+function Bootstrap.create_leaderboard_panel(parent)
+  return create_panel(parent, create_leaderboard_panel)
+end
+
+function Bootstrap.create_revive_panel(parent)
+  return create_panel(parent, create_revive_panel)
 end
 
 -- 世界占位渲染工厂入口：只有本宿主适配层可以接触 World/Vector3/Color3 等引擎全局。
@@ -2858,8 +2660,7 @@ end
 -- 挂接战场视图渲染工厂：可注入离线假工厂，缺省由宿主适配工厂创建 RenderUnit。
 ---@param options table?
 ---@return boolean?, string?
-function Bootstrap.attach_visual_factory(options)
-  local session = active_session
+local function attach_visual_factory(session, options)
   if session == nil or session.arena_view == nil then
     return nil, "not_initialized"
   end
@@ -2884,11 +2685,177 @@ function Bootstrap.attach_visual_factory(options)
   if not attached then
     return nil, attach_error
   end
-  if not session.visual_attached then
+  return true
+end
+
+function Bootstrap.attach_visual_factory(options)
+  local session = active_session
+  local attached, err = attach_visual_factory(session, options)
+  if attached and session ~= nil and not session.visual_attached then
     retain(session.cleanups, dispose_arena_view, session.arena_view)
     session.visual_attached = true
   end
-  return true
+  return attached, err
+end
+
+---@class ClientUiSlot
+---@field key string
+---@field create function
+---@field control boolean?
+---@field relayout (fun(width: number, height: number))?
+
+local CLIENT_UI_SLOTS = {
+  { key = "leaderboard_panel", create = create_leaderboard_panel },
+  { key = "hud_panel", create = create_hud },
+  { key = "color_panel", create = create_color_panel },
+  { key = "revive_panel", create = create_revive_panel },
+  { key = "joystick", create = create_joystick, control = true },
+  { key = "skill_button", create = create_skill_button, control = true },
+  { key = "leaderboard_toggle", create = create_leaderboard_toggle, control = true },
+}
+
+---@param builder SpokeEffectBuilder
+---@param session ClientBootstrapSession
+install_auto_mount = function(builder, session)
+  local dock = builder:call(Spoke.Dock.new("client_slots"))
+  ---@type ClientUiSlot[]
+  local slots = {}
+  for index, slot in ipairs(CLIENT_UI_SLOTS) do
+    slots[index] = { key = slot.key, create = slot.create, control = slot.control }
+  end
+  if dev_gm_enabled() then
+    slots[#slots + 1] = { key = "gm_panel", create = create_gm_panel }
+  end
+
+  local width_state, height_state = session.screen_width, session.screen_height
+  local frame = UiKit.Layout.new_frame()
+  local frame_width, frame_height = 0, 0
+  local function layout_control(slot, resource, knob, factory, width, height)
+    if width ~= frame_width or height ~= frame_height then
+      if not UiKit.Layout.compute_into(width, height, frame) then
+        return
+      end
+      frame_width, frame_height = width, height
+    end
+    local rect = slot.key == "joystick" and frame.joystick
+      or (slot.key == "skill_button" and frame.skill_button or frame.leaderboard_toggle)
+    if knob ~= nil then
+      resource.Position = Vector2.New(rect.x, height - rect.y - rect.h)
+      resource.Size = Vector2.New(rect.w, rect.h)
+      knob.Size = Vector2.New(rect.w * 0.36, rect.h * 0.36)
+      set_knob_offset(knob, rect.w, 0, 0)
+      session.joystick_size = rect.w
+    else
+      factory:set_layout_size(width, height)
+      resource:set_position(rect.x, rect.y)
+      resource:set_size(rect.w, rect.h)
+    end
+  end
+
+  local function mount_ui(slot, parent, scope)
+    local width, height = width_state:now(), height_state:now()
+    local factory = scope:use(new_ui_factory(assert(resolve_ui_world(), "ui_unavailable"), parent, width, height))
+    local resource, knob = slot.create(session, factory)
+    assert(resource, knob or "ui_slot_unavailable")
+    local layout_width, layout_height = 0, 0
+    local function relayout(next_width, next_height)
+      if next_width == layout_width and next_height == layout_height then
+        return
+      end
+      if slot.control then
+        layout_control(slot, resource, knob, factory, next_width, next_height)
+      else
+        resource:Relayout(next_width, next_height)
+      end
+      layout_width, layout_height = next_width, next_height
+    end
+    if valid_resolution(width) and valid_resolution(height) then
+      relayout(width, height)
+    end
+    if knob ~= nil then
+      session.joystick_knob = knob
+      session.joystick_size = session.joystick_size or UiKit.Layout.JOYSTICK_MIN_SIZE
+    end
+    session[slot.key] = resource
+    slot.relayout = relayout
+  end
+
+  builder:call(Spoke.Effect.new("client_resolution", function(effect)
+    local width, height = effect:d(width_state), effect:d(height_state)
+    if valid_resolution(width) and valid_resolution(height) then
+      for _, slot in ipairs(slots) do
+        if slot.relayout ~= nil then
+          local ok, err = pcall(slot.relayout, width, height)
+          if not ok then
+            print("client relayout " .. slot.key .. ": " .. tostring(err))
+          end
+        end
+      end
+    end
+  end))
+
+  local Slot = Spoke.Epoch.extend("ClientSlot", { init = function(slot, scope)
+    slot.mount(scope)
+  end })
+  local function try_mount(key, mount)
+    local child = Slot.new()
+    child.mount = mount
+    local ok, err = pcall(dock.call, dock, key, child)
+    if not ok then
+      dock:drop(key)
+      print("client mount " .. key .. ": " .. tostring(err))
+    end
+    return ok
+  end
+
+  local pending = Spoke.State.new(true)
+  builder:call(Spoke.Phase.new("client_mount", pending, function(phase)
+    local elapsed, visual_retry_at = 0.0, 0.0
+    local remaining = #slots
+    local next_ui_attempt = 0.0
+    session.poll_mount = function(delta_seconds)
+      elapsed = elapsed + delta_seconds
+      if not session.visual_attached and elapsed >= visual_retry_at then
+        local factory = Bootstrap.create_visual_factory()
+        if factory ~= nil and not try_mount("world_renderer", function(scope)
+          local arena_view = assert(session.arena_view)
+          local attached, err = attach_visual_factory(session, factory)
+          assert(attached, err)
+          scope:on_cleanup(function()
+            dispose_arena_view(arena_view)
+          end)
+          session.visual_attached = true
+        end) then
+          visual_retry_at = elapsed + UI_MOUNT_RETRY_INTERVAL_S
+        end
+      end
+      if remaining > 0 and elapsed >= next_ui_attempt then
+        local parent = resolve_ui_root()
+        if parent ~= nil then
+          if remaining == #slots then
+            pcall(disable_unused_core_gui)
+          end
+          pcall(refresh_resolution, session)
+          next_ui_attempt = elapsed + UI_MOUNT_RETRY_INTERVAL_S
+          for _, slot in ipairs(slots) do
+            if slot.relayout == nil and try_mount(slot.key, function(scope)
+              mount_ui(slot, parent, scope)
+            end) then
+              remaining = remaining - 1
+            end
+          end
+          pcall(sync_visible_panels, session)
+        end
+      end
+      if remaining == 0 and session.visual_attached then
+        pending:set(false)
+      end
+    end
+    phase:on_cleanup(function()
+      session.poll_mount = nil
+    end)
+    session.poll_mount(0)
+  end))
 end
 
 return Bootstrap
