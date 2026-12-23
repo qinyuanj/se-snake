@@ -32,6 +32,7 @@ local function copy_appearance(backing, appearance)
   backing.icon_id = appearance.icon_id
   backing.color = appearance.color
   backing.alpha = appearance.alpha
+  backing.tint_color = appearance.tint_color
   backing.material_key = appearance.material_key
   backing.skin_mode = appearance.skin_mode
   backing.diameter_m = appearance.diameter_m
@@ -206,7 +207,7 @@ function EntityModel:sync(view)
 
     local held = self._held_skills[entity_id]
     if snake.held_skill ~= nil then
-      if held == nil or held.backing.appearance_key ~= snake.held_skill then
+      if held == nil or held.backing.skill ~= snake.held_skill then
         if held ~= nil then
           EntityModel._deactivate(held)
         end

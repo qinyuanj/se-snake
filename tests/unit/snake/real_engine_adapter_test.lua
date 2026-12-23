@@ -116,6 +116,8 @@ local function install_fake_engine(fake, resolution)
         unit.ModelColor1 = { r = 247, g = 161, b = 161 }
         unit.SetRenderMeshWithDefaultSkin = function(self, mesh_id)
           self.mesh_id = mesh_id
+          self.RenderMeshId = mesh_id
+          self.SkinId = mesh_id ~= "custom://missing" and ("fake://skin/" .. tostring(mesh_id)) or "official://skin/0"
           self.mesh_attempts = self.mesh_attempts or {}
           self.mesh_attempts[#self.mesh_attempts + 1] = mesh_id
           return mesh_id ~= "custom://missing"

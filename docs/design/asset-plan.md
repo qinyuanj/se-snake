@@ -73,6 +73,8 @@
 
 ## 5. Asset Gym 隔离实验结论
 
+> **2026-12-22 实机迭代修正（优先级高于本节旧实验推断）**：正式渲染宿主采用 `SetRenderMeshWithDefaultSkin` 装载默认皮肤；原生换色只原地写 `ModelColor1`（写 `ModelColor2~4` 会触发皮肤默认色重载并把槽 1 重置回粉色），食物与官方技能模型保留默认四槽配色，不依赖 12 份运行时 `CustomAppearance`。蛇体为单层 `59274` 球（`Scale=直径/3`，蛇头 `ModelAlpha=1`、蛇身 `0.42`），护盾改用 `59274` 半透明球壳（`ModelAlpha=0.2`；`54076`/`54077` 默认皮肤在该透明度下近乎不可见）。三种 `StatPickup` 按规格“蛇球等大 + 蓝/绿光效”统一用 `59274` 染蓝/绿/紫；`54722` 实测为 `40×40×0.01 m` 扁平网格。所有模型尺寸均按 `VisualConfig.MESH_SPECS` 归一化，详见 [ADR-0004](../adr/0004-ui-mixed-theme-and-dev-gm-boundary.md)。
+
 实验脚本与截图留在`tmp/`，未入版本库；正式场景未写入。运行截图：
 
 - `tmp/exp1_snake_12colors.png`

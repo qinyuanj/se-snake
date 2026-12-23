@@ -114,6 +114,7 @@ function Model:_new_entry(kind, appearance_key, resource_key)
   backing.icon_id = appearance.icon_id
   backing.color = appearance.color
   backing.alpha = appearance.alpha
+  backing.tint_color = appearance.tint_color
   backing.material_key = appearance.material_key
   backing.skin_mode = appearance.skin_mode
   backing.diameter_m = appearance.diameter_m
