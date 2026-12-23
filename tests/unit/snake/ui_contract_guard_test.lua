@@ -9,7 +9,6 @@ local Protocol = require("common.arena_messages.api").Protocol
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 local LuaLiteral = require("tools.lua_literal")
 
--- 八档画幅：七档横屏（含 1280×720 战斗缩放档）+ 一档竖屏。
 local VIEWPORTS = {
   { 1920, 1440 },
   { 1920, 1199 },
