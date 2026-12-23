@@ -1100,7 +1100,7 @@ function Host.mount()
     commerce = build_commerce_port(commodity_service),
     show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
     arena = runtime,
-    send_receipt = function(player, fields)
+    send_receipt = function(_player, fields)
       local receipt, msg_err = Protocol.new_message(
         fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
         runtime:next_outbound_seq(),
@@ -1109,7 +1109,7 @@ function Host.mount()
       if receipt == nil then
         return false, msg_err
       end
-      return send_to_session_player(session, player, receipt)
+      return send_to_session_player(session, session.players[fields.account_id], receipt)
     end,
   })
   session.purchase = purchase
@@ -1315,10 +1315,7 @@ function Host.mount()
         if active_session ~= session then
           return
         end
-        if session.players[account_id] ~= player then
-          return false, "player_offline"
-        end
-        return purchase:on_purchase_completed(account_id, goods_id, goods_num)
+        return purchase:on_purchase_completed(account_id, goods_id, goods_num, session.players[account_id])
       end)
     end)
     and track_connect(session, run_service.Heartbeat, function(delta_seconds)
@@ -1327,6 +1324,7 @@ function Host.mount()
       end
       if is_finite_number(delta_seconds) and delta_seconds > 0 then
         session.leaderboard_time_s = session.leaderboard_time_s + delta_seconds
+        purchase:advance(delta_seconds)
       end
       runtime:advance(delta_seconds)
       if active_session == session then

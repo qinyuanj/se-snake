@@ -217,7 +217,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.is_true(done_ok)
     assert.are.equal("completed", done_status)
     assert.are.same(
-      { "validate", "charge", "validate", "persist", "apply", "sync_context", "receipt:true" },
+      { "validate", "charge", "validate", "persist", "validate", "apply", "sync_context", "receipt:true" },
       h.trace
     )
     assert.are.equal(1, #h.receipts)
@@ -389,7 +389,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
   end)
 
-  it("付后复核失败不持久化不发货不发成功回执，并保留人工复核", function()
+  it("永久强化付后复核允许已复活账号同步等级", function()
     local h = new_harness()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     prepare_pending_body_purchase(h, "req-post-charge-invalid", body_price)
@@ -405,24 +405,16 @@ describe("server.gate Purchase 购买编排与幂等", function()
     h.sim:step()
 
     local ok, err = h.purchase:on_purchase_completed("acc-1", h.goods_map.SNAKE_BODY, 1)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, err)
-    assert.are.equal(0, #h.receipts)
+    assert.is_true(ok)
+    assert.are.equal("completed", err)
+    assert.are.equal(1, #h.receipts)
+    assert.is_true(h.receipts[1].fields.ok)
     assert.are.equal(body_price, h.account_store.data["acc-1"].gold_beans)
-    assert.are.equal(0, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(1, h.account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(1, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
     local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
     assert.is_false(retry_ok)
-    assert.are.equal("pending_not_retryable", retry_err)
-    local saw_post_charge_invalid = false
-    for _, entry in ipairs(h.purchase:get_errors()) do
-      if entry.stage == "post_charge_invalid"
-        and entry.error == Protocol.REJECTION_REASONS.INVALID_STATE
-      then
-        saw_post_charge_invalid = true
-      end
-    end
-    assert.is_true(saw_post_charge_invalid)
+    assert.are.equal("no_pending_purchase", retry_err)
   end)
 
   it("落盘并应用后上下文同步失败时不发成功回执且保留人工复核", function()
@@ -440,7 +432,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(0, #h.receipts)
     local retry_ok, retry_err = h.purchase:retry_pending("acc-1")
     assert.is_false(retry_ok)
-    assert.are.equal("pending_not_retryable", retry_err)
+    assert.are.equal("no_pending_purchase", retry_err)
     local saw_sync_error = false
     for _, entry in ipairs(h.purchase:get_errors()) do
       if entry.stage == "sync_context" and entry.error == "not_mounted" then
@@ -503,7 +495,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(0, h.sim:snapshot("acc-exact").local_player.gold_beans)
     assert.are.equal(1, h.sim:snapshot("acc-exact").local_player.upgrades.SNAKE_BODY)
     assert.are.same(
-      { "validate", "charge", "validate", "persist", "apply", "sync_context", "receipt:true" },
+      { "validate", "charge", "validate", "persist", "validate", "apply", "sync_context", "receipt:true" },
       h.trace
     )
   end)

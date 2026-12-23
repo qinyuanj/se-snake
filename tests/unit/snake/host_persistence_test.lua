@@ -237,11 +237,11 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
     assert.are.equal(1, #receipts)
 
-    -- 串单商品完成通知按 goods_mismatch 拒绝，不发货也不破坏原待支付订单。
+    -- 无法匹配历史订单的完成通知不发货，也不破坏原待支付订单。
     fake.commodity_service:complete_purchase("wrong-goods-id", 1, player)
     assert.are.equal(1, #receipts)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.is_true(has_purchase_error("goods_mismatch", "host-buy-1"))
+    assert.is_true(has_purchase_error("unexpected_completion"))
 
     fake.commodity_service:complete_purchase("snake_body", 1, player)
     assert.are.equal(2, #receipts)
@@ -258,7 +258,6 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(2, #receipts)
     assert.are.equal(2, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(body_price * 2, account_store.data["acc-1"].gold_beans)
-    assert.is_true(has_purchase_error("unexpected_completion"))
 
     -- 重复 request_id 幂等，不重复弹面板、不重复扣费、不重复回执。
     send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
@@ -328,21 +327,23 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.is_true(#ServerApp.Host.get_account_errors().purchase >= 1)
     assert.is_true(has_purchase_error("persist", "retry-buy-1"))
 
-    -- 持久化失败未决期间其他商品请求被串行门控拦截并收到失败回执，不再次弹面板。
+    -- 持久化失败单独等待运维补写，其他商品可以拉起面板。
     send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
-      request_id = "retry-buy-conflict",
+      request_id = "retry-buy-speed",
       product = Protocol.UPGRADES.SPEED,
     }))
-    assert.are.equal(1, #fake.commodity_service.prompt_calls)
-    assert.are.equal(1, #receipts)
-    assert.is_false(receipts[1].ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[1].reason)
+    assert.are.equal(2, #fake.commodity_service.prompt_calls)
+    assert.are.equal(0, #receipts)
 
     account_store.update_failures = 0
     assert.is_true(ServerApp.Host.retry_pending_purchase("acc-1"))
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].ok)
+    assert.are.equal("retry-buy-1", receipts[1].request_id)
+    fake.commodity_service:complete_purchase("speed", 1, player)
     assert.are.equal(2, #receipts)
     assert.is_true(receipts[2].ok)
-    assert.are.equal("retry-buy-1", receipts[2].request_id)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(body_price * 2, account_store.data["acc-1"].gold_beans)
   end)
@@ -682,7 +683,7 @@ describe("server.gate Host 持久化与商业化集成", function()
     }, message.entries)
   end)
 
-  it("经 Host 购买写入后超时重试，随后玩家已复活导致战场应用失败时完成本地补偿并保留人工复核", function()
+  it("经 Host 永久强化写入后超时重试，玩家已复活仍同步已提交等级", function()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local initial_balance = body_price * 2
     local account_store = fake:account_store()
@@ -741,35 +742,32 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(0, #latest_snapshot_for(fake, player).revive_waiting)
 
     local retry_ok, retry_reason = ServerApp.Host.retry_pending_purchase("acc-1")
-    assert.is_false(retry_ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, retry_reason)
+    assert.is_true(retry_ok)
+    assert.are.equal("completed", retry_reason)
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
     assert.are.equal(1, #receipts)
-    assert.is_false(receipts[1].ok)
+    assert.is_true(receipts[1].ok)
     assert.are.equal(request_id, receipts[1].request_id)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipts[1].reason)
-    assert.are.equal(0, receipts[1].cost)
+    assert.are.equal(body_price, receipts[1].cost)
     assert.are.equal(0, receipts[1].balance)
-    assert.are.equal(0, receipts[1].level)
+    assert.are.equal(1, receipts[1].level)
     assert.are.equal(initial_balance, account_store.data["acc-1"].gold_beans)
-    assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
-    assert.is_nil(account_store.data["acc-1"].processed_requests[request_id])
-    for i = 1, #account_store.data["acc-1"].processed_request_order do
-      assert.is_true(account_store.data["acc-1"].processed_request_order[i] ~= request_id)
-    end
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_true(account_store.data["acc-1"].processed_requests[request_id].ok)
+    assert.are.same({ request_id }, account_store.data["acc-1"].processed_request_order)
 
     fake:advance_time(SNAPSHOT_STEP_S)
-    local rolled_back_player = latest_snapshot_for(fake, player).local_player
-    assert.are.equal(initial_balance, rolled_back_player.gold_beans)
-    assert.are.equal(0, rolled_back_player.upgrades.SNAKE_BODY)
+    local synced_player = latest_snapshot_for(fake, player).local_player
+    assert.are.equal(initial_balance, synced_player.gold_beans)
+    assert.are.equal(1, synced_player.upgrades.SNAKE_BODY)
     assert.is_true(has_purchase_error("persist", request_id))
-    assert.is_true(has_purchase_error("apply_core", request_id))
+    assert.is_false(has_purchase_error("apply_core", request_id))
 
     local second_retry_ok, second_retry_err = ServerApp.Host.retry_pending_purchase("acc-1")
     assert.is_false(second_retry_ok)
-    assert.are.equal("pending_not_retryable", second_retry_err)
+    assert.are.equal("no_pending_purchase", second_retry_err)
 
-    -- 原 request_id 已发失败回执，重放命中回执幂等且不再次触发人工复核冲突回执。
+    -- 原 request_id 重放命中回执幂等。
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
       request_id = request_id,
       product = Protocol.UPGRADES.SNAKE_BODY,
@@ -778,13 +776,13 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(1, #receipts)
 
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 6, {
-      request_id = "host-blocked-by-manual-review",
+      request_id = "host-alive-purchase",
       product = Protocol.UPGRADES.SPEED,
     }))
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
     assert.are.equal(2, #receipts)
     assert.is_false(receipts[2].ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, receipts[2].reason)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, receipts[2].reason)
   end)
 
   it("购买落盘后超时且玩家仍具复活资格时，retry_pending_purchase 幂等补完只扣一次并发唯一成功回执", function()
@@ -1833,6 +1831,126 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     fake.commodity_service:complete_purchase("snake_body", 1, player)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(has_purchase_error("post_charge_invalid", "platform-delisted"))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
+      request_id = "after-review", product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(2, #fake.commodity_service.prompt_calls)
+  end)
+
+  it("待支付超时释放槽位并保留正常宽限期", function()
+    local _, player = spawn_waiting_player(0, 0)
+    local function buy(seq, id, product)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = product,
+      }))
+    end
+    buy(3, "timeout-body", Protocol.UPGRADES.SNAKE_BODY)
+    local calls = fake.commodity_service.prompt_calls
+    assert.are.equal(1, #calls)
+    fake:advance_time(calls[1].show_time + 4)
+    buy(4, "within-grace", Protocol.UPGRADES.SPEED)
+    assert.are.equal(1, #calls)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, assert(Protocol.decode_payload(results[#results].payload)).reason)
+    fake:advance_time(1.1)
+    buy(5, "after-timeout", Protocol.UPGRADES.SPEED)
+    assert.are.equal(2, #calls)
+    assert.are.equal("speed", calls[2].raw_goods_id)
+  end)
+
+  it("迟到完成补入账且不影响当前不同商品订单", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "late-body", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
+      request_id = "active-speed", product = Protocol.UPGRADES.SPEED,
+    }))
+    commodity:complete_purchase("snake_body", 1, player)
+    local record = account_store.data["acc-1"]
+    assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
+    assert.is_true(record.processed_requests["late-body"].ok)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    local receipt = assert(Protocol.decode_payload(results[#results].payload))
+    assert.are.equal("late-body", receipt.request_id)
+    assert.is_true(receipt.ok)
+    assert.are.equal(2, #commodity.prompt_calls)
+    commodity:complete_purchase("speed", 1, player)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
+  end)
+
+  it("迟到完成幂等去重同一请求只入账一次", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "late-duplicate", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    commodity:complete_purchase("snake_body", 1, player)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(1, #results)
+    local writes = count_store_calls(account_store, "UpdateAsync", "acc-1")
+    assert.is_true(writes > 0)
+    commodity:complete_purchase("snake_body", 1, player)
+    assert.are.equal(1, #fake:outbound(Protocol.CHANNELS.SHOP))
+    assert.are.equal(writes, count_store_calls(account_store, "UpdateAsync", "acc-1"))
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.same({ "late-duplicate" }, account_store.data["acc-1"].processed_request_order)
+  end)
+
+  it("同商品重新下单优先完成当前请求且回调交错不丢单", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local function buy(seq, id, product)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = product,
+      }))
+    end
+    buy(3, "expired-body", Protocol.UPGRADES.SNAKE_BODY)
+    fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    buy(4, "new-body", Protocol.UPGRADES.SNAKE_BODY)
+    fake:advance_time(commodity.prompt_calls[2].show_time + 6)
+    buy(5, "new-speed", Protocol.UPGRADES.SPEED)
+    local update_async = account_store.UpdateAsync
+    account_store.UpdateAsync = function(store, key, transform)
+      account_store.UpdateAsync = update_async
+      commodity:complete_purchase("speed", 1, player)
+      commodity:complete_purchase("snake_body", 1, player)
+      return update_async(store, key, transform)
+    end
+    commodity:complete_purchase("snake_body", 1, player)
+    local record = account_store.data["acc-1"]
+    assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
+    assert.are.equal(1, record.permanent_levels.SPEED)
+    assert.are.same({ "new-body", "new-speed" }, record.processed_request_order)
+    assert.is_true(has_purchase_error("superseded_purchase", "expired-body"))
+    buy(6, "current-body", Protocol.UPGRADES.SNAKE_BODY)
+    assert.are.equal(4, #commodity.prompt_calls)
+    commodity:complete_purchase("snake_body", 1, player)
+    assert.are.equal(2, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_true(account_store.data["acc-1"].processed_requests["current-body"].ok)
+  end)
+
+  it("先免费复活再付款永久强化仍可入账", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "body-after-free", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    local remaining = latest_snapshot_for(fake, player).local_player.revive.remaining_ticks
+    fake:advance_time(remaining * FIXED_STEP_S)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+      request_id = "free-first", mode = Protocol.REVIVE_MODES.FREE,
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(1, latest_snapshot_for(fake, player).local_player.upgrades.SNAKE_BODY)
+    assert.is_true(account_store.data["acc-1"].processed_requests["body-after-free"].ok)
   end)
 
   it("平台付款回调不复活已离开原等待态的玩家", function()
@@ -1853,6 +1971,83 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert.is_not_nil(latest_snapshot_for(fake, player).local_player.revive)
     assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
     assert.is_true(has_purchase_error("post_charge_invalid", "late-revive"))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
+      request_id = "after-late-revive", product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(2, #fake.commodity_service.prompt_calls)
+  end)
+
+  it("先保级复活后迟到永久强化入账而减时卡进入复核", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local function buy(seq, id, product)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = product,
+      }))
+    end
+    buy(3, "keep-body", Protocol.UPGRADES.SNAKE_BODY)
+    fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    buy(4, "keep-card", Protocol.UPGRADES.REVIVE_TIME_CARD)
+    fake:advance_time(commodity.prompt_calls[2].show_time + 6)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 5, {
+      request_id = "keep-first", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+    }))
+    assert.are.equal(3, #commodity.prompt_calls)
+    commodity:complete_purchase("keep_revive", 1, player)
+    commodity:complete_purchase("snake_body", 1, player)
+    commodity:complete_purchase("snake_body", 1, player)
+    commodity:complete_purchase("revive_time_card", 1, player)
+    commodity:complete_purchase("revive_time_card", 1, player)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local record = account_store.data["acc-1"]
+    assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
+    assert.are.equal(0, record.permanent_levels.REVIVE_TIME_CARD)
+    assert.are.equal(3, record.lifetime_revive_count)
+    assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
+    local review_count = 0
+    for _, entry in ipairs(ServerApp.Host.get_account_errors().purchase) do
+      if entry.request_id == "keep-card" and entry.stage == "post_charge_invalid" then
+        review_count = review_count + 1
+        assert.are.equal("acc-1", entry.account_id)
+        assert.are.equal("revive_time_card", entry.raw_goods_id)
+        assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, entry.error)
+      end
+    end
+    assert.are.equal(1, review_count)
+    wait_until_revive_waiting(fake, player)
+    buy(6, "after-card-review", Protocol.UPGRADES.MAGNET)
+    assert.are.equal(4, #commodity.prompt_calls)
+  end)
+
+  it("同服离场重进释放槽位并接收旧商品迟到完成", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "before-leave", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    assert.are.equal(1, #commodity.prompt_calls)
+    fake:remove_player(player)
+    local rejoined = fake:make_player("acc-1")
+    fake:set_player(rejoined)
+    fake:add_player(rejoined)
+    send_command_as(fake, rejoined, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "reenter-timeout",
+    }))
+    send_command_as(fake, rejoined, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "recolor-timeout", color_index = 3,
+    }))
+    wait_until_revive_waiting(fake, rejoined)
+    send_command_as(fake, rejoined, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "after-rejoin", product = Protocol.UPGRADES.SPEED,
+    }))
+    assert.are.equal(2, #commodity.prompt_calls)
+    commodity:complete_purchase("snake_body", 1, player)
+    commodity:complete_purchase("speed", 1, rejoined)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(rejoined, results[#results - 1].player)
+    assert.is_true(assert(Protocol.decode_payload(results[#results - 1].payload)).ok)
   end)
 
   it("平台预检阻止存活中付费复活与满级永久强化", function()
