@@ -313,8 +313,8 @@ function GmPanel:Init()
       if self._disposed or not self._model.open:now() then return end
       self._model:set_tab(tab_id)
       PanelRuntime.sync(self)
-      local flush = self._factory._flush_panel
-      if flush ~= nil then flush(self._factory) end
+      local flush = factory._flush_panel
+      if flush ~= nil then flush(factory) end
     end)
     local page_name = "gm_page_" .. tab_id
     local page = require_node(factory:create_container(page_name, {

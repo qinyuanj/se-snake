@@ -44,7 +44,6 @@ local MIN_FONT_SIZE = 12
 ---@field set_position fun(self: ClientLeaderboardNodeAdapter, x: number, y: number)
 ---@field set_size fun(self: ClientLeaderboardNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientLeaderboardNodeAdapter, size: integer)
-
 ---@field set_rgba fun(self: ClientLeaderboardNodeAdapter, rgba: table)
 ---@field on_click fun(self: ClientLeaderboardNodeAdapter, callback: fun())
 
@@ -128,7 +127,7 @@ function LeaderboardPanel.new(factory)
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
     _visible = Spoke.State.new(true),
-    _selected = Spoke.State.new(BOARDS[1].id),
+    _selected = Spoke.State.new(assert(BOARDS[1]).id),
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
     _retry_state = Spoke.State.new(0),
@@ -209,8 +208,8 @@ function LeaderboardPanel:Init()
       self._selected:set(id)
       self._model:set_selected(id)
       PanelRuntime.sync(self)
-      local flush = self._factory._flush_panel
-      if flush ~= nil then flush(self._factory) end
+      local flush = factory._flush_panel
+      if flush ~= nil then flush(factory) end
     end)
     self._tabs[#self._tabs + 1] = { id = id, button = button }
   end
@@ -469,6 +468,7 @@ function LeaderboardPanel:Relayout(sw, sh)
   return PanelRuntime.sync(self)
 end
 
+---@param frame ClientUiLayoutFrame
 local function row_metrics(frame)
   local scale, portrait = frame.scale, frame.is_portrait
   local padding = math.max(16, round4(PANEL_PADDING * scale))
@@ -502,6 +502,7 @@ local function row_metrics(frame)
     + platform_card_gap
     + platform_cards_height
   local avail_boards_h = math.max(0, frame.modal_avail_height - non_board_height)
+  ---@type number
   local max_single_board_h = portrait
     and math.floor((avail_boards_h - board_gap) * 0.5)
     or avail_boards_h
@@ -525,6 +526,10 @@ local function row_metrics(frame)
   return fitting_rows, row_height, row_chrome, row_gap, non_board_height
 end
 
+---@param self ClientLeaderboardPanel
+---@param sw number
+---@param sh number
+---@param fitting_rows integer
 local function relayout(self, sw, sh, fitting_rows)
   if self._factory.set_layout_size ~= nil then
     self._factory:set_layout_size(sw, sh)
@@ -616,6 +621,7 @@ local function relayout(self, sw, sh, fitting_rows)
   for i = 1, #board_nodes do
     local nodes = board_nodes[i]
     local board_x = content_x
+    ---@type number
     local board_y = boards_y
     if i == 2 then
       if portrait then
