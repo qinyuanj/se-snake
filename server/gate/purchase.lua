@@ -461,16 +461,21 @@ end
 
 function Purchase:check_catalog()
   local unavailable = {}
-  for _, product in pairs(Protocol.UPGRADES) do
-    local spec = Config.PERMANENT_UPGRADES[product]
-    if self:_validate_goods(product, spec.PRICE_GOLD_BEANS, GOLD_BEANS) == nil then
+  local function check(product, price, currency)
+    local called, raw_id = pcall(self._validate_goods, self, product, price, currency)
+    if not called then
+      self:_record_error("get_goods_info", nil, nil, raw_id, { product = product })
+    end
+    if not called or raw_id == nil then
       unavailable[product] = true
     end
   end
+  for _, product in pairs(Protocol.UPGRADES) do
+    local spec = Config.PERMANENT_UPGRADES[product]
+    check(product, spec.PRICE_GOLD_BEANS, GOLD_BEANS)
+  end
   for mode, spec in pairs(PAID_REVIVES) do
-    if self:_validate_goods(mode, spec.price, spec.currency) == nil then
-      unavailable[mode] = true
-    end
+    check(mode, spec.price, spec.currency)
   end
   return unavailable
 end

@@ -265,22 +265,12 @@ function Runtime:_step_once()
 end
 
 ---@param account_id string
----@param wire any
+---@param message table
 ---@return boolean, string?
-function Runtime:receive_wire(account_id, wire)
+function Runtime:receive_command(account_id, message)
   local simulation = self._simulation
   if simulation == nil then
     return false, "not_mounted"
-  end
-  local message, decode_err = Protocol.decode_payload(wire)
-  if message == nil then
-    return false, decode_err
-  end
-  if message.channel ~= Protocol.CHANNELS.COMMAND then
-    return false, Protocol.ERRORS.CHANNEL_MISMATCH
-  end
-  if message.type == Protocol.MESSAGE_TYPES.GM_COMMAND then
-    return false, Protocol.ERRORS.INVALID_PAYLOAD
   end
   if self._purchase_handler ~= nil and (message.type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST
     or (message.type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE and message.mode ~= Protocol.REVIVE_MODES.FREE)) then

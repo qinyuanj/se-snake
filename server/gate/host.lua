@@ -688,8 +688,7 @@ local function resolve_goods_currency_and_price(info)
   return nil, nil
 end
 
-local function read_goods_info(commodity_service, raw_goods_id)
-  local info = commodity_service:GetGoodsInfo(raw_goods_id)
+local function read_goods_info(info, raw_goods_id)
   if type(info) ~= "table" then
     return nil, "goods_not_found"
   end
@@ -711,11 +710,11 @@ local function build_commerce_port(session, commodity_service)
       if not session_alive(session) then
         return nil, "not_mounted"
       end
-      local ok, info, err = pcall(read_goods_info, commodity_service, raw_goods_id)
+      local ok, info = pcall(call_method, commodity_service, "GetGoodsInfo", raw_goods_id)
       if not ok then
         return nil, tostring(info)
       end
-      return info, err
+      return read_goods_info(info, raw_goods_id)
     end,
     prompt_purchase = function(player, raw_goods_id, show_time_s)
       local ok, err = pcall(call_method, commodity_service, "ShowGoodsPurchasePanel", player, raw_goods_id, show_time_s)
@@ -1183,6 +1182,15 @@ local function connect_session_signals(session, builder, added, removing, comman
     if active_session ~= session then
       return
     end
+    local decoded, message = pcall(Protocol.decode_payload, payload)
+    if not decoded or type(message) ~= "table" or message.channel ~= Protocol.CHANNELS.COMMAND
+      or (message.type == Protocol.MESSAGE_TYPES.GM_COMMAND) ~= is_gm then
+      return
+    end
+    local gm_fields = is_gm and extract_gm_fields(message) or nil
+    if is_gm and gm_fields == nil then
+      return
+    end
     session.attaching = session.attaching + 1
     local called, epoch = pcall(command_player, session, player)
     session.attaching = session.attaching - 1
@@ -1194,13 +1202,8 @@ local function connect_session_signals(session, builder, added, removing, comman
       if not epoch.is_current() then
         return false, "player_offline"
       end
-      if is_gm then
-        local message = Protocol.decode_payload(payload)
-        local fields = message ~= nil and extract_gm_fields(message) or nil
-        if fields ~= nil then
-          return submit_gm_payload(session, epoch.account_id, fields)
-        end
-        return false, Protocol.ERRORS.INVALID_PAYLOAD
+      if gm_fields ~= nil then
+        return submit_gm_payload(session, epoch.account_id, gm_fields)
       end
       local ready, err = session.account_transactions:ensure_ready(epoch.account_id, epoch.is_current)
       if not ready then
@@ -1209,7 +1212,7 @@ local function connect_session_signals(session, builder, added, removing, comman
       if not epoch.is_current() then
         return false, "player_offline"
       end
-      return session.runtime:receive_wire(epoch.account_id, payload)
+      return session.runtime:receive_command(epoch.account_id, message)
     end)
   end
 
