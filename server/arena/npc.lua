@@ -93,7 +93,7 @@ function Npc.step(state, events)
   end
   local missing = target - alive_count
   for _ = 1, missing do
-    if Spawn.spawn_npc(state) == nil then
+    if Spawn.spawn_npc(state, state.tick + 1) == nil then
       break
     end
   end

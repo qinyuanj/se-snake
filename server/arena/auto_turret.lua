@@ -248,8 +248,9 @@ end
 ---@param state SimulationState
 ---@param snake table
 ---@param events SnakeEventQueue?
+---@param first_active_tick integer?
 ---@return boolean
-function AutoTurret.cast(state, snake, events)
+function AutoTurret.cast(state, snake, events, first_active_tick)
   if state == nil or snake == nil then
     return false
   end
@@ -296,6 +297,7 @@ function AutoTurret.cast(state, snake, events)
   local entity_id = state.next_entity_id
   state.next_entity_id = entity_id + 1
   snake.held_skill = nil
+  local active_from_tick = first_active_tick or state.tick
 
   placed[#placed + 1] = {
     entity_id = entity_id,
@@ -312,6 +314,8 @@ function AutoTurret.cast(state, snake, events)
     cooldown_ticks = 0,
     cooldown_updated_tick = 0,
     created_tick = state.tick,
+    active_from_tick = active_from_tick,
+    expires_tick = active_from_tick + DURATION_TICKS,
     attack_phase = 0,
   }
 
@@ -347,7 +351,7 @@ function AutoTurret.advance(state, events, tick)
     if entity ~= nil then
       local expired = false
       if entity.kind == AUTO_TURRET_KIND then
-        if tick == nil or entity.created_tick ~= tick then
+        if tick == nil or tick > (entity.active_from_tick or entity.created_tick) then
           local remaining = entity.remaining_ticks - 1
           if remaining <= 0 then
             expired = true
@@ -390,15 +394,17 @@ function AutoTurret.step(state, events)
   end
   local grid = SpatialGrid.ensure(state)
   SpatialGrid.rebuild_snakes(grid, state)
-  for i = 1, #placed do
-    local entity = placed[i]
+  local tick = state.tick
+  for index = 1, #placed do
+    local entity = placed[index]
     if entity ~= nil
       and entity.kind == AUTO_TURRET_KIND
       and entity.remaining_ticks > 0
+      and (entity.expires_tick == nil or tick < entity.expires_tick)
       and entity.cooldown_ticks <= 1
     then
       entity.cooldown_ticks = next_interval_ticks(entity)
-      entity.cooldown_updated_tick = state.tick
+      entity.cooldown_updated_tick = tick
       advance_attack_phase(entity)
       local victim, hit_x_m, hit_y_m = find_target(state, entity, grid)
       if victim ~= nil and hit_x_m ~= nil and hit_y_m ~= nil then
