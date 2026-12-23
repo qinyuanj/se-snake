@@ -280,10 +280,8 @@ function Collision.step(state, events)
           local cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD
           local first_invulnerable = Collision.is_invulnerable(first, tick)
           local second_invulnerable = Collision.is_invulnerable(second, tick)
-          -- 金钟罩与出生保护均适用统一无敌矩阵：双头对撞只要有任一方无敌即按穿过处理。
-          if first_invulnerable or second_invulnerable then
-            break
-          else
+          -- 金钟罩与出生保护均适用统一无敌矩阵：双头对撞任一方无敌按穿过处理，并继续检查后续候选。
+          if not first_invulnerable and not second_invulnerable then
             mark_death_fields(first, cause, second.entity_id, second.kind, second.account_id)
             mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
             break
@@ -323,6 +321,7 @@ function Collision.step(state, events)
             if owner_slot ~= i and (best_owner_slot == 0 or owner_slot < best_owner_slot)
               and owner_snake ~= nil
               and is_active_snake(owner_snake)
+              and not Collision.is_invulnerable(owner_snake, tick)
             then
               local owner_radius_m = Collision.effective_radius_m(owner_snake, tick)
               local threshold_m = head_radius_m + owner_radius_m

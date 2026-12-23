@@ -925,3 +925,135 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     assert.are.same({}, sim:drain_events())
   end)
 end)
+
+describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function()
+  local function with_dev_gm(fn)
+    local prev = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = pcall(fn)
+    Kernel.DevConfig.GM_ENABLED = prev
+    if not ok then
+      error(err, 2)
+    end
+  end
+
+  local function immortal_on_message(seq, request_id)
+    return Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, seq, {
+      request_id = request_id,
+      action = "immortal.on",
+      value = 10,
+    })
+  end
+
+  local function run_body_overlap_case(owner_invulnerable)
+    local target_tick = 100
+    local head_a = Helpers.spawn_for_position_at("acc-a", -0.6, 0.2, -math.pi / 2, target_tick)
+    local head_b = Helpers.spawn_for_position_at("acc-b", -2.0, 0, math.pi, target_tick)
+    local sim = Core.Simulation.new({
+      rng = spawn_rng({ head_a, head_b }),
+      npc_enabled = false,
+    })
+    spawn_snake(sim, "acc-a", 1)
+    spawn_snake(sim, "acc-b", 2)
+    assert.are.equal(SPAWN_TICK, sim:step())
+    sim:drain_events()
+
+    local last_tick = owner_invulnerable and 105 or target_tick
+    for tick = SPAWN_TICK + 1, last_tick do
+      if owner_invulnerable and tick == 92 then
+        assert.is_true(sim:submit_gm(
+          "acc-b",
+          immortal_on_message(90, "gm-body-b"),
+          tick
+        ))
+      end
+      assert.are.equal(tick, sim:step())
+      local events = sim:drain_events()
+      local deaths = events_of_type(events, Protocol.EVENT_TYPES.DEATH)
+      if owner_invulnerable then
+        assert.are.equal(0, #deaths, "无敌方蛇身不得撞死普通蛇头，tick=" .. tostring(tick))
+        assert.are.equal(2, #sim:snapshot().snakes)
+      elseif #deaths > 0 then
+        local snap = sim:snapshot()
+        local b_snake = Helpers.find_snake(snap, "acc-b")
+        assert.is_not_nil(b_snake, "击杀方 B 应存活")
+        assert.is_nil(Helpers.find_snake(snap, "acc-a"), "普通蛇头 A 撞非无敌蛇身应死亡")
+        assert.are.equal(Protocol.DEATH_CAUSES.SNAKE_BODY, deaths[1].cause)
+        assert.are.equal(b_snake.entity_id, deaths[1].killer_id)
+        assert.are.equal(1, #events_of_type(events, Protocol.EVENT_TYPES.KILL))
+        local deltas = events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA)
+        assert.are.equal(1, #deltas)
+        assert.are.equal(Protocol.LEADERBOARD_BOARDS.KILLS, deltas[1].board)
+        assert.are.equal("acc-b", deltas[1].account_id)
+        assert.are.equal(1, #snap.revive_waiting)
+        return
+      end
+    end
+    assert.is_true(owner_invulnerable, "非无敌对照组中 A 应撞到 B 蛇身死亡")
+  end
+
+  local function run_three_snake_case(owner_invulnerable)
+    local target_tick = 95
+    local spawn_a = Helpers.spawn_for_position_at("acc-a", 0, 0, 0, target_tick)
+    local spawn_b = Helpers.spawn_for_position_at("acc-b", 0.3, 0.8, -math.pi / 2, target_tick)
+    local spawn_c = Helpers.spawn_for_position_at("acc-c", -0.1, -0.8, math.pi / 2, target_tick)
+    local sim = Core.Simulation.new({
+      rng = spawn_rng({ spawn_a, spawn_b, spawn_c }),
+      npc_enabled = false,
+    })
+    spawn_snake(sim, "acc-a", 1)
+    spawn_snake(sim, "acc-b", 2)
+    spawn_snake(sim, "acc-c", 3)
+    assert.are.equal(SPAWN_TICK, sim:step())
+    sim:drain_events()
+
+    for tick = SPAWN_TICK + 1, target_tick do
+      if owner_invulnerable and tick == 92 then
+        assert.is_true(sim:submit_gm(
+          "acc-b",
+          immortal_on_message(91, "gm-three-b"),
+          tick
+        ))
+      end
+      assert.are.equal(tick, sim:step())
+      local events = sim:drain_events()
+      if tick < target_tick then
+        assert.are.equal(0, #events_of_type(events, Protocol.EVENT_TYPES.DEATH), "提前碰撞 tick=" .. tostring(tick))
+      else
+        local snap = sim:snapshot()
+        assert.is_nil(Helpers.find_snake(snap, "acc-a"))
+        if owner_invulnerable then
+          assert.is_not_nil(Helpers.find_snake(snap, "acc-b"), "无敌 B 应存活")
+          assert.is_nil(Helpers.find_snake(snap, "acc-c"), "跳过无敌 B 后 A 应与 C 互杀")
+        else
+          assert.is_nil(Helpers.find_snake(snap, "acc-b"), "对照组首候选 B 与 A 互杀")
+          assert.is_not_nil(Helpers.find_snake(snap, "acc-c"), "对照组 C 不应被波及")
+        end
+        assert.are.equal(2, #snap.revive_waiting)
+        local deaths = events_of_type(events, Protocol.EVENT_TYPES.DEATH)
+        local kills = events_of_type(events, Protocol.EVENT_TYPES.KILL)
+        local deltas = events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA)
+        assert.are.equal(2, #deaths)
+        assert.are.equal(2, #kills)
+        assert.are.equal(2, #deltas)
+        for _, death in ipairs(deaths) do
+          assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, death.cause)
+        end
+      end
+    end
+  end
+
+  it("R1碰撞：蛇头撞无敌方蛇身安全穿过且零击杀，非无敌对照正常归属击杀", function()
+    run_body_overlap_case(false)
+    with_dev_gm(function()
+      run_body_overlap_case(true)
+    end)
+  end)
+
+  it("R1碰撞：候选中的无敌蛇不阻断普通蛇与后续候选的双头互杀", function()
+    run_three_snake_case(false)
+    with_dev_gm(function()
+      run_three_snake_case(true)
+    end)
+  end)
+end)

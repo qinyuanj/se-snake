@@ -451,7 +451,7 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
     assert.are.equal(Protocol.ENTITY_KINDS.NPC, target_npc.kind)
     local target_id = target_npc.entity_id
 
-    -- 让带出生保护的新真人恰好在目标 NPC 正前方迎面直行，确保无敌方击杀 NPC。
+    -- 规格 2.1/2.5：出生保护期间碰撞按穿过处理且不产生击杀；改用 6m 安全距离外手术刀斩首验证击杀归属。
     local spawn_distance_m = 6.0
     local heading_to_npc = target_npc.heading_rad + math.pi
     if heading_to_npc > math.pi then
@@ -479,36 +479,62 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
     end
     assert.is_not_nil(killer_entity_id)
 
+    local previous_gm_enabled = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    assert.is_true(sim:submit_gm("killer", Protocol.new_message(
+      Protocol.MESSAGE_TYPES.GM_COMMAND,
+      1,
+      {
+        request_id = "grant-scalpel-kill",
+        action = "skill.grant",
+        skill = Protocol.SKILLS.SCALPEL,
+      }
+    ), join_tick + 1))
+    assert.is_true(sim:submit("killer", Protocol.new_message(
+      Protocol.MESSAGE_TYPES.CAST_SKILL,
+      3,
+      {
+        request_id = "cast-scalpel-kill",
+        skill = Protocol.SKILLS.SCALPEL,
+      }
+    ), join_tick + 2))
+
     local saw_kill = false
     local saw_leaderboard_delta = false
     sim:drain_events()
-    for tick = join_tick + 1, join_tick + 40 do
-      assert.are.equal(tick, sim:step())
-      for _, event in ipairs(sim:drain_events()) do
-        if event.event_type == Protocol.EVENT_TYPES.KILL
-          and event.killer_id == killer_entity_id
-          and event.victim_id == target_id
-        then
-          saw_kill = true
-        elseif event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA
-          and event.board == Protocol.LEADERBOARD_BOARDS.KILLS
-          and event.account_id == "killer"
-          and event.delta == 1
-        then
-          saw_leaderboard_delta = true
+    local ok, err = pcall(function()
+      for tick = join_tick + 1, join_tick + 40 do
+        assert.are.equal(tick, sim:step())
+        for _, event in ipairs(sim:drain_events()) do
+          if event.event_type == Protocol.EVENT_TYPES.KILL
+            and event.killer_id == killer_entity_id
+            and event.victim_id == target_id
+          then
+            saw_kill = true
+          elseif event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA
+            and event.board == Protocol.LEADERBOARD_BOARDS.KILLS
+            and event.account_id == "killer"
+            and event.delta == 1
+          then
+            saw_leaderboard_delta = true
+          end
+        end
+        if saw_kill and saw_leaderboard_delta then
+          break
         end
       end
-      if saw_kill and saw_leaderboard_delta then
-        break
-      end
+      assert.is_true(saw_kill)
+      assert.is_true(saw_leaderboard_delta)
+    end)
+    Kernel.DevConfig.GM_ENABLED = previous_gm_enabled
+    if not ok then
+      error(err, 2)
     end
-    assert.is_true(saw_kill)
-    assert.is_true(saw_leaderboard_delta)
   end)
 end)
 
-describe("server.arena.collision：待退场 NPC 阵亡清理放置物", function()
-  it("待退场 NPC 阵亡时清理其放置物，非待退场 NPC 阵亡不影响放置物", function()
+describe("server.arena.collision：放置物随阵亡与离房的生命周期", function()
+  it("活跃与待退场 NPC 阵亡后其放置物均留场，只有离开房间才按所有者清理", function()
     local function placed_ids_by_owner(snapshot, min_remaining, exclude_mines)
       local result = {}
       for _, placed in ipairs(snapshot.placed) do
