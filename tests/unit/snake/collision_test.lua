@@ -993,13 +993,11 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
   end
 
   local HEAD_CLUSTER_TICK = 95
-  -- A 同拍分别接触 B（约 0.854 m）与 C（约 0.806 m），B 与 C 相距约 1.65 m 互不接触。
   local DOUBLE_CONTACT_SPECS = {
     ["acc-a"] = { 0, 0, 0 },
     ["acc-b"] = { 0.3, 0.8, -math.pi / 2 },
     ["acc-c"] = { -0.1, -0.8, math.pi / 2 },
   }
-  -- A 沿 +x 直行，B、C 自上下对称垂直接近：x 逐位相同、y 互为相反数，距离平方严格相等（约 0.943 m）。
   local TIED_CONTACT_SPECS = {
     ["acc-a"] = { 0, 0, 0 },
     ["acc-b"] = { 0.5, 0.8, -math.pi / 2 },
@@ -1152,7 +1150,7 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
       assert.is_not_nil(head_c, label)
       local ab_sq = (head_a.x_m - head_b.x_m) ^ 2 + (head_a.y_m - head_b.y_m) ^ 2
       local ac_sq = (head_a.x_m - head_c.x_m) ^ 2 + (head_a.y_m - head_c.y_m) ^ 2
-      assert.is_true(math.abs(ab_sq - ac_sq) < 1e-9, "平距前置条件 " .. label)
+      assert.is_true(math.abs(ab_sq - ac_sq) < 1e-12, "平距浮点噪声前置条件 " .. label)
       local lower_id_account = entity_of["acc-b"] < entity_of["acc-c"] and "acc-b" or "acc-c"
       assert.are.equal(order[2], lower_id_account, label)
       assert.are.same({
@@ -1163,5 +1161,31 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
       assert.are.same({ ["acc-a"] = 2, [lower_id_account] = 1 }, delta_by_account, label)
       assert_no_repeat_settlement(sim)
     end
+  end)
+
+  it("多来源距离仅差 1e-10 时不算平距，严格更近者压过更低实体 ID", function()
+    local near_tie_specs = {
+      ["acc-a"] = { 0, 0, 0 },
+      ["acc-b"] = { 0.5, 0.8, -math.pi / 2 },
+      ["acc-c"] = { 0.5, -(0.8 + 1e-10), math.pi / 2 },
+    }
+    local sim, events, account_of, entity_of = run_head_cluster(
+      near_tie_specs,
+      { "acc-c", "acc-a", "acc-b" },
+      nil
+    )
+    local killer_by_victim, delta_by_account, positions = settlement_of(events, account_of)
+    local head_a = positions["acc-a"]
+    local ab_sq = (head_a.x_m - positions["acc-b"].x_m) ^ 2 + (head_a.y_m - positions["acc-b"].y_m) ^ 2
+    local ac_sq = (head_a.x_m - positions["acc-c"].x_m) ^ 2 + (head_a.y_m - positions["acc-c"].y_m) ^ 2
+    assert.is_true(ac_sq - ab_sq > 1e-12, "B 与 C 的距离差必须超出浮点噪声带")
+    assert.is_true(entity_of["acc-c"] < entity_of["acc-b"], "C 必须持有更低实体 ID")
+    assert.are.same({
+      ["acc-a"] = "acc-b",
+      ["acc-b"] = "acc-a",
+      ["acc-c"] = "acc-a",
+    }, killer_by_victim)
+    assert.are.same({ ["acc-a"] = 2, ["acc-b"] = 1 }, delta_by_account)
+    assert_no_repeat_settlement(sim)
   end)
 end)

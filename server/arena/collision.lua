@@ -224,30 +224,22 @@ function Collision.mark_death_by(snake, cause, killer_id, killer_kind, killer_ac
   mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id, pre_death_score)
 end
 
--- 多来源致死归属：距离更近者优先，平距取较低实体 ID；每名死者只保留一个击杀来源。
--- 距离平方差在相对容差内视为平距，避免坐标累积误差破坏确定性。
-local KILL_DISTANCE_TIE_RELATIVE_EPSILON = 1e-9
+-- 1e-12 仅吸收对称接触的浮点噪声，真实距离差不得按相对比例合并。
+local KILL_DISTANCE_TIE_EPSILON_SQ = 1e-12
 
 local function is_better_killer(distance_sq_m, killer_id, best_distance_sq_m, best_killer_id)
   if best_killer_id == 0 then
     return true
   end
-  local scale = distance_sq_m > best_distance_sq_m and distance_sq_m or best_distance_sq_m
-  if scale < 1 then
-    scale = 1
-  end
-  local tolerance = scale * KILL_DISTANCE_TIE_RELATIVE_EPSILON
-  if distance_sq_m < best_distance_sq_m - tolerance then
+  if distance_sq_m < best_distance_sq_m - KILL_DISTANCE_TIE_EPSILON_SQ then
     return true
   end
-  if distance_sq_m > best_distance_sq_m + tolerance then
+  if distance_sq_m > best_distance_sq_m + KILL_DISTANCE_TIE_EPSILON_SQ then
     return false
   end
   return killer_id < best_killer_id
 end
 
--- 头部相撞结算：先收集本拍全部「双方均无无敌且蛇头实际接触」的蛇头对，再统一按最近敌方蛇头归属。
--- 复用 grid 上预分配的一维槽位缓冲，避免逐拍或按蛇分配临时表。
 local function settle_head_on_head(grid, snakes, capacity, tick)
   local head_head = grid.head_head
   local head_next = grid.head_next
@@ -292,7 +284,6 @@ local function settle_head_on_head(grid, snakes, capacity, tick)
       for candidate_index = 1, candidate_count do
         local candidate_slot = candidates[candidate_index] or 0
         local second = snakes[candidate_slot]
-        -- 不因 first/second 已被本拍其他接触对标记而跳过：所有实际接触关系都参与结算。
         if second ~= nil
           and is_active_snake(second)
           and second.pending_death_cause == nil
