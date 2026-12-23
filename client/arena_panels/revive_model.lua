@@ -9,6 +9,7 @@ local MAX_WAIT_TENTHS = math.tointeger(Config.REVIVE.WAIT_MAX_S * 10) or 600
 local MODE_ROWS = ReviveConfig.MODE_ROWS
 local SHOP_ROWS = ReviveConfig.SHOP_ROWS
 local FREE_MODE = Protocol.REVIVE_MODES.FREE
+local TIME_CARD = Protocol.UPGRADES.REVIVE_TIME_CARD
 local PURCHASE_RESULT_TYPE = Protocol.MESSAGE_TYPES.PURCHASE_RESULT
 local REVIVE_RESULT_TYPE = Protocol.MESSAGE_TYPES.REVIVE_RESULT
 local PURCHASE_TIMEOUT = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT
@@ -108,6 +109,13 @@ local function contains_mode(modes, target_mode)
   return false
 end
 
+---@class ClientReviveRequest
+---@field id string
+---@field key string
+---@field episode integer
+---@field order integer
+---@field timed_out boolean?
+
 ---@class ClientReviveModel
 ---@field _backing table
 ---@field _mode_backings table<string, table>
@@ -115,12 +123,15 @@ end
 ---@field _mode_server_allowed table
 ---@field _shop_backings table<string, table>
 ---@field _shop_list table[]
----@field _pending_purchases table<string, string?>
----@field _pending_revive_mode string?
----@field _pending_revive_request_id string?
----@field _timed_out_requests table<string, string>
+---@field _pending_purchases table<string, ClientReviveRequest>
+---@field _pending_revive ClientReviveRequest?
+---@field _deferred_requests ClientReviveRequest[]
+---@field _episode integer
+---@field _waiting boolean
+---@field _session_revive_count integer?
+---@field _request_order integer
+---@field _feedback_order integer
 ---@field _last_snapshot_tick number?
----@field _local_entity_id integer?
 ---@field _revive_confirmed_tick number?
 ---@field _remaining_confirmed_tick number?
 ---@field _shop_confirmed_tick table
@@ -132,7 +143,7 @@ local function refresh_mode_entries(model)
   local backing = model._backing
   local visible = backing.visible
   local remaining_ticks = backing.remaining_ticks
-  local pending_mode = model._pending_revive_mode
+  local pending_mode = model._pending_revive and model._pending_revive.key
   local any_pending = pending_mode ~= nil
   local server_allowed = model._mode_server_allowed
   for i = 1, #MODE_ROWS do
@@ -186,9 +197,62 @@ local function refresh_all_shop_entries(model)
   end
 end
 
-local function clear_pending_purchases(model)
-  for i = 1, #SHOP_ROWS do
-    model._pending_purchases[SHOP_ROWS[i].id] = nil
+local function defer_request(model, request)
+  local requests = model._deferred_requests
+  requests[#requests + 1] = request
+  if #requests > Protocol.LIMITS.MAX_TRACKED_REQUESTS then
+    table.remove(requests, 1)
+  end
+end
+
+local function defer_pending_purchases(model)
+  for _, row in ipairs(SHOP_ROWS) do
+    local request = model._pending_purchases[row.id]
+    if request ~= nil then
+      defer_request(model, request)
+      model._pending_purchases[row.id] = nil
+    end
+  end
+end
+
+local function end_waiting(model)
+  model._waiting = false
+  model._remaining_confirmed_tick = nil
+  defer_pending_purchases(model)
+  if model._pending_revive ~= nil then
+    defer_request(model, model._pending_revive)
+    model._pending_revive = nil
+  end
+end
+
+local function new_request(model, key, id)
+  model._request_order = model._request_order + 1
+  return { id = id, key = key, episode = model._episode, order = model._request_order }
+end
+
+local function take_deferred_request(model, key, id, timeout)
+  local requests = model._deferred_requests
+  for index = #requests, 1, -1 do
+    local request = requests[index]
+    if request.key == key and request.id == id then
+      if timeout then
+        if request.timed_out then
+          return nil
+        end
+        request.timed_out = true
+      else
+        table.remove(requests, index)
+      end
+      return request
+    end
+  end
+  return nil
+end
+
+local function update_feedback(model, request, status)
+  if request.order >= model._feedback_order then
+    model._feedback_order = request.order
+    model._backing.feedback_text = status
   end
 end
 
@@ -272,9 +336,11 @@ function ReviveModel.new()
     _shop_backings = shop_backings,
     _shop_list = shop_list,
     _pending_purchases = {},
-    _pending_revive_mode = nil,
-    _pending_revive_request_id = nil,
-    _timed_out_requests = {},
+    _deferred_requests = {},
+    _episode = 0,
+    _waiting = false,
+    _request_order = 0,
+    _feedback_order = 0,
     _last_snapshot_tick = nil,
     _revive_confirmed_tick = nil,
     _remaining_confirmed_tick = nil,
@@ -287,14 +353,12 @@ end
 ---@return table
 function ReviveModel:update(source)
   local backing = self._backing
-  local was_visible = backing.visible
   local source_tick = snapshot_tick_of(source)
   if source_tick ~= nil then
     self._last_snapshot_tick = source_tick
   end
   local local_player = type(source) == "table" and source.local_player or nil
   if type(local_player) ~= "table" then
-    self._local_entity_id = nil
     if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
       self._revive_confirmed_tick = nil
       backing.visible = false
@@ -308,12 +372,18 @@ function ReviveModel:update(source)
     end
     return self._view
   end
-  self._local_entity_id = local_player.entity_id
-
   if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
     self._revive_confirmed_tick = nil
     local revive = local_player.revive
+    local revive_count = local_player.session_revive_count
     if type(revive) == "table" then
+      if not self._waiting or (revive_count ~= nil and self._session_revive_count ~= nil
+        and revive_count ~= self._session_revive_count) then
+        end_waiting(self)
+        self._episode = self._episode + 1
+        self._waiting = true
+        backing.feedback_text = ReviveConfig.STATUS_EMPTY
+      end
       backing.visible = true
       backing.total_ticks = revive.total_ticks or 0
       if not protected_by_receipt(self._remaining_confirmed_tick, source_tick) then
@@ -326,14 +396,15 @@ function ReviveModel:update(source)
         self._mode_server_allowed[id] = contains_mode(modes, id)
       end
     else
+      end_waiting(self)
       backing.visible = false
       backing.total_ticks = 0
-      self._remaining_confirmed_tick = nil
       set_countdown(backing, 0)
       for i = 1, #MODE_ROWS do
         self._mode_server_allowed[MODE_ROWS[i].id] = false
       end
     end
+    self._session_revive_count = revive_count
   end
 
   local shop = local_player.shop
@@ -373,9 +444,6 @@ function ReviveModel:update(source)
   end
 
   refresh_mode_entries(self)
-  if backing.visible and not was_visible then
-    backing.feedback_text = ReviveConfig.STATUS_EMPTY
-  end
   return self._view
 end
 
@@ -390,7 +458,7 @@ function ReviveModel:begin_purchase(product, request_id)
   if entry == nil or not entry.enabled then
     return false
   end
-  self._pending_purchases[product] = request_id
+  self._pending_purchases[product] = new_request(self, product, request_id)
   refresh_shop_entry(self, product)
   return true
 end
@@ -402,15 +470,14 @@ function ReviveModel:begin_revive(mode, request_id)
   if not self._backing.visible or not valid_request_id(request_id) then
     return false
   end
-  if self._pending_revive_mode ~= nil then
+  if self._pending_revive ~= nil then
     return false
   end
   local entry = self._mode_backings[mode]
   if entry == nil or not entry.available then
     return false
   end
-  self._pending_revive_mode = mode
-  self._pending_revive_request_id = request_id
+  self._pending_revive = new_request(self, mode, request_id)
   refresh_mode_entries(self)
   return true
 end
@@ -426,20 +493,27 @@ function ReviveModel:apply_purchase_result(receipt)
   if product == nil or not valid_request_id(request_id) then
     return false
   end
-  if self._pending_purchases[product] == request_id then
+  local timeout = receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT
+  local request = self._pending_purchases[product]
+  if request ~= nil and request.id == request_id then
     self._pending_purchases[product] = nil
-    if receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT then
-      self._timed_out_requests[product] = request_id
+    if timeout then
+      request.timed_out = true
+      defer_request(self, request)
     end
-  elseif receipt.ok == true and self._timed_out_requests[product] == request_id then
-    self._timed_out_requests[product] = nil
   else
-    return false
+    request = take_deferred_request(self, product, request_id, timeout)
+    if request == nil then
+      return false
+    end
   end
   local backing = self._backing
+  local current_episode = self._waiting and request.episode == self._episode
   local confirmed_tick = self._last_snapshot_tick or -1
   if receipt.ok ~= true then
-    backing.feedback_text = ReviveConfig.PURCHASE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_PURCHASE_FAILED
+    if current_episode then
+      update_feedback(self, request, ReviveConfig.PURCHASE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_PURCHASE_FAILED)
+    end
     refresh_shop_entry(self, product)
     return true
   end
@@ -453,15 +527,16 @@ function ReviveModel:apply_purchase_result(receipt)
     entry.level_text = level_text_of(level, max_level)
     entry.at_max_level = level >= max_level
     self._shop_confirmed_tick[product] = confirmed_tick
-    if backing.visible and receipt.revive_remaining_ticks ~= nil
-      and (receipt.entity_id == nil or receipt.entity_id == self._local_entity_id)
-      and receipt.revive_remaining_ticks < backing.remaining_ticks then
-      set_countdown(backing, receipt.revive_remaining_ticks)
-      self._remaining_confirmed_tick = confirmed_tick
-      refresh_mode_entries(self)
-    end
   end
-  backing.feedback_text = ReviveConfig.STATUS_PURCHASE_OK
+  if current_episode and backing.visible and product == TIME_CARD and receipt.revive_remaining_ticks ~= nil
+    and receipt.revive_remaining_ticks < backing.remaining_ticks then
+    set_countdown(backing, receipt.revive_remaining_ticks)
+    self._remaining_confirmed_tick = confirmed_tick
+    refresh_mode_entries(self)
+  end
+  if current_episode then
+    update_feedback(self, request, ReviveConfig.STATUS_PURCHASE_OK)
+  end
   refresh_shop_entry(self, product)
   return true
 end
@@ -477,36 +552,38 @@ function ReviveModel:apply_revive_result(receipt)
   if mode == nil or not valid_request_id(request_id) then
     return false
   end
-  local timed_out = self._timed_out_requests[mode] == request_id
-  if mode == self._pending_revive_mode and request_id == self._pending_revive_request_id then
-    self._pending_revive_mode = nil
-    self._pending_revive_request_id = nil
-    if receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT then
-      self._timed_out_requests[mode] = request_id
+  local timeout = receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT
+  local request = self._pending_revive
+  if request ~= nil and request.key == mode and request.id == request_id then
+    self._pending_revive = nil
+    refresh_mode_entries(self)
+    if timeout then
+      request.timed_out = true
+      defer_request(self, request)
     end
-  elseif receipt.ok == true and timed_out then
-    self._timed_out_requests[mode] = nil
   else
-    return false
+    request = take_deferred_request(self, mode, request_id, timeout)
+    if request == nil then
+      return false
+    end
+  end
+  if not self._waiting or request.episode ~= self._episode then
+    return true
   end
   local backing = self._backing
   if receipt.ok ~= true then
-    backing.feedback_text = ReviveConfig.REVIVE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_REVIVE_FAILED
-    refresh_mode_entries(self)
-    return true
-  end
-  if receipt.entity_id ~= nil and self._local_entity_id ~= nil
-    and (receipt.entity_id < self._local_entity_id or (timed_out and receipt.entity_id == self._local_entity_id)) then
+    update_feedback(self, request, ReviveConfig.REVIVE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_REVIVE_FAILED)
     refresh_mode_entries(self)
     return true
   end
   self._revive_confirmed_tick = self._last_snapshot_tick or -1
+  self._waiting = false
   self._remaining_confirmed_tick = nil
   backing.visible = false
   backing.total_ticks = 0
   set_countdown(backing, 0)
-  backing.feedback_text = ReviveConfig.STATUS_REVIVE_OK
-  clear_pending_purchases(self)
+  update_feedback(self, request, ReviveConfig.STATUS_REVIVE_OK)
+  defer_pending_purchases(self)
   for i = 1, #MODE_ROWS do
     self._mode_server_allowed[MODE_ROWS[i].id] = false
   end

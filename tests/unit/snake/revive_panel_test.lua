@@ -714,16 +714,41 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     }))
     local next_death = waiting_snapshot()
     next_death.latest_tick = 101
-    next_death.local_player.entity_id = 8
+    next_death.local_player.session_revive_count = 1
     panel:Update(next_death)
     local receipt = {
       type = Protocol.MESSAGE_TYPES.REVIVE_RESULT, mode = mode, request_id = "revive-old",
-      entity_id = 8, ok = true,
+      entity_id = 7, ok = true,
     }
     assert.is_true(panel:apply_receipt(receipt))
     assert.is_true(panel:view().visible)
     assert.are.equal(180, panel:view().remaining_ticks)
     assert.is_false(panel:apply_receipt(receipt))
+  end)
+
+  it("旧世代减时卡回执不修改新一轮等待的倒计时", function()
+    local panel = UiKit.RevivePanel.new(FakeUiFactory.new())
+    panel:Init()
+    local product = Protocol.UPGRADES.REVIVE_TIME_CARD
+    panel:Update(waiting_snapshot())
+    assert.is_true(panel:begin_purchase(product, "old-card"))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = product, request_id = "old-card",
+      ok = false, reason = Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT,
+    }))
+    panel:Update(make_snapshot({ tick = 101 }))
+    local next_waiting = waiting_snapshot()
+    next_waiting.latest_tick = 102
+    panel:Update(next_waiting)
+    assert.is_true(panel:begin_purchase(product, "new-card"))
+    assert.is_true(panel:apply_receipt({
+      type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT, product = product, request_id = "old-card",
+      entity_id = 7, ok = true, level = 2, max_level = 12, revive_remaining_ticks = 0,
+    }))
+    assert.are.equal(2, panel:view().shop_by_id[product].level)
+    assert.are.equal(next_waiting.local_player.revive.remaining_ticks, panel:view().remaining_ticks)
+    assert.is_true(panel:view().shop_by_id[product].pending)
+    assert.is_false(panel:view().modes_by_id[Protocol.REVIVE_MODES.FREE].enabled)
   end)
 
   it("复活反馈文案在 31003 底板安全留白内居中且不压底边", function()

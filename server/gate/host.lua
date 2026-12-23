@@ -1100,7 +1100,7 @@ function Host.mount()
     commerce = build_commerce_port(commodity_service),
     show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
     arena = runtime,
-    send_receipt = function(_player, fields)
+    send_receipt = function(fields)
       local receipt, msg_err = Protocol.new_message(
         fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
         runtime:next_outbound_seq(),
@@ -1315,7 +1315,7 @@ function Host.mount()
         if active_session ~= session then
           return
         end
-        return purchase:on_purchase_completed(account_id, goods_id, goods_num, session.players[account_id])
+        return purchase:on_purchase_completed(account_id, goods_id, goods_num, player)
       end)
     end)
     and track_connect(session, run_service.Heartbeat, function(delta_seconds)
