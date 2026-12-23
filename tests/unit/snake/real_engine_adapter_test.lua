@@ -372,7 +372,17 @@ describe("真实引擎宿主接入与入口启动", function()
     local view = assert(ClientApp.Bootstrap.view())
     assert.is_nil(view.local_player)
 
-    fake:advance_frame(0.7)
+    local enter_count = 0
+    fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Connect(function(_, envelope)
+      local message = Protocol.decode(envelope)
+      if message ~= nil and message.type == Protocol.MESSAGE_TYPES.ENTER_ROOM then
+        enter_count = enter_count + 1
+      end
+    end)
+    fake:advance_frame(0.5)
+    assert.are.equal(0, enter_count)
+    fake:advance_frame(0.2)
+    assert.are.equal(1, enter_count)
     local input = assert(ClientApp.Bootstrap.input())
     local selected, select_err = input:select_color(4)
     assert.is_true(selected, select_err)
@@ -381,6 +391,9 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_not_nil(view.local_player)
     assert.are.equal("acc-1", view.local_player.account_id)
     assert.is_true(#view.snakes >= 1)
+    fake:advance_frame(0.7)
+    fake:advance_frame(0.7)
+    assert.are.equal(1, enter_count, "收到本地玩家投影后应停止进房重试")
   end)
 
   it("Host.mount 补齐在线玩家并在 PlayerAdding/PlayerRemoving 中经函数形态幂等清理且不掉落", function()
@@ -1400,7 +1413,7 @@ describe("真实引擎宿主接入与入口启动", function()
 
   it("视口变化后面板按各自缩放基准原地重排并同步左下原点坐标映射", function()
     local engine
-    engine, restore_engine = install_fake_engine(fake, { x = 1280, y = 720 })
+    engine, restore_engine = install_fake_engine(fake, { x = 0, y = 0 })
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
 
     -- 客户端帧回调每 30 帧轮询一次设备视口变化。
@@ -1494,7 +1507,11 @@ describe("真实引擎宿主接入与入口启动", function()
       end
     end
 
-    -- 初始 1280x720 横屏基准。
+    engine.resolution.x, engine.resolution.y = 1280, 720
+    for _ = 1, RESOLUTION_POLL_FRAMES do
+      fake:advance_frame(FIXED_STEP_S)
+    end
+    assert.are.equal(initial_node_count, #engine.nodes)
     assert_viewport(1280, 720, false)
 
     -- 视口放大至 1920x1080（1.0 基准缩放），面板与移动端控件同步原地更新。
@@ -2363,7 +2380,8 @@ describe("真实引擎宿主接入与入口启动", function()
 
   it("Bootstrap.init 在 auto_mount 子步骤抛错时隔离失败且不留下僵尸会话", function()
     local engine
-    engine, restore_engine = install_fake_engine(fake)
+    local resolution = { x = 1280, y = 720 }
+    engine, restore_engine = install_fake_engine(fake, resolution)
     local raw_create = _G.World.CreateUnit
     local joystick_calls = 0
     _G.World.CreateUnit = function(world, unit_type, values)
@@ -2393,15 +2411,21 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ok, tostring(mounted))
     assert.is_true(mounted, tostring(mount_err))
     assert.is_not_nil(ClientApp.Bootstrap.view())
-    assert.is_not_nil(find_node(engine, "color_title"))
-    assert.is_not_nil(find_node(engine, "btn_cast_skill"))
-    assert.is_not_nil(find_node(engine, "btn_toggle_leaderboard"))
-    assert.is_true(engine.joysticks[1].removed_from_parent == true or engine.joysticks[1].destroyed == true)
+    local color_title = assert(find_node(engine, "color_title"))
+    local skill_button = assert(find_node(engine, "btn_cast_skill"))
+    local leaderboard_toggle = assert(find_node(engine, "btn_toggle_leaderboard"))
+    local failed_joystick = assert(engine.joysticks[1])
+    assert.is_true(failed_joystick.removed_from_parent or failed_joystick.destroyed)
 
-    -- 原会话内重试（无需手动 dispose/re-init）：恢复 Connect 后摇杆自动补挂且事件可用。
+    resolution.x, resolution.y = 720, 1280
     _G.World.CreateUnit = raw_create
-    local JOYSTICK_RETRY_WAIT_S = 1.2 -- 秒：超过 1s 补挂冷却窗口确保重试已触发
-    fake:advance_frame(JOYSTICK_RETRY_WAIT_S)
+    fake:advance_frame(0.5)
+    assert.are.equal(1, #engine.joysticks, "1 秒冷却窗口内不应补挂")
+    fake:advance_frame(0.6)
+    assert.are.equal(2, #engine.joysticks)
+    assert.are.equal(color_title, find_node(engine, "color_title"))
+    assert.are.equal(skill_button, find_node(engine, "btn_cast_skill"))
+    assert.are.equal(leaderboard_toggle, find_node(engine, "btn_toggle_leaderboard"))
     local active_joysticks = {}
     for i = 1, #engine.joysticks do
       if not engine.joysticks[i].removed_from_parent and not engine.joysticks[i].destroyed then
@@ -2410,6 +2434,10 @@ describe("真实引擎宿主接入与入口启动", function()
     end
     assert.are.equal(1, #active_joysticks, "失效摇杆清理后原会话应补挂且仅保留一个可用摇杆")
     local joystick = active_joysticks[1]
+    local layout = UiLayout.new_frame()
+    assert.is_true(UiLayout.compute_into(720, 1280, layout))
+    assert_engine_rect(joystick, engine_rect_of(layout.joystick, 1280), "迟挂摇杆的竖屏几何")
+    assert_engine_rect(skill_button, engine_rect_of(layout.skill_button, 1280), "既有技能键的竖屏几何")
     push_known_snake_snapshot(fake, 0, 0)
     assert.is_true(joystick.Visible)
     local cx = joystick.Position.x + joystick.Size.x * 0.5
