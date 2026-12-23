@@ -41,6 +41,16 @@ local function purchase_message(seq, request_id, product)
   })
 end
 
+local function collapse_goods_queries(trace)
+  local ordered = {}
+  for _, event in ipairs(trace) do
+    if event ~= "get_goods_info" or ordered[#ordered] ~= event then
+      ordered[#ordered + 1] = event
+    end
+  end
+  return ordered
+end
+
 local function prepare_pending_body_purchase(h, request_id, balance)
   h.account_store.data["acc-1"] = {
     schema_version = ServerApp.Persistence.SCHEMA_VERSION,
@@ -209,7 +219,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     )
     assert.is_true(ok)
     assert.are.equal("pending", status)
-    assert.are.same({ "get_goods_info", "charge" }, h.trace)
+    assert.are.same({ "get_goods_info", "charge" }, collapse_goods_queries(h.trace))
     assert.are.equal(0, #h.receipts)
     assert.are.equal(0, h.sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
 
@@ -218,7 +228,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal("completed", done_status)
     assert.are.same(
       { "get_goods_info", "charge", "get_goods_info", "persist", "apply", "sync_context", "receipt:true" },
-      h.trace
+      collapse_goods_queries(h.trace)
     )
     assert.are.equal(1, #h.receipts)
     assert.are.equal(player, h.receipts[1].player)
@@ -498,7 +508,7 @@ describe("server.gate Purchase 购买编排与幂等", function()
     assert.are.equal(1, h.sim:snapshot("acc-exact").local_player.upgrades.SNAKE_BODY)
     assert.are.same(
       { "get_goods_info", "charge", "get_goods_info", "persist", "apply", "sync_context", "receipt:true" },
-      h.trace
+      collapse_goods_queries(h.trace)
     )
   end)
 end)

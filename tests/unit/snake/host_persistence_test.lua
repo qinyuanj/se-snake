@@ -1934,6 +1934,47 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert.are.same({ "original-size", "active-speed" }, account_store.data["acc-1"].processed_request_order)
   end)
 
+  it("同商品连续失败面板不得回流已失败历史", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local function buy(seq, id)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = Protocol.UPGRADES.SIZE,
+      }))
+    end
+    buy(3, "original-size")
+    fake:advance_time(16)
+    commodity.on_prompt = function()
+      coroutine.yield()
+      error("failed prompt")
+    end
+    local prompt_a = coroutine.create(buy)
+    assert(coroutine.resume(prompt_a, 4, "failed-a"))
+    assert.are.equal("suspended", coroutine.status(prompt_a))
+    fake:advance_time(16)
+    local prompt_b = coroutine.create(buy)
+    assert(coroutine.resume(prompt_b, 5, "failed-b"))
+    assert.are.equal("suspended", coroutine.status(prompt_b))
+    assert.are.equal(3, #commodity.prompt_calls)
+    assert(coroutine.resume(prompt_a))
+    assert(coroutine.resume(prompt_b))
+    assert.are.equal("dead", coroutine.status(prompt_a))
+    assert.are.equal("dead", coroutine.status(prompt_b))
+    commodity.on_prompt = nil
+    assert.is_true(has_purchase_error("prompt_purchase", "failed-a"))
+    assert.is_true(has_purchase_error("prompt_purchase", "failed-b"))
+
+    commodity:complete_purchase("size", 1, player)
+    local record = account_store.data["acc-1"]
+    assert.are.equal(0, record.permanent_levels.SIZE)
+    assert.are.equal(0, #(record.processed_request_order or {}))
+    assert.is_true(has_purchase_error("unexpected_completion"))
+    buy(6, "after-failed-chain")
+    assert.are.equal(4, #commodity.prompt_calls)
+    commodity:complete_purchase("size", 1, player)
+    assert.are.same({ "after-failed-chain" }, account_store.data["acc-1"].processed_request_order)
+  end)
+
   it("待支付超时释放槽位并保留正常宽限期", function()
     local _, player = spawn_waiting_player(0, 0)
     local function buy(seq, id, product)
@@ -2076,6 +2117,195 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     assert.is_true(receipts[2].ok)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SIZE)
     assert.are.equal(1, panel:view().shop_by_id[size].level)
+  end)
+
+  it("101个账号超时首发全部失败后完整补发一次", function()
+    assert.is_true(ServerApp.Host.mount())
+    local players, requests = {}, {}
+    local account_store = fake:account_store()
+    for index = 1, 101 do
+      local account_id = ("timeout-%03d"):format(index)
+      local player = fake:make_player(account_id)
+      players[index] = player
+      requests[account_id] = player
+      account_store.data[account_id] = make_account_record(0, 0, nil, 2, 0)
+      account_store.data[account_id].permanent_levels.SPEED = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS
+      spawn_board_player(fake, player)
+    end
+    wait_until_revive_waiting(fake, players)
+    local shop = fake:remote(Protocol.CHANNELS.SHOP)
+    local fire_client = shop.FireClient
+    local attempts = {}
+    shop.FireClient = function(_, player, payload)
+      local receipt = assert(Protocol.decode_payload(payload))
+      assert.are.equal(requests[receipt.account_id], player)
+      assert.are.equal(Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT, receipt.reason)
+      attempts[receipt.account_id] = (attempts[receipt.account_id] or 0) + 1
+      error("all timeout sends failed")
+    end
+    for index, player in ipairs(players) do
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+        request_id = ("timeout-%03d"):format(index), product = Protocol.UPGRADES.SIZE,
+      }))
+    end
+    assert.are.equal(101, #fake.commodity_service.prompt_calls)
+    fake:advance_time(16)
+    assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
+    for account_id in pairs(requests) do
+      assert.are.equal(1, attempts[account_id])
+    end
+    shop.FireClient = fire_client
+    fake:advance_time(1.1)
+    fake:advance_time(1.1)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(101, #results)
+    local received = {}
+    for _, outbound in ipairs(results) do
+      local receipt = assert(Protocol.decode_payload(outbound.payload))
+      assert.are.equal(requests[receipt.account_id], outbound.player)
+      assert.are.equal(receipt.account_id, receipt.request_id)
+      assert.are.equal(Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT, receipt.reason)
+      assert.is_false(receipt.ok)
+      assert.is_nil(received[receipt.account_id])
+      received[receipt.account_id] = true
+    end
+    for account_id in pairs(requests) do
+      assert.is_true(received[account_id])
+    end
+  end)
+
+  it("人工复核回执单次平台通知首发失败后心跳恢复复活按钮", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.REVIVE)
+    local commodity = fake.commodity_service
+    local remote = fake:remote(Protocol.CHANNELS.REVIVE)
+    local fire_client = remote.FireClient
+    local keep = Protocol.REVIVE_MODES.KEEP_REVIVE
+    local request_id = "single-review-notification"
+    assert.is_true(panel:begin_revive(keep, request_id))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = request_id, mode = keep,
+    }))
+    assert.are.equal(1, #commodity.prompt_calls)
+    commodity.goods.keep_revive.IsForSale = false
+    local attempts = 0
+    remote.FireClient = function()
+      attempts = attempts + 1
+      error("manual review send fault")
+    end
+    commodity:complete_purchase("keep_revive", 1, player)
+    assert.are.equal(1, attempts)
+    assert.are.equal(0, #receipts)
+    assert.is_true(panel:view().modes_by_id[keep].pending)
+    assert.is_false(nodes.revive_mode_keep_revive_button.TouchEnabled)
+    local errors = ServerApp.Host.get_account_errors().purchase
+    assert.is_true(has_purchase_error("post_charge_invalid", request_id))
+    assert.is_true(has_purchase_error("send_receipt", request_id))
+    fake:advance_time(1.1)
+    fake:advance_time(1)
+    assert.are.equal(2, attempts)
+    fake:advance_time(1.1)
+    assert.are.equal(3, attempts)
+    assert.are.same(errors, ServerApp.Host.get_account_errors().purchase)
+
+    remote.FireClient = fire_client
+    for _ = 1, 10 do
+      fake:advance_time(1)
+      panel:Update(latest_snapshot_for(fake, player))
+    end
+    assert.are.equal(1, #receipts)
+    assert.are.equal(request_id, receipts[1].request_id)
+    assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOR_SALE, receipts[1].reason)
+    assert.is_false(receipts[1].ok)
+    assert.is_false(panel:view().modes_by_id[keep].pending)
+    assert.is_true(nodes.revive_mode_keep_revive_button.TouchEnabled)
+    assert.is_true(nodes.revive_mode_paradise_coin_button.TouchEnabled)
+    assert.are.equal(2, account_store.data["acc-1"].lifetime_revive_count)
+    commodity:complete_purchase("keep_revive", 1, player)
+    assert.are.equal(1, #receipts)
+  end)
+
+  it("玩家离场清理超时和终态待发回执且保留迟到入账", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local shop = fake:remote(Protocol.CHANNELS.SHOP)
+    local fire_client = shop.FireClient
+    local function buy(seq, id, product)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = product,
+      }))
+    end
+    shop.FireClient = function() error("offline outbox fault") end
+    buy(3, "offline-timeout", Protocol.UPGRADES.SIZE)
+    fake:advance_time(16)
+    buy(4, "offline-terminal", Protocol.UPGRADES.SPEED)
+    commodity:complete_purchase("speed", 1, player)
+    assert.is_true(has_purchase_error("send_receipt", "offline-timeout"))
+    assert.is_true(has_purchase_error("send_receipt", "offline-terminal"))
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
+    local errors = ServerApp.Host.get_account_errors().purchase
+    fake:remove_player(player)
+    shop.FireClient = fire_client
+    local rejoined = fake:make_player("acc-1")
+    fake:add_player(rejoined)
+    fake:advance_time(10)
+    assert.are.same(errors, ServerApp.Host.get_account_errors().purchase)
+    assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
+    fake:remove_player(rejoined)
+    fake:advance_time(10)
+    assert.are.same(errors, ServerApp.Host.get_account_errors().purchase)
+    rejoined = fake:make_player("acc-1")
+    fake:add_player(rejoined)
+    fake:advance_time(10)
+    assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
+    commodity:complete_purchase("size", 1, rejoined)
+    commodity:complete_purchase("size", 1, rejoined)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SIZE)
+    assert.are.same({ "offline-terminal", "offline-timeout" }, account_store.data["acc-1"].processed_request_order)
+    assert.are.equal(1, #fake:outbound(Protocol.CHANNELS.SHOP))
+  end)
+
+  it("同商品超时待发只保留最新通知而终态按请求补发", function()
+    local account_store, player = spawn_waiting_player(0, 0)
+    local commodity = fake.commodity_service
+    local shop = fake:remote(Protocol.CHANNELS.SHOP)
+    local fire_client = shop.FireClient
+    local function buy(seq, id, product)
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
+        request_id = id, product = product,
+      }))
+    end
+    shop.FireClient = function() error("outbox unavailable") end
+    buy(3, "old-size", Protocol.UPGRADES.SIZE)
+    fake:advance_time(16)
+    buy(4, "new-size", Protocol.UPGRADES.SIZE)
+    fake:advance_time(16)
+    buy(5, "old-body", Protocol.UPGRADES.SNAKE_BODY)
+    fake:advance_time(16)
+    commodity:complete_purchase("snake_body", 1, player)
+    buy(6, "new-body", Protocol.UPGRADES.SNAKE_BODY)
+    commodity:complete_purchase("snake_body", 1, player)
+    assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
+    shop.FireClient = fire_client
+    fake:advance_time(5.1)
+    fake:advance_time(5.1)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(3, #results)
+    local by_id = {}
+    for _, result in ipairs(results) do
+      local receipt = assert(Protocol.decode_payload(result.payload))
+      assert.is_nil(by_id[receipt.request_id])
+      by_id[receipt.request_id] = receipt
+    end
+    assert.is_false(by_id["new-size"].ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT, by_id["new-size"].reason)
+    assert.is_true(by_id["old-body"].ok)
+    assert.is_true(by_id["new-body"].ok)
+    assert.are.equal(1, by_id["old-body"].level)
+    assert.are.equal(2, by_id["new-body"].level)
+    assert.are.same({ "old-body", "new-body" }, account_store.data["acc-1"].processed_request_order)
+    commodity:complete_purchase("snake_body", 1, player)
+    assert.are.equal(3, #fake:outbound(Protocol.CHANNELS.SHOP))
   end)
 
   it("付费复活付款后停售发失败终态回执并恢复复活按钮", function()

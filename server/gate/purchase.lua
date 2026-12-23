@@ -16,7 +16,8 @@ local PAID_REVIVES = {
 local REJECTION_REASONS = Protocol.REJECTION_REASONS
 local DEFAULT_SHOW_TIME_S = 10
 local PAYMENT_GRACE_S = 5
-local TIMEOUT_RECEIPT_RETRY_S = 1
+local RECEIPT_RETRY_INITIAL_S = 1
+local RECEIPT_RETRY_MAX_S = 5
 local DEFAULT_MAX_ERRORS = 100
 local DEFAULT_MAX_TRACKED_RECEIPTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
 
@@ -27,6 +28,7 @@ local PHASE = {
   PERSIST_FAILED = "persist_failed",
   MANUAL_REVIEW = "manual_review",
   EXPIRED = "expired",
+  FAILED = "failed",
   COMPLETED = "completed",
 }
 
@@ -109,6 +111,17 @@ local function build_success_receipt(pending, next_level, max_level, price)
   return fields
 end
 
+---@class SnakeReceiptOutboxItem
+---@field account_id string
+---@field request_id string
+---@field player any
+---@field receipt table
+---@field is_timeout boolean
+---@field timeout_slot_key string?
+---@field retry_at_s number
+---@field retry_delay_s number
+---@field logged_error boolean
+
 ---@class SnakePurchaseOrchestrator
 ---@field _persistence SnakePersistence
 ---@field _commerce table
@@ -122,7 +135,8 @@ end
 ---@field _history table<string, table<string, table>>
 ---@field _retry table<string, table[]>
 ---@field _processing table<string, table[]>
----@field _timeout_unnotified table[]
+---@field _outbox table<string, SnakeReceiptOutboxItem>
+---@field _timeout_slot_keys table<string, string>
 ---@field _time_s number
 ---@field _receipts_sent table<string, table<string, boolean>>
 ---@field _receipt_orders table<string, string[]>
@@ -177,7 +191,8 @@ function Purchase.new(options)
     _history = {},
     _retry = {},
     _processing = {},
-    _timeout_unnotified = {},
+    _outbox = {},
+    _timeout_slot_keys = {},
     _time_s = 0,
     _receipts_sent = {},
     _receipt_orders = {},
@@ -208,7 +223,6 @@ end
 
 function Purchase:advance(delta_seconds)
   self._time_s = self._time_s + delta_seconds
-  local unnotified = self._timeout_unnotified
   ---@type table[]?
   local expired
   for _, pending in pairs(self._pending) do
@@ -226,30 +240,26 @@ function Purchase:advance(delta_seconds)
         local receipt = build_failure_receipt(
           pending.account_id, pending.request_id, pending.quote, REJECTION_REASONS.PURCHASE_TIMEOUT
         )
-        if not self:_emit_receipt(pending.player, receipt, true) and self._send_receipt ~= nil then
-          if #unnotified >= self._max_errors then
-            table.remove(unnotified, 1)
-          end
-          unnotified[#unnotified + 1] = {
-            player = pending.player, receipt = receipt, retry_at_s = self._time_s + TIMEOUT_RECEIPT_RETRY_S,
-          }
-        end
+        self:_emit_receipt(pending.player, receipt, true)
       end
     end
   end
-  for index = #unnotified, 1, -1 do
-    local item = unnotified[index]
-    if item ~= nil and self._time_s >= item.retry_at_s then
-      item.retry_at_s = math.huge
-      if self:_emit_receipt(item.player, item.receipt, true) then
-        for current = #unnotified, 1, -1 do
-          if unnotified[current] == item then
-            table.remove(unnotified, current)
-            break
-          end
-        end
-      else
-        item.retry_at_s = self._time_s + TIMEOUT_RECEIPT_RETRY_S
+  if next(self._outbox) == nil then
+    return
+  end
+  ---@type string[]?
+  local due
+  for key, item in pairs(self._outbox) do
+    if self._time_s >= item.retry_at_s then
+      due = due or {}
+      due[#due + 1] = key
+    end
+  end
+  if due ~= nil then
+    for _, key in ipairs(due) do
+      local item = self._outbox[key]
+      if item ~= nil and self._time_s >= item.retry_at_s then
+        self:_send_outbox_item(key, item)
       end
     end
   end
@@ -282,33 +292,94 @@ function Purchase:_mark_receipt_sent(account_id, request_id)
   end
 end
 
+local function outbox_key(account_id, request_id)
+  return account_id .. "\0" .. request_id
+end
+
+function Purchase:_remove_outbox_item(key)
+  local item = self._outbox[key]
+  if item ~= nil then
+    local slot = item.timeout_slot_key
+    if slot ~= nil and self._timeout_slot_keys[slot] == key then
+      self._timeout_slot_keys[slot] = nil
+    end
+    self._outbox[key] = nil
+  end
+end
+
+function Purchase:_send_outbox_item(key, item)
+  if self:_has_sent_receipt(item.account_id, item.request_id) then
+    self:_remove_outbox_item(key)
+    return true
+  end
+  if item.retry_at_s == math.huge or self._send_receipt == nil then
+    return false
+  end
+  item.retry_at_s = math.huge
+  local called, sent, err = pcall(self._send_receipt, item.player, deep_copy(item.receipt))
+  if called and sent == true then
+    if not item.is_timeout then
+      self:_mark_receipt_sent(item.account_id, item.request_id)
+    end
+    if self._outbox[key] == item then
+      self:_remove_outbox_item(key)
+    end
+    return true
+  end
+  if self._outbox[key] ~= item then
+    return false
+  end
+  if not item.logged_error then
+    local detail = called and err or sent
+    self:_record_error("send_receipt", item.account_id, item.request_id, detail or "receipt_send_failed", {
+      product = item.receipt.product or item.receipt.mode,
+    })
+    item.logged_error = true
+  end
+  if called and err == "invalid_player" then
+    self:_remove_outbox_item(key)
+    return false
+  end
+  item.retry_at_s = self._time_s + item.retry_delay_s
+  item.retry_delay_s = math.min(item.retry_delay_s * 2, RECEIPT_RETRY_MAX_S)
+  return false
+end
+
 function Purchase:_emit_receipt(player, fields, is_timeout_notice)
   if player == nil or fields == nil or self._send_receipt == nil then
     return false
   end
   local account_id, request_id = fields.account_id, fields.request_id
+  local key = outbox_key(account_id, request_id)
   if self:_has_sent_receipt(account_id, request_id) then
+    self:_remove_outbox_item(key)
     return true
   end
-  local called, sent, err = pcall(self._send_receipt, player, deep_copy(fields))
-  if not called or sent ~= true then
-    local detail = called and err or sent
-    self:_record_error("send_receipt", account_id, request_id, detail or "receipt_send_failed", {
-      product = fields.product or fields.mode,
-    })
-    return false
+  local existing = self._outbox[key]
+  if existing ~= nil and not existing.is_timeout then
+    return self:_send_outbox_item(key, existing)
   end
-  if not is_timeout_notice then
-    self:_mark_receipt_sent(account_id, request_id)
+  local slot
+  if is_timeout_notice then
+    slot = outbox_key(account_id, fields.product or fields.mode)
+    local old_key = self._timeout_slot_keys[slot]
+    if old_key ~= nil and old_key ~= key then
+      self:_remove_outbox_item(old_key)
+    end
   end
-  return true
-end
-
-function Purchase:_emit_completion_receipt(pending, receipt)
-  pending.unsent_receipt = nil
-  if not self:_emit_receipt(pending.player, receipt) then
-    pending.unsent_receipt = receipt
+  self:_remove_outbox_item(key)
+  local item = {
+    account_id = account_id, request_id = request_id, player = player,
+    receipt = deep_copy(fields), is_timeout = is_timeout_notice == true,
+    timeout_slot_key = slot, retry_at_s = self._time_s,
+    retry_delay_s = RECEIPT_RETRY_INITIAL_S,
+    logged_error = existing ~= nil and existing.logged_error,
+  }
+  self._outbox[key] = item
+  if slot ~= nil then
+    self._timeout_slot_keys[slot] = key
   end
+  return self:_send_outbox_item(key, item)
 end
 
 function Purchase:_validate_goods(product, expected_price, currency)
@@ -456,6 +527,7 @@ function Purchase:request_purchase(player, account_id, message)
   end
 
   if self:_has_sent_receipt(account_id, request_id)
+    or self._outbox[outbox_key(account_id, request_id)] ~= nil
     or self._persistence:get_receipt(account_id, request_id) ~= nil
   then
     return true, REJECTION_REASONS.DUPLICATE
@@ -500,11 +572,17 @@ function Purchase:request_purchase(player, account_id, message)
     reason = called and (reason or "charge_failed") or REJECTION_REASONS.INVALID_STATE
     self:_record_error(stage, account_id, request_id, called and (detail or reason) or prepared, pending)
     if pending.phase == PHASE.VALIDATING or pending.phase == PHASE.AWAITING_CHARGE or pending.phase == PHASE.EXPIRED then
+      pending.phase = PHASE.FAILED
       self:_release(pending)
       history = self._history[account_id]
       local raw_goods_id = pending.raw_goods_id
       if raw_goods_id ~= nil and history ~= nil and history[raw_goods_id] == pending then
-        rawset(history, raw_goods_id, previous)
+        if previous ~= nil and (previous.phase == PHASE.EXPIRED
+          or (previous.phase == PHASE.AWAITING_CHARGE and self._time_s < previous.deadline_s)) then
+          rawset(history, raw_goods_id, previous)
+        else
+          rawset(history, raw_goods_id, nil)
+        end
       end
       if not pending.timeout_notified then
         local quote = pending.quote or { product = product, entity_id = Protocol.LIMITS.MIN_ENTITY_ID }
@@ -621,7 +699,7 @@ function Purchase:_persist_and_commit(pending)
     return false, sync_err
   end
   pending.phase = PHASE.COMPLETED
-  self:_emit_completion_receipt(pending, receipt)
+  self:_emit_receipt(pending.player, receipt)
   return true, "completed"
 end
 
@@ -646,7 +724,7 @@ function Purchase:_complete(pending)
       return false, pending.last_error
     end
     pending.phase = PHASE.COMPLETED
-    self:_emit_completion_receipt(pending, result)
+    self:_emit_receipt(pending.player, result)
     return true, "completed"
   end
   quote.entity_id = quote.entity_id or pending.quote.entity_id
@@ -688,7 +766,7 @@ function Purchase:_process(pending, retry)
       self._retry[account_id] = retries
       retries[#retries + 1] = pending
     elseif pending.phase == PHASE.MANUAL_REVIEW then
-      self:_emit_completion_receipt(pending, build_failure_receipt(
+      self:_emit_receipt(pending.player, build_failure_receipt(
         account_id, pending.request_id, pending.quote, pending.last_error or err
       ))
     end
@@ -722,9 +800,11 @@ function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num, pla
     return false, "invalid_goods_num"
   end
   if pending.phase ~= PHASE.AWAITING_CHARGE and pending.phase ~= PHASE.EXPIRED then
-    if pending.unsent_receipt ~= nil then
-      pending.player = player or pending.player
-      self:_emit_completion_receipt(pending, pending.unsent_receipt)
+    local key = outbox_key(account_id, pending.request_id)
+    local item = self._outbox[key]
+    if item ~= nil and not item.is_timeout then
+      item.player = player or item.player
+      self:_send_outbox_item(key, item)
     end
     return true, REJECTION_REASONS.DUPLICATE
   end
@@ -747,6 +827,11 @@ function Purchase:retry_pending(account_id)
 end
 
 function Purchase:cancel_pending(account_id)
+  for key, item in pairs(self._outbox) do
+    if item.account_id == account_id then
+      self:_remove_outbox_item(key)
+    end
+  end
   local pending = self._pending[account_id]
   if pending ~= nil and (pending.phase == PHASE.AWAITING_CHARGE or pending.phase == PHASE.VALIDATING) then
     pending.phase = PHASE.EXPIRED
@@ -761,7 +846,8 @@ function Purchase:dispose()
   self._history = {}
   self._retry = {}
   self._processing = {}
-  self._timeout_unnotified = {}
+  self._outbox = {}
+  self._timeout_slot_keys = {}
   self._receipts_sent = {}
   self._receipt_orders = {}
   self._arena = nil
