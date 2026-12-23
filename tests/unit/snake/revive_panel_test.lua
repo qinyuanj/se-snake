@@ -313,7 +313,6 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("待确认", button_label(card_button).Text)
     assert.are.equal("6.0s", countdown_node.Text)
 
-    -- 非匹配 request_id 回执不得解锁按钮或修改等级。
     assert.is_false(panel:apply_receipt({
       type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
       request_id = "wrong-buy-req",
@@ -347,7 +346,6 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("可复活", factory.nodes.revive_mode_free_status.Text)
     assert.are.equal("购买成功", factory.nodes.revive_feedback_text.Text)
 
-    -- 同 tick 或更早的旧快照不得覆盖刚确认的回执等级与减时后倒计时。
     panel:Update(make_snapshot({
       tick = 100,
       gold_beans = 20,

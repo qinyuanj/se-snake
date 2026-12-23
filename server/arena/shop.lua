@@ -90,7 +90,6 @@ function Shop.quote(state, account_id, product)
   return result
 end
 
--- 在核心内存中执行发货；失败时返回拒绝结果且不修改任何状态。
 ---@param state SimulationState
 ---@param account_id string
 ---@param product any

@@ -407,7 +407,6 @@ function Persistence:get_account_context(account_id)
   if context == nil then
     return nil
   end
-  -- 写前失败的复活计数尚未进入 record；重载时保留待补写增量。
   for _, entry in pairs(self._pending_leaderboard_deltas) do
     if entry.account_id == account_id and record.processed_leaderboard_deltas[entry.delta_id] == nil then
       if entry.board == Protocol.LEADERBOARD_BOARDS.REVIVES then

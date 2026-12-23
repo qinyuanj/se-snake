@@ -1,4 +1,3 @@
--- 复活等待与复活商城自测：阵亡后倒计时、商城条目与购买禁用态。
 ---@type any
 local RunService = game:GetService("RunService")
 if RunService == nil or not RunService:IsStudio() then return end
