@@ -66,6 +66,7 @@ local MIN_FONT_SIZE = 12
 ---@field button ClientReviveNodeAdapter
 
 ---@class ClientRevivePanel
+---@field _mode_visible boolean?
 ---@field _factory ClientReviveUiFactory
 ---@field _model ClientReviveModel
 ---@field _on_revive (fun(mode: string))?
@@ -105,7 +106,7 @@ end
 ---@param panel ClientRevivePanel
 ---@param view table
 local function apply_view(panel, view)
-  local visible = view.visible
+  local visible = view.visible and panel._mode_visible ~= false
   panel._root:set_visible(visible)
   panel._modal_mask:set_visible(visible)
   panel._modal_bg:set_visible(visible)
@@ -135,7 +136,7 @@ local function apply_view(panel, view)
     button:set_text(entry.label)
     button:set_visible(visible)
     if button.set_disabled ~= nil then
-      button:set_disabled(not entry.enabled)
+      button:set_disabled(not visible or not entry.enabled)
     end
   end
 
@@ -155,7 +156,7 @@ local function apply_view(panel, view)
     button:set_text(entry.status_text)
     button:set_visible(visible)
     if button.set_disabled ~= nil then
-      button:set_disabled(not entry.enabled)
+      button:set_disabled(not visible or not entry.enabled)
     end
   end
 end
@@ -337,7 +338,7 @@ function RevivePanel:Init()
       button:on_click(function()
         ---@type table?
         local entry = self._model:view().modes_by_id[mode_id]
-        if entry ~= nil and entry.enabled and self._on_revive ~= nil then
+        if self._mode_visible ~= false and entry ~= nil and entry.enabled and self._on_revive ~= nil then
           self._on_revive(mode_id)
         end
       end)
@@ -442,7 +443,7 @@ function RevivePanel:Init()
       button:on_click(function()
         ---@type table?
         local entry = self._model:view().shop_by_id[product_id]
-        if entry ~= nil and entry.enabled and self._on_purchase ~= nil then
+        if self._mode_visible ~= false and entry ~= nil and entry.enabled and self._on_purchase ~= nil then
           self._on_purchase(product_id)
         end
       end)
@@ -764,6 +765,11 @@ end
 ---@return table
 function RevivePanel:view()
   return self._model:view()
+end
+
+function RevivePanel:set_visible(visible)
+  self._mode_visible = visible
+  apply_view(self, self._model:view())
 end
 
 return RevivePanel

@@ -2,6 +2,7 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.arena_panels.read_only")
 local ColorConfig = require("client.arena_panels.color_config")
+local Spoke = require("common.packages.spoke.api")
 
 local LIMITS = Protocol.LIMITS
 local PLAYER_KIND = Protocol.ENTITY_KINDS.PLAYER
@@ -63,8 +64,13 @@ end
 
 local function refresh_view(model)
   local backing = model._backing
-  local pending = backing.pending_color_index
-  local confirmed = backing.confirmed_color_index
+  local pending = model._pending_state:now()
+  local confirmed = model._confirmed_state:now()
+  if backing.pending_color_index == pending and backing.confirmed_color_index == confirmed then
+    return
+  end
+  backing.pending_color_index = pending
+  backing.confirmed_color_index = confirmed
   local selected = pending
   if selected == nil then
     selected = confirmed
@@ -91,6 +97,8 @@ end
 ---@field _color_backings table[]
 ---@field _view table
 ---@field _local_account_id string?
+---@field _pending_state SpokeState
+---@field _confirmed_state SpokeState
 local ColorModel = {}
 ColorModel.__index = ColorModel
 
@@ -131,9 +139,47 @@ function ColorModel.new(options)
     _color_backings = color_backings,
     _view = ReadOnly.wrap(backing),
     _local_account_id = local_account_id,
+    _pending_state = Spoke.State.new(),
+    _confirmed_state = Spoke.State.new(),
   }, ColorModel)
   refresh_view(self)
   return self
+end
+
+local function confirm(model, index)
+  model._confirmed_state:set(index)
+  if model._pending_state:now() == index then
+    model._pending_state:set(nil)
+  end
+end
+
+function ColorModel:attach_spoke(builder, visible, project_visibility, project_status, project_selection, project_enabled)
+  local shown = builder:call(Spoke.Memo.new(function(memo)
+    return memo:d(visible) and memo:d(self._confirmed_state) == nil
+  end))
+  local status = builder:call(Spoke.Memo.new(function(memo)
+    local pending = memo:d(self._pending_state)
+    local confirmed = memo:d(self._confirmed_state)
+    return pending and ColorConfig.STATUS_PENDING or ColorConfig.CONFIRMED_TEXT[confirmed] or ColorConfig.STATUS_PROMPT
+  end))
+  local selection = builder:call(Spoke.Memo.new(function(memo)
+    return memo:d(self._pending_state) or memo:d(self._confirmed_state)
+  end))
+  local enabled = builder:call(Spoke.Memo.new(function(memo)
+    return memo:d(shown) == true and memo:d(self._pending_state) == nil
+  end))
+  builder:call(Spoke.Effect.new(function(effect)
+    project_visibility(effect:d(shown) == true)
+  end))
+  builder:call(Spoke.Effect.new(function(effect)
+    project_status(effect:d(status) or ColorConfig.STATUS_PROMPT)
+  end))
+  builder:call(Spoke.Effect.new(function(effect)
+    project_selection(effect:d(selection))
+  end))
+  builder:call(Spoke.Effect.new(function(effect)
+    project_enabled(effect:d(enabled) == true)
+  end))
 end
 
 ---@param source table?
@@ -144,12 +190,7 @@ function ColorModel:update(source)
     and snake.kind == PLAYER_KIND
     and is_integer_in_range(snake.color_index, LIMITS.MIN_COLOR_INDEX, LIMITS.MAX_COLOR_INDEX)
   then
-    local backing = self._backing
-    local confirmed = snake.color_index
-    backing.confirmed_color_index = confirmed
-    if backing.pending_color_index == confirmed then
-      backing.pending_color_index = nil
-    end
+    Spoke.batch(confirm, self, snake.color_index)
   end
   refresh_view(self)
   return self._view
@@ -159,15 +200,14 @@ end
 ---@param request_id string
 ---@return boolean
 function ColorModel:begin_select(color_index, request_id)
-  local backing = self._backing
-  if not backing.visible
-    or backing.pending_color_index ~= nil
+  if self._confirmed_state:now() ~= nil
+    or self._pending_state:now() ~= nil
     or not valid_request_id(request_id)
     or not is_integer_in_range(color_index, LIMITS.MIN_COLOR_INDEX, LIMITS.MAX_COLOR_INDEX)
   then
     return false
   end
-  backing.pending_color_index = color_index
+  Spoke.batch(self._pending_state.set, self._pending_state, color_index)
   refresh_view(self)
   return true
 end

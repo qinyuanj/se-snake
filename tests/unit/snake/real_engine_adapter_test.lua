@@ -706,7 +706,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(final_result.ok)
   end)
 
-  local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq, state)
+  local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq, state, held_skill)
     local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
       tick = (seq or 1) * Protocol.SNAPSHOT.INTERVAL_TICKS,
       snakes = {
@@ -719,7 +719,7 @@ describe("真实引擎宿主接入与入口启动", function()
           y_m = y_m,
           heading_rad = 0,
           score = 5,
-          held_skill = nil,
+          held_skill = held_skill,
           segments = {},
           attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
           buffs = {
@@ -939,7 +939,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(1, #engine.joysticks)
     local joystick = engine.joysticks[1]
     assert.are.equal("EUIImage", joystick.unit_type, "摇杆底圆必须用可绘制、可命中的 EUIImage")
-    assert.is_true(joystick.TouchEnabled)
+    assert.is_false(joystick.TouchEnabled)
     assert.is_true(joystick.SwallowTouchEnabled)
     local knob = assert(find_node(engine, "joystick_move_knob"))
     assert.are.equal(joystick, knob.Parent)
@@ -952,6 +952,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(1, enter_count)
     push_known_snake_snapshot(fake, 0, 0)
     assert.is_true(joystick.Visible)
+    assert.is_true(joystick.TouchEnabled)
 
     local function last_direction()
       for i = #sent, 1, -1 do
@@ -1147,9 +1148,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     local text_write_counts = {}
-    local hud_view_calls = 0
     local raw_create_unit = _G.World.CreateUnit
-    local raw_hud_new = UiKit.HudPanel.new
     _G.World.CreateUnit = function(world, unit_type, values)
       local node = raw_create_unit(world, unit_type, values)
       if type(node) ~= "table" or type(values) ~= "table" or values.Name ~= "btn_cast_skill_text" then
@@ -1176,20 +1175,10 @@ describe("真实引擎宿主接入与入口启动", function()
       end
       return proxy
     end
-    UiKit.HudPanel.new = function(factory)
-      local panel = raw_hud_new(factory)
-      local raw_view = panel.view
-      panel.view = function(self, ...)
-        hud_view_calls = hud_view_calls + 1
-        return raw_view(self, ...)
-      end
-      return panel
-    end
     local init_ok, init_result = pcall(function()
       return ClientApp.Bootstrap.init({ auto_mount = true })
     end)
     _G.World.CreateUnit = raw_create_unit
-    UiKit.HudPanel.new = raw_hud_new
     assert.is_true(init_ok, tostring(init_result))
     assert.is_true(init_result)
     local skill_button = assert(find_node(engine, "btn_cast_skill"))
@@ -1255,13 +1244,11 @@ describe("真实引擎宿主接入与入口启动", function()
       fake:advance_frame(FIXED_STEP_S)
     end
 
-    local base_views = hud_view_calls
     local base_writes = text_writes()
     for _ = 1, 3 do
       send_skill_snapshot(nil)
       assert.is_false(skill_button.TouchEnabled)
       assert.are.equal("无技能", skill_label.Text)
-      assert.are.equal(base_views, hud_view_calls)
       assert.are.equal(base_writes, text_writes())
     end
 
@@ -1278,34 +1265,28 @@ describe("真实引擎宿主接入与入口启动", function()
       { skill = Protocol.SKILLS.DISGUISE_MINE, name = "伪装地雷" },
     }
     for _, case in ipairs(cases) do
-      local before_views = hud_view_calls
       local before_writes = text_writes()
       send_skill_snapshot(case.skill)
       assert.is_true(skill_button.TouchEnabled, case.name)
       assert.are.equal("释放\n" .. case.name, skill_label.Text)
-      assert.are.equal(before_views + 1, hud_view_calls, case.name)
       assert.are.equal(before_writes + 1, text_writes(), case.name)
       for _ = 1, 2 do
         send_skill_snapshot(case.skill)
         assert.is_true(skill_button.TouchEnabled, case.name)
         assert.are.equal("释放\n" .. case.name, skill_label.Text)
-        assert.are.equal(before_views + 1, hud_view_calls, case.name)
         assert.are.equal(before_writes + 1, text_writes(), case.name)
       end
     end
 
-    local clear_views = hud_view_calls
     local clear_writes = text_writes()
     send_skill_snapshot(nil)
     assert.is_false(skill_button.TouchEnabled)
     assert.are.equal("无技能", skill_label.Text)
-    assert.are.equal(clear_views, hud_view_calls)
     assert.are.equal(clear_writes + 1, text_writes())
     for _ = 1, 2 do
       send_skill_snapshot(nil)
       assert.is_false(skill_button.TouchEnabled)
       assert.are.equal("无技能", skill_label.Text)
-      assert.are.equal(clear_views, hud_view_calls)
       assert.are.equal(clear_writes + 1, text_writes())
     end
   end)
@@ -1605,11 +1586,80 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(joystick.Visible, "入场后应显示摇杆")
   end)
 
-  it("摇杆显隐写入异常后下行继续投影并更新界面", function()
+  it("五态互斥并禁用模态期间的战斗触控", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local original_flag = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true })
+    Kernel.DevConfig.GM_ENABLED = original_flag
+    assert.is_true(ok, err)
+    local joystick = assert(find_node(engine, "joystick_move"))
+    local skill = assert(find_node(engine, "btn_cast_skill"))
+    local leaderboard = assert(find_node(engine, "btn_toggle_leaderboard"))
+    local gm = assert(find_node(engine, "gm_toggle"))
+    local modal_names = { "color_modal_mask", "revive_modal_mask", "hud_card_bg", "leaderboard_modal_mask", "gm_drawer" }
+    local sent = {}
+    fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Connect(function(_, payload)
+      sent[#sent + 1] = assert(Protocol.decode(payload)).type
+    end)
+    local nodes = #engine.nodes
+    local function assert_mode(expected)
+      for index, name in ipairs(modal_names) do
+        assert.are.equal(index == expected, assert(find_node(engine, name)).Visible, name)
+      end
+      assert.are.equal(expected == 3, joystick.Visible)
+      assert.are.equal(expected == 3, joystick.TouchEnabled)
+      assert.are.equal(expected == 3, skill.Visible)
+      assert.are.equal(expected == 3, skill.TouchEnabled)
+      if expected ~= 3 then
+        local commands_before = #sent
+        joystick.OnTouchBegan:Fire({ TouchID = 42, BeganPosition = { x = 0, y = 0 } })
+        joystick.OnTouchMoved:Fire({ TouchID = 42, MovedPosition = { x = 200, y = 0 } })
+        skill.OnClicked:Fire(fake.local_player)
+        assert.are.equal(commands_before, #sent)
+      end
+    end
+
+    assert_mode(1)
+    push_known_snake_snapshot(fake, 0, 0, false, 1, nil, Protocol.SKILLS.INK_BOMB)
+    assert_mode(3)
+    gm.OnClicked:Fire(fake.local_player)
+    assert_mode(5)
+    leaderboard.OnClicked:Fire(fake.local_player)
+    assert_mode(4)
+    gm.OnClicked:Fire(fake.local_player)
+    assert_mode(4)
+    push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+    assert_mode(2)
+    leaderboard.OnClicked:Fire(fake.local_player)
+    assert_mode(2)
+    push_known_snake_snapshot(fake, 0, 0, false, 3, nil, Protocol.SKILLS.INK_BOMB)
+    assert_mode(3)
+    assert.are.equal(nodes, #engine.nodes)
+  end)
+
+  it("摇杆显隐与 HUD 文案写入失败后，同值快照仍重试并分发", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
     local joystick = assert(find_node(engine, "joystick_move"))
+    local score = assert(find_node(engine, "stat_score_value"))
+    local old_score = score.Text
+    score.Text = nil
+    local score_writes = 0
+    setmetatable(score, {
+      __index = { Text = old_score },
+      __newindex = function(node, key, value)
+        if key == "Text" then
+          score_writes = score_writes + 1
+          if score_writes == 1 then
+            error("引擎拒绝文案写入")
+          end
+        end
+        rawset(node, key, value)
+      end,
+    })
     assert.is_false(joystick.Visible)
     joystick.Visible = nil
     local writes = 0
@@ -1631,9 +1681,13 @@ describe("真实引擎宿主接入与入口启动", function()
 
     push_known_snake_snapshot(fake, 10, 20, false, 1)
     assert.are.equal(1, writes)
+    assert.are.equal(1, score_writes)
+    assert.are.equal(old_score, score.Text)
     assert.are.same({ 1 }, received)
     push_known_snake_snapshot(fake, 11, 20, false, 2)
     assert.are.equal(2, writes)
+    assert.are.equal(2, score_writes)
+    assert.are.equal("5", score.Text)
     assert.are.same({ 1, 2 }, received)
     assert.is_true(joystick.Visible)
   end)

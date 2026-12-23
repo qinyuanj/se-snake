@@ -5,6 +5,8 @@ local ColorModel = require("client.arena_panels.color_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
 local Tokens = require("client.arena_panels.ui_tokens")
+local PanelRuntime = require("client.arena_panels.panel_runtime")
+local Spoke = require("common.packages.spoke.api")
 
 local COLOR_COUNT = ColorConfig.COLOR_COUNT
 local COLORS = ColorConfig.COLORS
@@ -31,8 +33,8 @@ local PORTRAIT_COLUMNS = 3
 ---@class ClientColorNodeAdapter
 ---@field set_text fun(self: ClientColorNodeAdapter, text: string)
 ---@field set_color (fun(self: ClientColorNodeAdapter, r: integer, g: integer, b: integer))?
----@field set_rgba (fun(self: ClientColorNodeAdapter, rgba: table))?
 ---@field set_visible fun(self: ClientColorNodeAdapter, visible: boolean)
+---@field set_rgba (fun(self: ClientColorNodeAdapter, rgba: table))?
 ---@field set_position fun(self: ClientColorNodeAdapter, x: number, y: number)
 ---@field set_size fun(self: ClientColorNodeAdapter, width: number, height: number)
 ---@field set_font_size fun(self: ClientColorNodeAdapter, size: integer)
@@ -55,6 +57,10 @@ local PORTRAIT_COLUMNS = 3
 ---@field _model ClientColorModel
 ---@field _on_select (fun(color_index: integer))?
 ---@field _initialized boolean
+---@field _spoke_attached boolean?
+---@field _visible SpokeState
+---@field _width SpokeState
+---@field _height SpokeState
 ---@field _modal_mask ClientColorNodeAdapter
 ---@field _modal_bg ClientColorNodeAdapter
 ---@field _title ClientColorNodeAdapter
@@ -81,37 +87,19 @@ local function require_node(node, name)
 end
 
 ---@param panel ClientColorPanel
----@param view table
-local function apply_view(panel, view)
-  local visible = view.visible
+---@param visible boolean
+local function project_visibility(panel, visible)
   panel._modal_mask:set_visible(visible)
   panel._modal_bg:set_visible(visible)
   panel._title:set_visible(visible)
   panel._hint:set_visible(visible)
-  panel._status:set_text(view.status_text)
   panel._status:set_visible(visible)
   local options = panel._options
-  local colors = view.colors
   for i = 1, #options do
     local option = options[i]
-    local entry = colors[i]
     option.card:set_visible(visible)
-    if option.card.set_rgba ~= nil then
-      if entry.selected then
-        option.card:set_rgba(Tokens.COLOR.CARD_SELECTED)
-      else
-        option.card:set_rgba(Tokens.COLOR.CARD_CREAM)
-      end
-    end
     option.swatch:set_visible(visible)
-    if option.swatch.set_disabled ~= nil then
-      option.swatch:set_disabled(not entry.enabled)
-    end
-    option.button:set_text(entry.label)
     option.button:set_visible(visible)
-    if option.button.set_disabled ~= nil then
-      option.button:set_disabled(not entry.enabled)
-    end
   end
 end
 
@@ -138,6 +126,9 @@ function ColorPanel.new(factory, options)
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
     _options = {},
+    _visible = Spoke.State.new(true),
+    _width = Spoke.State.new(0),
+    _height = Spoke.State.new(0),
   }, ColorPanel)
 end
 
@@ -253,7 +244,7 @@ function ColorPanel:Init()
     local function trigger_select()
       ---@type table?
       local entry = self._model:view().colors[color_index]
-      if entry ~= nil and entry.enabled and self._on_select ~= nil then
+      if self._visible:now() and entry ~= nil and entry.enabled and self._on_select ~= nil then
         self._on_select(color_index)
       end
     end
@@ -281,7 +272,7 @@ function ColorPanel:Update(source)
     error("ColorPanel 需先调用 Init", 2)
   end
   local view = self._model:update(source)
-  apply_view(self, view)
+  PanelRuntime.ensure_attached(self)
   return view
 end
 
@@ -292,11 +283,17 @@ function ColorPanel:begin_select(color_index, request_id)
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
-  local ok = self._model:begin_select(color_index, request_id)
-  if ok then
-    apply_view(self, self._model:view())
+  if not self._visible:now() or not self._model:begin_select(color_index, request_id) then
+    return false
   end
-  return ok
+  PanelRuntime.ensure_attached(self)
+  return true
+end
+
+function ColorPanel:set_visible(visible)
+  assert(self._initialized, "ColorPanel 需先调用 Init")
+  self._visible:set(visible == true)
+  PanelRuntime.ensure_attached(self)
 end
 
 ---@param sw number
@@ -309,6 +306,12 @@ function ColorPanel:Relayout(sw, sh)
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
+  Spoke.batch(PanelRuntime.set_resolution, self, sw, sh)
+  PanelRuntime.ensure_attached(self)
+  return true
+end
+
+local function relayout(self, sw, sh)
   if self._factory.set_layout_size ~= nil then
     self._factory:set_layout_size(sw, sh)
   end
@@ -402,6 +405,53 @@ function ColorPanel:Relayout(sw, sh)
   status_node:set_size(inner_width, status_height)
   status_node:set_font_size(status_font)
   return true
+end
+
+---@param builder ClientPanelScope
+function ColorPanel:attach_spoke(builder)
+  assert(self._initialized and not self._spoke_attached)
+  self._spoke_attached = true
+  ---@type integer?
+  local previous
+  self._model:attach_spoke(builder, self._visible, function(visible)
+    project_visibility(self, visible)
+  end, function(text)
+    self._status:set_text(text)
+  end, function(selected)
+    if previous == selected then
+      return
+    end
+    if previous ~= nil then
+      local option = assert(self._options[previous])
+      local card = option.card
+      if card.set_rgba ~= nil then
+        card:set_rgba(Tokens.COLOR.CARD_CREAM)
+      end
+    end
+    previous = selected
+    if selected ~= nil then
+      local option = assert(self._options[selected])
+      local card = option.card
+      if card.set_rgba ~= nil then
+        card:set_rgba(Tokens.COLOR.CARD_SELECTED)
+      end
+    end
+  end, function(enabled)
+    for _, option in ipairs(self._options) do
+      if option.swatch.set_disabled ~= nil then
+        option.swatch:set_disabled(not enabled)
+      end
+      if option.button.set_disabled ~= nil then
+        option.button:set_disabled(not enabled)
+      end
+    end
+  end)
+  builder:call(Spoke.Effect.new(function(effect)
+    local width, height = effect:d(self._width), effect:d(self._height)
+    if valid_resolution(width) and valid_resolution(height) then
+      relayout(self, width, height)
+    end
+  end))
 end
 
 ---@return table

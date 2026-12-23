@@ -3,6 +3,7 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.arena_panels.read_only")
 local HudConfig = require("client.arena_panels.hud_config")
+local Spoke = require("common.packages.spoke.api")
 
 local LIMITS = Protocol.LIMITS
 local MAX_TIER = LIMITS.MAX_TIER
@@ -62,6 +63,10 @@ local EMPTY_BUFFS = {
 ---@field _debuff_backings table
 ---@field _protection_backing table
 ---@field _view table
+---@field _has_snake SpokeState
+---@field _stats SpokeState[]
+---@field _held_skill SpokeState
+---@field _statuses SpokeState[]
 local HudModel = {}
 HudModel.__index = HudModel
 
@@ -161,6 +166,17 @@ local function write_mud_status(backing, active)
   backing.text = slowed and MUD_SLOWED_TEXT or MUD_CLEAR_TEXT
 end
 
+local function tier_text(value)
+  return TIER_TEXT[value] or tostring(value)
+end
+
+local function segment_text(value)
+  return SEGMENT_TEXT[value] or tostring(value)
+end
+
+---@type (fun(value: number): string)[]
+local STAT_TEXT = { score_text, segment_text, tier_text, tier_text, tier_text }
+
 ---@return ClientHudModel
 function HudModel.new()
   local attribute_backing = {}
@@ -211,55 +227,116 @@ function HudModel.new()
     _debuff_backings = debuff_backings,
     _protection_backing = protection_backing,
     _view = ReadOnly.wrap(backing),
+    _has_snake = Spoke.State.new(false),
+    _stats = { Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0) },
+    _held_skill = Spoke.State.new(),
+    _statuses = {
+      Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0),
+      Spoke.State.new(false), Spoke.State.new(0),
+    },
   }, HudModel)
+end
+
+local function update_states(model, snake)
+  local attributes = snake and snake.attributes or EMPTY_ATTRIBUTES
+  local buffs = snake and snake.buffs or EMPTY_BUFFS
+  local segments = snake and snake.segments
+  local stats = model._stats
+  local statuses = model._statuses
+  model._has_snake:set(snake ~= nil)
+  stats[1]:set(snake and snake.score or 0)
+  stats[2]:set(type(segments) == "table" and #segments or 0)
+  stats[3]:set(attributes.speed_tier or 0)
+  stats[4]:set(attributes.size_tier or 0)
+  stats[5]:set(attributes.magnet_tier or 0)
+  model._held_skill:set(snake and snake.held_skill)
+  statuses[1]:set(math.max(0, buffs.speed_boots_ticks or 0))
+  statuses[2]:set(math.max(0, buffs.giantize_ticks or 0))
+  statuses[3]:set(math.max(0, buffs.vacuum_ticks or 0))
+  statuses[4]:set(math.max(0, buffs.golden_bell_ticks or 0))
+  statuses[5]:set(buffs.mud_slowed == true)
+  statuses[6]:set(math.max(0, buffs.protection_ticks or 0))
+end
+
+function HudModel:attach_spoke(builder, project_stat, project_skill, project_status, project_status_mask)
+  for index, state in ipairs(self._stats) do
+    local format = assert(STAT_TEXT[index])
+    builder:call(Spoke.Effect.new(function(effect)
+      project_stat(index, format(effect:d(state)))
+    end))
+  end
+  builder:call(Spoke.Effect.new(function(effect)
+    local skill = effect:d(self._held_skill)
+    project_skill(effect, skill and (HudConfig.SKILL_NAMES[skill] or skill), skill and HudConfig.SKILL_ICONS[skill])
+  end))
+  for index, state in ipairs(self._statuses) do
+    local text = builder:call(Spoke.Memo.new(function(memo)
+      local value = memo:d(state)
+      if index == 5 then
+        return value and MUD_SLOWED_TEXT or nil
+      end
+      return value > 0 and duration_text(math.ceil(value * 10 / TICK_RATE)) or nil
+    end))
+    builder:call(Spoke.Effect.new(function(effect)
+      project_status(index, effect:d(text))
+    end))
+  end
+  local active_rows = builder:call(Spoke.Memo.new(function(memo)
+    local mask = 0
+    for index, state in ipairs(self._statuses) do
+      local value = memo:d(state)
+      if value == true or (type(value) == "number" and value > 0) then
+        mask = mask | (1 << (index - 1))
+      end
+    end
+    return mask
+  end))
+  project_status_mask(active_rows)
 end
 
 ---@param source table?
 ---@return table
 function HudModel:update(source)
+  Spoke.batch(update_states, self, find_local_snake(source))
+  return self:view()
+end
+
+---@return table
+function HudModel:view()
   local backing = self._backing
   local attribute_backing = self._attribute_backing
   local buff_backings = self._buff_backings
   local debuff_backings = self._debuff_backings
   local protection_backing = self._protection_backing
-  local snake = find_local_snake(source)
-  if snake == nil then
-    backing.has_snake = false
-    backing.score = 0
-    backing.score_text = SCORE_TEXT[0]
-    backing.segment_count = 0
-    backing.segment_count_text = SEGMENT_TEXT[0]
-    backing.held_skill = nil
-    backing.held_skill_name = nil
-    backing.held_skill_icon = nil
-    reset_attributes(attribute_backing)
-    write_duration_status(buff_backings.speed_boots, 0)
-    write_duration_status(buff_backings.giantize, 0)
-    write_duration_status(buff_backings.vacuum, 0)
-    write_duration_status(buff_backings.golden_bell, 0)
-    write_duration_status(protection_backing, 0)
-    write_mud_status(debuff_backings.mud_swamp, false)
-    return self._view
-  end
-
-  local score = snake.score or 0
-  local segments = snake.segments
-  local segment_count = type(segments) == "table" and #segments or 0
-  backing.has_snake = true
+  local stats = self._stats
+  local statuses = self._statuses
+  local score_state = assert(stats[1])
+  local segment_state = assert(stats[2])
+  local speed_state = assert(stats[3])
+  local size_state = assert(stats[4])
+  local magnet_state = assert(stats[5])
+  local speed_boots_state = assert(statuses[1])
+  local giantize_state = assert(statuses[2])
+  local vacuum_state = assert(statuses[3])
+  local golden_bell_state = assert(statuses[4])
+  local mud_state = assert(statuses[5])
+  local protection_state = assert(statuses[6])
+  local score = score_state:now()
+  local segment_count = segment_state:now()
+  backing.has_snake = self._has_snake:now()
   backing.score = score
   backing.score_text = score_text(score)
   backing.segment_count = segment_count
-  backing.segment_count_text = SEGMENT_TEXT[segment_count] or tostring(segment_count)
+  backing.segment_count_text = segment_text(segment_count)
 
-  local attributes = snake.attributes or EMPTY_ATTRIBUTES
-  attribute_backing.speed_tier = attributes.speed_tier or 0
-  attribute_backing.size_tier = attributes.size_tier or 0
-  attribute_backing.magnet_tier = attributes.magnet_tier or 0
-  attribute_backing.speed_tier_text = TIER_TEXT[attribute_backing.speed_tier] or tostring(attribute_backing.speed_tier)
-  attribute_backing.size_tier_text = TIER_TEXT[attribute_backing.size_tier] or tostring(attribute_backing.size_tier)
-  attribute_backing.magnet_tier_text = TIER_TEXT[attribute_backing.magnet_tier] or tostring(attribute_backing.magnet_tier)
+  attribute_backing.speed_tier = speed_state:now()
+  attribute_backing.size_tier = size_state:now()
+  attribute_backing.magnet_tier = magnet_state:now()
+  attribute_backing.speed_tier_text = tier_text(attribute_backing.speed_tier)
+  attribute_backing.size_tier_text = tier_text(attribute_backing.size_tier)
+  attribute_backing.magnet_tier_text = tier_text(attribute_backing.magnet_tier)
 
-  local held_skill = snake.held_skill
+  local held_skill = self._held_skill:now()
   backing.held_skill = held_skill
   if held_skill ~= nil then
     backing.held_skill_name = HudConfig.SKILL_NAMES[held_skill] or held_skill
@@ -268,18 +345,12 @@ function HudModel:update(source)
     backing.held_skill_name = nil
     backing.held_skill_icon = nil
   end
-  local buffs = snake.buffs or EMPTY_BUFFS
-  write_duration_status(buff_backings.speed_boots, buffs.speed_boots_ticks)
-  write_duration_status(buff_backings.giantize, buffs.giantize_ticks)
-  write_duration_status(buff_backings.vacuum, buffs.vacuum_ticks)
-  write_duration_status(buff_backings.golden_bell, buffs.golden_bell_ticks)
-  write_duration_status(protection_backing, buffs.protection_ticks)
-  write_mud_status(debuff_backings.mud_swamp, buffs.mud_slowed)
-  return self._view
-end
-
----@return table
-function HudModel:view()
+  write_duration_status(buff_backings.speed_boots, speed_boots_state:now())
+  write_duration_status(buff_backings.giantize, giantize_state:now())
+  write_duration_status(buff_backings.vacuum, vacuum_state:now())
+  write_duration_status(buff_backings.golden_bell, golden_bell_state:now())
+  write_duration_status(protection_backing, protection_state:now())
+  write_mud_status(debuff_backings.mud_swamp, mud_state:now())
   return self._view
 end
 

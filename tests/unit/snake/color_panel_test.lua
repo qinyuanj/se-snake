@@ -2,6 +2,7 @@ local Kernel = require("common.arena_rules.api")
 local UiKit = require("client.arena_panels.api")
 local ArenaViewApi = require("client.arena_view.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
+local Spoke = require("common.packages.spoke.api")
 
 local COLOR_COUNT = Kernel.Config.PALETTE.COLOR_COUNT
 local MIN_FONT_SIZE = 12
@@ -91,6 +92,47 @@ local function count_subtree(node)
 end
 
 describe("client.arena_panels ColorPanel 进房选色面板", function()
+  it("手动树冲刷选色提交、确认与画幅，同值跳过 setter", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.ColorPanel.new(factory):Init()
+    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      panel:attach_spoke(builder)
+    end))
+    local status = factory.nodes.color_status
+    local card = factory.nodes.color_5_card
+    local button = factory.nodes.color_5_button
+    panel:Update(make_view(nil))
+    panel:Relayout(1920, 1080)
+    assert.is_false(card.Visible)
+    tree:flush()
+    assert.is_true(card.Visible)
+    local text_writes, color_writes = status.set_text_calls, card.set_color_calls
+    local layout_writes, touch_writes = card.set_position_calls, button.set_disabled_calls
+    panel:Update(make_view(nil))
+    panel:Relayout(1920, 1080)
+    tree:flush()
+    assert.are.equal(text_writes, status.set_text_calls)
+    assert.are.equal(color_writes, card.set_color_calls)
+    assert.are.equal(layout_writes, card.set_position_calls)
+    assert.are.equal(touch_writes, button.set_disabled_calls)
+    assert.is_true(panel:begin_select(5, "color-5"))
+    assert.is_false(button.Disabled)
+    tree:flush()
+    assert.is_true(button.Disabled)
+    assert.are.equal(text_writes + 1, status.set_text_calls)
+    assert.are.equal(color_writes + 1, card.set_color_calls)
+    assert.are.equal(touch_writes + 1, button.set_disabled_calls)
+    panel:Update(make_view(5))
+    panel:Relayout(720, 1280)
+    tree:flush()
+    assert.is_false(card.Visible)
+    assert.are.equal(5, panel:view().confirmed_color_index)
+    assert.is_true(card.set_position_calls > layout_writes)
+    assert.are.equal(color_writes + 1, card.set_color_calls)
+    assert.is_nil(tree.fault)
+    tree:dispose()
+  end)
+
   it("Init 经注入工厂创建并缓存 12 色可区分选项，重复 Init 不重复创建", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.ColorPanel.new(factory)

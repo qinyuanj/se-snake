@@ -5,6 +5,7 @@ local ArenaViewApi = require("client.arena_view.api")
 local Layout = UiKit.Layout
 local Tokens = UiKit.Tokens
 local FakeUiFactory = require("tests.support.fake_ui_factory")
+local Spoke = require("common.packages.spoke.api")
 
 local MIN_FONT_SIZE = 12
 local TICK_S = 1 / Kernel.Config.TICK_RATE
@@ -739,6 +740,45 @@ describe("client.arena_panels HUD 面板", function()
 end)
 
 describe("R4 HUD 状态条紧凑排布与超 30s 时长文本", function()
+  it("手动树只冲刷变化的 HUD 文案与几何", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.HudPanel.new(factory):Init()
+    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
+      panel:attach_spoke(builder)
+    end))
+    local score = node(factory, "stat_score_value")
+    local status = node(factory, "status_speed_boots_time")
+    local card = node(factory, "hud_status_bg")
+    local source = make_view(make_snake({ score = 19, buffs = { speed_boots_ticks = 30 } }))
+    panel:Update(source)
+    panel:Relayout(1920, 1080)
+    assert.are.equal("", score.Text)
+    tree:flush()
+    assert.are.equal("19", score.Text)
+    assert.are.equal("1.0s", status.Text)
+    local score_writes, status_writes, layout_writes = score.set_text_calls, status.set_text_calls, card.set_size_calls
+    panel:Update(make_view(make_snake({ score = 19, buffs = { speed_boots_ticks = 30 } })))
+    source.snakes[1].buffs.speed_boots_ticks = 29
+    panel:Update(source)
+    panel:Relayout(1920, 1080)
+    tree:flush()
+    assert.are.equal(29, panel:view().buffs.speed_boots.remaining_ticks)
+    assert.are.equal(score_writes, score.set_text_calls)
+    assert.are.equal(status_writes, status.set_text_calls)
+    assert.are.equal(layout_writes, card.set_size_calls)
+    source.snakes[1].score = 20
+    source.snakes[1].buffs.speed_boots_ticks = 27
+    panel:Update(source)
+    tree:flush()
+    assert.are.equal("20", score.Text)
+    assert.are.equal("0.9s", status.Text)
+    assert.are.equal(score_writes + 1, score.set_text_calls)
+    assert.are.equal(status_writes + 1, status.set_text_calls)
+    assert.are.equal(layout_writes, card.set_size_calls)
+    assert.is_nil(tree.fault)
+    tree:dispose()
+  end)
+
   it("#101 隐藏期 Update 后重新显示：底板与活跃状态行同刻可见，非活跃行隐藏且紧凑排布不回归", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.HudPanel.new(factory)

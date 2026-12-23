@@ -7,6 +7,8 @@ local HudModel = require("client.arena_panels.hud_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
 local Tokens = require("client.arena_panels.ui_tokens")
+local PanelRuntime = require("client.arena_panels.panel_runtime")
+local Spoke = require("common.packages.spoke.api")
 
 local round4 = LayoutUtil.round4
 local valid_resolution = LayoutUtil.valid_resolution
@@ -22,9 +24,6 @@ local SKILL_CAPTION_HEIGHT = 24
 local SKILL_SLOT_SIZE = 68
 local SKILL_ICON_GAP = 8
 local SKILL_NAME_HEIGHT = 24
-local BUFF_KIND = "buff"
-local DEBUFF_KIND = "debuff"
-local PROTECTION_KIND = "protection"
 local EMPTY_TEXT = ""
 
 ---@class ClientHudNodeAdapter
@@ -53,14 +52,14 @@ local EMPTY_TEXT = ""
 ---@field name ClientHudNodeAdapter
 ---@field time ClientHudNodeAdapter
 
----@class ClientHudStatusView
----@field active boolean
----@field text string
-
 ---@class ClientHudPanel
 ---@field _factory ClientHudUiFactory
----@field _model table
+---@field _model ClientHudModel
 ---@field _initialized boolean
+---@field _spoke_attached boolean?
+---@field _visible SpokeState
+---@field _width SpokeState
+---@field _height SpokeState
 ---@field _frame ClientUiLayoutFrame
 ---@field _card_bg ClientHudNodeAdapter
 ---@field _status_bg ClientHudNodeAdapter
@@ -84,47 +83,7 @@ local function require_node(node, name)
   return node
 end
 
----@param view table
----@param row ClientHudStatusRow
----@return ClientHudStatusView?
-local function status_of(view, row)
-  local kind = row.kind
-  if kind == BUFF_KIND then
-    return view.buffs[row.id]
-  end
-  if kind == DEBUFF_KIND then
-    return view.debuffs[row.id]
-  end
-  if kind == PROTECTION_KIND then
-    return view.protection
-  end
-  return nil
-end
-
----@param panel ClientHudPanel
----@param view table
-local function project_status_rows(panel, view)
-  local shell_visible = panel._shell_visible
-  local status_rows = panel._status_rows
-  local any_active = false
-  for i = 1, #status_rows do
-    local row = status_rows[i]
-    local status = status_of(view, row)
-    local active = false
-    if status ~= nil and status.active then
-      active = true
-      any_active = true
-      row.time:set_text(status.text)
-    end
-    local row_visible = shell_visible and active
-    row.name:set_visible(row_visible)
-    row.time:set_visible(row_visible)
-    row.icon:set_visible(row_visible and row.icon_image ~= EMPTY_TEXT)
-  end
-  panel._status_bg:set_visible(shell_visible and any_active)
-end
-
-local function reflow_status_rows(panel, view)
+local function reflow_status_rows(panel, mask)
   if panel._status_layout_ready ~= true then
     return
   end
@@ -135,8 +94,7 @@ local function reflow_status_rows(panel, view)
   local active_count = 0
   for i = 1, #status_rows do
     local row = status_rows[i]
-    local status = status_of(view, row)
-    if status ~= nil and status.active then
+    if mask & (1 << (i - 1)) ~= 0 then
       active_count = active_count + 1
       local row_y = pad + (active_count - 1) * (row_h + gap)
       row.icon:set_position(pad, row_y + panel._status_icon_y_off)
@@ -168,9 +126,9 @@ function HudPanel.new(factory)
     _frame = Layout.new_frame(),
     _stat_rows = {},
     _status_rows = {},
-    _shell_visible = true,
-    _has_skill = false,
-    _skill_icon_visible = false,
+    _visible = Spoke.State.new(true),
+    _width = Spoke.State.new(0),
+    _height = Spoke.State.new(0),
     _status_layout_ready = false,
   }, HudPanel)
 end
@@ -335,60 +293,7 @@ function HudPanel:Update(source)
     error("HudPanel 需先调用 Init", 2)
   end
   local view = self._model:update(source)
-  local shell_visible = self._shell_visible
-  local stat_rows = self._stat_rows
-  for i = 1, #stat_rows do
-    local row = stat_rows[i]
-    row.caption:set_visible(shell_visible)
-    row.value:set_visible(shell_visible)
-  end
-  local score_row = stat_rows[1]
-  local segment_row = stat_rows[2]
-  local speed_row = stat_rows[3]
-  local size_row = stat_rows[4]
-  local magnet_row = stat_rows[5]
-  if score_row == nil or segment_row == nil or speed_row == nil
-    or size_row == nil or magnet_row == nil then
-    error("HUD 统计行未初始化", 2)
-  end
-  score_row.value:set_text(view.score_text)
-  segment_row.value:set_text(view.segment_count_text)
-  local attributes = view.attributes
-  speed_row.value:set_text(attributes.speed_tier_text)
-  size_row.value:set_text(attributes.size_tier_text)
-  magnet_row.value:set_text(attributes.magnet_tier_text)
-
-  local skill_caption = self._skill_caption
-  local skill_slot_bg = self._skill_slot_bg
-  local skill_icon = self._skill_icon
-  local skill_name = self._skill_name
-  local has_skill = view.held_skill ~= nil
-  self._has_skill = has_skill
-  skill_caption:set_visible(shell_visible and has_skill)
-  skill_slot_bg:set_visible(shell_visible and has_skill)
-  if has_skill then
-    skill_name:set_text(view.held_skill_name or EMPTY_TEXT)
-    skill_name:set_visible(shell_visible)
-    local icon = view.held_skill_icon
-    if icon ~= nil and icon ~= EMPTY_TEXT then
-      skill_icon:set_image(icon)
-      skill_icon:set_visible(shell_visible)
-      self._skill_icon_visible = true
-    else
-      skill_icon:set_visible(false)
-      self._skill_icon_visible = false
-    end
-  else
-    skill_icon:set_visible(false)
-    self._skill_icon_visible = false
-    skill_name:set_text(EMPTY_TEXT)
-    skill_name:set_visible(false)
-  end
-
-  self._card_bg:set_visible(shell_visible)
-  self._skill_bg:set_visible(shell_visible and has_skill)
-  project_status_rows(self, view)
-  reflow_status_rows(self, view)
+  PanelRuntime.ensure_attached(self)
   return view
 end
 
@@ -399,21 +304,8 @@ function HudPanel:set_visible(visible)
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
-  self._shell_visible = visible == true
-  local shell_visible = self._shell_visible
-  self._card_bg:set_visible(shell_visible)
-  for i = 1, #self._stat_rows do
-    local row = self._stat_rows[i]
-    row.caption:set_visible(shell_visible)
-    row.value:set_visible(shell_visible)
-  end
-  local has_skill = self._has_skill == true
-  self._skill_bg:set_visible(shell_visible and has_skill)
-  self._skill_caption:set_visible(shell_visible and has_skill)
-  self._skill_slot_bg:set_visible(shell_visible and has_skill)
-  self._skill_name:set_visible(shell_visible and has_skill)
-  self._skill_icon:set_visible(shell_visible and has_skill and self._skill_icon_visible == true)
-  project_status_rows(self, self._model:view())
+  self._visible:set(visible == true)
+  PanelRuntime.ensure_attached(self)
   return true
 end
 
@@ -427,6 +319,12 @@ function HudPanel:Relayout(sw, sh)
   if not valid_resolution(sw) or not valid_resolution(sh) then
     return false
   end
+  Spoke.batch(PanelRuntime.set_resolution, self, sw, sh)
+  PanelRuntime.ensure_attached(self)
+  return true
+end
+
+local function relayout(self, sw, sh)
   if self._factory.set_layout_size ~= nil then
     self._factory:set_layout_size(sw, sh)
   end
@@ -448,7 +346,7 @@ function HudPanel:Relayout(sw, sh)
   if caption_width > inner_w - value_gap - 32 then
     caption_width = math.max(32, math.floor(inner_w * 0.48))
   end
-  local value_width = math.max(1, inner_w - caption_width - value_gap)
+  local value_width = math.tointeger(math.max(1, inner_w - caption_width - value_gap))
   local stat_rows = self._stat_rows
   for i = 1, #stat_rows do
     local row = stat_rows[i]
@@ -473,10 +371,10 @@ function HudPanel:Relayout(sw, sh)
     math.max(48, round4(STATUS_NAME_WIDTH * scale)),
     math.max(36, math.floor((status_inner_w - status_icon_size - value_gap * 2) * 0.56))
   )
-  local status_time_width = math.max(
+  local status_time_width = math.tointeger(math.max(
     1,
     status_inner_w - status_icon_size - status_name_width - value_gap * 2
-  )
+  ))
   local status_icon_y_off = math.floor((status_height - status_icon_size) * 0.5)
   local status_name_x = status_pad + status_icon_size + value_gap
   local status_time_x = status_name_x + status_name_width + value_gap
@@ -505,7 +403,6 @@ function HudPanel:Relayout(sw, sh)
   self._status_name_x = status_name_x
   self._status_time_x = status_time_x
   self._status_layout_ready = true
-  reflow_status_rows(self, self._model:view())
 
   local skill = frame.hud_skill
   self._skill_bg:set_position(skill.x, skill.y)
@@ -514,11 +411,11 @@ function HudPanel:Relayout(sw, sh)
   local skill_caption_height = math.max(16, round4(SKILL_CAPTION_HEIGHT * scale))
   local skill_name_height = math.max(16, round4(SKILL_NAME_HEIGHT * scale))
   local skill_icon_gap = math.max(4, round4(SKILL_ICON_GAP * scale))
-  local skill_width = math.max(1, skill.w - skill_pad * 2)
-  local max_slot = math.min(
+  local skill_width = assert(math.tointeger(math.max(1, skill.w - skill_pad * 2)))
+  local max_slot = assert(math.tointeger(math.min(
     skill_width,
     skill.h - skill_pad * 2 - skill_caption_height - skill_name_height - skill_icon_gap * 2
-  )
+  )))
   local slot_size = math.max(24, math.min(round4(SKILL_SLOT_SIZE * scale), max_slot))
   local icon_size = math.max(16, slot_size - 8)
   self._skill_caption:set_position(skill_pad, skill_pad)
@@ -535,6 +432,61 @@ function HudPanel:Relayout(sw, sh)
   self._skill_name:set_size(skill_width, skill_name_height)
   self._skill_name:set_font_size(caption_font)
   return true
+end
+
+---@param builder ClientPanelScope
+function HudPanel:attach_spoke(builder)
+  assert(self._initialized and not self._spoke_attached)
+  self._spoke_attached = true
+  self._model:attach_spoke(builder, function(index, text)
+    self._stat_rows[index].value:set_text(text)
+  end, function(effect, name, icon)
+    local visible = effect:d(self._visible) and name ~= nil
+    self._skill_bg:set_visible(visible)
+    self._skill_caption:set_visible(visible)
+    self._skill_slot_bg:set_visible(visible)
+    self._skill_name:set_visible(visible)
+    self._skill_name:set_text(name or EMPTY_TEXT)
+    self._skill_icon:set_visible(visible and icon ~= nil and icon ~= EMPTY_TEXT)
+    if icon ~= nil then
+      self._skill_icon:set_image(icon)
+    end
+  end, function(index, text)
+    if text ~= nil then
+      self._status_rows[index].time:set_text(text)
+    end
+  end, function(active_rows)
+    builder:call(Spoke.Effect.new(function(effect)
+      local mask = effect:d(active_rows) or 0
+      local visible = effect:d(self._visible)
+      self._status_bg:set_visible(visible and mask ~= 0)
+      for index, row in ipairs(self._status_rows) do
+        local shown = visible and mask & (1 << (index - 1)) ~= 0
+        row.name:set_visible(shown)
+        row.time:set_visible(shown)
+        row.icon:set_visible(shown and row.icon_image ~= EMPTY_TEXT)
+      end
+    end))
+    local layout_changed = Spoke.Trigger.new()
+    builder:call(Spoke.Effect.new(function(effect)
+      local width, height = effect:d(self._width), effect:d(self._height)
+      if valid_resolution(width) and valid_resolution(height) then
+        relayout(self, width, height)
+        layout_changed:invoke()
+      end
+    end))
+    builder:call(Spoke.Effect.new(function(effect)
+      reflow_status_rows(self, effect:d(active_rows) or 0)
+    end, layout_changed))
+  end)
+  builder:call(Spoke.Effect.new(function(effect)
+    local visible = effect:d(self._visible)
+    self._card_bg:set_visible(visible)
+    for _, row in ipairs(self._stat_rows) do
+      row.caption:set_visible(visible)
+      row.value:set_visible(visible)
+    end
+  end))
 end
 
 ---@return table
