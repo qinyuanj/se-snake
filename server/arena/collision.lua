@@ -75,21 +75,23 @@ function Collision.is_invulnerable(snake, tick)
 end
 
 ---@param snake table?
+---@param tick integer?
 ---@return number
-function Collision.effective_radius_m(snake)
+function Collision.effective_radius_m(snake, tick)
   if snake == nil then
     return 0
   end
-  return Attributes.head_collision_radius_m(snake)
+  return Attributes.head_collision_radius_m(snake, tick)
 end
 
 ---@param snake table?
+---@param tick integer?
 ---@return boolean
-function Collision.is_wall_contact(snake)
+function Collision.is_wall_contact(snake, tick)
   if snake == nil then
     return false
   end
-  local radius_m = Collision.effective_radius_m(snake)
+  local radius_m = Collision.effective_radius_m(snake, tick)
   return snake.x_m - radius_m <= -HALF_WIDTH_M
     or snake.x_m + radius_m >= HALF_WIDTH_M
     or snake.y_m - radius_m <= -HALF_HEIGHT_M
@@ -103,7 +105,7 @@ function Collision.is_wall_lethal(snake, tick)
   if snake == nil or snake.in_use == false then
     return false
   end
-  return not Collision.is_invulnerable(snake, tick) and Collision.is_wall_contact(snake)
+  return not Collision.is_invulnerable(snake, tick) and Collision.is_wall_contact(snake, tick)
 end
 
 -- 无敌蛇贴墙滑行时钳制到接触内缘；非无敌蛇仅维持协议坐标范围，交由碰撞阶段判死。
@@ -115,7 +117,7 @@ function Collision.clamp_to_arena(snake, tick)
   end
   local inset_m = 0.0
   if Collision.is_invulnerable(snake, tick) then
-    inset_m = Collision.effective_radius_m(snake)
+    inset_m = Collision.effective_radius_m(snake, tick)
   end
   local max_x_m = HALF_WIDTH_M - inset_m
   local max_y_m = HALF_HEIGHT_M - inset_m
@@ -125,8 +127,9 @@ end
 
 ---@param first table?
 ---@param second table?
+---@param tick integer?
 ---@return boolean
-function Collision.head_on_head_contact(first, second)
+function Collision.head_on_head_contact(first, second, tick)
   if first == nil or second == nil then
     return false
   end
@@ -136,8 +139,8 @@ function Collision.head_on_head_contact(first, second)
   if first.entity_id ~= nil and first.entity_id == second.entity_id then
     return false
   end
-  local radius_sum_m = Collision.effective_radius_m(first)
-    + Collision.effective_radius_m(second)
+  local radius_sum_m = Collision.effective_radius_m(first, tick)
+    + Collision.effective_radius_m(second, tick)
   local dx_m = first.x_m - second.x_m
   local dy_m = first.y_m - second.y_m
   return dx_m * dx_m + dy_m * dy_m <= radius_sum_m * radius_sum_m
@@ -272,7 +275,7 @@ function Collision.step(state, events)
         if second ~= nil
           and is_active_snake(second)
           and second.pending_death_cause == nil
-          and Collision.head_on_head_contact(first, second)
+          and Collision.head_on_head_contact(first, second, tick)
         then
           local cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD
           local first_invulnerable = Collision.is_invulnerable(first, tick)
@@ -296,7 +299,7 @@ function Collision.step(state, events)
       and head.pending_death_cause == nil
       and not Collision.is_invulnerable(head, tick)
     then
-      local head_radius_m = Collision.effective_radius_m(head)
+      local head_radius_m = Collision.effective_radius_m(head, tick)
       local query_radius_m = head_radius_m + MAX_HEAD_RADIUS_M
       local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
         head.x_m,
@@ -321,7 +324,7 @@ function Collision.step(state, events)
               and owner_snake ~= nil
               and is_active_snake(owner_snake)
             then
-              local owner_radius_m = Collision.effective_radius_m(owner_snake)
+              local owner_radius_m = Collision.effective_radius_m(owner_snake, tick)
               local threshold_m = head_radius_m + owner_radius_m
               local segment_x_m = owner_snake.segment_x_m
               local segment_y_m = owner_snake.segment_y_m

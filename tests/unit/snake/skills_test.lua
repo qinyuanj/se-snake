@@ -528,7 +528,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.is_near(next_tick.x_m - 5.0, next_tick.segments[1].x_m, 1e-9)
   end)
 
-  it("释放吸尘器将前方吸附半径扩至 25 m 且仍豁免 DisguiseMine", function()
+  it("释放吸尘器将前方吸附半径扩至 25 m，自然技能道具可吸且持有时防误顶", function()
     local max_base_tiers = Config.ATTRIBUTES.MAGNET.MAX_BASE_TIERS
     local vacuum_pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
     local golden_bell_x_m = 24.0
@@ -569,12 +569,12 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     step_to(sim, FIRST_NATURAL_SPAWN_TICK * 3 + 2)
     local mid = sim:snapshot()
     local moving_golden_bell = pickup_by_kind(mid, Protocol.PICKUP_KINDS.GOLDEN_BELL)
-    local disguise_mine = pickup_by_kind(mid, Protocol.PICKUP_KINDS.DISGUISE_MINE)
+    local natural_mine = pickup_by_kind(mid, Protocol.PICKUP_KINDS.DISGUISE_MINE)
     assert.is_not_nil(moving_golden_bell)
-    assert.is_not_nil(disguise_mine)
+    assert.is_not_nil(natural_mine)
     assert.is_near(16.0, moving_golden_bell.x_m, 1e-9)
-    assert.is_near(disguise_mine_x_m, disguise_mine.x_m, 1e-9)
-    assert.is_near(0, disguise_mine.y_m, 1e-9)
+    assert.is_near(28.0, natural_mine.x_m, 1e-9, "空手时自然地雷技能道具在 25m 内应被正常牵引")
+    assert.is_near(0, natural_mine.y_m, 1e-9)
     assert.is_nil(mid.snakes[1].held_skill)
     sim:drain_events()
 
@@ -582,9 +582,10 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     local picked = sim:snapshot()
     assert.are.equal(Protocol.SKILLS.GOLDEN_BELL, picked.snakes[1].held_skill)
     assert.is_nil(pickup_by_kind(picked, Protocol.PICKUP_KINDS.GOLDEN_BELL))
-    local still_mine = pickup_by_kind(picked, Protocol.PICKUP_KINDS.DISGUISE_MINE)
-    assert.is_not_nil(still_mine)
-    assert.is_near(disguise_mine_x_m, still_mine.x_m, 1e-9)
+    local still_natural_mine = pickup_by_kind(picked, Protocol.PICKUP_KINDS.DISGUISE_MINE)
+    assert.is_not_nil(still_natural_mine, "已持有金钟罩后不得自动吸附替换为自然地雷技能道具")
+    assert.is_near(22.0, still_natural_mine.x_m, 1e-9)
+    assert.is_near(0, still_natural_mine.y_m, 1e-9)
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.PICKUP_KINDS.GOLDEN_BELL, events[1].pickup_kind)
@@ -767,5 +768,310 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     step_to(sim, death_tick + 1)
     assert.are.same({}, sim:snapshot().snakes)
     assert.are.same({}, sim:drain_events())
+  end)
+end)
+
+describe("R3技能到期边界：Giantize 与 Vacuum 在 expires_tick 当拍停止生效", function()
+  local function run_with_dev_gm(fn)
+    local original_gm = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = pcall(fn)
+    Kernel.DevConfig.GM_ENABLED = original_gm
+    if not ok then
+      error(err, 2)
+    end
+  end
+
+  it("R3技能到期：Giantize 到期拍碰撞半径恢复基础值，无敌贴墙内缘同步放宽", function()
+    local spawn_x, spawn_y = 80.0, 0.0
+    local rng = FakeRng.new({
+      int_default = FOOD1_ROLL,
+      unit_values = {
+        Helpers.unit_for_heading(0),
+        Helpers.unit_for_spawn_x(spawn_x),
+        Helpers.unit_for_spawn_y(spawn_y),
+      },
+      unit_default = UNIT_CENTER,
+    })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    Helpers.submit_spawns(sim, { "acc-giant" }, nil, 1)
+    local cast_tick = 91
+    local duration_ticks = assert(math.tointeger(Config.SKILLS.Giantize.DURATION_S * Config.TICK_RATE))
+    local expire_tick = cast_tick + duration_ticks
+    local prev_x = 0
+    run_with_dev_gm(function()
+      assert.are.equal(1, sim:step())
+      local spawned = assert(Helpers.find_snake(sim:snapshot(), "acc-giant"))
+      assert.is_near(spawn_x, spawned.x_m, 1e-6)
+      assert.is_near(spawn_y, spawned.y_m, 1e-6)
+      sim:drain_events()
+      for tick = 2, expire_tick do
+        if tick == 50 then
+          assert.is_true(sim:submit_gm("acc-giant", Protocol.new_message(
+            Protocol.MESSAGE_TYPES.GM_COMMAND,
+            tick,
+            { request_id = "r3-giant-bell", action = "immortal.on", value = 60 }
+          ), tick))
+        elseif tick == cast_tick then
+          assert.is_true(sim:submit_gm("acc-giant", Protocol.new_message(
+            Protocol.MESSAGE_TYPES.GM_COMMAND,
+            tick,
+            {
+              request_id = "r3-giant-grant",
+              action = "skill.grant",
+              skill = Protocol.SKILLS.GIANTIZE,
+            }
+          ), tick))
+          assert.is_true(sim:submit(
+            "acc-giant",
+            Helpers.cast_skill_message(3, "r3-giant-cast", Protocol.SKILLS.GIANTIZE),
+            tick
+          ))
+        end
+        assert.are.equal(tick, sim:step())
+        if tick == expire_tick - 1 or tick == expire_tick then
+          local snake = assert(Helpers.find_snake(sim:snapshot(), "acc-giant"))
+          assert.is_true(snake.buffs.golden_bell_ticks > 0, "贴墙内缩对照需保持金钟罩无敌")
+          if tick == expire_tick - 1 then
+            assert.are.equal(1, snake.buffs.giantize_ticks)
+            assert.is_near(99.0, snake.x_m, 1e-6, "巨大化直径 2m 时无敌贴墙内缘为 99m")
+            prev_x = snake.x_m
+          else
+            assert.are.equal(0, snake.buffs.giantize_ticks)
+            assert.is_near(
+              prev_x + BASE_STEP_M,
+              snake.x_m,
+              1e-6,
+              "expires_tick 当拍直径恢复 1m 后贴墙钳制半径须恢复 0.5m"
+            )
+          end
+        end
+        sim:drain_events()
+      end
+    end)
+  end)
+
+  it("R3技能到期：Giantize 在 expires_tick 前一拍保持 2m 节距，到期拍恢复 1m 节距", function()
+    local spawn = { x_m = -20, y_m = -20, heading_rad = 0 }
+    local rng = FakeRng.new({
+      int_default = FOOD1_ROLL,
+      unit_values = {
+        Helpers.unit_for_heading(spawn.heading_rad),
+        Helpers.unit_for_spawn_x(spawn.x_m),
+        Helpers.unit_for_spawn_y(spawn.y_m),
+      },
+      unit_default = 0.0,
+    })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    Helpers.submit_spawns(sim, { "acc-spacing" }, nil, 1)
+    local cast_tick = 91
+    local duration_ticks = assert(math.tointeger(Config.SKILLS.Giantize.DURATION_S * Config.TICK_RATE))
+    local expire_tick = cast_tick + duration_ticks
+    run_with_dev_gm(function()
+      assert.are.equal(1, sim:step())
+      local hero1 = assert(Helpers.find_snake(sim:snapshot(), "acc-spacing"))
+      assert.is_near(spawn.x_m, hero1.x_m, 1e-6)
+      assert.is_near(spawn.y_m, hero1.y_m, 1e-6)
+      sim:drain_events()
+      for tick = 2, expire_tick do
+        if tick < expire_tick - 30 then
+          if tick == 2 or (tick - 2) % 80 == 0 then
+            local leg = math.floor((tick - 2) / 80) % 4
+            local angle = leg * (math.pi / 2)
+            assert.is_true(sim:submit(
+              "acc-spacing",
+              Helpers.direction_message(tick * 10, math.cos(angle), math.sin(angle)),
+              tick
+            ))
+          end
+        elseif tick == expire_tick - 30 then
+          assert.is_true(sim:submit(
+            "acc-spacing",
+            Helpers.direction_message(tick * 10, 1, 0),
+            tick
+          ))
+        end
+        if tick == cast_tick then
+          assert.is_true(sim:submit_gm("acc-spacing", Protocol.new_message(
+            Protocol.MESSAGE_TYPES.GM_COMMAND,
+            tick,
+            {
+              request_id = "r3-spacing-grant",
+              action = "skill.grant",
+              skill = Protocol.SKILLS.GIANTIZE,
+            }
+          ), tick))
+          assert.is_true(sim:submit(
+            "acc-spacing",
+            Helpers.cast_skill_message(tick * 10 + 1, "r3-spacing-cast", Protocol.SKILLS.GIANTIZE),
+            tick
+          ))
+        end
+        assert.are.equal(tick, sim:step())
+        if tick == expire_tick - 1 or tick == expire_tick then
+          local snake = assert(Helpers.find_snake(sim:snapshot(), "acc-spacing"))
+          assert.are.equal(1, #snake.segments)
+          assert.is_near(0, snake.heading_rad, 1e-9, "边界直线段航向必须为 0")
+          local seg = snake.segments[1]
+          local spacing = math.sqrt((snake.x_m - seg.x_m)^2 + (snake.y_m - seg.y_m)^2)
+          if tick == expire_tick - 1 then
+            assert.are.equal(1, snake.buffs.giantize_ticks)
+            assert.is_near(2.0, spacing, 1e-6, "expires_tick 前一拍仍保持巨大化节距")
+          else
+            assert.are.equal(0, snake.buffs.giantize_ticks)
+            assert.is_near(1.0, spacing, 1e-6, "expires_tick 当拍节距不得再使用巨大化")
+          end
+        end
+        sim:drain_events()
+      end
+    end)
+  end)
+
+  local function run_vacuum_drop_boundary(victim_offset_x, on_tick)
+    local hero_spawn = { x_m = -20, y_m = -20, heading_rad = 0 }
+    local victim_spawn = { x_m = -20 + victim_offset_x, y_m = -20, heading_rad = 0 }
+    local rng = Helpers.build_rng({ hero_spawn, victim_spawn }, {}, { unit_default = 0.0 })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+    Helpers.submit_spawns(sim, { "acc-hero", "acc-victim" }, nil, 1)
+    local cast_tick = 91
+    local duration_ticks = assert(math.tointeger(Config.SKILLS.Vacuum.DURATION_S * Config.TICK_RATE))
+    local expire_tick = cast_tick + duration_ticks
+
+    local function submit_pair_direction(tick, dir_x, dir_y)
+      assert.is_true(sim:submit(
+        "acc-hero",
+        Helpers.direction_message(tick * 10, dir_x, dir_y),
+        tick
+      ))
+      assert.is_true(sim:submit(
+        "acc-victim",
+        Helpers.direction_message(tick * 10 + 1, dir_x, dir_y),
+        tick
+      ))
+    end
+
+    run_with_dev_gm(function()
+      assert.are.equal(1, sim:step())
+      local snap1 = sim:snapshot()
+      local hero1 = assert(Helpers.find_snake(snap1, "acc-hero"))
+      local victim1 = assert(Helpers.find_snake(snap1, "acc-victim"))
+      assert.is_near(hero_spawn.x_m, hero1.x_m, 1e-6)
+      assert.is_near(victim_spawn.x_m, victim1.x_m, 1e-6)
+      sim:drain_events()
+
+      for tick = 2, expire_tick do
+        if tick < expire_tick - 51 then
+          if tick == 2 or (tick - 2) % 80 == 0 then
+            local leg = math.floor((tick - 2) / 80) % 4
+            local angle = leg * (math.pi / 2)
+            submit_pair_direction(tick, math.cos(angle), math.sin(angle))
+          end
+        elseif tick == expire_tick - 51 then
+          submit_pair_direction(tick, 1, 0)
+        end
+        if tick == cast_tick then
+          assert.is_true(sim:submit_gm("acc-hero", Protocol.new_message(
+            Protocol.MESSAGE_TYPES.GM_COMMAND,
+            tick,
+            {
+              request_id = "r3-vacuum-grant",
+              action = "skill.grant",
+              skill = Protocol.SKILLS.VACUUM,
+            }
+          ), tick))
+          assert.is_true(sim:submit(
+            "acc-hero",
+            Helpers.cast_skill_message(tick * 10 + 2, "r3-vacuum-cast", Protocol.SKILLS.VACUUM),
+            tick
+          ))
+        end
+        if tick == expire_tick - 2 then
+          assert.is_true(sim:submit_gm("acc-victim", Protocol.new_message(
+            Protocol.MESSAGE_TYPES.GM_COMMAND,
+            tick,
+            { request_id = "r3-vacuum-kill", action = "quick.kill" }
+          ), tick))
+        end
+        assert.are.equal(tick, sim:step())
+        on_tick(tick, expire_tick, sim)
+        sim:drain_events()
+      end
+    end)
+  end
+
+  local function single_drop_food10(snapshot)
+    local found = nil
+    local count = 0
+    for _, pickup in ipairs(snapshot.pickups) do
+      if pickup.pool == Protocol.PICKUP_POOLS.DROP
+        and pickup.pickup_kind == Protocol.PICKUP_KINDS.FOOD10
+      then
+        count = count + 1
+        found = pickup
+      end
+    end
+    assert.are.equal(1, count, "测试只应存在受害者掉出的 1 个 Food10")
+    return found
+  end
+
+  it("R3技能到期：Vacuum 在 expires_tick 前一拍仍正常牵引掉落物", function()
+    local prev_x, prev_y = 0, 0
+    run_vacuum_drop_boundary(8.0, function(tick, expire_tick, sim)
+      if tick == expire_tick - 2 then
+        local snap = sim:snapshot()
+        local hero = assert(Helpers.find_snake(snap, "acc-hero"))
+        assert.is_nil(Helpers.find_snake(snap, "acc-victim"))
+        local drop = single_drop_food10(snap)
+        assert.is_near(7.0, drop.x_m - hero.x_m, 1e-3, "掉落物须位于蛇头正前方约 7m 处")
+        prev_x, prev_y = drop.x_m, drop.y_m
+      elseif tick == expire_tick - 1 then
+        local snap = sim:snapshot()
+        local hero = assert(Helpers.find_snake(snap, "acc-hero"))
+        assert.are.equal(1, hero.buffs.vacuum_ticks)
+        local drop = single_drop_food10(snap)
+        local pulled = math.sqrt((drop.x_m - prev_x)^2 + (drop.y_m - prev_y)^2)
+        assert.is_near(1.0, pulled, 1e-6, "expires_tick 前一拍 Vacuum 正常牵引 1m")
+        assert.is_true(Helpers.distance_between(hero, drop) > 1.5, "前一拍样本不得被提前拾取")
+      end
+    end)
+  end)
+
+  it("R3技能到期：Vacuum 到期拍不牵引首次进入半径的未认领掉落物", function()
+    local drop_x_989, drop_y_989 = 0, 0
+    run_vacuum_drop_boundary(11.5, function(tick, expire_tick, sim)
+      if tick == expire_tick - 2 then
+        local snap = sim:snapshot()
+        local hero = assert(Helpers.find_snake(snap, "acc-hero"))
+        local drop = single_drop_food10(snap)
+        assert.is_near(10.5, drop.x_m - hero.x_m, 1e-3, "掉落点相对 989 拍蛇头偏前 10.5m")
+        drop_x_989, drop_y_989 = drop.x_m, drop.y_m
+      elseif tick == expire_tick - 1 then
+        local snap = sim:snapshot()
+        local hero = assert(Helpers.find_snake(snap, "acc-hero"))
+        assert.are.equal(1, hero.buffs.vacuum_ticks)
+        local drop = single_drop_food10(snap)
+        assert.is_near(
+          10.5 - BASE_STEP_M,
+          drop.x_m - hero.x_m,
+          1e-3,
+          "990 拍蛇头前移后样本仍在 10m 真空半径外，尚未被吸附认领"
+        )
+        assert.is_true(drop.x_m - hero.x_m > 10.0, "990 拍样本距蛇头仍大于 10m 半径")
+        assert.is_near(drop_x_989, drop.x_m, 1e-9, "990 拍样本超出半径不应位移 x")
+        assert.is_near(drop_y_989, drop.y_m, 1e-9, "990 拍样本超出半径不应位移 y")
+      elseif tick == expire_tick then
+        local snap = sim:snapshot()
+        local hero = assert(Helpers.find_snake(snap, "acc-hero"))
+        assert.are.equal(0, hero.buffs.vacuum_ticks)
+        local drop = single_drop_food10(snap)
+        assert.is_true(
+          drop.x_m - hero.x_m < 10.0,
+          "991 拍蛇头再前移后样本几何距离已进入 10m 带内（若误用真空半径则会被牵引）"
+        )
+        assert.is_true(drop.x_m - hero.x_m > 8.0)
+        assert.is_near(drop_x_989, drop.x_m, 1e-9, "expires_tick 当拍 Vacuum 不得牵引首次入圈掉落物 x")
+        assert.is_near(drop_y_989, drop.y_m, 1e-9, "expires_tick 当拍 Vacuum 不得牵引首次入圈掉落物 y")
+      end
+    end)
   end)
 end)

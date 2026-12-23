@@ -688,3 +688,80 @@ describe("server.arena 公开门面：吸附拾取与 Food 积分成长", functi
     assert.is_string(encoded_events, tostring(events_err))
   end)
 end)
+
+describe("R3地雷磁吸：自然刷新 DisguiseMine 技能道具与放置地雷豁免区分", function()
+  local DISGUISE_MINE_ROLL = 981
+
+  local function run_natural_mine_magnet(magnet_level)
+    local natural_tick = FIRST_NATURAL_SPAWN_TICK
+    local spawn = { x_m = -20, y_m = 30, heading_rad = 0 }
+    local hx7, hy7 = project_straight(
+      spawn.x_m,
+      spawn.y_m,
+      spawn.heading_rad,
+      Helpers.BASE_STEP_M,
+      6
+    )
+    local pickup_x, pickup_y = hx7 + 4.0, hy7
+    local sim = Core.Simulation.new({
+      rng = FakeRng.new({
+        int_values = { [1] = DISGUISE_MINE_ROLL },
+        int_default = FOOD1_ROLL,
+        unit_values = {
+          Helpers.unit_for_heading(spawn.heading_rad),
+          Helpers.unit_for_spawn_x(spawn.x_m),
+          Helpers.unit_for_spawn_y(spawn.y_m),
+          unit_for_x(pickup_x),
+          unit_for_y(pickup_y),
+        },
+        unit_default = 0.0,
+      }),
+      npc_enabled = false,
+    })
+    Helpers.submit_spawns(sim, { "acc-mine-mag" }, { ["acc-mine-mag"] = { MAGNET = magnet_level } }, SPAWN_TICK)
+    assert.are.equal(SPAWN_TICK, sim:step())
+    sim:drain_events()
+    local hero0 = sim:snapshot().snakes[1]
+    assert.is_near(spawn.x_m, hero0.x_m, 1e-6)
+    assert.is_near(spawn.y_m, hero0.y_m, 1e-6)
+
+    step_to(sim, natural_tick + 1)
+    local found = nil
+    local pickup_count = 0
+    for _, pickup in ipairs(sim:snapshot().pickups) do
+      pickup_count = pickup_count + 1
+      if pickup.pickup_kind == Protocol.SKILLS.DISGUISE_MINE
+        and pickup.pool == Protocol.PICKUP_POOLS.NATURAL
+      then
+        found = pickup
+      end
+    end
+    assert.are.equal(1, pickup_count, "截至第 7 拍只应有第 1 个自然刷新拾取物")
+    assert.is_not_nil(found, "第 1 个自然刷新应为 DisguiseMine 技能道具")
+    local mine_id = found.entity_id
+    if magnet_level == 0 then
+      assert.is_near(pickup_x, found.x_m, 1e-6)
+      assert.is_near(pickup_y, found.y_m, 1e-6)
+    end
+
+    step_to(sim, 10)
+    local snap = sim:snapshot()
+    local hero = assert(Helpers.find_snake(snap, "acc-mine-mag"))
+    local still_on_ground = find_pickup_by_id(snap.pickups, mine_id)
+    return hero, still_on_ground, pickup_x, pickup_y
+  end
+
+  it("R3地雷磁吸：无磁吸半径对照时自然地雷道具留在原地，有磁吸半径且未持技能时吸到头顶", function()
+    local radius20 = Formulas.effectiveMagnetRadiusM(20, 0, false)
+    assert.is_true(radius20 > 4.5)
+    local hero0, ground0, pickup_x0, pickup_y0 = run_natural_mine_magnet(0)
+    assert.is_nil(hero0.held_skill, "无吸收半径对照不应拾取 4m 外技能道具")
+    assert.is_not_nil(ground0, "无吸收半径对照地雷道具应留在地面")
+    assert.is_near(pickup_x0, ground0.x_m, 1e-6)
+    assert.is_near(pickup_y0, ground0.y_m, 1e-6)
+
+    local hero20, ground20 = run_natural_mine_magnet(20)
+    assert.are.equal(Protocol.SKILLS.DISGUISE_MINE, hero20.held_skill, "未持技能时自然地雷技能道具应可被磁吸拾取")
+    assert.is_nil(ground20)
+  end)
+end)

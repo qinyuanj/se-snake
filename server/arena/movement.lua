@@ -34,8 +34,8 @@ function Movement.effective_speed_mps(snake, tick)
   return Attributes.speed_mps(snake, tick)
 end
 
-local function effective_spacing_m(snake)
-  return Attributes.follow_spacing_m(snake)
+local function effective_spacing_m(snake, tick)
+  return Attributes.follow_spacing_m(snake, tick)
 end
 
 local function ring_index(start, capacity, offset)
@@ -190,8 +190,9 @@ end
 
 ---@param snake table
 ---@param spacing_m number?
-function Movement.sync_segments(snake, spacing_m)
-  spacing_m = spacing_m or effective_spacing_m(snake)
+---@param tick integer?
+function Movement.sync_segments(snake, spacing_m, tick)
+  spacing_m = spacing_m or effective_spacing_m(snake, tick)
   update_segments_from_path(snake, spacing_m)
 end
 
@@ -205,7 +206,7 @@ function Movement.reset(state, snake)
   snake.has_direction_input = false
   snake.target_heading_rad = snake.heading_rad
 
-  local spacing_m = effective_spacing_m(snake)
+  local spacing_m = effective_spacing_m(snake, state.tick)
   local segment_count = snake.segment_count or 0
   local tail_distance_m = spacing_m * (segment_count + 1)
   ensure_path_capacity(snake, 2)
@@ -259,7 +260,7 @@ local function step_snake(snake, tick)
   snake.y_m = snake.y_m + math.sin(heading_rad) * step_m
   Collision.clamp_to_arena(snake, tick)
 
-  local spacing_m = effective_spacing_m(snake)
+  local spacing_m = effective_spacing_m(snake, tick)
   append_path_point(snake, snake.x_m, snake.y_m)
   trim_path(snake, spacing_m)
   Movement.sync_segments(snake, spacing_m)

@@ -70,7 +70,7 @@ end
 ---@param snake table
 ---@param score number
 ---@return integer
-local function apply_score(snake, score)
+local function apply_score(snake, score, tick)
   local clamped = clamp_int(score, 0, MAX_SCORE)
   snake.score = clamped
   local segment_count = math.tointeger(Formulas.segmentsFromScore(clamped)) or 0
@@ -78,7 +78,7 @@ local function apply_score(snake, score)
     segment_count = MAX_SEGMENTS
   end
   snake.segment_count = segment_count
-  Movement.sync_segments(snake)
+  Movement.sync_segments(snake, nil, tick)
   return clamped
 end
 
@@ -87,13 +87,13 @@ end
 ---@param attribute_key string
 ---@param target_total_tier number
 ---@return integer
-local function apply_session_attribute_tier(snake, fields, attribute_key, target_total_tier)
+local function apply_session_attribute_tier(snake, fields, attribute_key, target_total_tier, tick)
   local permanent = clamp_int(snake[fields.permanent] or 0, 0, fields.max_tiers)
   local max_pickup = fields.max_tiers - permanent
   local pickup = clamp_int(target_total_tier - permanent, 0, max_pickup)
   snake[fields.pickup] = pickup
   if attribute_key == "SIZE" then
-    Movement.sync_segments(snake)
+    Movement.sync_segments(snake, nil, tick)
   end
   return clamp_int(permanent + pickup, 0, fields.max_tiers)
 end
@@ -131,8 +131,10 @@ local function clear_buffs(snake)
   snake.speed_boots_expires_tick = 0
   snake.giantize_ticks = 0
   snake.giantize_start_tick = 0
+  snake.giantize_expires_tick = 0
   snake.vacuum_ticks = 0
   snake.vacuum_start_tick = 0
+  snake.vacuum_expires_tick = 0
   snake.golden_bell_ticks = 0
   snake.golden_bell_start_tick = 0
   snake.golden_bell_expires_tick = 0
@@ -193,7 +195,7 @@ function Gm.apply(snake, message, tick)
       end
       target = current + delta
     end
-    local tier = apply_session_attribute_tier(snake, fields, attribute_key, target)
+    local tier = apply_session_attribute_tier(snake, fields, attribute_key, target, tick)
     return true, fields.label .. "档位 → " .. tostring(tier)
   end
 
@@ -202,7 +204,7 @@ function Gm.apply(snake, message, tick)
     if type(value) == "number" then
       delta = clamp_int(value, -MAX_SCORE, MAX_SCORE)
     end
-    local score = apply_score(snake, (snake.score or 0) + delta)
+    local score = apply_score(snake, (snake.score or 0) + delta, tick)
     return true, "积分 → " .. tostring(score)
   end
 
@@ -210,7 +212,7 @@ function Gm.apply(snake, message, tick)
     if type(value) ~= "number" then
       return false, "缺少 value"
     end
-    local score = apply_score(snake, value)
+    local score = apply_score(snake, value, tick)
     return true, "积分 → " .. tostring(score)
   end
 
@@ -256,14 +258,14 @@ function Gm.apply(snake, message, tick)
         apply_session_attribute_tier(snake, fields, key, fields.max_tiers)
       end
     end
-    local score = apply_score(snake, Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_INITIAL_SCORE)
+    local score = apply_score(snake, Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_INITIAL_SCORE, tick)
     apply_golden_bell(snake, immortal_ticks(10), tick)
     return true, "开局满配：积分 " .. tostring(score)
   end
 
   if action == "quick.reset_score" then
     local body_levels = snake.permanent_body_levels or 0
-    local score = apply_score(snake, Formulas.initialScore(body_levels))
+    local score = apply_score(snake, Formulas.initialScore(body_levels), tick)
     return true, "积分已重置为 " .. tostring(score)
   end
 
@@ -281,12 +283,12 @@ function Gm.apply(snake, message, tick)
       if key ~= nil and fields ~= nil then
         snake[fields.pickup] = 0
         if key == "SIZE" then
-          Movement.sync_segments(snake)
+          Movement.sync_segments(snake, nil, tick)
         end
       end
     end
     local body_levels = snake.permanent_body_levels or 0
-    local score = apply_score(snake, Formulas.initialScore(body_levels))
+    local score = apply_score(snake, Formulas.initialScore(body_levels), tick)
     return true, "状态已清空：积分 " .. tostring(score)
   end
 
