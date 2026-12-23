@@ -693,6 +693,193 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(final_result.ok)
   end)
 
+  local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq, state)
+    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
+      tick = (seq or 1) * Protocol.SNAPSHOT.INTERVAL_TICKS,
+      snakes = {
+        {
+          entity_id = 7,
+          kind = Protocol.ENTITY_KINDS.PLAYER,
+          account_id = "acc-1",
+          color_index = 3,
+          x_m = x_m,
+          y_m = y_m,
+          heading_rad = 0,
+          score = 5,
+          held_skill = nil,
+          segments = {},
+          attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+          buffs = {
+            speed_boots_ticks = 0,
+            giantize_ticks = 0,
+            vacuum_ticks = 0,
+            golden_bell_ticks = 0,
+            protection_ticks = 0,
+            mud_slowed = false,
+          },
+          leaving = false,
+        },
+      },
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      revive_waiting = {},
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 0,
+        paradise_coins = 0,
+        lifetime_revive_count = 0,
+        session_revive_count = 0,
+        upgrades = {
+          SNAKE_BODY = 0,
+          SPEED = 0,
+          SIZE = 0,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 0,
+        },
+      },
+    })
+    if state == "revive" then
+      snapshot.snakes = {}
+      snapshot.local_player.revive = { remaining_ticks = 90, total_ticks = 180, available_modes = { "free" } }
+    elseif state == "left" then
+      snapshot.snakes = {}
+      snapshot.local_player = nil
+    elseif omit_local_player then
+      snapshot.local_player = nil
+    end
+    fake_host:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode_envelope(snapshot)))
+  end
+
+  local function mount_joystick()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local directions = {}
+    fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Connect(function(_, payload)
+      local message = assert(Protocol.decode(payload))
+      if message.type == Protocol.MESSAGE_TYPES.DIRECTION_INPUT then
+        directions[#directions + 1] = { message.direction_x, message.direction_y }
+      end
+    end)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local joystick = assert(engine.joysticks[1])
+    assert.is_false(joystick.Visible)
+    return joystick, directions, assert(find_node(engine, "joystick_move_knob")), engine
+  end
+
+  local function drag_right(joystick, id)
+    local radius = joystick.Size.x * 0.5
+    joystick.OnTouchBegan:Fire({ TouchID = id, BeganPosition = { x = 100, y = 100 } })
+    joystick.OnTouchMoved:Fire({ TouchID = id, MovedPosition = { x = 100 + radius, y = 100 } })
+  end
+
+  it("摇杆阵亡后未补发 Ended，复活时 TouchID=8 立即从新落点转向", function()
+    local joystick, directions = mount_joystick()
+    push_known_snake_snapshot(fake, 0, 0)
+    drag_right(joystick, 7)
+    assert.are.same({ { -1, 0 } }, directions)
+    push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+    assert.is_false(joystick.Visible)
+    fake:advance_frame(FIXED_STEP_S * 2)
+    push_known_snake_snapshot(fake, 0, 0, false, 3)
+    assert.is_true(joystick.Visible)
+    local before = #directions
+    joystick.OnTouchBegan:Fire({ TouchID = 8, BeganPosition = { x = 120, y = 90 } })
+    joystick.OnTouchMoved:Fire({ TouchID = 8, MovedPosition = { x = 120, y = 90 + joystick.Size.y } })
+    assert.are.equal(1, #directions - before, "TouchID=8 sent_delta")
+    assert.are.same({ { -1, 0 }, { 0, 0 }, { 0, -1 } }, directions)
+    joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 20, y = 90 } })
+    joystick.OnTouchEnded:Fire({ TouchID = 7 })
+    assert.are.equal(3, #directions)
+    joystick.OnTouchMoved:Fire({ TouchID = 8, MovedPosition = { x = 20, y = 90 } })
+    assert.are.same({ 1, 0 }, directions[4])
+  end)
+
+  for _, state in ipairs({ "revive", "left" }) do
+    it("摇杆隐藏只停止一次并回中，补发旧事件后仍可重入 " .. state, function()
+      local joystick, directions, knob = mount_joystick()
+      push_known_snake_snapshot(fake, 0, 0)
+      local center = knob.Position
+      drag_right(joystick, 7)
+      assert.is_true(knob.Position.x > center.x)
+      push_known_snake_snapshot(fake, 0, 0, false, 2, state)
+      assert.is_false(joystick.Visible)
+      assert.are.same({ { -1, 0 }, { 0, 0 } }, directions)
+      assert.are.same(center, knob.Position)
+      fake:advance_frame(FIXED_STEP_S * 2)
+      joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 10, y = 100 } })
+      joystick.OnTouchEnded:Fire({ TouchID = 7 })
+      push_known_snake_snapshot(fake, 0, 0, false, 3, state)
+      assert.are.equal(2, #directions)
+      assert.are.same(center, knob.Position)
+      push_known_snake_snapshot(fake, 0, 0, false, 4)
+      assert.is_true(joystick.Visible)
+      drag_right(joystick, 8)
+      assert.are.same({ -1, 0 }, directions[3])
+    end)
+  end
+
+  it("摇杆在选色时忽略触摸，会话销毁前停止并在重建后接受新手指", function()
+    local joystick, directions, knob, engine = mount_joystick()
+    drag_right(joystick, 7)
+    assert.are.equal(0, #directions)
+    push_known_snake_snapshot(fake, 0, 0)
+    local center = knob.Position
+    drag_right(joystick, 8)
+    assert.are.same({ { -1, 0 } }, directions)
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.same({ { -1, 0 }, { 0, 0 } }, directions)
+    assert.are.same(center, knob.Position)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    push_known_snake_snapshot(fake, 0, 0)
+    drag_right(engine.joysticks[2], 9)
+    joystick.OnTouchEnded:Fire({ TouchID = 8 })
+    assert.are.same({ { -1, 0 }, { 0, 0 }, { -1, 0 } }, directions)
+  end)
+
+  it("摇杆同拍限频时隐藏覆盖待发方向并只补发一次停止", function()
+    local joystick, directions = mount_joystick()
+    push_known_snake_snapshot(fake, 0, 0)
+    drag_right(joystick, 7)
+    joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 100, y = 200 } })
+    joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 10, y = 100 } })
+    push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+    assert.are.same({ { -1, 0 }, { 0, -1 } }, directions)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.same({ 0, 0 }, directions[3])
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.equal(3, #directions)
+  end)
+
+  it("摇杆松手的停止已排队时，隐藏与补发 Ended 后下一拍只发一次停止", function()
+    local joystick, directions = mount_joystick()
+    push_known_snake_snapshot(fake, 0, 0)
+    drag_right(joystick, 7)
+    joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 100, y = 200 } })
+    joystick.OnTouchEnded:Fire({ TouchID = 7 })
+    push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+    joystick.OnTouchEnded:Fire({ TouchID = 7 })
+    assert.are.equal(2, #directions)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.same({ { -1, 0 }, { 0, -1 }, { 0, 0 } }, directions)
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.equal(3, #directions)
+  end)
+
+  it("摇杆无 TouchID 也能同拍推杆松手，重复 Ended 和隐藏只停止一次", function()
+    local joystick, directions = mount_joystick()
+    push_known_snake_snapshot(fake, 0, 0)
+    drag_right(joystick, nil)
+    joystick.OnTouchEnded:Fire(nil)
+    joystick.OnTouchEnded:Fire({})
+    push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.same({ { -1, 0 }, { 0, 0 } }, directions)
+  end)
+
   it("client Bootstrap 挂载触摸摇杆并映射方向输入、技能按钮随快照启用并可释放", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
@@ -717,6 +904,8 @@ describe("真实引擎宿主接入与入口启动", function()
       end
     end
     assert.are.equal(1, enter_count)
+    push_known_snake_snapshot(fake, 0, 0)
+    assert.is_true(joystick.Visible)
 
     local function last_direction()
       for i = #sent, 1, -1 do
@@ -833,7 +1022,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.same({ x = 80, y = 80 }, skill_button.Size)
     assert.is_false(skill_button.TouchEnabled, "无技能时技能键必须禁用")
 
-    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 2, {
       tick = 10,
       snakes = {
         {
@@ -1903,60 +2092,6 @@ describe("真实引擎宿主接入与入口启动", function()
   end)
 
 
-  local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq)
-    local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
-      tick = (seq or 1) * Protocol.SNAPSHOT.INTERVAL_TICKS,
-      snakes = {
-        {
-          entity_id = 7,
-          kind = Protocol.ENTITY_KINDS.PLAYER,
-          account_id = "acc-1",
-          color_index = 3,
-          x_m = x_m,
-          y_m = y_m,
-          heading_rad = 0,
-          score = 5,
-          held_skill = nil,
-          segments = {},
-          attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
-          buffs = {
-            speed_boots_ticks = 0,
-            giantize_ticks = 0,
-            vacuum_ticks = 0,
-            golden_bell_ticks = 0,
-            protection_ticks = 0,
-            mud_slowed = false,
-          },
-          leaving = false,
-        },
-      },
-      pickups = {},
-      placed = {},
-      projectiles = {},
-      effects = {},
-      revive_waiting = {},
-      local_player = {
-        entity_id = 7,
-        account_id = "acc-1",
-        gold_beans = 0,
-        paradise_coins = 0,
-        lifetime_revive_count = 0,
-        session_revive_count = 0,
-        upgrades = {
-          SNAKE_BODY = 0,
-          SPEED = 0,
-          SIZE = 0,
-          MAGNET = 0,
-          REVIVE_TIME_CARD = 0,
-        },
-      },
-    })
-    if omit_local_player then
-      snapshot.local_player = nil
-    end
-    fake_host:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode_envelope(snapshot)))
-  end
-
   it("只读 Vector3（__newindex 抛错）下渲染与相机同步不崩溃且写入正确坐标", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
@@ -2209,6 +2344,8 @@ describe("真实引擎宿主接入与入口启动", function()
     end
     assert.are.equal(1, #active_joysticks, "失效摇杆清理后原会话应补挂且仅保留一个可用摇杆")
     local joystick = active_joysticks[1]
+    push_known_snake_snapshot(fake, 0, 0)
+    assert.is_true(joystick.Visible)
     local cx = joystick.Position.x + joystick.Size.x * 0.5
     local cy = joystick.Position.y + joystick.Size.y * 0.5
     joystick.OnTouchBegan:Fire({ BeganPosition = { x = cx, y = cy }, TouchID = 3 })

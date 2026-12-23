@@ -1600,6 +1600,33 @@ local function update_skill_button(session, view)
   end
 end
 
+local function set_knob_offset(knob, size, dx, dy)
+  if knob == nil or Vector2 == nil then
+    return
+  end
+  local radius = size * 0.5
+  local half = size * 0.18
+  pcall(function()
+    local offset_x = math.max(-radius + half, math.min(radius - half, dx))
+    local offset_y = math.max(-radius + half, math.min(radius - half, dy))
+    knob.Position = Vector2.New(radius + offset_x - half, radius + offset_y - half)
+  end)
+end
+
+---@param session ClientBootstrapSession
+local function clear_joystick_touch(session)
+  if session.joystick_origin_x == nil then
+    return
+  end
+  session.joystick_touch_id = nil
+  session.joystick_origin_x = nil
+  session.joystick_origin_y = nil
+  set_knob_offset(session.joystick_knob, session.joystick_size, 0, 0)
+  if session.input ~= nil then
+    session.input:set_direction(0, 0)
+  end
+end
+
 ---@param session ClientBootstrapSession
 local function sync_visible_panels(session)
   if session.arena_view == nil then
@@ -1632,9 +1659,11 @@ local function sync_visible_panels(session)
     session.skill_button:set_visible(in_arena)
   end
   if session.joystick ~= nil then
-    -- 摇杆头固定绘制在节点左下角（随手指移动），未入场时整体隐藏，
-    -- 避免等待态出现一个无处可拖的摇杆头。
-    session.joystick.Visible = in_arena
+    local visible = in_arena and view.local_entity_id ~= nil
+    if not visible then
+      clear_joystick_touch(session)
+    end
+    session.joystick.Visible = visible
   end
   local leaderboard_open = session.leaderboard_visible == true
     and not color_visible
@@ -1659,19 +1688,6 @@ local function sync_visible_panels(session)
     session.gm_panel:Update(view)
   end
   update_skill_button(session, view)
-end
-
-local function set_knob_offset(knob, size, dx, dy)
-  if knob == nil or Vector2 == nil then
-    return
-  end
-  local radius = size * 0.5
-  local half = size * 0.18
-  pcall(function()
-    local offset_x = math.max(-radius + half, math.min(radius - half, dx))
-    local offset_y = math.max(-radius + half, math.min(radius - half, dy))
-    knob.Position = Vector2.New(radius + offset_x - half, radius + offset_y - half)
-  end)
 end
 
 ---@param session ClientBootstrapSession
@@ -1852,14 +1868,6 @@ local function screen_drag_to_world_direction(dx, dy)
   return rx * dx + lx * dy, rz * dx + lz * dy
 end
 
----@param session ClientBootstrapSession
-local function clear_joystick_touch(session)
-  session.joystick_touch_id = nil
-  session.joystick_origin_x = nil
-  session.joystick_origin_y = nil
-  set_knob_offset(session.joystick_knob, session.joystick_size, 0, 0)
-end
-
 local function disconnect_local(connection)
   if connection ~= nil and connection.Disconnect ~= nil then
     pcall(connection.Disconnect, connection)
@@ -1932,7 +1940,7 @@ local function create_joystick(session)
     if active_session ~= session or session.input == nil then
       return
     end
-    if session.joystick_touch_id ~= nil then
+    if not joystick.Visible or session.joystick_origin_x ~= nil then
       return
     end
     local bx, by = touch_xy(touch, "BeganPosition")
@@ -1978,7 +1986,6 @@ local function create_joystick(session)
       return
     end
     clear_joystick_touch(session)
-    session.input:set_direction(0, 0)
   end) or nil
 
   if began_connection == nil or moved_connection == nil or ended_connection == nil then
@@ -2385,9 +2392,6 @@ local function cleanup_client_session(session)
   session.joystick = nil
   session.joystick_knob = nil
   session.joystick_size = nil
-  session.joystick_touch_id = nil
-  session.joystick_origin_x = nil
-  session.joystick_origin_y = nil
   session.skill_button = nil
   session.leaderboard_toggle = nil
   session.held_skill = nil
@@ -2627,6 +2631,9 @@ end
 ---@return boolean, string?
 function Bootstrap.dispose()
   local session = active_session
+  if session ~= nil then
+    clear_joystick_touch(session)
+  end
   active_session = nil
   local all_disposed = true
   local dispose_error = nil
