@@ -123,7 +123,7 @@ function Simulation:apply_purchase(account_id, product, request_id)
   return result
 end
 
--- 取走自上次调用以来的事件副本；宿主应每个 tick 调用一次，队列容量等于单条事件消息上限。
+-- 取走自上次调用以来的事件副本；队列按需扩容不丢单拍事件，网络分包上限由宿主 Runtime 处理。
 ---@return table[]
 function Simulation:drain_events()
   return Events.drain(self._events)

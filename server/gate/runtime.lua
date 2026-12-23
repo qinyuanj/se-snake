@@ -114,14 +114,36 @@ end
 ---@return boolean, string?
 function Runtime:_send_events(events)
   local transport = self._transport
-  if #events == 0 or transport == nil then
+  local total = #events
+  if total == 0 or transport == nil then
     return true
   end
-  local wire, encode_err = self:_encode_outbound(Protocol.MESSAGE_TYPES.EVENT, { events = events })
-  if wire == nil then
-    return false, encode_err
+  local max_events = Protocol.LIMITS.MAX_EVENTS
+  local chunk = {}
+  local fields = { events = chunk }
+  local first = 1
+  while first <= total do
+    local count = total - first + 1
+    if count > max_events then
+      count = max_events
+    end
+    for i = 1, count do
+      chunk[i] = events[first + i - 1]
+    end
+    for i = count + 1, #chunk do
+      chunk[i] = nil
+    end
+    local wire, encode_err = self:_encode_outbound(Protocol.MESSAGE_TYPES.EVENT, fields)
+    if wire == nil then
+      return false, encode_err
+    end
+    local ok, broadcast_err = transport.broadcast(Protocol.CHANNELS.EVENT, wire)
+    if not ok then
+      return false, broadcast_err
+    end
+    first = first + count
   end
-  return transport.broadcast(Protocol.CHANNELS.EVENT, wire)
+  return true
 end
 
 ---@return boolean, string?

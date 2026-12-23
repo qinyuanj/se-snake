@@ -1,6 +1,7 @@
 -- 开发期 GM 权威单测：正例验证 Tick 内状态改写与回显，负例验证生产关闭与普通通道伪造被拒。
 local Core = require("tests.support.player_core")
 local FakeHost = require("tests.support.fake_host")
+local Helpers = require("tests.support.arena_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
@@ -291,5 +292,163 @@ describe("GM 传输层防伪造", function()
     latest = assert(Protocol.decode(snapshots[#snapshots].payload))
     assert.are.equal(555, latest.snakes[1].score)
     Kernel.DevConfig.GM_ENABLED = original_flag
+  end)
+end)
+
+describe("R1事件：权威事件队列与广播分包不丢事件", function()
+  local function spawn_accounts(sim, spawns)
+    local count = #spawns
+    for i = 1, count do
+      local account_id = spawns[i].account_id
+      assert.is_true(sim:submit(account_id, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+        request_id = "enter-burst-" .. tostring(i),
+      }), 1))
+      assert.is_true(sim:submit(account_id, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+        request_id = "color-burst-" .. tostring(i),
+        color_index = (i % 12) + 1,
+      }), 1))
+    end
+    assert.are.equal(1, sim:step())
+    sim:drain_events()
+    assert.are.equal(count, #sim:snapshot().snakes, "突发死亡夹具应全部成功出生")
+  end
+
+  it("R1事件：24 条 12 节蛇同拍阵亡的全部领域事件均可从公开队列取走", function()
+    local original_flag = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = pcall(function()
+      local count = 24
+      local spawns = {}
+      for i = 1, count do
+        local column = (i - 1) % 6
+        local row = (i - 1) // 6
+        spawns[i] = {
+          account_id = "acc-burst-" .. tostring(i),
+          x_m = -80 + column * 8,
+          y_m = -30 + row * 20,
+          heading_rad = 0,
+        }
+      end
+      local sim = Core.Simulation.new({
+        seed = FIXED_SEED,
+        rng = Helpers.build_rng(spawns),
+        npc_enabled = false,
+      })
+      spawn_accounts(sim, spawns)
+
+      for i = 1, count do
+        local account_id = "acc-burst-" .. tostring(i)
+        assert.is_true(sim:submit_gm(account_id, gm_message(i, "score.set", { value = 120 }), 2))
+      end
+      assert.are.equal(2, sim:step())
+      assert.are.equal(count, #sim:drain_events())
+      assert.are.equal(count, #sim:snapshot().snakes)
+
+      for i = 1, count do
+        local account_id = "acc-burst-" .. tostring(i)
+        assert.is_true(sim:submit_gm(account_id, gm_message(100 + i, "quick.kill"), 3))
+      end
+      assert.are.equal(3, sim:step())
+      local events = sim:drain_events()
+      local snapshot = sim:snapshot()
+      assert.are.equal(count, #snapshot.revive_waiting)
+
+      local deaths, gm_events, drops = 0, 0, 0
+      for i = 1, #events do
+        local event = events[i]
+        if event.event_type == Protocol.EVENT_TYPES.DEATH then
+          deaths = deaths + 1
+        elseif event.event_type == Protocol.EVENT_TYPES.GM_INJECT then
+          gm_events = gm_events + 1
+        elseif event.event_type == Protocol.EVENT_TYPES.DROP and event.pickup_kind == Protocol.PICKUP_KINDS.FOOD10 then
+          drops = drops + 1
+        end
+      end
+      local expected_drops = count * Kernel.Formulas.deathFood10DropCount(12, 0)
+      assert.are.equal(count, deaths)
+      assert.are.equal(count, gm_events)
+      assert.are.equal(expected_drops, drops)
+      assert.are.equal(count + count + expected_drops, #events)
+    end)
+    Kernel.DevConfig.GM_ENABLED = original_flag
+    if not ok then
+      error(err, 2)
+    end
+  end)
+
+  it("R1事件：宿主把单拍超过 128 条事件拆成多条合法 EVENT 消息并递增 seq", function()
+    local original_flag = Kernel.DevConfig.GM_ENABLED
+    local fake = FakeHost.new()
+    ServerApp.Host.dispose()
+    fake:install()
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = pcall(function()
+      assert.is_true(ServerApp.Host.mount())
+      local gm_remote = fake.remote_events[Kernel.DevConfig.GM_CHANNEL]
+      assert.is_not_nil(gm_remote)
+
+      local function send_command(message)
+        fake:remote(Protocol.CHANNELS.COMMAND):FireServer(assert(Protocol.encode_envelope(message)))
+      end
+      local function send_gm(message)
+        gm_remote:FireServer(assert(Protocol.encode_envelope(message)))
+      end
+
+      send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, { request_id = "burst-enter" }))
+      send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+        request_id = "burst-color", color_index = 3,
+      }))
+      fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
+
+      local snap_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+      local snap_message = assert(Protocol.decode(snap_out[#snap_out].payload))
+      send_gm(gm_message(3, "score.set", { value = 2000 }))
+      local interval_ticks = Protocol.SNAPSHOT.INTERVAL_TICKS
+      local next_snapshot_tick = (math.floor(snap_message.tick / interval_ticks) + 1) * interval_ticks
+      fake:advance_time(FIXED_STEP_S * (next_snapshot_tick - snap_message.tick))
+      snap_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
+      local latest = assert(Protocol.decode(snap_out[#snap_out].payload))
+      assert.is_true(latest.snakes[1].score >= 2000)
+      assert.is_true(#latest.snakes[1].segments >= 200)
+
+      local event_out = fake:outbound(Protocol.CHANNELS.EVENT)
+      local baseline_count = #event_out
+      send_gm(gm_message(4, "quick.kill"))
+      fake:advance_time(FIXED_STEP_S * 2)
+
+      local decoded_count = 0
+      local last_seq = nil
+      local deaths, food10_drops = 0, 0
+      for index = baseline_count + 1, #event_out do
+        local message = assert(Protocol.decode(event_out[index].payload))
+        assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, message.type)
+        assert.is_true(#message.events <= Protocol.LIMITS.MAX_EVENTS)
+        assert.is_true(#message.events > 0)
+        if last_seq ~= nil then
+          assert.is_true(message.seq > last_seq, "EVENT seq 必须严格递增")
+        end
+        last_seq = message.seq
+        decoded_count = decoded_count + 1
+        for i = 1, #message.events do
+          local event = message.events[i]
+          if event.event_type == Protocol.EVENT_TYPES.DEATH then
+            deaths = deaths + 1
+          elseif event.event_type == Protocol.EVENT_TYPES.DROP
+            and event.pickup_kind == Protocol.PICKUP_KINDS.FOOD10 then
+            food10_drops = food10_drops + 1
+          end
+        end
+      end
+      local expected_drops = Kernel.Formulas.deathFood10DropCount(#latest.snakes[1].segments, 0)
+      assert.is_true(decoded_count >= 2, "单拍超过 128 条事件至少拆成两条 EVENT 消息")
+      assert.are.equal(1, deaths)
+      assert.are.equal(expected_drops, food10_drops)
+    end)
+    ServerApp.Host.dispose()
+    fake:uninstall()
+    Kernel.DevConfig.GM_ENABLED = original_flag
+    if not ok then
+      error(err, 2)
+    end
   end)
 end)
