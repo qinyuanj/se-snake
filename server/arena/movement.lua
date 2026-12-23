@@ -204,6 +204,8 @@ function Movement.reset(state, snake)
   end
   snake.spawn_tick = state.tick
   snake.has_direction_input = false
+  snake.release_after_move = false
+  snake.last_direction_input_tick = nil
   snake.target_heading_rad = snake.heading_rad
 
   local spacing_m = effective_spacing_m(snake, state.tick)
@@ -224,7 +226,8 @@ end
 ---@param snake table
 ---@param direction_x any
 ---@param direction_y any
-function Movement.set_direction_input(snake, direction_x, direction_y)
+---@param tick integer?
+function Movement.set_direction_input(snake, direction_x, direction_y, tick)
   if snake == nil then
     return
   end
@@ -232,11 +235,19 @@ function Movement.set_direction_input(snake, direction_x, direction_y)
     return
   end
   if direction_x == 0 and direction_y == 0 then
-    snake.has_direction_input = false
-    snake.target_heading_rad = snake.heading_rad
+    if tick ~= nil and snake.has_direction_input and snake.last_direction_input_tick == tick then
+      snake.release_after_move = true
+    else
+      snake.has_direction_input = false
+      snake.release_after_move = false
+      snake.last_direction_input_tick = nil
+      snake.target_heading_rad = snake.heading_rad
+    end
     return
   end
   snake.has_direction_input = true
+  snake.release_after_move = false
+  snake.last_direction_input_tick = tick
   snake.target_heading_rad = math.atan(direction_y, direction_x)
 end
 
@@ -264,6 +275,12 @@ local function step_snake(snake, tick)
   append_path_point(snake, snake.x_m, snake.y_m)
   trim_path(snake, spacing_m)
   Movement.sync_segments(snake, spacing_m)
+  if snake.release_after_move then
+    snake.has_direction_input = false
+    snake.release_after_move = false
+    snake.last_direction_input_tick = nil
+    snake.target_heading_rad = snake.heading_rad
+  end
 end
 
 ---@param state SimulationState

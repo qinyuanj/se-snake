@@ -1791,6 +1791,57 @@ local function touch_xy(touch, key)
   return x, y
 end
 
+---@return number?, number?, number?, number?
+local function read_camera_ground_basis(camera)
+  if camera == nil then
+    return nil
+  end
+  local cframe = camera.CFrame
+  local right = cframe ~= nil and cframe.RightVector or nil
+  local look = cframe ~= nil and cframe.LookVector or nil
+  local rx = right ~= nil and right.x or nil
+  local rz = right ~= nil and right.z or nil
+  local lx = look ~= nil and look.x or nil
+  local lz = look ~= nil and look.z or nil
+  if type(rx) ~= "number" or type(rz) ~= "number"
+    or type(lx) ~= "number" or type(lz) ~= "number"
+    or rx ~= rx or rz ~= rz or lx ~= lx or lz ~= lz
+    or rx == math.huge or rx == -math.huge
+    or rz == math.huge or rz == -math.huge
+    or lx == math.huge or lx == -math.huge
+    or lz == math.huge or lz == -math.huge
+  then
+    return nil
+  end
+  local r_len = math.sqrt(rx * rx + rz * rz)
+  local l_len = math.sqrt(lx * lx + lz * lz)
+  if r_len < 1e-6 or l_len < 1e-6 then
+    return nil
+  end
+  return rx / r_len, rz / r_len, lx / l_len, lz / l_len
+end
+
+---@return number?, number?, number?, number?
+local function read_camera_ground_basis_safe(camera)
+  local ok, rx, rz, lx, lz = pcall(read_camera_ground_basis, camera)
+  if not ok
+    or type(rx) ~= "number" or type(rz) ~= "number"
+    or type(lx) ~= "number" or type(lz) ~= "number"
+  then
+    return nil
+  end
+  return rx, rz, lx, lz
+end
+
+-- ADR-0004：默认相机位于蛇头 +Z 上方看向 -Z，RightVector 指向世界 -X；触摸 EUI 的 +y 为物理向上。
+local function screen_drag_to_world_direction(dx, dy)
+  local rx, rz, lx, lz = read_camera_ground_basis_safe(resolve_current_camera())
+  if rx == nil or rz == nil or lx == nil or lz == nil then
+    return -dx, -dy
+  end
+  return rx * dx + lx * dy, rz * dx + lz * dy
+end
+
 ---@param session ClientBootstrapSession
 local function clear_joystick_touch(session)
   session.joystick_touch_id = nil
@@ -1905,7 +1956,8 @@ local function create_joystick(session)
       dx = dx / distance
       dy = dy / distance
     end
-    session.input:set_direction(dx, -dy)
+    local world_dx, world_dz = screen_drag_to_world_direction(dx, dy)
+    session.input:set_direction(world_dx, world_dz)
     set_knob_offset(knob, current_size, dx * radius, dy * radius)
   end) or nil
   local ended_connection = moved_connection ~= nil and safe_connect_client(joystick.OnTouchEnded, function(touch)
