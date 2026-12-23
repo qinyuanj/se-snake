@@ -361,7 +361,7 @@ describe("server.gate Host 会话与玩家归属", function()
   end)
 
   it("持续快照反馈在八轮后让出心跳并在下一次消费余量", function()
-    local player = fake.players_service:add_online(fake.local_player)
+    fake.players_service:add_online(fake.local_player)
     assert.is_true(Host.mount())
     local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
     local send = snapshots.FireClient
