@@ -2878,6 +2878,11 @@ local function create_leaderboard_panel(session, factory)
   return panel
 end
 
+---@param session ClientBootstrapSession?
+---@param panel ClientRevivePanel
+---@param send fun(input: ClientInput, key: string): boolean, string?, table?
+---@param begin fun(panel: ClientRevivePanel, key: string, request_id: string): boolean
+---@param key string
 local function submit_revive(session, panel, send, begin, key)
   if session == nil or active_session ~= session or session.input == nil or session.revive_sending then
     return
