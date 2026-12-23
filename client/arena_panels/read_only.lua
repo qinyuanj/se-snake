@@ -6,6 +6,9 @@ local ReadOnly = {}
 ---@param backing table
 ---@return table
 function ReadOnly.wrap(backing)
+  local function iterate(_, key)
+    return next(backing, key)
+  end
   return setmetatable({}, {
     __index = backing,
     __newindex = function(_, key)
@@ -15,7 +18,7 @@ function ReadOnly.wrap(backing)
       return #backing
     end,
     __pairs = function()
-      return next, backing, nil
+      return iterate, nil, nil
     end,
     __metatable = false,
   })

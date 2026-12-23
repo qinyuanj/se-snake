@@ -118,7 +118,7 @@ end
 local function effective_visible(node)
   local current = node
   while current ~= nil and current.kind ~= "EUIRootNode" do
-    if current.Visible == false then
+    if current.Visible == false or current.removed_from_parent or current.destroyed then
       return false
     end
     current = current.Parent
@@ -362,8 +362,12 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
       sent_to_server[#sent_to_server + 1] = payload
     end)
     snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100))))
+    local mask = assert(ui.by_name.revive_modal_mask)
+    assert.is_false(panel:view().visible)
+    assert.is_false(effective_visible(mask))
     panel:Update(ClientApp.Bootstrap.view())
     assert.is_true(panel:view().visible)
+    assert.is_true(effective_visible(mask))
     assert.are.equal("6.0s", panel:view().countdown_text)
 
     local time_card_button = ui.buttons[8]
@@ -416,10 +420,194 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
       }
     ))))
     assert.is_false(panel:view().visible)
+    assert.is_false(effective_visible(mask))
 
     assert.is_true(ClientApp.Bootstrap.dispose())
+    assert.are.equal(0, snapshot_remote.OnClientEvent:listener_count())
+    assert.are.equal(0, shop_remote.OnClientEvent:listener_count())
+    assert.are.equal(0, revive_remote.OnClientEvent:listener_count())
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 101))))
+    assert.is_false(panel:view().visible)
     keep_button.fire_click()
     assert.are.equal(2, #sent_to_server)
+  end)
+
+  it("手动创建与自动挂载并存时，会话快照只驱动受管复活遮罩，手动实例由显式 Update 驱动", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local color = assert(ui.by_name.color_modal_mask)
+    local automatic = assert(ui.by_name.revive_modal_mask)
+    local panel = assert(ClientApp.Bootstrap.create_revive_panel())
+    local manual = assert(ui.by_name.revive_modal_mask)
+    assert.are_not.equal(automatic, manual)
+    assert.are.equal(ui.root, automatic.Parent.Parent)
+    assert.are.equal(ui.root, manual.Parent.Parent)
+    assert.is_true(effective_visible(color))
+    assert.is_false(effective_visible(automatic))
+    assert.is_false(effective_visible(manual))
+
+    local masks = { color, automatic, manual }
+    local peak = 1
+    for _, node in ipairs({ color, automatic, automatic.Parent, manual, manual.Parent }) do
+      local visible = node.Visible
+      node.Visible = nil
+      setmetatable(node, {
+        __index = function(_, field)
+          if field == "Visible" then return visible end
+        end,
+        __newindex = function(self, field, value)
+          if field ~= "Visible" then
+            rawset(self, field, value)
+            return
+          end
+          visible = value
+          local shown = 0
+          for _, mask in ipairs(masks) do
+            if effective_visible(mask) then shown = shown + 1 end
+          end
+          peak = math.max(peak, shown)
+        end,
+      })
+    end
+
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    local waiting = make_waiting_snapshot(1, 100)
+    snapshots:Fire(assert(Protocol.encode(waiting)))
+    assert.is_false(effective_visible(color))
+    assert.is_true(effective_visible(automatic))
+    assert.is_false(effective_visible(manual))
+    assert.is_false(panel:view().visible)
+    assert.are.equal(1, peak)
+
+    snapshots:Fire(assert(Protocol.encode(make_alive_snapshot(2, 101))))
+    assert.is_false(effective_visible(automatic))
+    panel:Update(waiting)
+    assert.is_true(effective_visible(manual))
+    assert.are.equal("6.0s", panel:view().countdown_text)
+    snapshots:Fire(assert(Protocol.encode(make_alive_snapshot(3, 102))))
+    assert.is_true(effective_visible(manual))
+    assert.are.equal(1, peak)
+  end)
+
+  it("等待事实不依赖槽位，冷却补挂直接投影最新等待和画幅", function()
+    local resolution = { x = 1280, y = 720 }
+    local ui
+    ui, restore = install_fake_ui(fake, resolution)
+    local create = _G.World.CreateUnit
+    local revive_attempts = 0
+    _G.World.CreateUnit = function(world, unit_type, values)
+      if values.Name == "revive_modal_bg" then
+        revive_attempts = revive_attempts + 1
+        if revive_attempts == 1 then return nil end
+      end
+      return create(world, unit_type, values)
+    end
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local color = assert(ui.by_name.color_modal_mask)
+    local hud = assert(ui.by_name.hud_card_bg)
+    assert.is_true(color.Visible)
+    assert.is_nil(ui.by_name.revive_modal_bg)
+    assert.is_true(ui.by_name.revive_root.removed_from_parent)
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    snapshots:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100))))
+    assert.is_false(color.Visible)
+    assert.is_false(hud.Visible)
+    assert.is_nil(ui.by_name.gm_drawer)
+
+    snapshots:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 120, {
+      remaining_ticks = 27, snake_body_level = 3, session_revive_count = 2,
+    }))))
+    resolution.x, resolution.y = 720, 1280
+    fake:advance_frame(0.5)
+    assert.are.equal(1, revive_attempts)
+    fake:advance_frame(0.5)
+    assert.are.equal(2, revive_attempts)
+    local mask = assert(ui.by_name.revive_modal_mask)
+    assert.is_true(effective_visible(mask))
+    assert.are.same({ x = 720, y = 1280 }, mask.Size)
+    assert.are.equal("0.9s", ui.by_name.revive_countdown_value.Text)
+    assert.are.equal("3/20", ui.by_name.revive_shop_SNAKE_BODY_level.Text)
+    assert.are.equal(color, ui.by_name.color_modal_mask)
+    assert.are.equal(hud, ui.by_name.hud_card_bg)
+  end)
+
+  it("选色遮罩拒写时复活有序接管，同步回执后旧按钮不再发令", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    local receipts = fake:remote(Protocol.CHANNELS.REVIVE).OnClientEvent
+    local commands = fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent
+    local color = assert(ui.by_name.color_modal_mask)
+    local revive = assert(ui.by_name.revive_modal_mask)
+    local board = assert(ui.by_name.leaderboard_modal_mask)
+    local hud = assert(ui.by_name.hud_card_bg)
+    local keep = assert(ui.by_name.revive_mode_keep_revive_button)
+    local entries = { color, revive, board, hud }
+    local peak, hide_attempts = 0, 0
+    local refuse_color_hide = true
+    for _, node in ipairs(entries) do
+      local visible = node.Visible
+      node.Visible = nil
+      setmetatable(node, {
+        __index = function(_, key)
+          if key == "Visible" then return visible end
+        end,
+        __newindex = function(self, key, value)
+          if key ~= "Visible" then
+            rawset(self, key, value)
+            return
+          end
+          if self == color and not value then
+            hide_attempts = hide_attempts + 1
+            if refuse_color_hide then error("引擎拒绝隐藏选色") end
+          end
+          visible = value
+          local shown = 0
+          for _, entry in ipairs(entries) do
+            if effective_visible(entry) then shown = shown + 1 end
+          end
+          peak = math.max(peak, shown)
+        end,
+      })
+    end
+    local requests = 0
+    commands:Connect(function(_, payload)
+      local message = assert(Protocol.decode(payload))
+      if message.type ~= Protocol.MESSAGE_TYPES.CHOOSE_REVIVE then return end
+      requests = requests + 1
+      receipts:Fire(assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, requests, {
+        request_id = message.request_id, mode = message.mode, entity_id = 7, account_id = "acc-1", ok = true,
+      }))))
+    end)
+    snapshots:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100))))
+    assert.is_true(hide_attempts > 0)
+    assert.is_true(color.Visible)
+    assert.is_false(revive.Visible)
+    keep.fire_click()
+    assert.are.equal(0, requests)
+    refuse_color_hide = false
+    fake:advance_frame(1 / 60)
+    assert.is_false(color.Visible)
+    assert.is_true(effective_visible(revive))
+
+    keep.fire_click()
+    assert.are.equal(1, requests)
+    assert.is_false(revive.Visible)
+    assert.are.equal("复活成功", ui.by_name.revive_feedback_text.Text)
+    snapshots:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 100))))
+    assert.is_false(revive.Visible)
+    keep.fire_click()
+    assert.are.equal(1, requests)
+    snapshots:Fire(assert(Protocol.encode(make_alive_snapshot(3, 101))))
+    assert.is_true(hud.Visible)
+    ui.by_name.btn_toggle_leaderboard.fire_click()
+    assert.is_true(board.Visible)
+    snapshots:Fire(assert(Protocol.encode(make_waiting_snapshot(4, 120))))
+    assert.is_false(board.Visible)
+    assert.is_true(revive.Visible)
+    assert.are.equal(1, peak)
   end)
 
   it("阵亡后隐藏的复活面板仍消费最新接受快照并在条件满足时显示", function()
