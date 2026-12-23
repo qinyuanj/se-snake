@@ -22,27 +22,24 @@ local function make_account_port(store)
   }
 end
 
-local function collect_sorted_entries(store, ascending, page_size)
-  local pages = store:GetSortedAsync(ascending, page_size)
-  local entries = {}
-  while pages ~= nil do
+local function visit_sorted_entries(store, page_size, max_pages, visit)
+  local pages = store:GetSortedAsync(false, page_size)
+  for page_number = 1, max_pages do
     local page = pages:GetCurrentPage()
     for index = 1, #page do
       local item = page[index]
-      entries[#entries + 1] = {
-        account_id = item.Key,
-        value = item.Value,
-      }
+      if visit(item.Key, item.Value) then
+        return true
+      end
     end
     if pages.IsFinished then
-      break
+      return true
     end
-    local advanced = pages:AdvanceToNextPageAsync()
-    if not advanced then
-      break
+    if page_number < max_pages then
+      assert(pages:AdvanceToNextPageAsync())
     end
   end
-  return entries
+  return false
 end
 
 local function make_ordered_port(store)
@@ -54,12 +51,12 @@ local function make_ordered_port(store)
       end
       return true, version_or_err, nil
     end,
-    list_async = function(ascending, page_size)
-      local ok, entries_or_err = pcall(collect_sorted_entries, store, ascending, page_size)
+    list_async = function(page_size, max_pages, visit)
+      local ok, complete_or_err = pcall(visit_sorted_entries, store, page_size, max_pages, visit)
       if not ok then
-        return false, nil, tostring(entries_or_err)
+        return false, nil, tostring(complete_or_err)
       end
-      return true, entries_or_err, nil
+      return true, complete_or_err, nil
     end,
   }
 end
