@@ -323,7 +323,7 @@ describe("server.gate Host 宿主适配", function()
       effects = {},
       revive_waiting = {},
     })
-    assert.is_true(ServerApp.Host.broadcast(message))
+    assert.are.same({ true, n = 1 }, table.pack(ServerApp.Host.broadcast(message)))
     assert.are.equal(1, #received)
     assert.are.equal(7, received[1].seq)
 

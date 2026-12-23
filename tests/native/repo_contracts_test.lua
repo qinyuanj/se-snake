@@ -1288,6 +1288,31 @@ describe("repo mechanical contracts", function()
     assert.are.same({ "initialize_pending", "step" }, ai_exports)
   end)
 
+  it("服务端门面仅转发 Host 的宿主与运维入口", function()
+    local app = require("server.gate.api")
+    local exports = {}
+    for key in pairs(app) do
+      exports[#exports + 1] = key
+    end
+    assert.are.same({ "Host" }, exports)
+    assert.is_nil(getmetatable(app))
+    assert.is_nil(getmetatable(app.Host))
+    local methods = {}
+    for key, value in pairs(app.Host) do
+      if key == "LEADERBOARD" then
+        assert.is_table(value)
+      else
+        assert.is_function(value)
+      end
+      methods[#methods + 1] = key
+    end
+    table.sort(methods)
+    assert.are.same({
+      "LEADERBOARD", "broadcast", "dispose", "get_account_errors", "get_account_status", "load_account",
+      "mount", "refresh_leaderboard", "retry_pending_leaderboards", "retry_pending_purchase", "send_to",
+    }, methods)
+  end)
+
   it("客户端与布局公开模块不暴露已拆除的手工步进和分配包装", function()
     local client_app = require("client.gate.api")
     local ui_kit = require("client.arena_panels.api")
@@ -1307,7 +1332,6 @@ describe("repo mechanical contracts", function()
     assert.are.same({ "Bootstrap", "Input" }, client_exports)
 
     assert.is_nil(client_app.Bootstrap.StaticScope)
-    assert.is_nil(require("server.gate.api").Host.StaticScope)
 
     local ui_exports = {}
     for key in pairs(ui_kit) do

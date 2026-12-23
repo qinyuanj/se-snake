@@ -319,6 +319,8 @@ end
 ---@field _leaderboard_meta table?
 ---@field _pending_leaderboard_deltas table<string, SnakePendingLeaderboardDelta>
 ---@field _records table<string, table>
+---@field _loads table<string, { status: string }>
+---@field _is_session_alive (fun(): boolean)?
 ---@field _statuses table<string, string>
 ---@field _errors table[]
 local Persistence = {
@@ -360,6 +362,8 @@ function Persistence.new(options)
     _pending_leaderboard_deltas = {},
     _leaderboard_meta = nil,
     _records = {},
+    _loads = {},
+    _is_session_alive = options.is_session_alive,
     _statuses = {},
     _errors = {},
   }, Persistence)
@@ -380,11 +384,22 @@ function Persistence:_record_error(op, account_id, key, attempt, max_attempts, e
   end
 end
 
-function Persistence:_with_retry(op, account_id, key, fn)
+function Persistence:_is_current(is_current)
+  return (self._is_session_alive == nil or self._is_session_alive())
+    and (is_current == nil or is_current())
+end
+
+function Persistence:_with_retry(op, account_id, key, fn, is_current)
+  if not self:_is_current(is_current) then
+    return false, nil, "stale_task"
+  end
   local max_attempts = self._max_retries + 1
   local last_err = nil
   for attempt = 1, max_attempts do
     local ok, value, err = fn()
+    if not self:_is_current(is_current) then
+      return false, nil, "stale_task"
+    end
     if ok then
       return true, value, nil
     end
@@ -437,8 +452,12 @@ end
 
 -- 加载账号存档：成功且 key 不存在时返回默认记录且不主动空写回；失败则置 load_failed 阻断后续写回。
 ---@param account_id string
+---@param is_current? fun(): boolean
 ---@return boolean, table?, string?
-function Persistence:load_account(account_id)
+function Persistence:load_account(account_id, is_current)
+  if not self:_is_current(is_current) then
+    return false, nil, "stale_task"
+  end
   if not valid_account_id(account_id) then
     return false, nil, "invalid_account_id"
   end
@@ -448,10 +467,19 @@ function Persistence:load_account(account_id)
     self:_record_error("get_async", account_id, account_id, 1, 1, "account_store_unavailable")
     return false, nil, "account_store_unavailable"
   end
+  local previous = self._loads[account_id]
+  local load = { status = previous ~= nil and previous.status or self:get_status(account_id) }
+  self._loads[account_id] = load
   self._statuses[account_id] = STATUS.LOADING
   local ok, raw, err = self:_with_retry("get_async", account_id, account_id, function()
     return store.get_async(account_id)
+  end, function()
+    return self._loads[account_id] == load and (is_current == nil or is_current())
   end)
+  if self._loads[account_id] ~= load or not self:_is_current(is_current) then
+    return false, nil, "stale_task"
+  end
+  self._loads[account_id] = nil
   if not ok then
     self._statuses[account_id] = STATUS.LOAD_FAILED
     return false, nil, err
@@ -473,11 +501,20 @@ function Persistence:load_account(account_id)
   return true, deep_copy(record), nil
 end
 
+function Persistence:cancel_load(account_id)
+  local load = self._loads[account_id]
+  if load ~= nil then
+    self._loads[account_id] = nil
+    self._statuses[account_id] = load.status
+  end
+end
+
 -- 原子更新账号存档：仅允许已加载账号写回；transform 须无副作用以兼容冲突重入。
 ---@param account_id string
 ---@param transform_fn fun(record: table, key_info: any): table?
+---@param is_current? fun(): boolean
 ---@return boolean, table?, string?, boolean?
-function Persistence:update_account(account_id, transform_fn)
+function Persistence:update_account(account_id, transform_fn, is_current)
   if not valid_account_id(account_id) then
     return false, nil, "invalid_account_id", false
   end
@@ -507,6 +544,9 @@ function Persistence:update_account(account_id, transform_fn)
     last_seen = nil
     did_abort = false
     transform_err = nil
+    if not self:_is_current(is_current) then
+      return nil
+    end
 
     local base_record
     if current_raw == nil then
@@ -548,7 +588,7 @@ function Persistence:update_account(account_id, transform_fn)
 
   local ok, result, err = self:_with_retry("update_async", account_id, account_id, function()
     return store.update_async(account_id, wrapped_transform)
-  end)
+  end, is_current)
   if not ok then
     return false, nil, err, false
   end
@@ -580,7 +620,7 @@ function Persistence:_leaderboard_store(board)
   return nil
 end
 
-function Persistence:_read_leaderboard_meta(allow_missing_store)
+function Persistence:_read_leaderboard_meta(allow_missing_store, is_current)
   local store = self._account_store
   if store == nil or store.get_async == nil then
     if allow_missing_store then
@@ -602,7 +642,8 @@ function Persistence:_read_leaderboard_meta(allow_missing_store)
     LEADERBOARD_META_KEY,
     function()
       return store.get_async(LEADERBOARD_META_KEY)
-    end
+    end,
+    is_current
   )
   if not ok then
     return false, nil, err
@@ -623,7 +664,7 @@ function Persistence:_read_leaderboard_meta(allow_missing_store)
   return true, deep_copy(meta), nil
 end
 
-function Persistence:_update_leaderboard_meta(board, delta_id)
+function Persistence:_update_leaderboard_meta(board, delta_id, is_current)
   local store = self._account_store
   if store == nil or store.update_async == nil then
     self:_record_error(
@@ -642,6 +683,9 @@ function Persistence:_update_leaderboard_meta(board, delta_id)
   local function transform(current_raw)
     transform_err = nil
     observed = nil
+    if not self:_is_current(is_current) then
+      return nil
+    end
     local meta, norm_err = normalize_leaderboard_meta(current_raw)
     if meta == nil then
       transform_err = norm_err
@@ -670,7 +714,8 @@ function Persistence:_update_leaderboard_meta(board, delta_id)
     LEADERBOARD_META_KEY,
     function()
       return store.update_async(LEADERBOARD_META_KEY, transform)
-    end
+    end,
+    is_current
   )
   if not ok then
     return false, err
@@ -722,8 +767,9 @@ end
 ---@param board string
 ---@param account_id string
 ---@param integer_value integer
+---@param is_current? fun(): boolean
 ---@return boolean, string?
-function Persistence:set_leaderboard_value(board, account_id, integer_value)
+function Persistence:set_leaderboard_value(board, account_id, integer_value, is_current)
   if not valid_account_id(account_id) then
     return false, "invalid_account_id"
   end
@@ -744,7 +790,7 @@ function Persistence:set_leaderboard_value(board, account_id, integer_value)
   end
   local ok, _, err = self:_with_retry("ordered_set_async", account_id, account_id, function()
     return store.set_async(account_id, integer_value)
-  end)
+  end, is_current)
   if not ok then
     return false, err
   end
@@ -808,13 +854,9 @@ end
 ---@param account_id string
 ---@param delta integer
 ---@param delta_id string?
+---@param is_current? fun(): boolean
 ---@return boolean, integer?, string?
-function Persistence:record_leaderboard_delta(
-  board,
-  account_id,
-  delta,
-  delta_id
-)
+function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id, is_current)
   if math.type(delta) ~= "integer" or delta < 1 or delta > MAX_SCORE then
     return false, nil, "invalid_delta"
   end
@@ -867,7 +909,13 @@ function Persistence:record_leaderboard_delta(
     record.processed_leaderboard_delta_order[#record.processed_leaderboard_delta_order + 1] = delta_id
     outcome = { total = next_value, duplicate = false }
     return record
-  end)
+  end, is_current)
+  if not self:_is_current(is_current) then
+    if outcome == nil then
+      self:_clear_pending_leaderboard_delta(account_id, delta_id)
+    end
+    return false, nil, "stale_task"
+  end
   if not ok or updated == nil or outcome == nil then
     return false, nil, err
   end
@@ -879,12 +927,13 @@ function Persistence:record_leaderboard_delta(
   local projection_ok, projection_err = self:set_leaderboard_value(
     board,
     account_id,
-    total
+    total,
+    is_current
   )
   if not projection_ok then
     return false, total, projection_err
   end
-  local version_ok, version_err = self:_update_leaderboard_meta(board, delta_id)
+  local version_ok, version_err = self:_update_leaderboard_meta(board, delta_id, is_current)
   if not version_ok then
     return false, total, version_err
   end
@@ -894,8 +943,9 @@ end
 
 ---@param board string
 ---@param limit integer?
+---@param is_current? fun(): boolean
 ---@return boolean, table?, string?
-function Persistence:read_leaderboard(board, limit)
+function Persistence:read_leaderboard(board, limit, is_current)
   if LEADERBOARD_FIELD_BY_BOARD[board] == nil then
     return false, nil, "unknown_leaderboard"
   end
@@ -918,7 +968,7 @@ function Persistence:read_leaderboard(board, limit)
     )
     return false, nil, "ordered_store_read_unavailable"
   end
-  local meta_ok, meta, meta_err = self:_read_leaderboard_meta(true)
+  local meta_ok, meta, meta_err = self:_read_leaderboard_meta(true, is_current)
   if not meta_ok then
     return false, nil, meta_err
   end
@@ -944,8 +994,9 @@ function Persistence:read_leaderboard(board, limit)
           end
         end
         return false
-      end)
-    end
+      end, is_current)
+    end,
+    is_current
   )
   if not read_ok then
     return false, nil, read_err
@@ -982,6 +1033,7 @@ function Persistence:dispose()
   self._pending_leaderboard_deltas = {}
   self._leaderboard_meta = nil
   self._records = {}
+  self._loads = {}
   self._statuses = {}
 end
 
