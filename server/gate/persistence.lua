@@ -1,6 +1,7 @@
 -- 宿主持久化编排：带 schema 版本号、有限重试、错误记录与加载失败写回阻断，零引擎全局。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local Spoke = require("common.packages.spoke.api")
 
 local Config = Kernel.Config
 local MAX_SCORE = Protocol.LIMITS.MAX_SCORE
@@ -319,9 +320,9 @@ end
 ---@field _leaderboard_meta table?
 ---@field _pending_leaderboard_deltas table<string, SnakePendingLeaderboardDelta>
 ---@field _records table<string, table>
----@field _loads table<string, { status: string }>
+---@field _loads table<string, SnakeAccountLoad>
 ---@field _is_session_alive (fun(): boolean)?
----@field _statuses table<string, string>
+---@field _statuses table<string, SpokeState>
 ---@field _errors table[]
 local Persistence = {
   SCHEMA_VERSION = SCHEMA_VERSION,
@@ -329,11 +330,18 @@ local Persistence = {
 }
 Persistence.__index = Persistence
 
+---@class SnakeAccountLoad
+---@field account_id string
+---@field status SpokeState
+---@field previous_status string
+---@field is_current fun(): boolean
+
 ---@class SnakePendingLeaderboardDelta
 ---@field board string
 ---@field account_id string
 ---@field delta integer
 ---@field delta_id string
+---@field in_flight_owner (fun(): boolean)?
 
 ---@param options table?
 ---@return SnakePersistence
@@ -369,6 +377,11 @@ function Persistence.new(options)
   }, Persistence)
 end
 
+local function error_text(err)
+  local ok, message = pcall(tostring, err)
+  return ok and message or "storage_error"
+end
+
 function Persistence:_record_error(op, account_id, key, attempt, max_attempts, err)
   local entry = {
     op = op,
@@ -376,7 +389,7 @@ function Persistence:_record_error(op, account_id, key, attempt, max_attempts, e
     key = key,
     attempt = attempt,
     max_attempts = max_attempts,
-    error = tostring(err),
+    error = error_text(err),
   }
   self._errors[#self._errors + 1] = entry
   while #self._errors > self._max_errors do
@@ -396,23 +409,24 @@ function Persistence:_with_retry(op, account_id, key, fn, is_current)
   local max_attempts = self._max_retries + 1
   local last_err = nil
   for attempt = 1, max_attempts do
-    local ok, value, err = fn()
+    local called, ok, value, err = pcall(fn)
     if not self:_is_current(is_current) then
       return false, nil, "stale_task"
     end
-    if ok then
+    if called and ok then
       return true, value, nil
     end
-    last_err = err or "storage_error"
+    last_err = error_text((called and err or ok) or "storage_error")
     self:_record_error(op, account_id, key, attempt, max_attempts, last_err)
   end
-  return false, nil, tostring(last_err)
+  return false, nil, last_err
 end
 
 ---@param account_id string
 ---@return string
 function Persistence:get_status(account_id)
-  return self._statuses[account_id] or STATUS.UNLOADED
+  local status = self._statuses[account_id]
+  return status ~= nil and status:now() or STATUS.UNLOADED
 end
 
 ---@param account_id string
@@ -424,7 +438,8 @@ function Persistence:get_account_context(account_id)
     return nil
   end
   for _, entry in pairs(self._pending_leaderboard_deltas) do
-    if entry.account_id == account_id and record.processed_leaderboard_deltas[entry.delta_id] == nil then
+    if entry.account_id == account_id and record.processed_leaderboard_deltas[entry.delta_id] == nil
+      and (entry.in_flight_owner == nil or entry.in_flight_owner()) then
       if entry.board == Protocol.LEADERBOARD_BOARDS.REVIVES then
         local next_count = context.lifetime_revive_count + entry.delta
         context.lifetime_revive_count = next_count < MAX_SCORE and next_count or MAX_SCORE
@@ -450,62 +465,110 @@ function Persistence:get_errors()
   return deep_copy(self._errors)
 end
 
--- 加载账号存档：成功且 key 不存在时返回默认记录且不主动空写回；失败则置 load_failed 阻断后续写回。
 ---@param account_id string
 ---@param is_current? fun(): boolean
----@return boolean, table?, string?
-function Persistence:load_account(account_id, is_current)
+---@return SnakeAccountLoad?, string?
+function Persistence:begin_load(account_id, is_current)
   if not self:_is_current(is_current) then
-    return false, nil, "stale_task"
+    return nil, "stale_task"
   end
   if not valid_account_id(account_id) then
-    return false, nil, "invalid_account_id"
+    return nil, "invalid_account_id"
   end
+  local status = self._statuses[account_id]
+  if status == nil then
+    status = Spoke.State.new("AccountLoadStatus", STATUS.UNLOADED)
+    self._statuses[account_id] = status
+  end
+  local previous = self._loads[account_id]
+  ---@type SnakeAccountLoad
+  local load = {
+    account_id = account_id,
+    status = status,
+    previous_status = previous ~= nil and previous.previous_status or status:now(),
+    is_current = function()
+      return self:_is_current(is_current)
+    end,
+  }
+  self._loads[account_id] = load
+  status:set(STATUS.LOADING)
+  return load, nil
+end
+
+---@param load SnakeAccountLoad
+function Persistence:_owns_load(load)
+  return self._loads[load.account_id] == load and load.is_current()
+end
+
+---@param load SnakeAccountLoad
+---@return boolean, any, string?
+function Persistence:read_load(load)
+  if not self:_owns_load(load) then
+    return false, nil, "stale_task"
+  end
+  local account_id = load.account_id
   local store = self._account_store
   if store == nil or store.get_async == nil then
-    self._statuses[account_id] = STATUS.LOAD_FAILED
     self:_record_error("get_async", account_id, account_id, 1, 1, "account_store_unavailable")
     return false, nil, "account_store_unavailable"
   end
-  local previous = self._loads[account_id]
-  local load = { status = previous ~= nil and previous.status or self:get_status(account_id) }
-  self._loads[account_id] = load
-  self._statuses[account_id] = STATUS.LOADING
-  local ok, raw, err = self:_with_retry("get_async", account_id, account_id, function()
+  return self:_with_retry("get_async", account_id, account_id, function()
     return store.get_async(account_id)
   end, function()
-    return self._loads[account_id] == load and (is_current == nil or is_current())
+    return self:_owns_load(load)
   end)
-  if self._loads[account_id] ~= load or not self:_is_current(is_current) then
+end
+
+---@param load SnakeAccountLoad
+---@param ok boolean
+---@param raw any
+---@param err string?
+---@return boolean, table?, string?
+function Persistence:finish_load(load, ok, raw, err)
+  if not self:_owns_load(load) then
     return false, nil, "stale_task"
   end
+  local account_id = load.account_id
   self._loads[account_id] = nil
   if not ok then
-    self._statuses[account_id] = STATUS.LOAD_FAILED
+    load.status:set(STATUS.LOAD_FAILED)
     return false, nil, err
   end
   local record
   if raw == nil then
     record = new_default_record()
   else
-    local normalized, norm_err = normalize_record(raw)
-    if normalized == nil then
-      self._statuses[account_id] = STATUS.LOAD_FAILED
-      self:_record_error("normalize_record", account_id, account_id, 1, 1, norm_err)
-      return false, nil, norm_err
+    local called, normalized, norm_err = pcall(normalize_record, raw)
+    if not called or normalized == nil then
+      local reason = called and norm_err or error_text(normalized)
+      load.status:set(STATUS.LOAD_FAILED)
+      self:_record_error("normalize_record", account_id, account_id, 1, 1, reason)
+      return false, nil, reason
     end
     record = normalized
   end
   self._records[account_id] = record
-  self._statuses[account_id] = STATUS.LOADED
+  load.status:set(STATUS.LOADED)
   return true, deep_copy(record), nil
+end
+
+-- 缺键时载入默认档，不主动写回。
+---@param account_id string
+---@param is_current? fun(): boolean
+---@return boolean, table?, string?
+function Persistence:load_account(account_id, is_current)
+  local load, err = self:begin_load(account_id, is_current)
+  if load == nil then
+    return false, nil, err
+  end
+  return self:finish_load(load, self:read_load(load))
 end
 
 function Persistence:cancel_load(account_id)
   local load = self._loads[account_id]
   if load ~= nil then
     self._loads[account_id] = nil
-    self._statuses[account_id] = load.status
+    load.status:set(load.previous_status)
   end
 end
 
@@ -515,6 +578,9 @@ end
 ---@param is_current? fun(): boolean
 ---@return boolean, table?, string?, boolean?
 function Persistence:update_account(account_id, transform_fn, is_current)
+  if not self:_is_current(is_current) then
+    return false, nil, "stale_task", false
+  end
   if not valid_account_id(account_id) then
     return false, nil, "invalid_account_id", false
   end
@@ -801,7 +867,8 @@ function Persistence:_remember_pending_leaderboard_delta(
   board,
   account_id,
   delta,
-  delta_id
+  delta_id,
+  is_current
 )
   local key = pending_leaderboard_key(account_id, delta_id)
   ---@type SnakePendingLeaderboardDelta?
@@ -820,13 +887,16 @@ function Persistence:_remember_pending_leaderboard_delta(
   entry.account_id = account_id
   entry.delta = delta
   entry.delta_id = delta_id
+  entry.in_flight_owner = is_current
+  return entry
 end
 
 function Persistence:_clear_pending_leaderboard_delta(account_id, delta_id)
   self._pending_leaderboard_deltas[pending_leaderboard_key(account_id, delta_id)] = nil
 end
 
-function Persistence:retry_pending_leaderboards()
+---@param account_guard? fun(account_id: string): fun(): boolean
+function Persistence:retry_pending_leaderboards(account_guard)
   local changed_boards = {}
   ---@type string[]
   local keys = {}
@@ -839,7 +909,10 @@ function Persistence:retry_pending_leaderboards()
     ---@type SnakePendingLeaderboardDelta?
     local entry = self._pending_leaderboard_deltas[key_name]
     if entry ~= nil then
-      local ok, _, err = self:record_leaderboard_delta(entry.board, entry.account_id, entry.delta, entry.delta_id)
+      local current = account_guard and account_guard(entry.account_id) or nil
+      local ok, _, err = self:record_leaderboard_delta(
+        entry.board, entry.account_id, entry.delta, entry.delta_id, current
+      )
       if not ok then
         return false, err, changed_boards
       end
@@ -857,6 +930,9 @@ end
 ---@param is_current? fun(): boolean
 ---@return boolean, integer?, string?
 function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id, is_current)
+  if not self:_is_current(is_current) then
+    return false, nil, "stale_task"
+  end
   if math.type(delta) ~= "integer" or delta < 1 or delta > MAX_SCORE then
     return false, nil, "invalid_delta"
   end
@@ -874,11 +950,12 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
     return false, nil, "invalid_delta_id"
   end
 
-  self:_remember_pending_leaderboard_delta(
+  local entry = self:_remember_pending_leaderboard_delta(
     board,
     account_id,
     delta,
-    delta_id
+    delta_id,
+    is_current
   )
   ---@type { total: integer, duplicate: boolean, conflict: boolean? }?
   local outcome = nil
@@ -911,12 +988,10 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
     return record
   end, is_current)
   if not self:_is_current(is_current) then
-    if outcome == nil then
-      self:_clear_pending_leaderboard_delta(account_id, delta_id)
-    end
     return false, nil, "stale_task"
   end
   if not ok or updated == nil or outcome == nil then
+    entry.in_flight_owner = nil
     return false, nil, err
   end
   local total = outcome.total
@@ -931,10 +1006,16 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
     is_current
   )
   if not projection_ok then
+    if self:_is_current(is_current) then
+      entry.in_flight_owner = nil
+    end
     return false, total, projection_err
   end
   local version_ok, version_err = self:_update_leaderboard_meta(board, delta_id, is_current)
   if not version_ok then
+    if self:_is_current(is_current) then
+      entry.in_flight_owner = nil
+    end
     return false, total, version_err
   end
   self:_clear_pending_leaderboard_delta(account_id, delta_id)
