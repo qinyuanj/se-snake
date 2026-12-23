@@ -600,6 +600,7 @@ local LEADERBOARD_ENTRY_SCHEMA = schema.object({
   field("rank", schema.int(1, LIMITS.MAX_RANK)),
   field("account_id", account_id_spec()),
   field("value", count_spec()),
+  field("display_name", schema.string(1, LIMITS.MAX_DISPLAY_NAME_BYTES), true),
 })
 
 local LEADERBOARD_SCHEMA = schema.object({

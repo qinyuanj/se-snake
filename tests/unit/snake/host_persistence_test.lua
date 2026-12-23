@@ -6,6 +6,8 @@ local ServerApp = require("server.gate.api")
 local GateHarness = require("tests.support.server_gate_harness")
 
 local Config = Kernel.Config
+local Formulas = Kernel.Formulas
+local DevConfig = Kernel.DevConfig
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
 local WALL_COLLISION_MARGIN_S = 10
@@ -62,20 +64,6 @@ local function wait_until_revive_waiting(fake, players)
     assert.is_not_nil(snap.local_player.revive)
     assert.are.equal(#targets, #snap.revive_waiting)
   end
-end
-
-local function steer_towards(fake, player, seq, from_x, from_y, target_x, target_y)
-  local dx = target_x - from_x
-  local dy = target_y - from_y
-  local dist = math.sqrt(dx * dx + dy * dy)
-  if dist <= 1e-6 then
-    return seq
-  end
-  send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, seq, {
-    direction_x = dx / dist,
-    direction_y = dy / dist,
-  }))
-  return seq + 1
 end
 
 local function install_deferred_task_queue(fake)
@@ -407,22 +395,25 @@ describe("server.gate Host 持久化与商业化集成", function()
     revives_store.data["acc-m"] = 5
     revives_store.data["acc-z"] = 3
     revives_store.data["acc-a"] = 3
+    local count_before_refresh = #messages
+    assert.is_true(count_before_refresh > 0, "复活前与复活后应已自动推送过榜单")
     local refresh_ok, refresh_message, refresh_err = ServerApp.Host.refresh_leaderboard(
       Protocol.LEADERBOARD_BOARDS.REVIVES
     )
     assert.is_true(refresh_ok, tostring(refresh_err))
-    assert.are.equal(1, #messages)
-    assert.are.same(refresh_message, messages[1])
-    assert.are.equal(Protocol.MESSAGE_TYPES.LEADERBOARD, messages[1].type)
-    assert.are.equal(Protocol.CHANNELS.LEADERBOARD, messages[1].channel)
-    assert.are.equal(Protocol.LEADERBOARD_BOARDS.REVIVES, messages[1].board)
-    assert.are.equal(1, messages[1].data_version)
+    assert.are.equal(count_before_refresh + 1, #messages)
+    local last_message = messages[#messages]
+    assert.are.same(refresh_message, last_message)
+    assert.are.equal(Protocol.MESSAGE_TYPES.LEADERBOARD, last_message.type)
+    assert.are.equal(Protocol.CHANNELS.LEADERBOARD, last_message.channel)
+    assert.are.equal(Protocol.LEADERBOARD_BOARDS.REVIVES, last_message.board)
+    assert.are.equal(1, last_message.data_version)
     assert.are.same({
       { rank = 1, account_id = "acc-m", value = 5 },
       { rank = 2, account_id = "acc-1", value = 3 },
       { rank = 3, account_id = "acc-a", value = 3 },
       { rank = 4, account_id = "acc-z", value = 3 },
-    }, messages[1].entries)
+    }, last_message.entries)
 
     local keys = {}
     for key in pairs(revives_store.data) do
@@ -708,6 +699,7 @@ describe("server.gate Host 持久化与商业化集成", function()
       color_index = 1,
     }))
 
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     tasks.pause()
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(0, tasks.pending_count())
@@ -715,155 +707,302 @@ describe("server.gate Host 持久化与商业化集成", function()
   end)
 
   it("同账号同榜同拍两条不同增量 ID 经 Host 均被计入人屠榜与账号真源", function()
-    local account_store = fake:account_store()
-    local kills_store = fake:ordered_store("snake_kills")
-    account_store.data["acc-killer"] = make_account_record(0, 0, {
-      SNAKE_BODY = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS,
-      SPEED = 0,
-      SIZE = Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS,
-      MAGNET = 0,
-      REVIVE_TIME_CARD = 0,
-    }, 0, 0)
-    account_store.data["acc-victim-1"] = make_account_record(0, 0, {
-      SNAKE_BODY = 0,
-      SPEED = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS,
-      SIZE = 0,
-      MAGNET = 0,
-      REVIVE_TIME_CARD = 0,
-    }, 0, 0)
-    account_store.data["acc-victim-2"] = make_account_record(0, 0, {
-      SNAKE_BODY = 0,
-      SPEED = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS,
-      SIZE = 0,
-      MAGNET = 0,
-      REVIVE_TIME_CARD = 0,
-    }, 0, 0)
+    local original_gm = DevConfig.GM_ENABLED
+    DevConfig.GM_ENABLED = true
+    local ok, err = pcall(function()
+      local account_store = fake:account_store()
+      local kills_store = fake:ordered_store("snake_kills")
+      account_store.data["acc-killer"] = make_account_record(0, 0, {
+        SNAKE_BODY = 5,
+        SPEED = 0,
+        SIZE = Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      }, 0, 0)
+      for i = 1, 2 do
+        account_store.data["acc-victim-" .. i] = make_account_record(0, 0, {
+          SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0,
+        }, 0, 0)
+      end
 
-    local event_packets = {}
-    fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(wire)
-      event_packets[#event_packets + 1] = assert(Protocol.decode(wire))
-    end)
+      local event_packets = {}
+      fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(wire)
+        event_packets[#event_packets + 1] = assert(Protocol.decode(wire))
+      end)
 
-    assert.is_true(ServerApp.Host.mount())
-    local killer = fake:make_player("acc-killer")
-    local victim_1 = fake:make_player("acc-victim-1")
-    local victim_2 = fake:make_player("acc-victim-2")
-    fake:add_player(killer)
-    fake:add_player(victim_1)
-    fake:add_player(victim_2)
+      assert.is_true(ServerApp.Host.mount())
+      local gm_remote = assert(fake.remote_events[DevConfig.GM_CHANNEL])
+      local players = {
+        fake:make_player("acc-killer"),
+        fake:make_player("acc-victim-1"),
+        fake:make_player("acc-victim-2"),
+      }
+      for i = 1, 3 do
+        fake:add_player(players[i])
+        send_command_as(fake, players[i], Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+          request_id = "dk-enter-" .. tostring(i),
+        }))
+        send_command_as(fake, players[i], Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+          request_id = "dk-color-" .. tostring(i), color_index = i,
+        }))
+      end
 
-    local players = { killer, victim_1, victim_2 }
-    for i = 1, #players do
-      local player = players[i]
-      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-        request_id = "dk-enter-" .. tostring(i),
-      }))
-      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = "dk-color-" .. tostring(i),
-        color_index = i,
-      }))
-    end
+      local seqs = { 2, 2, 2 }
+      local gm_seq = 0
+      local function send_gm(index, action, value)
+        gm_seq = gm_seq + 1
+        local payload = { request_id = "dk-gm-" .. tostring(gm_seq), action = action }
+        if value ~= nil then
+          payload.value = value
+        end
+        local message = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, gm_seq, payload)
+        gm_remote.OnServerEvent:Fire(players[index], assert(Protocol.encode(message)))
+      end
 
-    local seq_killer = 3
-    local seq_v1 = 3
-    local seq_v2 = 3
-    local protection_ticks = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
-    local post_protection_margin_ticks = 15
-    local center_hold_radius_m = 10
-    local killer_target_segment_first = 6
-    local killer_target_segment_second = 16
-    local total_rounds = math.ceil(
-      (protection_ticks + post_protection_margin_ticks) / Protocol.SNAPSHOT.INTERVAL_TICKS
-    )
-    local same_tick_double_kill_tick = nil
+      local function steer(index, from_x, from_y, to_x, to_y)
+        local dx, dy = to_x - from_x, to_y - from_y
+        local length = math.sqrt(dx * dx + dy * dy)
+        if length <= 1e-6 then
+          return
+        end
+        seqs[index] = seqs[index] + 1
+        send_command_as(fake, players[index], Protocol.new_message(
+          Protocol.MESSAGE_TYPES.DIRECTION_INPUT,
+          seqs[index],
+          { direction_x = dx / length, direction_y = dy / length }
+        ))
+      end
 
-    for _ = 1, total_rounds do
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local killer_snap = latest_snapshot_for(fake, killer)
-      local v1_snap = latest_snapshot_for(fake, victim_1)
-      local v2_snap = latest_snapshot_for(fake, victim_2)
-      local killer_snake = find_snake_by_account(killer_snap, "acc-killer")
-      local v1_snake = find_snake_by_account(v1_snap, "acc-victim-1")
-      local v2_snake = find_snake_by_account(v2_snap, "acc-victim-2")
+      local function distance(x1, y1, x2, y2)
+        return math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2)
+      end
+      local max_turn = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / Config.TICK_RATE
+      local function predict_next(snake, target, speed_mps)
+        local desired = math.atan(target.y_m - snake.y_m, target.x_m - snake.x_m)
+        local diff = (desired - snake.heading_rad + math.pi) % (2 * math.pi) - math.pi
+        local turn = math.max(-max_turn, math.min(max_turn, diff))
+        local heading = snake.heading_rad + turn
+        local step = speed_mps / Config.TICK_RATE
+        return snake.x_m + math.cos(heading) * step, snake.y_m + math.sin(heading) * step
+      end
+      local function speed_of(snake)
+        return Formulas.effectiveSpeedMps(
+          0,
+          snake.stat_pickup_counts.speed or 0,
+          (snake.buffs.speed_boots_ticks or 0) > 0,
+          false,
+          false
+        )
+      end
 
-      for idx = 1, #event_packets do
-        local packet = event_packets[idx]
-        local kills_by_tick = {}
-        for ev_idx = 1, #packet.events do
-          local ev = packet.events[ev_idx]
+      for i = 2, 3 do
+        send_gm(i, "attr.speed.delta", 8)
+      end
+      local threshold_r = Formulas.effectiveDiameterM(
+        Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS, 0, false
+      ) / 2 + Formulas.effectiveDiameterM(0, 0, false) / 2
+      local r_safe = threshold_r - 0.25
+      local seg_first, seg_second = 2, 6
+      local same_tick_double_kill_tick = nil
+
+      for _ = 1, 600 do
+        fake:advance_time(SNAPSHOT_STEP_S)
+        local snap_k = latest_snapshot_for(fake, players[1])
+        local snap_1 = latest_snapshot_for(fake, players[2])
+        local snap_2 = latest_snapshot_for(fake, players[3])
+        local tick = snap_k.tick
+        local ks = find_snake_by_account(snap_k, "acc-killer")
+        local v1 = find_snake_by_account(snap_1, "acc-victim-1")
+        local v2 = find_snake_by_account(snap_2, "acc-victim-2")
+        assert.is_not_nil(ks)
+        assert.is_not_nil(v1)
+        assert.is_not_nil(v2)
+
+        for i = 1, 3 do
+          local snake = (i == 1) and ks or (i == 2 and v1 or v2)
+          if (snake.buffs.golden_bell_ticks or 0) < 120 then
+            send_gm(i, "immortal.on", 20)
+          end
+        end
+
+        local segs = ks.segments or {}
+        local s1 = segs[seg_first] or ks
+        local s2 = segs[seg_second] or segs[#segs] or ks
+        local orbit_angle = math.atan(ks.y_m, ks.x_m) + 0.9
+        local killer_target_x = math.cos(orbit_angle) * 22
+        local killer_target_y = math.sin(orbit_angle) * 22
+        steer(1, ks.x_m, ks.y_m, killer_target_x, killer_target_y)
+
+        local function stirred_target(victim, segment, phase)
+          local dx, dy = segment.x_m - victim.x_m, segment.y_m - victim.y_m
+          local length = math.sqrt(dx * dx + dy * dy)
+          if length < 1e-3 then
+            return { x_m = segment.x_m, y_m = segment.y_m }
+          end
+          local offset = math.sin(tick * 0.13 + phase) * 2.0
+          return {
+            x_m = segment.x_m + (-dy / length) * offset,
+            y_m = segment.y_m + (dx / length) * offset,
+          }
+        end
+        local t1 = stirred_target(v1, s1, 0)
+        local t2 = stirred_target(v2, s2, 1.7)
+        steer(2, v1.x_m, v1.y_m, t1.x_m, t1.y_m)
+        steer(3, v2.x_m, v2.y_m, t2.x_m, t2.y_m)
+
+        local protection_clear = ks.buffs.protection_ticks == 0 and v1.buffs.protection_ticks == 0
+          and v2.buffs.protection_ticks == 0 and tick >= 100
+          and not ks.buffs.mud_slowed and not v1.buffs.mud_slowed and not v2.buffs.mud_slowed
+        if protection_clear then
+          local b_seg = speed_of(ks) / Config.TICK_RATE + 0.05
+          local nxk, nyk = predict_next(
+            ks, { x_m = killer_target_x, y_m = killer_target_y }, speed_of(ks)
+          )
+          local nx1, ny1 = predict_next(v1, t1, speed_of(v1))
+          local nx2, ny2 = predict_next(v2, t2, speed_of(v2))
+          local ok_zone = distance(nx1, ny1, s1.x_m, s1.y_m) + b_seg < r_safe
+            and distance(nx2, ny2, s2.x_m, s2.y_m) + b_seg < r_safe
+            and distance(nx1, ny1, nx2, ny2) > 3.5
+            and distance(nx1, ny1, nxk, nyk) > 4
+            and distance(nx2, ny2, nxk, nyk) > 4
+
+          if ok_zone then
+            local half_w = Config.ARENA.WIDTH_M / 2 - 6
+            local half_h = Config.ARENA.HEIGHT_M / 2 - 6
+            for _, p in ipairs({ { nxk, nyk }, { nx1, ny1 }, { nx2, ny2 } }) do
+              if math.abs(p[1]) > half_w or math.abs(p[2]) > half_h then
+                ok_zone = false
+              end
+            end
+            for i = 1, #segs do
+              if distance(segs[i].x_m, segs[i].y_m, ks.x_m, ks.y_m) > 38 then
+                ok_zone = false
+              end
+            end
+          end
+
+          -- 排除 lethal tick 上第三方非无敌蛇抢归属、撞死杀手或撞死受害者的可能。
+          -- 蛇身全部在杀手头 38m 内，相关第三方蛇头或蛇节距杀手头必小于 50m 快照裁剪半径。
+          if ok_zone then
+            for i = 1, #snap_k.snakes do
+              local other = snap_k.snakes[i]
+              if other.account_id ~= "acc-killer"
+                and other.account_id ~= "acc-victim-1"
+                and other.account_id ~= "acc-victim-2"
+              then
+                local invulnerable = (other.buffs.protection_ticks or 0) > 0
+                  or (other.buffs.golden_bell_ticks or 0) > 0
+                if not invulnerable then
+                  if distance(other.x_m, other.y_m, nxk, nyk) < 6
+                    or distance(other.x_m, other.y_m, nx1, ny1) < 6
+                    or distance(other.x_m, other.y_m, nx2, ny2) < 6 then
+                    ok_zone = false
+                  end
+                  for s = 1, #segs do
+                    if distance(other.x_m, other.y_m, segs[s].x_m, segs[s].y_m) < 6.5 then
+                      ok_zone = false
+                    end
+                  end
+                  local other_segments = other.segments or {}
+                  for s = 1, #other_segments do
+                    if distance(other_segments[s].x_m, other_segments[s].y_m, nxk, nyk) < 5
+                      or distance(other_segments[s].x_m, other_segments[s].y_m, nx1, ny1) < 4
+                      or distance(other_segments[s].x_m, other_segments[s].y_m, nx2, ny2) < 4 then
+                      ok_zone = false
+                    end
+                  end
+                  if not ok_zone then
+                    break
+                  end
+                end
+              end
+            end
+          end
+
+          if ok_zone then
+            local targets = { { nxk, nyk }, { nx1, ny1 }, { nx2, ny2 } }
+            for i = 1, #(snap_k.placed or {}) do
+              local placed = snap_k.placed[i]
+              for t = 1, 3 do
+                local dd = distance(placed.x_m, placed.y_m, targets[t][1], targets[t][2])
+                if (placed.kind == "MudSwamp" and dd < (placed.radius_m or 10) + 2)
+                  or (placed.kind == "AutoTurret" and dd < 12 and (placed.cooldown_ticks or 0) <= 1)
+                  or (placed.kind == "DisguiseMine" and dd < (placed.radius_m or 3) + 4) then
+                  ok_zone = false
+                end
+              end
+            end
+            for i = 1, #(snap_k.projectiles or {}) do
+              local projectile = snap_k.projectiles[i]
+              for t = 1, 3 do
+                if distance(projectile.x_m, projectile.y_m, targets[t][1], targets[t][2]) < 12
+                  or distance(projectile.target_x_m, projectile.target_y_m, targets[t][1], targets[t][2]) < 9 then
+                  ok_zone = false
+                end
+              end
+            end
+            for i = 1, #(snap_k.effects or {}) do
+              local effect = snap_k.effects[i]
+              for t = 1, 3 do
+                if distance(effect.x_m, effect.y_m, targets[t][1], targets[t][2])
+                  < (effect.radius_m or 10) + 10 then
+                  ok_zone = false
+                end
+              end
+            end
+          end
+
+          if ok_zone then
+            for i = 1, 3 do
+              send_gm(i, "immortal.off")
+            end
+            fake:advance_time(FIXED_STEP_S)
+            break
+          end
+        end
+      end
+
+      fake:advance_time(SNAPSHOT_STEP_S * 3)
+      local kills_by_tick = {}
+      for packet_index = 1, #event_packets do
+        local events = event_packets[packet_index].events
+        for event_index = 1, #events do
+          local ev = events[event_index]
           if ev.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA
             and ev.board == Protocol.LEADERBOARD_BOARDS.KILLS
             and ev.account_id == "acc-killer"
           then
             kills_by_tick[ev.tick] = (kills_by_tick[ev.tick] or 0) + 1
-            if kills_by_tick[ev.tick] >= 2 then
+            if kills_by_tick[ev.tick] == 2 then
               same_tick_double_kill_tick = ev.tick
             end
           end
         end
       end
-      if same_tick_double_kill_tick ~= nil then
-        break
-      end
 
-      if killer_snake ~= nil then
-        local target_kx = 0
-        local target_ky = 0
-        local dist_sq_m = killer_snake.x_m * killer_snake.x_m
-          + killer_snake.y_m * killer_snake.y_m
-        if dist_sq_m < center_hold_radius_m * center_hold_radius_m then
-          target_kx = killer_snake.x_m - killer_snake.y_m
-          target_ky = killer_snake.y_m + killer_snake.x_m + center_hold_radius_m
-        end
-        seq_killer = steer_towards(
-          fake,
-          killer,
-          seq_killer,
-          killer_snake.x_m,
-          killer_snake.y_m,
-          target_kx,
-          target_ky
-        )
-        local segs = killer_snake.segments or {}
-        local target_seg_1 = segs[killer_target_segment_first] or killer_snake
-        local target_seg_2 = segs[killer_target_segment_second] or segs[#segs] or killer_snake
-        if v1_snake ~= nil then
-          seq_v1 = steer_towards(
-            fake,
-            victim_1,
-            seq_v1,
-            v1_snake.x_m,
-            v1_snake.y_m,
-            target_seg_1.x_m,
-            target_seg_1.y_m
-          )
-        end
-        if v2_snake ~= nil then
-          seq_v2 = steer_towards(
-            fake,
-            victim_2,
-            seq_v2,
-            v2_snake.x_m,
-            v2_snake.y_m,
-            target_seg_2.x_m,
-            target_seg_2.y_m
-          )
-        end
+      assert.is_not_nil(same_tick_double_kill_tick)
+      assert.are.equal(2, kills_by_tick[same_tick_double_kill_tick])
+      assert.are.equal(2, account_store.data["acc-killer"].lifetime_kill_count)
+      assert.are.equal(2, kills_store.data["acc-killer"])
+      local distinct_delta_ids = 0
+      for _ in pairs(account_store.data["acc-killer"].processed_leaderboard_deltas) do
+        distinct_delta_ids = distinct_delta_ids + 1
       end
+      assert.are.equal(2, distinct_delta_ids)
+
+      local refresh_ok, message, refresh_err = ServerApp.Host.refresh_leaderboard(
+        Protocol.LEADERBOARD_BOARDS.KILLS
+      )
+      assert.is_true(refresh_ok, tostring(refresh_err))
+      assert.are.equal(2, message.data_version)
+      assert.are.same({
+        { rank = 1, account_id = "acc-killer", value = 2 },
+      }, message.entries)
+    end)
+    DevConfig.GM_ENABLED = original_gm
+    if not ok then
+      error(err, 2)
     end
-
-    assert.is_not_nil(same_tick_double_kill_tick)
-    assert.are.equal(2, account_store.data["acc-killer"].lifetime_kill_count)
-    assert.are.equal(2, kills_store.data["acc-killer"])
-
-    local refresh_ok, message, refresh_err = ServerApp.Host.refresh_leaderboard(
-      Protocol.LEADERBOARD_BOARDS.KILLS
-    )
-    assert.is_true(refresh_ok, tostring(refresh_err))
-    assert.are.equal(2, message.data_version)
-    assert.are.same({
-      { rank = 1, account_id = "acc-killer", value = 2 },
-    }, message.entries)
   end)
 
   it("异步榜单补写实际执行时校验会话有效性：dispose 或重建会话后旧任务不写回", function()
@@ -1059,6 +1198,114 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
     assert.is_nil(revives_store.data["acc-1"])
   end)
+
+  it("玩家选色确认后服务端向该玩家推送已有榜单且非出生指令不触发推送", function()
+    local revives_store = fake:ordered_store("snake_revives")
+    local kills_store = fake:ordered_store("snake_kills")
+    revives_store.data["acc-offline"] = 12
+    kills_store.data["acc-offline"] = 4
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+
+    local messages = {}
+    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Connect(function(envelope)
+      messages[#messages + 1] = assert(Protocol.decode_payload(envelope))
+    end)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "auto-lb-enter-1",
+    }))
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(0, #messages, "仅 ENTER_ROOM 尚未入场不应触发榜单推送")
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 2, {
+      request_id = "auto-lb-enter-repeat",
+    }))
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
+    assert.are.equal(0, #messages, "重复 ENTER_ROOM 未产生玩家出生事件不得推送榜单")
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 3, {
+      request_id = "auto-lb-color-valid",
+      color_index = 3,
+    }))
+    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
+
+    local latest_by_board = {}
+    for _, message in ipairs(messages) do
+      assert.is_string(assert(Protocol.encode(message)))
+      latest_by_board[message.board] = message
+    end
+    assert.is_not_nil(latest_by_board.revives, "入房后应收到复活榜推送")
+    assert.is_not_nil(latest_by_board.kills, "入房后应收到人屠榜推送")
+    assert.are.same({
+      { rank = 1, account_id = "acc-offline", value = 12 },
+    }, latest_by_board.revives.entries)
+    assert.are.same({
+      { rank = 1, account_id = "acc-offline", value = 4 },
+    }, latest_by_board.kills.entries)
+  end)
+
+  it("复活增量写入后在原榜单事务任务内自动广播最新复活榜且不嵌套 Spawn", function()
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0,
+      Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+      nil,
+      0,
+      0
+    )
+    revives_store.data["acc-other"] = 5
+
+    local tasks = install_deferred_task_queue(fake)
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "auto-delta-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "auto-delta-color",
+      color_index = 1,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    local messages = {}
+    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Connect(function(envelope)
+      messages[#messages + 1] = assert(Protocol.decode_payload(envelope))
+    end)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "auto-delta-revive",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+
+    local base_spawn = fake.task_service.Spawn
+    local spawn_calls = 0
+    fake.task_service.Spawn = function(service, fn)
+      spawn_calls = spawn_calls + 1
+      return base_spawn(service, fn)
+    end
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, tasks.pending_count())
+    assert.are.equal(1, spawn_calls)
+
+    tasks.resume()
+    assert.are.equal(1, tasks.flush())
+    assert.are.equal(1, spawn_calls, "榜单广播必须复用当前事务任务而不是嵌套 Spawn")
+    assert.is_true(#messages > 0, "复活增量落库后应自动收到复活榜推送")
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
+    local last_message = messages[#messages]
+    assert.is_string(assert(Protocol.encode(last_message)))
+    assert.are.equal(Protocol.LEADERBOARD_BOARDS.REVIVES, last_message.board)
+    assert.are.equal(1, last_message.data_version)
+    assert.are.same({
+      { rank = 1, account_id = "acc-other", value = 5 },
+      { rank = 2, account_id = "acc-1", value = 1 },
+    }, last_message.entries)
+  end)
 end)
 
 describe("AccountTransactions owner 端口契约", function()
@@ -1112,3 +1359,73 @@ describe("AccountTransactions owner 端口契约", function()
     assert.are.equal(3, sync_calls)
   end)
 end)
+
+describe("R4榜单昵称：Host 推送可读昵称并经协议编码往返", function()
+  local fake
+
+  before_each(function()
+    fake = FakeHost.new()
+    fake:install()
+  end)
+
+  after_each(function()
+    ServerApp.Host.dispose()
+    fake:uninstall()
+  end)
+
+  local function find_entry(entries, account_id)
+    for _, entry in ipairs(entries) do
+      if entry.account_id == account_id then
+        return entry
+      end
+    end
+    return nil
+  end
+
+  it("R4榜单昵称：在线玩家推送 player.Name，无名玩家不写 display_name，昵称按 UTF-8 与控制字符清洗", function()
+    local revives_store = fake:ordered_store("snake_revives")
+    assert.is_true(ServerApp.Host.mount())
+    local player = { UserId = "uid-p1", Name = "一只小飘飘," }
+    fake:set_player(player)
+    assert.is_true(ServerApp.Host.load_account(player))
+    local player_noname = { UserId = "uid-p2" }
+    assert.is_true(ServerApp.Host.load_account(player_noname))
+
+    local token1 = Kernel.AccountToken.encode("uid-p1")
+    local token2 = Kernel.AccountToken.encode("uid-p2")
+    revives_store.data[token1] = 7
+    revives_store.data[token2] = 5
+    revives_store.data["acc-offline"] = 3
+
+    local ok, message, err = ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES)
+    assert.is_true(ok, tostring(err))
+    assert.is_not_nil(message)
+    local entry1 = find_entry(message.entries, token1)
+    assert.is_not_nil(entry1)
+    assert.are.equal("一只小飘飘,", entry1.display_name, "在线玩家条目应携带可读昵称 display_name")
+    assert.is_nil(find_entry(message.entries, token2).display_name, "无 Name 的在线玩家不强写无效昵称")
+    assert.is_nil(find_entry(message.entries, "acc-offline").display_name, "未知离线键不伪造昵称")
+
+    local outbound = fake:outbound(Protocol.CHANNELS.LEADERBOARD)
+    assert.is_true(#outbound >= 1)
+    local decoded = assert(Protocol.decode(outbound[#outbound].payload))
+    assert.are.equal("一只小飘飘,", find_entry(decoded.entries, token1).display_name, "display_name 须通过协议编解码保留")
+
+    player.Name = string.rep("飘", 30)
+    assert.is_true(ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES))
+    local _, long_message = ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES)
+    local long_name = find_entry(long_message.entries, token1).display_name
+    assert.are.equal(string.rep("飘", 21), long_name, "90 字节昵称须按 UTF-8 字符边界截断到不超过 64 字节")
+    assert.is_true(#long_name <= 64)
+
+    player.Name = "小\n飘\t蛋"
+    local _, clean_message = ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES)
+    assert.are.equal("小飘蛋", find_entry(clean_message.entries, token1).display_name, "换行与控制字符须剔除以防破坏行布局")
+
+    player.Name = "\n\t  "
+    local _, blank_message = ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES)
+    assert.is_nil(find_entry(blank_message.entries, token1).display_name, "清洗后为空则省略 display_name 由客户端回退")
+  end)
+
+end)
+

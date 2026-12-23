@@ -7,6 +7,7 @@ local MAX_SCORE = Protocol.LIMITS.MAX_SCORE
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
 local DEFAULT_MAX_RETRIES = 3
 local DEFAULT_MAX_ERRORS = 100
+local ACCOUNT_ID_PATTERN = "^[A-Za-z0-9_%.:@%-]+$"
 local DEFAULT_MAX_PROCESSED_REQUESTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
 local SCHEMA_VERSION = 2
 local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
@@ -70,6 +71,7 @@ local function valid_account_id(account_id)
   return type(account_id) == "string"
     and #account_id > 0
     and #account_id <= MAX_ACCOUNT_ID_BYTES
+    and account_id:match(ACCOUNT_ID_PATTERN) ~= nil
 end
 
 local function normalize_count(raw)

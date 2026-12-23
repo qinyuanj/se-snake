@@ -271,6 +271,140 @@ local function send_to_session_player(session, player, message)
   return true, nil
 end
 
+local MAX_DISPLAY_NAME_BYTES = Protocol.LIMITS.MAX_DISPLAY_NAME_BYTES
+
+local function read_player_name(player)
+  return player.Name
+end
+
+local function is_utf8_continuation(byte)
+  return byte ~= nil and byte >= 0x80 and byte <= 0xBF
+end
+
+local function sanitize_display_name(value)
+  if type(value) ~= "string" then
+    return nil
+  end
+  local length = #value
+  if length == 0 then
+    return nil
+  end
+  local out = {}
+  local used_bytes = 0
+  local index = 1
+  while index <= length do
+    local byte = string.byte(value, index)
+    if byte < 128 then
+      if byte >= 32 and byte ~= 127 then
+        if used_bytes + 1 > MAX_DISPLAY_NAME_BYTES then
+          break
+        end
+        out[#out + 1] = string.char(byte)
+        used_bytes = used_bytes + 1
+      end
+      index = index + 1
+    else
+      local char_len = 0
+      if byte >= 0xC2 and byte <= 0xDF then
+        char_len = 2
+      elseif byte >= 0xE0 and byte <= 0xEF then
+        char_len = 3
+      elseif byte >= 0xF0 and byte <= 0xF4 then
+        char_len = 4
+      end
+      local valid = char_len > 0 and index + char_len - 1 <= length
+      if valid then
+        for offset = 1, char_len - 1 do
+          if not is_utf8_continuation(string.byte(value, index + offset)) then
+            valid = false
+            break
+          end
+        end
+      end
+      if not valid then
+        index = index + 1
+      else
+        if used_bytes + char_len > MAX_DISPLAY_NAME_BYTES then
+          break
+        end
+        out[#out + 1] = value:sub(index, index + char_len - 1)
+        used_bytes = used_bytes + char_len
+        index = index + char_len
+      end
+    end
+  end
+  local result = table.concat(out):gsub("^ +", ""):gsub(" +$", "")
+  if result == "" then
+    return nil
+  end
+  return result
+end
+
+local function online_display_name(session, account_id)
+  local player = session.players[account_id]
+  if player == nil or session.offline_players[player] then
+    return nil
+  end
+  local ok, raw_name = pcall(read_player_name, player)
+  if not ok then
+    return nil
+  end
+  return sanitize_display_name(raw_name)
+end
+
+---@param session ServerHostSession
+---@param board string
+---@param limit integer?
+---@param target_account_id string?
+---@return boolean, table?, string?
+local function push_leaderboard_snapshot(session, board, limit, target_account_id)
+  if active_session ~= session then
+    return false, nil, "not_mounted"
+  end
+  local snap_ok, snapshot, snap_err = session.persistence:read_leaderboard(board, limit)
+  if not snap_ok or snapshot == nil then
+    return false, nil, snap_err
+  end
+  if active_session ~= session then
+    return false, nil, "not_mounted"
+  end
+  local entries = snapshot.entries
+  if type(entries) == "table" then
+    for i = 1, #entries do
+      local entry = entries[i]
+      local display_name = online_display_name(session, entry.account_id)
+      if display_name ~= nil then
+        entry.display_name = display_name
+      end
+    end
+  end
+  local target_player = nil
+  if target_account_id ~= nil then
+    target_player = session.players[target_account_id]
+    if target_player == nil or session.offline_players[target_player] then
+      return false, nil, "player_offline"
+    end
+  end
+  local message, message_err = Protocol.new_message(
+    Protocol.MESSAGE_TYPES.LEADERBOARD,
+    session.runtime:next_outbound_seq(),
+    snapshot
+  )
+  if message == nil then
+    return false, nil, message_err
+  end
+  local remote, envelope, encode_err = encode_and_resolve(session, message)
+  if remote == nil then
+    return false, nil, encode_err
+  end
+  if target_player ~= nil then
+    remote:FireClient(target_player, envelope)
+  else
+    remote:FireAllClients(envelope)
+  end
+  return true, message, nil
+end
+
 local function build_account_port(account_store)
   return {
     get_async = function(key)
@@ -903,6 +1037,21 @@ function Host.mount()
     is_player_online = function(account_id)
       return session.players[account_id] ~= nil
     end,
+    on_boards_changed = function(boards)
+      for i = 1, #boards do
+        if active_session ~= session then
+          return
+        end
+        push_leaderboard_snapshot(session, boards[i], nil, nil)
+      end
+    end,
+    on_player_spawn = function(account_id)
+      if active_session ~= session then
+        return
+      end
+      push_leaderboard_snapshot(session, Protocol.LEADERBOARD_BOARDS.KILLS, nil, account_id)
+      push_leaderboard_snapshot(session, Protocol.LEADERBOARD_BOARDS.REVIVES, nil, account_id)
+    end,
   })
   runtime:bind_event_observer(function(events)
     leaderboard_transactions:observe(events)
@@ -1124,30 +1273,7 @@ function Host.refresh_leaderboard(board, limit)
   local completed = false
   local result_ok, result_message, result_err = false, nil, nil
   local function task_fn()
-    local snap_ok, snapshot, snap_err = session.persistence:read_leaderboard(board, limit)
-    if not snap_ok then
-      result_ok, result_message, result_err = false, nil, snap_err
-      completed = true
-      return
-    end
-    local message, message_err = Protocol.new_message(
-      Protocol.MESSAGE_TYPES.LEADERBOARD,
-      session.runtime:next_outbound_seq(),
-      snapshot
-    )
-    if message == nil then
-      result_ok, result_message, result_err = false, nil, message_err
-      completed = true
-      return
-    end
-    local remote, envelope, encode_err = encode_and_resolve(session, message)
-    if remote == nil then
-      result_ok, result_message, result_err = false, nil, encode_err
-      completed = true
-      return
-    end
-    remote:FireAllClients(envelope)
-    result_ok, result_message, result_err = true, message, nil
+    result_ok, result_message, result_err = push_leaderboard_snapshot(session, board, limit, nil)
     completed = true
   end
   if session.task_service ~= nil and session.task_service.Spawn ~= nil then

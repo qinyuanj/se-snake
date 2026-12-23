@@ -49,6 +49,7 @@ local function install_fake_ui(fake, resolution)
         Disabled = values.Disabled,
         TouchEnabled = values.TouchEnabled,
         SwallowTouchEnabled = values.SwallowTouchEnabled,
+        LocalZOrder = values.LocalZOrder,
         FontSize = values.FontSize,
         ButtonTextFontSize = values.ButtonTextFontSize,
         Position = values.Position,
@@ -112,6 +113,55 @@ local function install_fake_ui(fake, resolution)
     _G.World = prev_world
     _G.Vector2 = prev_vector2
   end
+end
+
+local function effective_visible(node)
+  local current = node
+  while current ~= nil and current.kind ~= "EUIRootNode" do
+    if current.Visible == false then
+      return false
+    end
+    current = current.Parent
+  end
+  return true
+end
+
+local function absolute_bottom_left(node)
+  local x, y = 0, 0
+  local current = node
+  while current ~= nil and current.kind ~= "EUIRootNode" do
+    if current.Position ~= nil then
+      x = x + current.Position.x
+      y = y + current.Position.y
+    end
+    current = current.Parent
+  end
+  return x, y
+end
+
+local function tap_engine_point(ui, px, py)
+  local winner, winner_z, winner_index = nil, -math.huge, -1
+  for index, node in ipairs(ui.created) do
+    if node.TouchEnabled == true and effective_visible(node) then
+      local x, y = absolute_bottom_left(node)
+      local w = node.Size ~= nil and node.Size.x or 0
+      local h = node.Size ~= nil and node.Size.y or 0
+      if px >= x and px <= x + w and py >= y and py <= y + h then
+        local z = node.LocalZOrder or 0
+        if z > winner_z or (z == winner_z and index > winner_index) then
+          winner, winner_z, winner_index = node, z, index
+        end
+      end
+    end
+  end
+  assert.is_not_nil(winner, "点击位置应有可触控命中节点")
+  winner.fire_click()
+  return winner
+end
+
+local function tap_engine_node(ui, node)
+  local x, y = absolute_bottom_left(node)
+  return tap_engine_point(ui, x + node.Size.x * 0.5, y + node.Size.y * 0.5)
 end
 
 local function make_shop_item(product, level)
@@ -449,5 +499,65 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     }))))
     assert.is_true(revive_caption.Visible)
     assert.are.equal("5.0s", revive_countdown.Text)
+  end)
+
+  it("榜单展开后经真实触控命中开关可关闭且不被遮罩吞掉点击", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    local snapshot_remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(1, 100))))
+
+    local toggle = assert(ui.by_name.btn_toggle_leaderboard)
+    local mask = assert(ui.by_name.leaderboard_modal_mask)
+    local bg = assert(ui.by_name.leaderboard_modal_bg)
+    assert.is_true(toggle.Visible)
+    assert.is_false(bg.Visible)
+
+    local open_hit = tap_engine_node(ui, toggle)
+    assert.are.equal(toggle, open_hit, "关闭态点击开关应命中开关本身")
+    assert.is_true(bg.Visible)
+    assert.is_true(mask.Visible)
+
+    local close_hit = tap_engine_node(ui, toggle)
+    assert.are.equal(toggle, close_hit, "展开态点击关闭榜单仍应命中开关而非遮罩")
+    assert.is_false(bg.Visible)
+    assert.is_false(mask.Visible)
+    assert.are.equal("榜单", ui.by_name.btn_toggle_leaderboard_text.Text)
+  end)
+
+  it("阵亡打开复活面板会收起榜单状态，复活后不自动重开榜单", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    local snapshot_remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(1, 100))))
+    local toggle = assert(ui.by_name.btn_toggle_leaderboard)
+    local bg = assert(ui.by_name.leaderboard_modal_bg)
+
+    toggle.fire_click()
+    assert.is_true(bg.Visible)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 110, {
+      remaining_ticks = 180,
+      gold_beans = 20,
+      paradise_coins = 0,
+      snake_body_level = 0,
+    }))))
+    assert.is_false(bg.Visible)
+    assert.is_false(toggle.Visible)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(3, 290, {
+      remaining_ticks = 0,
+      gold_beans = 20,
+      paradise_coins = 0,
+      snake_body_level = 0,
+    }))))
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_alive_snapshot(4, 300))))
+    assert.is_true(toggle.Visible)
+    assert.is_false(bg.Visible, "复活后应直接回到可操作战场而不是重开榜单")
+    assert.are.equal("榜单", ui.by_name.btn_toggle_leaderboard_text.Text)
   end)
 end)

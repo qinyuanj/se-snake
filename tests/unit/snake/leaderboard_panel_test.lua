@@ -293,6 +293,13 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       assert.is_true(panel:Relayout(sw, sh))
       assert_visible_geometry(factory, sw, sh)
       local bg_rect = factory.nodes.leaderboard_modal_bg:world_rect()
+      local stretch = assert(factory.nodes.leaderboard_modal_bg.StretchArea)
+      local safe_bg_rect = {
+        x = bg_rect.x + stretch.left,
+        y = bg_rect.y + stretch.top,
+        w = bg_rect.w - stretch.left - stretch.right,
+        h = bg_rect.h - stretch.top - stretch.bottom,
+      }
       local kills_card = factory.nodes.leaderboard_kills_card
       local revives_card = factory.nodes.leaderboard_revives_card
       local kills_card_rect = kills_card:world_rect()
@@ -301,8 +308,11 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       local revives_title_rect = revives_title:world_rect()
       assert.is_true(title:is_effectively_visible())
       assert.is_true(platform_title:is_effectively_visible())
-      assert_rect_inside(kills_card_rect, bg_rect, kills_card.name)
-      assert_rect_inside(revives_card_rect, bg_rect, revives_card.name)
+      assert_rect_inside(kills_card_rect, safe_bg_rect, kills_card.name .. " 九宫格边框")
+      assert_rect_inside(revives_card_rect, safe_bg_rect, revives_card.name .. " 九宫格边框")
+      assert_rect_inside(title:world_rect(), safe_bg_rect, "leaderboard_title 九宫格边框")
+      assert_rect_inside(factory.nodes.leaderboard_subtitle:world_rect(), safe_bg_rect, "leaderboard_subtitle 九宫格边框")
+      assert_rect_inside(platform_title:world_rect(), safe_bg_rect, "leaderboard_platform_title 九宫格边框")
       assert.is_false(rects_overlap(kills_card_rect, revives_card_rect), "两块榜单卡不应重叠")
       if portrait then
         assert.are.equal(kills_card_rect.x, revives_card_rect.x, "竖屏双榜应同列")
@@ -374,7 +384,7 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
         local card = factory.nodes[prefix .. "_card"]
         local card_rect = card:world_rect()
         assert.is_true(card:is_effectively_visible(), card.name .. " 应可见")
-        assert_rect_inside(card_rect, bg_rect, card.name)
+        assert_rect_inside(card_rect, safe_bg_rect, card.name .. " 九宫格边框")
         local title_node = factory.nodes[prefix .. "_title"]
         local source_node = factory.nodes[prefix .. "_source"]
         assert_rect_inside(title_node:world_rect(), card_rect, title_node.name)
@@ -405,5 +415,53 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     assert.are.equal(layout_width, factory.layout_width)
     assert.are.equal(layout_height, factory.layout_height)
     assert.are.equal(initial_count, factory.create_count)
+  end)
+end)
+
+describe("R4榜单昵称：LeaderboardPanel 玩家列展示 display_name 并回退令牌", function()
+  it("R4榜单昵称：有 display_name 显示昵称，无 display_name 回退 account_id，切换消息不残留旧昵称且拒绝非法昵称", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.LeaderboardPanel.new(factory)
+    panel:Init()
+
+    local first = leaderboard_message(1, Protocol.LEADERBOARD_BOARDS.KILLS, 1, {
+      { rank = 1, account_id = "_b64_abc", value = 12, display_name = "一只小飘飘," },
+      { rank = 2, account_id = "_b64_def", value = 5 },
+    })
+    assert.is_true(panel:apply_message(first))
+    local encoded = assert(Protocol.encode(first))
+    local wire_message = assert(Protocol.decode(encoded))
+    assert.is_true(panel:Update(wire_message) ~= nil)
+    assert.are.equal("一只小飘飘,", factory.nodes.leaderboard_kills_row_1_player.Text)
+    assert.are.equal("_b64_def", factory.nodes.leaderboard_kills_row_2_player.Text)
+    assert.are.equal("一只小飘飘,", panel:view().boards_by_id.kills.entries[1].display_text)
+    assert.are.equal("_b64_abc", panel:view().boards_by_id.kills.entries[1].account_id)
+
+    assert.is_true(panel:apply_message(leaderboard_message(
+      2,
+      Protocol.LEADERBOARD_BOARDS.KILLS,
+      2,
+      { { rank = 1, account_id = "_b64_abc", value = 13 } }
+    )))
+    assert.are.equal("_b64_abc", factory.nodes.leaderboard_kills_row_1_player.Text, "后续无昵称消息须清掉池槽旧昵称")
+
+    local invalid_cases = {
+      "",
+      string.rep("a", 65),
+      123,
+      false,
+    }
+    for _, bad in ipairs(invalid_cases) do
+      local ok, err = panel:apply_message({
+        type = Protocol.MESSAGE_TYPES.LEADERBOARD,
+        channel = Protocol.CHANNELS.LEADERBOARD,
+        board = Protocol.LEADERBOARD_BOARDS.KILLS,
+        data_version = 3,
+        entries = { { rank = 1, account_id = "acc-x", value = 1, display_name = bad } },
+      })
+      assert.is_false(ok, "非法 display_name 应被拒绝: " .. tostring(bad))
+      assert.is_not_nil(err)
+    end
+    assert.are.equal("_b64_abc", factory.nodes.leaderboard_kills_row_1_player.Text, "拒绝非法消息不得污染现有行")
   end)
 end)
