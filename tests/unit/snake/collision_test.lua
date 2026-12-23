@@ -992,55 +992,118 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
     assert.is_true(owner_invulnerable, "非无敌对照组中 A 应撞到 B 蛇身死亡")
   end
 
-  local function run_three_snake_case(owner_invulnerable)
-    local target_tick = 95
-    local spawn_a = Helpers.spawn_for_position_at("acc-a", 0, 0, 0, target_tick)
-    local spawn_b = Helpers.spawn_for_position_at("acc-b", 0.3, 0.8, -math.pi / 2, target_tick)
-    local spawn_c = Helpers.spawn_for_position_at("acc-c", -0.1, -0.8, math.pi / 2, target_tick)
+  local HEAD_CLUSTER_TICK = 95
+  -- A 同拍分别接触 B（约 0.854 m）与 C（约 0.806 m），B 与 C 相距约 1.65 m 互不接触。
+  local DOUBLE_CONTACT_SPECS = {
+    ["acc-a"] = { 0, 0, 0 },
+    ["acc-b"] = { 0.3, 0.8, -math.pi / 2 },
+    ["acc-c"] = { -0.1, -0.8, math.pi / 2 },
+  }
+  -- A 沿 +x 直行，B、C 自上下对称垂直接近：x 逐位相同、y 互为相反数，距离平方严格相等（约 0.943 m）。
+  local TIED_CONTACT_SPECS = {
+    ["acc-a"] = { 0, 0, 0 },
+    ["acc-b"] = { 0.5, 0.8, -math.pi / 2 },
+    ["acc-c"] = { 0.5, -0.8, math.pi / 2 },
+  }
+
+  local function run_head_cluster(specs, order, immortal_account)
+    local spawns = {}
+    for index, account_id in ipairs(order) do
+      local spec = specs[account_id]
+      spawns[index] = Helpers.spawn_for_position_at(account_id, spec[1], spec[2], spec[3], HEAD_CLUSTER_TICK)
+    end
     local sim = Core.Simulation.new({
-      rng = spawn_rng({ spawn_a, spawn_b, spawn_c }),
+      rng = spawn_rng(spawns),
       npc_enabled = false,
     })
-    spawn_snake(sim, "acc-a", 1)
-    spawn_snake(sim, "acc-b", 2)
-    spawn_snake(sim, "acc-c", 3)
+    for index, account_id in ipairs(order) do
+      spawn_snake(sim, account_id, index)
+    end
     assert.are.equal(SPAWN_TICK, sim:step())
+    local account_of = {}
+    local entity_of = {}
+    for _, snake in ipairs(sim:snapshot().snakes) do
+      account_of[snake.entity_id] = snake.account_id
+      entity_of[snake.account_id] = snake.entity_id
+    end
     sim:drain_events()
 
-    for tick = SPAWN_TICK + 1, target_tick do
-      if owner_invulnerable and tick == 92 then
+    for tick = SPAWN_TICK + 1, HEAD_CLUSTER_TICK - 1 do
+      if immortal_account ~= nil and tick == 92 then
         assert.is_true(sim:submit_gm(
-          "acc-b",
-          immortal_on_message(91, "gm-three-b"),
+          immortal_account,
+          immortal_on_message(91, "gm-cluster-" .. immortal_account),
           tick
         ))
       end
       assert.are.equal(tick, sim:step())
-      local events = sim:drain_events()
-      if tick < target_tick then
-        assert.are.equal(0, #events_of_type(events, Protocol.EVENT_TYPES.DEATH), "提前碰撞 tick=" .. tostring(tick))
-      else
-        local snap = sim:snapshot()
-        assert.is_nil(Helpers.find_snake(snap, "acc-a"))
-        if owner_invulnerable then
-          assert.is_not_nil(Helpers.find_snake(snap, "acc-b"), "无敌 B 应存活")
-          assert.is_nil(Helpers.find_snake(snap, "acc-c"), "跳过无敌 B 后 A 应与 C 互杀")
-        else
-          assert.is_nil(Helpers.find_snake(snap, "acc-b"), "对照组首候选 B 与 A 互杀")
-          assert.is_not_nil(Helpers.find_snake(snap, "acc-c"), "对照组 C 不应被波及")
-        end
-        assert.are.equal(2, #snap.revive_waiting)
-        local deaths = events_of_type(events, Protocol.EVENT_TYPES.DEATH)
-        local kills = events_of_type(events, Protocol.EVENT_TYPES.KILL)
-        local deltas = events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA)
-        assert.are.equal(2, #deaths)
-        assert.are.equal(2, #kills)
-        assert.are.equal(2, #deltas)
-        for _, death in ipairs(deaths) do
-          assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, death.cause)
-        end
-      end
+      local early = events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+      assert.are.equal(0, #early, "提前碰撞 tick=" .. tostring(tick))
     end
+    assert.are.equal(HEAD_CLUSTER_TICK, sim:step())
+    return sim, sim:drain_events(), account_of, entity_of
+  end
+
+  local function settlement_of(events, account_of)
+    local killer_by_victim = {}
+    local death_positions = {}
+    local deaths = events_of_type(events, Protocol.EVENT_TYPES.DEATH)
+    for _, death in ipairs(deaths) do
+      local victim = account_of[death.entity_id]
+      assert.is_nil(killer_by_victim[victim], "每个死者只允许一次 DEATH")
+      assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, death.cause)
+      killer_by_victim[victim] = account_of[death.killer_id]
+      death_positions[victim] = death
+    end
+    local kills = events_of_type(events, Protocol.EVENT_TYPES.KILL)
+    assert.are.equal(#deaths, #kills)
+    for _, kill in ipairs(kills) do
+      assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, kill.cause)
+      assert.are.equal(killer_by_victim[account_of[kill.victim_id]], account_of[kill.killer_id])
+    end
+    local delta_by_account = {}
+    local delta_total = 0
+    for _, delta in ipairs(events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA)) do
+      assert.are.equal(Protocol.LEADERBOARD_BOARDS.KILLS, delta.board)
+      delta_by_account[delta.account_id] = (delta_by_account[delta.account_id] or 0) + delta.delta
+      delta_total = delta_total + delta.delta
+    end
+    assert.are.equal(#deaths, delta_total)
+    return killer_by_victim, delta_by_account, death_positions
+  end
+
+  local function assert_no_repeat_settlement(sim)
+    assert.are.equal(HEAD_CLUSTER_TICK + 1, sim:step())
+    local repeated = sim:drain_events()
+    assert.are.equal(0, #events_of_type(repeated, Protocol.EVENT_TYPES.DEATH))
+    assert.are.equal(0, #events_of_type(repeated, Protocol.EVENT_TYPES.KILL))
+    assert.are.equal(0, #events_of_type(repeated, Protocol.EVENT_TYPES.LEADERBOARD_DELTA))
+  end
+
+  local function run_three_snake_case(immortal_account)
+    local sim, events, account_of = run_head_cluster(
+      DOUBLE_CONTACT_SPECS,
+      { "acc-a", "acc-b", "acc-c" },
+      immortal_account
+    )
+    local snap = sim:snapshot()
+    local killer_by_victim, delta_by_account = settlement_of(events, account_of)
+    if immortal_account == "acc-b" then
+      assert.is_not_nil(Helpers.find_snake(snap, "acc-b"), "无敌 B 应存活")
+      assert.are.same({ ["acc-a"] = "acc-c", ["acc-c"] = "acc-a" }, killer_by_victim)
+      assert.are.same({ ["acc-a"] = 1, ["acc-c"] = 1 }, delta_by_account)
+    elseif immortal_account == "acc-c" then
+      assert.is_not_nil(Helpers.find_snake(snap, "acc-c"), "无敌 C 虽距 A 最近也不得成为击杀来源")
+      assert.are.same({ ["acc-a"] = "acc-b", ["acc-b"] = "acc-a" }, killer_by_victim)
+      assert.are.same({ ["acc-a"] = 1, ["acc-b"] = 1 }, delta_by_account)
+    else
+      assert.are.same({}, snap.snakes, "所有实际互撞的非无敌蛇头均应死亡")
+      assert.are.same({ ["acc-a"] = "acc-c", ["acc-b"] = "acc-a", ["acc-c"] = "acc-a" }, killer_by_victim)
+      assert.are.same({ ["acc-a"] = 2, ["acc-c"] = 1 }, delta_by_account)
+    end
+    local expected_deaths = immortal_account == nil and 3 or 2
+    assert.are.equal(expected_deaths, #snap.revive_waiting)
+    assert_no_repeat_settlement(sim)
   end
 
   it("R1碰撞：蛇头撞无敌方蛇身安全穿过且零击杀，非无敌对照正常归属击杀", function()
@@ -1051,9 +1114,54 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
   end)
 
   it("R1碰撞：候选中的无敌蛇不阻断普通蛇与后续候选的双头互杀", function()
-    run_three_snake_case(false)
+    run_three_snake_case(nil)
     with_dev_gm(function()
-      run_three_snake_case(true)
+      run_three_snake_case("acc-b")
+      run_three_snake_case("acc-c")
     end)
+  end)
+
+  it("三头同拍双接触：交换入房顺序后死亡集合、击杀归属与榜单增量完全一致", function()
+    local orders = {
+      { "acc-a", "acc-b", "acc-c" },
+      { "acc-c", "acc-b", "acc-a" },
+      { "acc-b", "acc-a", "acc-c" },
+      { "acc-c", "acc-a", "acc-b" },
+    }
+    for _, order in ipairs(orders) do
+      local label = table.concat(order, ",")
+      local sim, events, account_of = run_head_cluster(DOUBLE_CONTACT_SPECS, order, nil)
+      local killer_by_victim, delta_by_account = settlement_of(events, account_of)
+      assert.are.same({}, sim:snapshot().snakes, label)
+      assert.are.same({ ["acc-a"] = "acc-c", ["acc-b"] = "acc-a", ["acc-c"] = "acc-a" }, killer_by_victim, label)
+      assert.are.same({ ["acc-a"] = 2, ["acc-c"] = 1 }, delta_by_account, label)
+      assert.are.equal(3, #events_of_type(events, Protocol.EVENT_TYPES.DROP), label)
+      assert_no_repeat_settlement(sim)
+    end
+  end)
+
+  it("多来源致死平距时击杀归属较低实体 ID 的敌方蛇头，且死亡与击杀守恒", function()
+    for _, order in ipairs({ { "acc-a", "acc-b", "acc-c" }, { "acc-a", "acc-c", "acc-b" } }) do
+      local label = table.concat(order, ",")
+      local sim, events, account_of, entity_of = run_head_cluster(TIED_CONTACT_SPECS, order, nil)
+      local killer_by_victim, delta_by_account, positions = settlement_of(events, account_of)
+      local head_a = positions["acc-a"]
+      local head_b = positions["acc-b"]
+      local head_c = positions["acc-c"]
+      assert.is_not_nil(head_b, label)
+      assert.is_not_nil(head_c, label)
+      local ab_sq = (head_a.x_m - head_b.x_m) ^ 2 + (head_a.y_m - head_b.y_m) ^ 2
+      local ac_sq = (head_a.x_m - head_c.x_m) ^ 2 + (head_a.y_m - head_c.y_m) ^ 2
+      assert.is_true(math.abs(ab_sq - ac_sq) < 1e-9, "平距前置条件 " .. label)
+      local lower_id_account = entity_of["acc-b"] < entity_of["acc-c"] and "acc-b" or "acc-c"
+      assert.are.equal(order[2], lower_id_account, label)
+      assert.are.same({
+        ["acc-a"] = lower_id_account,
+        ["acc-b"] = "acc-a",
+        ["acc-c"] = "acc-a",
+      }, killer_by_victim, label)
+      assert.are.same({ ["acc-a"] = 2, [lower_id_account] = 1 }, delta_by_account, label)
+      assert_no_repeat_settlement(sim)
+    end
   end)
 end)

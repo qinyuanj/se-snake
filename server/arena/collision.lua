@@ -224,32 +224,51 @@ function Collision.mark_death_by(snake, cause, killer_id, killer_kind, killer_ac
   mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id, pre_death_score)
 end
 
----@param state SimulationState
----@param events SnakeEventQueue?
-function Collision.step(state, events)
-  local tick = state.tick
-  local snakes = state.snakes
-  local capacity = state.snake_capacity
-  for i = 1, capacity do
-    local snake = snakes[i]
-    if snake ~= nil
-      and is_active_snake(snake)
-      and Collision.is_wall_lethal(snake, tick)
-    then
-      mark_death_fields(snake, Protocol.DEATH_CAUSES.WALL, 0, nil, nil)
-    end
+-- 多来源致死归属：距离更近者优先，平距取较低实体 ID；每名死者只保留一个击杀来源。
+-- 距离平方差在相对容差内视为平距，避免坐标累积误差破坏确定性。
+local KILL_DISTANCE_TIE_RELATIVE_EPSILON = 1e-9
+
+local function is_better_killer(distance_sq_m, killer_id, best_distance_sq_m, best_killer_id)
+  if best_killer_id == 0 then
+    return true
   end
-  local grid = SpatialGrid.ensure(state)
-  SpatialGrid.rebuild_snakes(grid, state)
+  local scale = distance_sq_m > best_distance_sq_m and distance_sq_m or best_distance_sq_m
+  if scale < 1 then
+    scale = 1
+  end
+  local tolerance = scale * KILL_DISTANCE_TIE_RELATIVE_EPSILON
+  if distance_sq_m < best_distance_sq_m - tolerance then
+    return true
+  end
+  if distance_sq_m > best_distance_sq_m + tolerance then
+    return false
+  end
+  return killer_id < best_killer_id
+end
+
+-- 头部相撞结算：先收集本拍全部「双方均无无敌且蛇头实际接触」的蛇头对，再统一按最近敌方蛇头归属。
+-- 复用 grid 上预分配的一维槽位缓冲，避免逐拍或按蛇分配临时表。
+local function settle_head_on_head(grid, snakes, capacity, tick)
   local head_head = grid.head_head
   local head_next = grid.head_next
-  local segment_head = grid.segment_head
   local head_contact_radius_m = MAX_HEAD_RADIUS_M * 2
+  local death_flag = grid.head_death_flag
+  local best_distance_sq = grid.head_best_distance_sq
+  local best_killer_id = grid.head_best_killer_id
+  local best_killer_slot = grid.head_best_killer_slot
+  local pair_count = 0
+  for i = 1, capacity do
+    death_flag[i] = false
+    best_distance_sq[i] = math.huge
+    best_killer_id[i] = 0
+    best_killer_slot[i] = 0
+  end
   for i = 1, capacity do
     local first = snakes[i]
     if first ~= nil
       and is_active_snake(first)
       and first.pending_death_cause == nil
+      and not Collision.is_invulnerable(first, tick)
     then
       local token = SpatialGrid.begin_candidates(grid)
       local min_column, max_column, min_row, max_row = SpatialGrid.cell_range(
@@ -273,24 +292,73 @@ function Collision.step(state, events)
       for candidate_index = 1, candidate_count do
         local candidate_slot = candidates[candidate_index] or 0
         local second = snakes[candidate_slot]
+        -- 不因 first/second 已被本拍其他接触对标记而跳过：所有实际接触关系都参与结算。
         if second ~= nil
           and is_active_snake(second)
           and second.pending_death_cause == nil
+          and not Collision.is_invulnerable(second, tick)
           and Collision.head_on_head_contact(first, second, tick)
         then
-          local cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD
-          local first_invulnerable = Collision.is_invulnerable(first, tick)
-          local second_invulnerable = Collision.is_invulnerable(second, tick)
-          -- 金钟罩与出生保护均适用统一无敌矩阵：双头对撞任一方无敌按穿过处理，并继续检查后续候选。
-          if not first_invulnerable and not second_invulnerable then
-            mark_death_fields(first, cause, second.entity_id, second.kind, second.account_id)
-            mark_death_fields(second, cause, first.entity_id, first.kind, first.account_id)
-            break
+          death_flag[i] = true
+          death_flag[candidate_slot] = true
+          local dx_m = first.x_m - second.x_m
+          local dy_m = first.y_m - second.y_m
+          local distance_sq_m = dx_m * dx_m + dy_m * dy_m
+          local first_killer_id = second.entity_id
+          if is_better_killer(distance_sq_m, first_killer_id, best_distance_sq[i], best_killer_id[i]) then
+            best_distance_sq[i] = distance_sq_m
+            best_killer_id[i] = first_killer_id
+            best_killer_slot[i] = candidate_slot
           end
+          local second_killer_id = first.entity_id
+          if is_better_killer(distance_sq_m, second_killer_id, best_distance_sq[candidate_slot], best_killer_id[candidate_slot]) then
+            best_distance_sq[candidate_slot] = distance_sq_m
+            best_killer_id[candidate_slot] = second_killer_id
+            best_killer_slot[candidate_slot] = i
+          end
+          pair_count = pair_count + 1
         end
       end
     end
   end
+  if pair_count == 0 then
+    return
+  end
+  local cause = Protocol.DEATH_CAUSES.HEAD_ON_HEAD
+  for i = 1, capacity do
+    if death_flag[i] then
+      local victim = snakes[i]
+      local killer = snakes[best_killer_slot[i]]
+      if victim ~= nil
+        and killer ~= nil
+        and is_active_snake(victim)
+        and victim.pending_death_cause == nil
+      then
+        mark_death_fields(victim, cause, best_killer_id[i], killer.kind, killer.account_id)
+      end
+    end
+  end
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue?
+function Collision.step(state, events)
+  local tick = state.tick
+  local snakes = state.snakes
+  local capacity = state.snake_capacity
+  for i = 1, capacity do
+    local snake = snakes[i]
+    if snake ~= nil
+      and is_active_snake(snake)
+      and Collision.is_wall_lethal(snake, tick)
+    then
+      mark_death_fields(snake, Protocol.DEATH_CAUSES.WALL, 0, nil, nil)
+    end
+  end
+  local grid = SpatialGrid.ensure(state)
+  SpatialGrid.rebuild_snakes(grid, state)
+  local segment_head = grid.segment_head
+  settle_head_on_head(grid, snakes, capacity, tick)
   for i = 1, capacity do
     local head = snakes[i]
     if head ~= nil
