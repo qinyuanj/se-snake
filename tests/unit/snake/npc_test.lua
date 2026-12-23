@@ -600,7 +600,7 @@ describe("server.arena.collision：放置物随阵亡与离房的生命周期", 
     end
     assert.is_true(qualified_active_cases >= 1, "应观测到活跃 NPC 阵亡后其放置物保留的真实案例")
 
-    -- 2. 真人全部退房使幸存 NPC 全部进入待退场，待退场 NPC 真实阵亡后其放置物立即清理。
+    -- 2. 真人全部退房使幸存 NPC 全部进入待退场；待退场不是离开房间，阵亡后放置物仍须留场。
     local leave_sim = Core.Simulation.new({ seed = FIXED_SEED })
     add_players(leave_sim, account_ids("leave-solo-", 1), 1)
     assert.are.equal(1, leave_sim:step())
@@ -617,68 +617,37 @@ describe("server.arena.collision：放置物随阵亡与离房的生命周期", 
     assert.are.equal(0, active_after)
     leave_sim:drain_events()
 
-    local cleaned_leaving = 0
+    local retained_leaving = 0
     for tick = 603, 2000 do
       local before = leave_sim:snapshot()
       local npc_by_id = {}
       for _, snake in ipairs(snakes_of_kind(before, Protocol.ENTITY_KINDS.NPC)) do
         npc_by_id[snake.entity_id] = snake
       end
-      local owned_by = placed_ids_by_owner(before, 2)
+      local owned_by = placed_ids_by_owner(before, 5, true)
       assert.are.equal(tick, leave_sim:step())
       local after = leave_sim:snapshot()
       local present = present_placed_ids(after)
-      local events = leave_sim:drain_events()
-      local dead_ids = {}
-      for _, event in ipairs(events) do
-        if event.event_type == Protocol.EVENT_TYPES.DEATH then
-          dead_ids[event.entity_id] = true
-        end
-      end
-      for _, event in ipairs(events) do
+      for _, event in ipairs(leave_sim:drain_events()) do
         if event.event_type == Protocol.EVENT_TYPES.DEATH then
           local npc = npc_by_id[event.entity_id]
           local owned = owned_by[event.entity_id]
           if npc ~= nil and npc.leaving and owned ~= nil then
             for _, placed_id in ipairs(owned) do
-              assert.is_nil(present[placed_id], "待退场 NPC 阵亡后其放置物应立即清理")
-            end
-            local other_placed = {}
-            for _, placed in ipairs(before.placed) do
-              if placed.owner_id ~= event.entity_id
-                and not dead_ids[placed.owner_id]
-                and placed.kind ~= Protocol.PLACED_KINDS.DISGUISE_MINE
-                and (placed.remaining_ticks or 0) > 2
-              then
-                other_placed[#other_placed + 1] = placed
-              end
-            end
-            assert.is_true(
-              #other_placed >= 1,
-              "待退场 NPC 阵亡拍应同时存在未过期、非当拍死者的他方放置物对照"
-            )
-            local after_placed_by_id = {}
-            for _, placed in ipairs(after.placed) do
-              after_placed_by_id[placed.entity_id] = placed
-            end
-            for _, placed in ipairs(other_placed) do
-              local kept = after_placed_by_id[placed.entity_id]
-              assert.is_not_nil(
-                kept,
-                "清理待退场 NPC 放置物不得误删他方放置物 #" .. tostring(placed.entity_id)
+              assert.is_true(
+                present[placed_id],
+                "待退场 NPC 阵亡后其非自爆放置物必须继续留场: " .. tostring(placed_id)
               )
-              assert.are.equal(placed.owner_id, kept.owner_id)
-              assert.are.equal(placed.kind, kept.kind)
             end
-            cleaned_leaving = cleaned_leaving + 1
+            retained_leaving = retained_leaving + 1
           end
         end
       end
-      if cleaned_leaving >= 1 then
+      if retained_leaving >= 1 then
         break
       end
     end
-    assert.is_true(cleaned_leaving >= 1, "应观测到待退场 NPC 阵亡后其放置物被清理的真实案例")
+    assert.is_true(retained_leaving >= 1, "应观测到待退场 NPC 阵亡后其放置物保留的真实案例")
   end)
 
   it("待退场 NPC 合法拾取即用技能后在存活期间不得施放，而活跃对照同拍立即施放", function()

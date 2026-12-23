@@ -4,7 +4,6 @@ local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.arena.events")
 local Revive = require("server.arena.revive")
 local Attributes = require("server.arena.attributes")
-local Placed = require("server.arena.placed")
 local DropPool = require("server.arena.drop_pool")
 local SpatialGrid = require("server.arena.spatial_grid")
 
@@ -386,9 +385,6 @@ function Collision.settle_deaths(state, events)
           victim_id,
           cause
         )
-      end
-      if snake.kind == Protocol.ENTITY_KINDS.NPC and snake.leaving then
-        Placed.clear_by_owner(state, snake.entity_id)
       end
       DropPool.settle_death(state, events, snake)
       Revive.begin_waiting(state, snake)

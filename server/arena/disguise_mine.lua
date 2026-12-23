@@ -220,6 +220,7 @@ function DisguiseMine.resolve_triggers(state, events)
   local snakes = state.snakes
   local write_index = 0
   local count = #placed
+  local marked_death = false
   for read_index = 1, count do
     local entity = placed[read_index]
     if entity ~= nil then
@@ -278,6 +279,7 @@ function DisguiseMine.resolve_triggers(state, events)
             entity.owner_kind,
             entity.owner_account_id
           )
+          marked_death = true
           detonated = true
         end
       end
@@ -289,6 +291,10 @@ function DisguiseMine.resolve_triggers(state, events)
   end
   for i = write_index + 1, count do
     placed[i] = nil
+  end
+  -- 阶段④已判死即结算移除，避免阶段⑤碰撞仍把已死蛇身当活体并给已死属主记击杀。
+  if marked_death then
+    Collision.settle_deaths(state, events)
   end
 end
 
