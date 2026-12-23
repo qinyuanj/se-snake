@@ -7,6 +7,7 @@ local Skills = require("server.arena.skills")
 local Accounts = require("server.arena.accounts")
 
 local Config = Kernel.Config
+local Formulas = Kernel.Formulas
 local MIN_COLOR_INDEX = Protocol.LIMITS.MIN_COLOR_INDEX
 local MAX_COLOR_INDEX = Config.PALETTE.COLOR_COUNT
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
@@ -48,10 +49,12 @@ function Session.enter(state, account_id)
     entity_id = 0,
     total_ticks = 0,
     ready_tick = 0,
+    death_tick = 0,
     death_x_m = 0,
     death_y_m = 0,
     preserved = {
       score = 0,
+      permanent_body_levels = 0,
       speed_pickup_count = 0,
       size_pickup_count = 0,
       magnet_pickup_count = 0,
@@ -142,7 +145,24 @@ function Session.choose_revive(state, account_id, mode)
   end
   local restore = nil
   if mode == Protocol.REVIVE_MODES.KEEP_REVIVE then
-    restore = waiting.preserved
+    local preserved = waiting.preserved
+    local max_body_levels = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
+    local old_body_levels = math.min(max_body_levels, math.max(0, preserved.permanent_body_levels or 0))
+    local new_body_levels = math.min(max_body_levels, math.max(
+      0,
+      (account.permanent_levels and account.permanent_levels.SNAKE_BODY) or 0
+    ))
+    local body_score_delta = math.tointeger(math.max(
+      0,
+      Formulas.initialScore(new_body_levels) - Formulas.initialScore(old_body_levels)
+    )) or 0
+    restore = {
+      score = math.min(Protocol.LIMITS.MAX_SCORE, preserved.score + body_score_delta),
+      speed_pickup_count = preserved.speed_pickup_count,
+      size_pickup_count = preserved.size_pickup_count,
+      magnet_pickup_count = preserved.magnet_pickup_count,
+      held_skill = preserved.held_skill,
+    }
   end
   local snake = Spawn.spawn_player(state, account_id, session.color_index, restore)
   if snake == nil then

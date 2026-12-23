@@ -1,19 +1,11 @@
--- 复活商城购买：只处理核心内存校验、扣费与发货；平台支付和持久化由宿主层接入。
-local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.arena.events")
 local Revive = require("server.arena.revive")
 local Accounts = require("server.arena.accounts")
 
-local Config = Kernel.Config
-local Formulas = Kernel.Formulas
 local GOLD_BEANS = Protocol.CURRENCIES.GOLD_BEANS
 local REJECTION_REASONS = Protocol.REJECTION_REASONS
 local TIME_CARD_PRODUCT = Protocol.UPGRADES.REVIVE_TIME_CARD
----@type integer
-local TIME_CARD_REDUCTION_TICKS = assert(math.tointeger(
-  Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL * Config.TICK_RATE
-))
 
 local Shop = {}
 
@@ -114,9 +106,6 @@ function Shop.purchase(state, account_id, product)
     return result
   end
   local next_level = result.level + 1
-  local next_total_ticks = 0
-  local next_revive_remaining = 0
-  local waiting = nil
   if product == TIME_CARD_PRODUCT then
     local session = state.sessions[account_id]
     if session == nil or session.revive_waiting == nil then
@@ -125,22 +114,6 @@ function Shop.purchase(state, account_id, product)
       result.cost = 0
       return result
     end
-    local remaining_before = result.revive_remaining_ticks
-    if remaining_before == nil then
-      result.ok = false
-      result.reason = REJECTION_REASONS.INVALID_STATE
-      result.cost = 0
-      return result
-    end
-    waiting = session.revive_waiting
-    next_total_ticks = assert(math.tointeger(Formulas.reviveWaitTicks(
-      session.session_revive_count or 0,
-      next_level
-    )))
-    next_revive_remaining = assert(math.tointeger(remaining_before - TIME_CARD_REDUCTION_TICKS))
-    if next_revive_remaining < 0 then
-      next_revive_remaining = 0
-    end
   end
   local account = state.account_contexts[account_id]
   account.gold_beans = result.balance - result.cost
@@ -148,10 +121,8 @@ function Shop.purchase(state, account_id, product)
   result.balance = account.gold_beans
   result.level = next_level
   result.at_max_level = next_level >= result.max_level
-  if waiting ~= nil then
-    waiting.total_ticks = next_total_ticks
-    waiting.ready_tick = state.tick + next_revive_remaining
-    result.revive_remaining_ticks = next_revive_remaining
+  if product == TIME_CARD_PRODUCT then
+    result.revive_remaining_ticks = Revive.refresh_waiting(state, account_id)
   end
   return result
 end

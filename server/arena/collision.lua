@@ -194,10 +194,11 @@ local function push_kill_events(
   delta.delta = 1
 end
 
-local function mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id)
+local function mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id, pre_death_score)
   if snake.pending_death_cause ~= nil then
     return
   end
+  snake.pre_death_score = pre_death_score
   snake.pending_death_cause = cause
   if killer_id == nil or killer_id <= 0 then
     snake.pending_killer_id = 0
@@ -215,11 +216,12 @@ end
 ---@param killer_id integer
 ---@param killer_kind string?
 ---@param killer_account_id string?
-function Collision.mark_death_by(snake, cause, killer_id, killer_kind, killer_account_id)
+---@param pre_death_score number?
+function Collision.mark_death_by(snake, cause, killer_id, killer_kind, killer_account_id, pre_death_score)
   if snake == nil then
     return
   end
-  mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id)
+  mark_death_fields(snake, cause, killer_id, killer_kind, killer_account_id, pre_death_score)
 end
 
 ---@param state SimulationState

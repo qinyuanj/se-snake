@@ -6,6 +6,7 @@ local Events = require("server.arena.events")
 local Snapshot = require("server.arena.snapshot")
 local Session = require("server.arena.session")
 local Shop = require("server.arena.shop")
+local Revive = require("server.arena.revive")
 local Tick = require("server.arena.tick")
 
 ---@class SnakeSimulation
@@ -98,7 +99,11 @@ end
 ---@param context { gold_beans: integer?, paradise_coins: integer?, lifetime_revive_count: integer?, permanent_levels: table? }
 ---@return boolean, string?
 function Simulation:set_account_context(account_id, context)
-  return Accounts.set_context(self._state, account_id, context)
+  local ok, err = Accounts.set_context(self._state, account_id, context)
+  if ok and context ~= nil and context.permanent_levels ~= nil then
+    Revive.refresh_waiting(self._state, account_id)
+  end
+  return ok, err
 end
 
 -- 只读预检：供宿主层在平台支付与持久化前确认可购买性，不产生任何状态变化。

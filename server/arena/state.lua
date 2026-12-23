@@ -107,6 +107,7 @@ local function reset_snake_runtime(snake)
   snake.y_m = 0
   snake.heading_rad = 0
   snake.score = 0
+  snake.pre_death_score = nil
   snake.segment_count = 0
   snake.permanent_body_levels = 0
   snake.permanent_speed_levels = 0
