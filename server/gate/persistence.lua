@@ -56,6 +56,31 @@ local function pending_leaderboard_key(account_id, delta_id)
   return account_id .. "\0" .. delta_id
 end
 
+local function valid_delta_id(delta_id)
+  return type(delta_id) == "string"
+    and #delta_id >= 1
+    and #delta_id <= Protocol.LIMITS.MAX_STRING_BYTES
+    and delta_id:find("\0", 1, true) == nil
+end
+
+local function valid_currency_spend(currency_field, currency_amount)
+  return (currency_field == "gold_beans" or currency_field == "paradise_coins")
+    and math.type(currency_amount) == "integer"
+    and currency_amount >= 1
+    and currency_amount <= MAX_SCORE
+end
+
+---@param value integer
+---@param amount integer
+---@return integer
+local function subtract_floor_zero(value, amount)
+  local next_value = value - amount
+  if next_value < 0 then
+    next_value = 0
+  end
+  return next_value
+end
+
 local function deep_copy(value)
   if type(value) ~= "table" then
     return value
@@ -320,10 +345,13 @@ local Persistence = {
 Persistence.__index = Persistence
 
 ---@class SnakePendingLeaderboardDelta
----@field board string
+---@field board string?
 ---@field account_id string
----@field delta integer
+---@field delta integer?
 ---@field delta_id string
+---@field currency_only boolean?
+---@field currency_field string?
+---@field currency_amount integer?
 
 ---@param options table?
 ---@return SnakePersistence
@@ -395,7 +423,29 @@ end
 ---@param account_id string
 ---@return table?
 function Persistence:get_account_context(account_id)
-  return to_account_context(self._records[account_id])
+  local record = self._records[account_id]
+  local context = to_account_context(record)
+  if context == nil then
+    return nil
+  end
+  -- 核心已扣费但写前失败的待决项尚未进入 record；重载后须补扣以免把旧余额退回核心。
+  for _, entry in pairs(self._pending_leaderboard_deltas) do
+    if entry.account_id == account_id and record.processed_leaderboard_deltas[entry.delta_id] == nil then
+      if entry.currency_field == "gold_beans" and entry.currency_amount ~= nil then
+        context.gold_beans = subtract_floor_zero(context.gold_beans, entry.currency_amount)
+      elseif entry.currency_field == "paradise_coins" and entry.currency_amount ~= nil then
+        context.paradise_coins = subtract_floor_zero(context.paradise_coins, entry.currency_amount)
+      end
+      if not entry.currency_only
+        and entry.board == Protocol.LEADERBOARD_BOARDS.REVIVES
+        and entry.delta ~= nil
+      then
+        local next_count = context.lifetime_revive_count + entry.delta
+        context.lifetime_revive_count = next_count < MAX_SCORE and next_count or MAX_SCORE
+      end
+    end
+  end
+  return context
 end
 
 ---@param account_id string
@@ -730,7 +780,14 @@ function Persistence:set_leaderboard_value(board, account_id, integer_value)
   return true, nil
 end
 
-function Persistence:_remember_pending_leaderboard_delta(board, account_id, delta, delta_id)
+function Persistence:_remember_pending_leaderboard_delta(
+  board,
+  account_id,
+  delta,
+  delta_id,
+  currency_field,
+  currency_amount
+)
   local key = pending_leaderboard_key(account_id, delta_id)
   ---@type SnakePendingLeaderboardDelta?
   local entry = self._pending_leaderboard_deltas[key]
@@ -743,12 +800,14 @@ function Persistence:_remember_pending_leaderboard_delta(board, account_id, delt
       delta_id = delta_id,
     }
     self._pending_leaderboard_deltas[key] = entry
-    return
   end
   entry.board = board
   entry.account_id = account_id
   entry.delta = delta
   entry.delta_id = delta_id
+  entry.currency_only = nil
+  entry.currency_field = currency_field
+  entry.currency_amount = currency_amount
 end
 
 function Persistence:_clear_pending_leaderboard_delta(account_id, delta_id)
@@ -767,12 +826,25 @@ function Persistence:retry_pending_leaderboards()
     ---@type SnakePendingLeaderboardDelta?
     local entry = self._pending_leaderboard_deltas[key_name]
     if entry ~= nil then
-      local ok, _, err = self:record_leaderboard_delta(
-        entry.board,
-        entry.account_id,
-        entry.delta,
-        entry.delta_id
-      )
+      local ok, err
+      if entry.currency_only == true and entry.currency_field ~= nil and entry.currency_amount ~= nil then
+        ok, err = self:record_currency_spend(
+          entry.account_id,
+          entry.delta_id,
+          entry.currency_field,
+          entry.currency_amount
+        )
+      elseif entry.board ~= nil and entry.delta ~= nil then
+        local delta_ok, _, delta_err = self:record_leaderboard_delta(
+          entry.board,
+          entry.account_id,
+          entry.delta,
+          entry.delta_id,
+          entry.currency_field,
+          entry.currency_amount
+        )
+        ok, err = delta_ok, delta_err
+      end
       if not ok then
         return false, err
       end
@@ -781,15 +853,29 @@ function Persistence:retry_pending_leaderboards()
   return true, nil
 end
 
--- 先以账号 DataStore 为真源累加计数，再把最新整数投影写入 OrderedDataStore（非跨库原子）。
+-- 先以账号 DataStore 为真源累加计数并按需同事务扣减复活货币，再把最新整数投影写入 OrderedDataStore（非跨库原子）。
 ---@param board string
 ---@param account_id string
 ---@param delta integer
 ---@param delta_id string?
+---@param currency_field string?
+---@param currency_amount integer?
 ---@return boolean, integer?, string?
-function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
+function Persistence:record_leaderboard_delta(
+  board,
+  account_id,
+  delta,
+  delta_id,
+  currency_field,
+  currency_amount
+)
   if math.type(delta) ~= "integer" or delta < 1 or delta > MAX_SCORE then
     return false, nil, "invalid_delta"
+  end
+  if currency_field ~= nil or currency_amount ~= nil then
+    if not valid_currency_spend(currency_field, currency_amount) then
+      return false, nil, "invalid_currency_spend"
+    end
   end
   local field = LEADERBOARD_FIELD_BY_BOARD[board]
   if field == nil then
@@ -801,15 +887,18 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
   if delta_id == nil then
     self._auto_delta_seq = self._auto_delta_seq + 1
     delta_id = "auto:" .. tostring(self._auto_delta_seq)
-  elseif type(delta_id) ~= "string"
-    or #delta_id < 1
-    or #delta_id > Protocol.LIMITS.MAX_STRING_BYTES
-    or delta_id:find("\0", 1, true)
-  then
+  elseif not valid_delta_id(delta_id) then
     return false, nil, "invalid_delta_id"
   end
 
-  self:_remember_pending_leaderboard_delta(board, account_id, delta, delta_id)
+  self:_remember_pending_leaderboard_delta(
+    board,
+    account_id,
+    delta,
+    delta_id,
+    currency_field,
+    currency_amount
+  )
   ---@type { total: integer, duplicate: boolean, conflict: boolean? }?
   local outcome = nil
   local ok, updated, err = self:update_account(account_id, function(record)
@@ -817,8 +906,11 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
     local existing = record.processed_leaderboard_deltas[delta_id]
     if existing ~= nil then
       if type(existing) ~= "table"
+        or existing.currency_only == true
         or existing.board ~= board
         or existing.delta ~= delta
+        or existing.currency_field ~= currency_field
+        or existing.currency_amount ~= currency_amount
       then
         outcome = { total = record[field], duplicate = false, conflict = true }
         return nil
@@ -831,10 +923,19 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
       next_value = MAX_SCORE
     end
     record[field] = next_value
+    if currency_field ~= nil and currency_amount ~= nil then
+      local next_balance = record[currency_field] - currency_amount
+      if next_balance < 0 then
+        next_balance = 0
+      end
+      record[currency_field] = next_balance
+    end
     record.processed_leaderboard_deltas[delta_id] = {
       board = board,
       delta = delta,
       value = next_value,
+      currency_field = currency_field,
+      currency_amount = currency_amount,
     }
     record.processed_leaderboard_delta_order[#record.processed_leaderboard_delta_order + 1] = delta_id
     outcome = { total = next_value, duplicate = false }
@@ -862,6 +963,81 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
   end
   self:_clear_pending_leaderboard_delta(account_id, delta_id)
   return true, total, nil
+end
+
+function Persistence:_remember_pending_currency_spend(account_id, spend_id, currency_field, currency_amount)
+  local key = pending_leaderboard_key(account_id, spend_id)
+  ---@type SnakePendingLeaderboardDelta?
+  local entry = self._pending_leaderboard_deltas[key]
+  if entry == nil then
+    entry = {
+      account_id = account_id,
+      delta_id = spend_id,
+    }
+    self._pending_leaderboard_deltas[key] = entry
+  end
+  entry.board = nil
+  entry.delta = nil
+  entry.currency_only = true
+  entry.currency_field = currency_field
+  entry.currency_amount = currency_amount
+end
+
+-- 离场前已确认成功的付费复活只补扣货币：复用账号去重表幂等，不递增复活榜计数、不写 OrderedDataStore。
+---@param account_id string
+---@param spend_id string
+---@param currency_field string
+---@param currency_amount integer
+---@return boolean, string?
+function Persistence:record_currency_spend(account_id, spend_id, currency_field, currency_amount)
+  if not valid_account_id(account_id) then
+    return false, "invalid_account_id"
+  end
+  if not valid_delta_id(spend_id) then
+    return false, "invalid_delta_id"
+  end
+  if not valid_currency_spend(currency_field, currency_amount) then
+    return false, "invalid_currency_spend"
+  end
+
+  self:_remember_pending_currency_spend(account_id, spend_id, currency_field, currency_amount)
+  ---@type { duplicate: boolean?, conflict: boolean? }?
+  local outcome = nil
+  local ok, _, err = self:update_account(account_id, function(record)
+    outcome = nil
+    local existing = record.processed_leaderboard_deltas[spend_id]
+    if existing ~= nil then
+      if type(existing) ~= "table"
+        or existing.currency_only ~= true
+        or existing.currency_field ~= currency_field
+        or existing.currency_amount ~= currency_amount
+      then
+        outcome = { conflict = true }
+        return nil
+      end
+      outcome = { duplicate = true }
+      return nil
+    end
+    local next_balance = subtract_floor_zero(record[currency_field], currency_amount)
+    record[currency_field] = next_balance
+    record.processed_leaderboard_deltas[spend_id] = {
+      currency_only = true,
+      value = next_balance,
+      currency_field = currency_field,
+      currency_amount = currency_amount,
+    }
+    record.processed_leaderboard_delta_order[#record.processed_leaderboard_delta_order + 1] = spend_id
+    outcome = { duplicate = false }
+    return record
+  end)
+  if not ok or outcome == nil then
+    return false, err
+  end
+  self:_clear_pending_leaderboard_delta(account_id, spend_id)
+  if outcome.conflict then
+    return false, "delta_id_conflict"
+  end
+  return true, nil
 end
 
 ---@param board string

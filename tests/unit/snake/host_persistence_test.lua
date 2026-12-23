@@ -1360,6 +1360,91 @@ describe("AccountTransactions owner 端口契约", function()
   end)
 end)
 
+describe("R2付费复活持久化：货币扣减与复活榜同事务幂等落盘", function()
+  local fake
+
+  before_each(function()
+    fake = FakeHost.new()
+    fake:install()
+  end)
+
+  after_each(function()
+    ServerApp.Host.dispose()
+    fake:uninstall()
+  end)
+
+  local function spawn_waiting_player(gold_beans, paradise_coins)
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(gold_beans, paradise_coins, nil, 2, 0)
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "paid-rev-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "paid-rev-color",
+      color_index = 3,
+    }))
+    wait_until_revive_waiting(fake, player)
+    return account_store, player
+  end
+
+  it("R2付费复活：乐园币复活扣减写入账号 DataStore，档案重载后不恢复旧余额", function()
+    local price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
+    local initial_coins = price + 40
+    local initial_beans = 7
+    local account_store, player = spawn_waiting_player(initial_beans, initial_coins)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "paradise-persist-1",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+
+    assert.are.equal(initial_coins - price, account_store.data["acc-1"].paradise_coins)
+    assert.are.equal(initial_beans, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(3, fake:ordered_store("snake_revives").data["acc-1"])
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local live = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(initial_coins - price, live.local_player.paradise_coins)
+    assert.is_nil(live.local_player.revive)
+
+    assert.is_true(ServerApp.Host.load_account(player))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local reloaded = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(initial_coins - price, reloaded.local_player.paradise_coins, "重载账号上下文不得恢复未扣的乐园币")
+    assert.are.equal(3, reloaded.local_player.lifetime_revive_count)
+  end)
+
+  it("R2付费复活：保级复活金豆写后超时进入待决重试，补写不重复扣金豆也不重复计复活", function()
+    local price = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
+    local initial_beans = price * 4
+    local account_store, player = spawn_waiting_player(initial_beans, 100)
+
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "keep-persist-timeout-1",
+      mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+    }))
+    fake:advance_time(FIXED_STEP_S)
+
+    assert.are.equal(initial_beans - price, account_store.data["acc-1"].gold_beans, "第 4 次写入已落盘，应只扣一次金豆")
+    assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
+
+    assert.is_true(ServerApp.Host.retry_pending_leaderboards())
+    assert.are.equal(initial_beans - price, account_store.data["acc-1"].gold_beans, "待决重试命中幂等记录不得二次扣金豆")
+    assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(3, fake:ordered_store("snake_revives").data["acc-1"])
+  end)
+end)
+
 describe("R4榜单昵称：Host 推送可读昵称并经协议编码往返", function()
   local fake
 
@@ -1429,3 +1514,526 @@ describe("R4榜单昵称：Host 推送可读昵称并经协议编码往返", fun
 
 end)
 
+describe("R6持久化异常恢复：待决写回、购买补完与离场扣费", function()
+  local fake
+
+  before_each(function()
+    fake = FakeHost.new()
+    fake:install()
+  end)
+
+  after_each(function()
+    ServerApp.Host.dispose()
+    fake:uninstall()
+  end)
+
+  local function run_paid_revive_reload_retry_case(mode, field, tag)
+    local init_beans = field == "gold_beans" and Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS or 0
+    local init_coins = field == "paradise_coins" and Config.REVIVE.PARADISE_COIN_REVIVE_PRICE or 0
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(init_beans, init_coins, nil, 0, 0)
+
+    local revive_results = {}
+    fake:remote(Protocol.CHANNELS.REVIVE).OnClientEvent:Connect(function(envelope)
+      local msg = assert(Protocol.decode_payload(envelope))
+      if msg.type == Protocol.MESSAGE_TYPES.REVIVE_RESULT then
+        revive_results[#revive_results + 1] = msg
+      end
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = tag .. "-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = tag .. "-color",
+      color_index = 1,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    account_store.update_failures = 4
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = tag .. "-revive-1",
+      mode = mode,
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(1, #revive_results)
+    assert.is_true(revive_results[1].ok)
+    assert.are.equal(init_beans, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(init_coins, account_store.data["acc-1"].paradise_coins)
+    local snap1 = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(0, snap1.local_player[field])
+    assert.are.equal(1, snap1.local_player.lifetime_revive_count)
+
+    account_store.update_failures = 0
+    assert.is_true(ServerApp.Host.load_account(player))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local snap_loaded = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(0, snap_loaded.local_player[field],
+      "load_account 重载未落盘存档时不得把核心已扣复活货币退回旧余额")
+    assert.are.equal(1, snap_loaded.local_player.lifetime_revive_count,
+      "load_account 重载时不得回退核心已生效但待补写的累计复活次数")
+
+    local retry_ok, retry_err = ServerApp.Host.retry_pending_leaderboards()
+    assert.is_true(retry_ok, tostring(retry_err))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(0, account_store.data["acc-1"][field])
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(1, revives_store.data["acc-1"])
+    local snap_retry = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(0, snap_retry.local_player[field], "补写落盘后核心余额应与存档一致为 0")
+    assert.are.equal(1, snap_retry.local_player.lifetime_revive_count)
+
+    wait_until_revive_waiting(fake, player)
+    local snap_wait2 = assert(latest_snapshot_for(fake, player))
+    local modes = snap_wait2.local_player.revive.available_modes
+    assert.are.equal(1, #modes, "余额已扣尽时第二次阵亡只应提供免费复活，实测 modes=" .. table.concat(modes, ","))
+    assert.are.equal(Protocol.REVIVE_MODES.FREE, modes[1])
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
+      request_id = tag .. "-revive-2",
+      mode = mode,
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(0, account_store.data["acc-1"][field])
+    assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count,
+      "单份货币不得因核心余额回退而刷出两次付费复活")
+    assert.are.equal(1, revives_store.data["acc-1"])
+  end
+
+  it("R6持久化：乐园币复活写前失败后重载与补写不恢复核心余额且不能二次付费复活", function()
+    run_paid_revive_reload_retry_case(
+      Protocol.REVIVE_MODES.PARADISE_COIN,
+      "paradise_coins",
+      "p1-coin"
+    )
+  end)
+
+  it("R6持久化：保级复活金豆写前失败后重载与补写不恢复核心余额且不能二次付费复活", function()
+    run_paid_revive_reload_retry_case(
+      Protocol.REVIVE_MODES.KEEP_REVIVE,
+      "gold_beans",
+      "p1-keep"
+    )
+  end)
+
+  it("R6持久化：购买落盘超时后重载已同步核心再 retry 不误回滚合法购买且只发成功回执", function()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(body_price, 0, nil, 0, 0)
+    local receipts = {}
+    fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(wire)
+      receipts[#receipts + 1] = assert(Protocol.decode(wire))
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p2-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p2-color",
+      color_index = 2,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    local request_id = "p2-load-retry-exact"
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    assert.are.equal(0, #receipts)
+    assert.are.equal(0, account_store.data["acc-1"].gold_beans)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_not_nil(account_store.data["acc-1"].processed_requests[request_id])
+
+    assert.is_true(ServerApp.Host.load_account(player))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local snap_loaded = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(0, snap_loaded.local_player.gold_beans)
+    assert.are.equal(1, snap_loaded.local_player.upgrades.SNAKE_BODY)
+
+    local retry_ok, retry_status = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_true(retry_ok, tostring(retry_status))
+    assert.are.equal("completed", retry_status)
+    assert.are.equal(0, account_store.data["acc-1"].gold_beans, "已落盘合法购买不得被误回滚")
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.is_not_nil(account_store.data["acc-1"].processed_requests[request_id])
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].ok)
+    assert.are.equal(1, receipts[1].level)
+    assert.are.equal(0, receipts[1].balance)
+    assert.are.equal(body_price, receipts[1].cost)
+    assert.are.equal(request_id, receipts[1].request_id)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local snap_after = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(0, snap_after.local_player.gold_beans)
+    assert.are.equal(1, snap_after.local_player.upgrades.SNAKE_BODY)
+    assert.is_false(has_purchase_error("apply_core", request_id))
+    assert.is_false(has_purchase_error("apply_rollback", request_id))
+  end)
+
+  it("R6持久化：购买落盘超时重载后 retry 在核心已有该等级时不重复 apply 广播错误等级事件", function()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(body_price * 2, 0, nil, 0, 0)
+    local receipts = {}
+    local purchase_events = {}
+    fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(wire)
+      receipts[#receipts + 1] = assert(Protocol.decode(wire))
+    end)
+    fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(envelope)
+      local msg = assert(Protocol.decode_payload(envelope))
+      if msg.type == Protocol.MESSAGE_TYPES.EVENT and type(msg.events) == "table" then
+        for i = 1, #msg.events do
+          if msg.events[i].event_type == Protocol.EVENT_TYPES.PURCHASE_RESULT then
+            purchase_events[#purchase_events + 1] = msg.events[i]
+          end
+        end
+      end
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p2d-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p2d-color",
+      color_index = 2,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    local request_id = "p2-load-retry-double"
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    assert.is_true(ServerApp.Host.load_account(player))
+    fake:advance_time(SNAPSHOT_STEP_S)
+
+    local retry_ok, retry_status = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_true(retry_ok, tostring(retry_status))
+    assert.are.equal("completed", retry_status)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(body_price, account_store.data["acc-1"].gold_beans)
+    local snap_after = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(1, snap_after.local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(body_price, snap_after.local_player.gold_beans)
+    assert.are.equal(0, #purchase_events,
+      "核心已通过 load_account 同步本次等级时不得再 apply_purchase 广播 level=2 的重复购买事件")
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].ok)
+    assert.are.equal(1, receipts[1].level)
+  end)
+
+  it("R6持久化：购买超时未同步核心时 retry 补发一次对应等级 PURCHASE_RESULT 事件", function()
+    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(body_price * 2, 0, nil, 0, 0)
+    local receipts = {}
+    local purchase_events = {}
+    fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(wire)
+      receipts[#receipts + 1] = assert(Protocol.decode(wire))
+    end)
+    fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(envelope)
+      local msg = assert(Protocol.decode_payload(envelope))
+      if msg.type == Protocol.MESSAGE_TYPES.EVENT and type(msg.events) == "table" then
+        for i = 1, #msg.events do
+          if msg.events[i].event_type == Protocol.EVENT_TYPES.PURCHASE_RESULT then
+            purchase_events[#purchase_events + 1] = msg.events[i]
+          end
+        end
+      end
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p2-event-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p2-event-color",
+      color_index = 2,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    local request_id = "p2-timeout-purchase-event"
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    fake.commodity_service:complete_purchase("snake_body", 1, player)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(0, #receipts)
+    assert.are.equal(0, #purchase_events, "首次落盘超时未发货前不得产生 PURCHASE_RESULT 事件")
+
+    local retry_ok, retry_status = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_true(retry_ok, tostring(retry_status))
+    assert.are.equal("completed", retry_status)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].ok)
+    assert.are.equal(1, #purchase_events, "未同步核心的已提交购买经 retry 发货须补发恰好一次 PURCHASE_RESULT")
+    assert.are.equal(request_id, purchase_events[1].request_id)
+    assert.is_true(purchase_events[1].ok)
+    assert.are.equal(1, purchase_events[1].level)
+    assert.are.equal(Protocol.UPGRADES.SNAKE_BODY, purchase_events[1].product)
+    local snap_after = assert(latest_snapshot_for(fake, player))
+    assert.are.equal(1, snap_after.local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(body_price, snap_after.local_player.gold_beans)
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(1, #purchase_events, "后续帧不得重发同一 request_id 的 PURCHASE_RESULT")
+  end)
+
+  it("减时卡落盘超时经 load_account 同步后 retry 的核心倒计时与成功回执一致", function()
+    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+    local account_store = fake:account_store()
+    account_store.data["acc-1"] = make_account_record(card_price * 2, 0, nil, 0, 0)
+    local receipts = {}
+    fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Connect(function(wire)
+      receipts[#receipts + 1] = assert(Protocol.decode(wire))
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:set_player(player)
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "tc-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "tc-color",
+      color_index = 2,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    local request_id = "p2-time-card-load-retry"
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = request_id,
+      product = Protocol.UPGRADES.REVIVE_TIME_CARD,
+    }))
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    fake.commodity_service:complete_purchase("revive_time_card", 1, player)
+    assert.are.equal(0, #receipts)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.REVIVE_TIME_CARD)
+
+    assert.is_true(ServerApp.Host.load_account(player))
+    fake:advance_time(SNAPSHOT_STEP_S * 3)
+    local snap_loaded = assert(latest_snapshot_for(fake, player))
+    local expected_total = Formulas.reviveWaitTicks(0, 1)
+    assert.are.equal(1, snap_loaded.local_player.upgrades.REVIVE_TIME_CARD)
+    assert.are.equal(expected_total, snap_loaded.local_player.revive.total_ticks,
+      "load_account 同步减时卡等级后，核心当前复活总时长必须同步按新公式重算")
+    assert.are.equal(expected_total, snap_loaded.revive_waiting[1].total_ticks)
+    assert.is_true(snap_loaded.local_player.revive.remaining_ticks > 0)
+
+    local retry_ok, retry_status = ServerApp.Host.retry_pending_purchase("acc-1")
+    assert.is_true(retry_ok, tostring(retry_status))
+    assert.are.equal("completed", retry_status)
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].ok)
+    assert.are.equal(Protocol.UPGRADES.REVIVE_TIME_CARD, receipts[1].product)
+    assert.are.equal(snap_loaded.local_player.revive.remaining_ticks, receipts[1].revive_remaining_ticks,
+      "already_in_core 补发回执的剩余秒数必须取自核心当前剩余，不能拿旧 quote 硬减 150 拍")
+  end)
+
+  it("R6持久化：付费复活后异步写回前离场仍落盘货币扣减但保持榜单计数跳过契约", function()
+    local tasks = install_deferred_task_queue(fake)
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(
+      0, Config.REVIVE.PARADISE_COIN_REVIVE_PRICE, nil, 0, 0
+    )
+    account_store.data["acc-2"] = make_account_record(
+      Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS, 0, nil, 0, 0
+    )
+    local revive_results = {}
+    fake:remote(Protocol.CHANNELS.REVIVE).OnClientEvent:Connect(function(envelope)
+      local msg = assert(Protocol.decode_payload(envelope))
+      if msg.type == Protocol.MESSAGE_TYPES.REVIVE_RESULT then
+        revive_results[#revive_results + 1] = msg
+      end
+    end)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player_1 = fake:make_player("acc-1")
+    local player_2 = fake:make_player("acc-2")
+    fake:add_player(player_1)
+    fake:add_player(player_2)
+    send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p3-enter-1",
+    }))
+    send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p3-color-1", color_index = 1,
+    }))
+    send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p3-enter-2",
+    }))
+    send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p3-color-2", color_index = 2,
+    }))
+    wait_until_revive_waiting(fake, { player_1, player_2 })
+
+    send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "p3-revive-1", mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "p3-revive-2", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+    }))
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(2, #revive_results)
+    assert.is_true(revive_results[1].ok)
+    assert.is_true(revive_results[2].ok)
+    assert.are.equal(1, tasks.pending_count())
+
+    fake:remove_player(player_1)
+    player_2.LoseClient:Fire()
+    assert.are.equal(1, tasks.flush())
+    tasks.resume()
+
+    assert.are.equal(0, account_store.data["acc-1"].paradise_coins,
+      "离场前已确认成功的付费复活不得因异步任务读到离线而丢失扣费")
+    assert.are.equal(0, account_store.data["acc-2"].gold_beans)
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count,
+      "离场玩家的榜单累计计数仍按既有契约跳过写回")
+    assert.are.equal(0, account_store.data["acc-2"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+    assert.is_nil(revives_store.data["acc-2"])
+
+    assert.is_true(ServerApp.Host.retry_pending_leaderboards())
+    assert.are.equal(0, account_store.data["acc-1"].paradise_coins)
+    assert.are.equal(0, account_store.data["acc-2"].gold_beans)
+    assert.are.equal(0, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+  end)
+
+  it("R6持久化：离场纯货币扣减写前失败后重载仍预扣、补写幂等且不推进复活榜版本", function()
+    local tasks = install_deferred_task_queue(fake)
+    local price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
+    local initial_coins = price * 3
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(0, initial_coins, nil, 4, 0)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p3-pending-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p3-pending-color", color_index = 1,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "p3-pending-revive", mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, tasks.pending_count())
+
+    fake:remove_player(player)
+    account_store.update_failures = 4
+    assert.are.equal(1, tasks.flush())
+    tasks.resume()
+    assert.are.equal(initial_coins, account_store.data["acc-1"].paradise_coins,
+      "写前失败时离线扣费不得伪装成已落盘")
+
+    fake:add_player(player)
+    assert.is_true(ServerApp.Host.load_account(player))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 4, {
+      request_id = "p3-pending-enter-2",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 5, {
+      request_id = "p3-pending-color-2", color_index = 1,
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local snap_loaded = assert(latest_snapshot_for(fake, player))
+    assert.is_not_nil(snap_loaded.local_player)
+    assert.are.equal(price * 2, snap_loaded.local_player.paradise_coins,
+      "重载旧存档后核心余额仍须扣除待决纯货币支出")
+    assert.are.equal(4, snap_loaded.local_player.lifetime_revive_count,
+      "离场跳过的复活榜计数不得混入核心上下文")
+
+    account_store.update_failures = 0
+    assert.is_true(ServerApp.Host.retry_pending_leaderboards())
+    assert.are.equal(price * 2, account_store.data["acc-1"].paradise_coins)
+    assert.are.equal(4, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+
+    assert.is_true(ServerApp.Host.retry_pending_leaderboards())
+    assert.are.equal(price * 2, account_store.data["acc-1"].paradise_coins,
+      "纯货币补写重复执行不得二次扣费")
+    local refresh_ok, message, refresh_err = ServerApp.Host.refresh_leaderboard(
+      Protocol.LEADERBOARD_BOARDS.REVIVES
+    )
+    assert.is_true(refresh_ok, tostring(refresh_err))
+    assert.are.equal(0, message.data_version, "纯货币补写不得推进复活榜 data_version")
+    assert.are.equal(0, #message.entries)
+  end)
+
+  it("R6持久化：离场纯货币扣减落盘后超时补写命中去重不二次扣费", function()
+    local tasks = install_deferred_task_queue(fake)
+    local price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
+    local initial_coins = price * 3
+    local account_store = fake:account_store()
+    local revives_store = fake:ordered_store("snake_revives")
+    account_store.data["acc-1"] = make_account_record(0, initial_coins, nil, 2, 0)
+
+    assert.is_true(ServerApp.Host.mount())
+    local player = fake:make_player("acc-1")
+    fake:add_player(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "p3-timeout-enter",
+    }))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "p3-timeout-color", color_index = 1,
+    }))
+    wait_until_revive_waiting(fake, player)
+
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "p3-timeout-revive", mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    tasks.pause()
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, tasks.pending_count())
+
+    fake:remove_player(player)
+    account_store.update_failures = 3
+    account_store.update_failures_after_write = 1
+    assert.are.equal(1, tasks.flush())
+    tasks.resume()
+    assert.are.equal(initial_coins - price, account_store.data["acc-1"].paradise_coins,
+      "第 4 次 UpdateAsync 已落盘但响应超时，存档已扣一次且进入待决")
+    assert.is_true(#ServerApp.Host.get_account_errors().persistence >= 4)
+
+    assert.is_true(ServerApp.Host.retry_pending_leaderboards())
+    assert.are.equal(initial_coins - price, account_store.data["acc-1"].paradise_coins,
+      "待决补写命中 processed_leaderboard_deltas 去重后不得二次扣乐园币")
+    assert.are.equal(2, account_store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(revives_store.data["acc-1"])
+  end)
+end)

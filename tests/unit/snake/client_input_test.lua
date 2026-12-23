@@ -205,4 +205,43 @@ describe("client.gate Input 输入采集与节流", function()
     assert.are.equal(4, #other_sent)
     assert_legal_commands(other_sent)
   end)
+
+  it("跨会话 Input 实例默认 request_id 不重复且显式幂等键保持原语义", function()
+    local first_input, first_sent = new_capturing_input()
+    local second_input, second_sent = new_capturing_input()
+
+    assert.is_true(first_input:enter_room())
+    assert.is_true(second_input:enter_room())
+    assert.is_true(first_input:select_color(1))
+    assert.is_true(second_input:select_color(2))
+    assert.is_true(first_input:purchase_request("SNAKE_BODY"))
+    assert.is_true(second_input:purchase_request("SPEED"))
+
+    assert.are.equal(3, #first_sent)
+    assert.are.equal(3, #second_sent)
+    local seen = {}
+    for i = 1, 3 do
+      local a = first_sent[i].message.request_id
+      local b = second_sent[i].message.request_id
+      assert.are_not.equal(a, b, "两个新会话的默认 request_id 必须不同")
+      assert.is_true(seen[a] == nil, "同一实例默认 request_id 不得重复")
+      assert.is_true(seen[b] == nil, "跨实例默认 request_id 不得重复（会话持久化按 request_id 去重会吞单）")
+      seen[a] = true
+      seen[b] = true
+      for _, id in ipairs({ a, b }) do
+        assert.is_true(#id <= Protocol.LIMITS.MAX_REQUEST_ID_BYTES)
+        assert.is_truthy(id:match("^[A-Za-z0-9_%.:@%-]+$"))
+      end
+    end
+    assert_legal_commands(first_sent)
+    assert_legal_commands(second_sent)
+
+    local explicit_ok, explicit_err, explicit_msg = first_input:purchase_request("SNAKE_BODY", "fixed-req-9")
+    assert.is_true(explicit_ok)
+    assert.is_nil(explicit_err)
+    assert.are.equal("fixed-req-9", explicit_msg.request_id)
+    local dup_ok, dup_err = first_input:purchase_request("SNAKE_BODY", "fixed-req-9")
+    assert.is_false(dup_ok)
+    assert.are.equal(Protocol.VERDICTS.DUPLICATE, dup_err)
+  end)
 end)
