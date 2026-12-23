@@ -195,7 +195,7 @@ API 支持度：`EggyAPI.lua`与云端`game-api`文档确认`CustomAppearance`�
 | InkBomb 图标 | `official://image/16577`，`Image` | 官方直用 | 64×64 或等比例圆形裁切 | 官方目录直用 | 与头顶模型一致 |
 | FireRing 图标 | `official://image/14008`，`Image` | 官方直用 | 同上 | 官方目录直用 | 与爆炸范围特效同色系 |
 | MudSwamp 图标 | `official://image/21675`，`Image` | 官方直用 | 同上；泥渍底纹不做整屏遮罩 | 官方目录直用 | 精确泥坑图标`待制作` |
-| AutoTurret 图标 | 精确图标 URI `待制作` | 必须外部定制 | 待制作前用炮台模型缩略图占位，不声明官方 Image URI | 精确图标`待制作` | 不得拼接不存在的 URI |
+| AutoTurret 图标 | `official://image/15178`（`激光炮塔`），`Image` | 官方目录缩略图占位（精确图标仍`待制作`） | 1:1 方形图标槽内等比显示，实机已核验为炮台圆形白底图标 | 官方目录直用占位；精确图标`待制作` | 制作前不得留空图标槽或拼接不存在的 URI |
 | Scalpel 图标 | `official://image/15803`，`Image` | 官方直用 | 同上；尖刃朝上 | 官方目录直用 | 与削笔刀替代物语义一致 |
 | GoldenBell 图标 | `official://image/14095`，`Image` | 官方直用 | 同上 | 官方目录直用 | 与护盾状态图标区分 |
 | Vacuum 图标 | `official://image/14122`，`Image` | 官方直用 | 同上 | 官方目录直用 | 严格吸尘器图标`待制作` |

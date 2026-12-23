@@ -261,6 +261,7 @@ function ReviveModel.new()
     local entry = {
       id = row.id,
       label = row.label,
+      effect_text = row.effect_text,
       level = 0,
       max_level = row.default_max_level,
       level_text = level_text_of(0, row.default_max_level),
@@ -317,6 +318,7 @@ end
 ---@return table
 function ReviveModel:update(source)
   local backing = self._backing
+  local was_visible = backing.visible
   local source_tick = snapshot_tick_of(source)
   if source_tick ~= nil then
     self._last_snapshot_tick = source_tick
@@ -410,6 +412,9 @@ function ReviveModel:update(source)
   end
 
   refresh_mode_entries(self)
+  if backing.visible and not was_visible then
+    backing.feedback_text = ReviveConfig.STATUS_EMPTY
+  end
   return self._view
 end
 

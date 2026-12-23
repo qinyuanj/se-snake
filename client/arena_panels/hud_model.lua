@@ -34,6 +34,7 @@ local SEGMENT_TEXT = build_number_text(MAX_SEGMENTS)
 local SCORE_TEXT = build_number_text(SCORE_TEXT_PRECOMPUTE_MAX)
 local SCORE_TEXT_CACHE = {}
 local TIME_TEXT = {}
+local TIME_TEXT_CACHE = {}
 
 for tenth = 0, MAX_TIME_TENTHS do
   TIME_TEXT[tenth] = tostring(math.floor(tenth / 10)) .. "." .. tostring(tenth % 10) .. "s"
@@ -73,6 +74,19 @@ local function score_text(value)
   if text == nil then
     text = tostring(value)
     SCORE_TEXT_CACHE[value] = text
+  end
+  return text
+end
+
+local function duration_text(tenths)
+  local text = TIME_TEXT[tenths]
+  if text ~= nil then
+    return text
+  end
+  text = TIME_TEXT_CACHE[tenths]
+  if text == nil then
+    text = tostring(math.floor(tenths / 10)) .. "." .. tostring(tenths % 10) .. "s"
+    TIME_TEXT_CACHE[tenths] = text
   end
   return text
 end
@@ -132,13 +146,11 @@ local function write_duration_status(backing, ticks)
   local tenths = math.ceil(remaining_ticks * 10 / TICK_RATE)
   if tenths < 0 then
     tenths = 0
-  elseif tenths > MAX_TIME_TENTHS then
-    tenths = MAX_TIME_TENTHS
   end
   backing.active = remaining_ticks > 0
   backing.remaining_ticks = remaining_ticks
   backing.remaining_s = remaining_ticks / TICK_RATE
-  backing.text = TIME_TEXT[tenths]
+  backing.text = duration_text(tenths)
 end
 
 local function write_mud_status(backing, active)

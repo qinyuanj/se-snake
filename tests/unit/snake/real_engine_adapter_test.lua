@@ -826,7 +826,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal("official://image/10059", skill_button.Image)
     local skill_label = find_node(engine, "btn_cast_skill_text")
     assert.is_not_nil(skill_label)
-    assert.are.equal("释放技能", skill_label.Text)
+    assert.are.equal("无技能", skill_label.Text)
     assert.are.equal(20, skill_label.FontSize)
     -- 1280×720 下右下技能键逻辑矩形为 (1168,624,80,80)，换算左下原点 y = 720 - 624 - 80 = 16。
     assert.are.same({ x = 1168, y = 16 }, skill_button.Position)
@@ -891,6 +891,7 @@ describe("真实引擎宿主接入与入口启动", function()
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode_envelope(snapshot)))
     fake:advance_frame(FIXED_STEP_S)
     assert.is_true(skill_button.TouchEnabled, "持技能时技能键必须可用")
+    assert.are.equal("释放\n墨汁炸弹", skill_label.Text)
     skill_button.OnClicked:Fire(fake.local_player)
     local cast
     for i = #sent, 1, -1 do
@@ -905,6 +906,173 @@ describe("真实引擎宿主接入与入口启动", function()
     -- 占位渲染与相机跟随应真实落到 World 单位与 CurrentCamera 上。
     assert.is_true(#engine.render_units >= 2)
     assert.is_not_nil(engine.camera.CFrame)
+  end)
+
+  it("技能键按持有技能显示技能名并在无技能时禁用提示", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local text_write_counts = {}
+    local hud_view_calls = 0
+    local raw_create_unit = _G.World.CreateUnit
+    local raw_hud_new = UiKit.HudPanel.new
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local node = raw_create_unit(world, unit_type, values)
+      if type(node) ~= "table" or type(values) ~= "table" or values.Name ~= "btn_cast_skill_text" then
+        return node
+      end
+      local backing = {}
+      for key, value in pairs(node) do
+        backing[key] = value
+      end
+      local counts = {}
+      text_write_counts.btn_cast_skill_text = counts
+      local proxy = setmetatable({}, {
+        __index = backing,
+        __newindex = function(_, key, value)
+          counts[key] = (counts[key] or 0) + 1
+          backing[key] = value
+        end,
+      })
+      for i = 1, #engine.nodes do
+        if engine.nodes[i] == node then
+          engine.nodes[i] = proxy
+          break
+        end
+      end
+      return proxy
+    end
+    UiKit.HudPanel.new = function(factory)
+      local panel = raw_hud_new(factory)
+      local raw_view = panel.view
+      panel.view = function(self, ...)
+        hud_view_calls = hud_view_calls + 1
+        return raw_view(self, ...)
+      end
+      return panel
+    end
+    local init_ok, init_result = pcall(function()
+      return ClientApp.Bootstrap.init({ auto_mount = true })
+    end)
+    _G.World.CreateUnit = raw_create_unit
+    UiKit.HudPanel.new = raw_hud_new
+    assert.is_true(init_ok, tostring(init_result))
+    assert.is_true(init_result)
+    local skill_button = assert(find_node(engine, "btn_cast_skill"))
+    local skill_label = assert(find_node(engine, "btn_cast_skill_text"))
+    assert.is_false(skill_button.TouchEnabled)
+    assert.are.equal("无技能", skill_label.Text)
+
+    local function text_writes()
+      return (text_write_counts.btn_cast_skill_text or {}).Text or 0
+    end
+
+    local seq = 10
+    local function send_skill_snapshot(skill)
+      seq = seq + 1
+      local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
+        tick = seq * 3,
+        snakes = {
+          {
+            entity_id = 7,
+            kind = Protocol.ENTITY_KINDS.PLAYER,
+            account_id = "acc-1",
+            color_index = 3,
+            x_m = 0,
+            y_m = 0,
+            heading_rad = 0,
+            score = 10,
+            held_skill = skill,
+            segments = {},
+            attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
+            buffs = {
+              speed_boots_ticks = 0,
+              giantize_ticks = 0,
+              vacuum_ticks = 0,
+              golden_bell_ticks = 0,
+              protection_ticks = 0,
+              mud_slowed = false,
+            },
+            leaving = false,
+          },
+        },
+        pickups = {},
+        placed = {},
+        projectiles = {},
+        effects = {},
+        revive_waiting = {},
+        local_player = {
+          entity_id = 7,
+          account_id = "acc-1",
+          gold_beans = 0,
+          paradise_coins = 0,
+          lifetime_revive_count = 0,
+          session_revive_count = 0,
+          upgrades = {
+            SNAKE_BODY = 0,
+            SPEED = 0,
+            SIZE = 0,
+            MAGNET = 0,
+            REVIVE_TIME_CARD = 0,
+          },
+        },
+      })
+      fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode_envelope(snapshot)))
+      fake:advance_frame(FIXED_STEP_S)
+    end
+
+    local base_views = hud_view_calls
+    local base_writes = text_writes()
+    for _ = 1, 3 do
+      send_skill_snapshot(nil)
+      assert.is_false(skill_button.TouchEnabled)
+      assert.are.equal("无技能", skill_label.Text)
+      assert.are.equal(base_views, hud_view_calls)
+      assert.are.equal(base_writes, text_writes())
+    end
+
+    local cases = {
+      { skill = Protocol.SKILLS.INK_BOMB, name = "墨汁炸弹" },
+      { skill = Protocol.SKILLS.FIRE_RING, name = "火环" },
+      { skill = Protocol.SKILLS.MUD_SWAMP, name = "泥巴沼泽" },
+      { skill = Protocol.SKILLS.AUTO_TURRET, name = "自动炮台" },
+      { skill = Protocol.SKILLS.SCALPEL, name = "手术刀" },
+      { skill = Protocol.SKILLS.GOLDEN_BELL, name = "金钟罩" },
+      { skill = Protocol.SKILLS.VACUUM, name = "吸尘器" },
+      { skill = Protocol.SKILLS.SPEED_BOOTS, name = "飞毛腿" },
+      { skill = Protocol.SKILLS.GIANTIZE, name = "巨大化" },
+      { skill = Protocol.SKILLS.DISGUISE_MINE, name = "伪装地雷" },
+    }
+    for _, case in ipairs(cases) do
+      local before_views = hud_view_calls
+      local before_writes = text_writes()
+      send_skill_snapshot(case.skill)
+      assert.is_true(skill_button.TouchEnabled, case.name)
+      assert.are.equal("释放\n" .. case.name, skill_label.Text)
+      assert.are.equal(before_views + 1, hud_view_calls, case.name)
+      assert.are.equal(before_writes + 1, text_writes(), case.name)
+      for _ = 1, 2 do
+        send_skill_snapshot(case.skill)
+        assert.is_true(skill_button.TouchEnabled, case.name)
+        assert.are.equal("释放\n" .. case.name, skill_label.Text)
+        assert.are.equal(before_views + 1, hud_view_calls, case.name)
+        assert.are.equal(before_writes + 1, text_writes(), case.name)
+      end
+    end
+
+    local clear_views = hud_view_calls
+    local clear_writes = text_writes()
+    send_skill_snapshot(nil)
+    assert.is_false(skill_button.TouchEnabled)
+    assert.are.equal("无技能", skill_label.Text)
+    assert.are.equal(clear_views, hud_view_calls)
+    assert.are.equal(clear_writes + 1, text_writes())
+    for _ = 1, 2 do
+      send_skill_snapshot(nil)
+      assert.is_false(skill_button.TouchEnabled)
+      assert.are.equal("无技能", skill_label.Text)
+      assert.are.equal(clear_views, hud_view_calls)
+      assert.are.equal(clear_writes + 1, text_writes())
+    end
   end)
 
   it("client UI 适配层按 EUI 左下原点映射面板坐标并设置锚点、文本色与图片颜色", function()
