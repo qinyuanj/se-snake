@@ -125,6 +125,7 @@ local REJECTION_REASONS = {
   INSUFFICIENT_FUNDS = "insufficient_funds",
   MAX_LEVEL = "max_level",
   NOT_FOUND = "not_found",
+  NOT_FOR_SALE = "not_for_sale",
   DUPLICATE = "duplicate",
   RATE_LIMITED = "rate_limited",
   CONFLICT = "conflict",
@@ -401,6 +402,7 @@ local UPGRADE_SHOP_ITEM_SCHEMA = schema.object({
   field("max_level", max_level_spec()),
   field("price_gold_beans", count_spec()),
   field("at_max_level", schema.bool()),
+  field("unavailable", schema.bool(), true),
 })
 
 local UPGRADE_SHOP_SCHEMA = schema.object({

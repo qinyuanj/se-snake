@@ -113,7 +113,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local waiting_snapshot = sim:snapshot("acc-1")
     local player = waiting_snapshot.local_player
-    assert.are.equal(20 - Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS, player.gold_beans)
+    assert.are.equal(20, player.gold_beans)
     assert.are.equal(1, player.upgrades.SNAKE_BODY)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
@@ -185,7 +185,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local maxed_snapshot = sim:snapshot("acc-1")
     local maxed_player = maxed_snapshot.local_player
     assert.are.equal(max_body, maxed_player.upgrades.SNAKE_BODY)
-    assert.are.equal(price * 2, maxed_player.gold_beans)
+    assert.are.equal(price * 3, maxed_player.gold_beans)
     assert.are.same({
       level = max_body,
       max_level = max_body,
@@ -202,7 +202,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local rejected_snapshot = sim:snapshot("acc-1")
     assert.are.equal(max_body, rejected_snapshot.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(price * 2, rejected_snapshot.local_player.gold_beans)
+    assert.are.equal(price * 3, rejected_snapshot.local_player.gold_beans)
     assert.is_true(rejected_snapshot.local_player.shop.SNAKE_BODY.at_max_level)
     local events = sim:drain_events()
     assert.are.same({
@@ -253,7 +253,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       - Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL) * Config.TICK_RATE
     local snapshot = sim:snapshot("acc-1")
     local player = snapshot.local_player
-    assert.are.equal(card_price * 2, player.gold_beans)
+    assert.are.equal(card_price * 3, player.gold_beans)
     assert.are.equal(1, player.upgrades.REVIVE_TIME_CARD)
     assert.are.equal(expected_total_ticks, player.revive.total_ticks)
     assert.are.equal(remaining_before_purchase - reduction_ticks, player.revive.remaining_ticks)
@@ -453,10 +453,10 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       "阵亡时积分为基础 10 分，新购 5 级永久蛇身须在本次保级复活补齐 5 节基础分")
     assert.are.equal(Formulas.segmentsFromScore(Formulas.initialScore(body_levels)), #revived.segments)
     assert.are.equal(speed_levels, revived.attributes.speed_tier)
-    assert.are.equal(0, snapshot.local_player.gold_beans)
+    assert.are.equal(initial_gold, snapshot.local_player.gold_beans)
   end)
 
-  it("存活中与余额不足的购买请求被拒绝，不扣费不升级", function()
+  it("存活中购买请求被拒绝，等待态购买不受历史余额影响", function()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local max_body = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
     local alive_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
@@ -499,7 +499,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(purchase_tick, poor_sim:step())
     local poor_snapshot = poor_sim:snapshot("acc-1")
     assert.are.equal(body_price - 1, poor_snapshot.local_player.gold_beans)
-    assert.are.equal(0, poor_snapshot.local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(1, poor_snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(
       initial_waiting.remaining_ticks - 1,
       find_revive_waiting(poor_snapshot, "acc-1").remaining_ticks
@@ -512,9 +512,8 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
         account_id = "acc-1",
         request_id = "buy-insufficient",
         product = Protocol.UPGRADES.SNAKE_BODY,
-        ok = false,
-        reason = Protocol.REJECTION_REASONS.INSUFFICIENT_FUNDS,
-        level = 0,
+        ok = true,
+        level = 1,
         max_level = max_body,
       },
     }, poor_sim:drain_events())
@@ -539,7 +538,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(purchase_tick, sim:step())
 
     local snapshot = sim:snapshot("acc-1")
-    assert.are.equal(body_price * 3, snapshot.local_player.gold_beans)
+    assert.are.equal(body_price * 4, snapshot.local_player.gold_beans)
     assert.are.equal(1, snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
@@ -572,7 +571,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     ))
     assert.are.equal(replay_tick, sim:step())
     local replayed = sim:snapshot("acc-1")
-    assert.are.equal(body_price * 3, replayed.local_player.gold_beans)
+    assert.are.equal(body_price * 4, replayed.local_player.gold_beans)
     assert.are.equal(1, replayed.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(0, replayed.local_player.upgrades.SPEED)
     assert.are.same({}, sim:drain_events())
@@ -603,7 +602,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       assert.are.equal(purchase_tick, sim:step())
 
       local player = sim:snapshot("acc-1").local_player
-      assert.are.equal(0, player.gold_beans)
+      assert.are.equal(expected.price, player.gold_beans)
       assert.are.equal(1, player.upgrades[expected.product])
       assert.are.equal(expected.price, player.shop[expected.product].price_gold_beans)
       assert.are.equal(expected.max_level, player.shop[expected.product].max_level)
@@ -718,7 +717,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local maxed = sim:snapshot("acc-1")
     assert.are.equal(12, maxed.local_player.upgrades.REVIVE_TIME_CARD)
     assert.is_true(maxed.local_player.shop.REVIVE_TIME_CARD.at_max_level)
-    assert.are.equal(card_price, maxed.local_player.gold_beans)
+    assert.are.equal(card_price * 2, maxed.local_player.gold_beans)
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, maxed.local_player.revive.total_ticks)
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE - 1, maxed.local_player.revive.remaining_ticks)
     sim:drain_events()
@@ -732,7 +731,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(over_tick, sim:step())
     local rejected = sim:snapshot("acc-1")
     assert.are.equal(12, rejected.local_player.upgrades.REVIVE_TIME_CARD)
-    assert.are.equal(card_price, rejected.local_player.gold_beans)
+    assert.are.equal(card_price * 2, rejected.local_player.gold_beans)
     assert.are.same({
       {
         event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
@@ -759,7 +758,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local alive_quote = sim:validate_purchase("acc-1", Protocol.UPGRADES.SNAKE_BODY)
     assert.is_false(alive_quote.ok)
     assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, alive_quote.reason)
-    assert.are.equal(body_price * 2, alive_quote.balance)
+    assert.are.equal(0, alive_quote.balance)
     assert.are.equal(body_price * 2, sim:snapshot("acc-1").local_player.gold_beans)
     assert.are.equal(SPAWN_TICK, sim:snapshot().tick)
 
@@ -775,7 +774,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(body_price, quote.price_gold_beans)
     assert.are.equal(body_price, quote.cost)
     assert.are.equal(Protocol.CURRENCIES.GOLD_BEANS, quote.currency)
-    assert.are.equal(body_price * 2, quote.balance)
+    assert.are.equal(0, quote.balance)
     assert.are.equal(Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, quote.revive_remaining_ticks)
     assert.are.equal(0, sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
     assert.are.equal(body_price * 2, sim:snapshot("acc-1").local_player.gold_beans)
@@ -790,11 +789,11 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS, result.max_level)
     assert.are.equal(body_price, result.cost)
     assert.are.equal(Protocol.CURRENCIES.GOLD_BEANS, result.currency)
-    assert.are.equal(body_price, result.balance)
+    assert.are.equal(0, result.balance)
     assert.are.equal(death_tick, sim:snapshot().tick)
 
     local snapshot = sim:snapshot("acc-1")
-    assert.are.equal(body_price, snapshot.local_player.gold_beans)
+    assert.are.equal(body_price * 2, snapshot.local_player.gold_beans)
     assert.are.equal(1, snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.same({
       {

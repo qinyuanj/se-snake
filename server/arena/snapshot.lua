@@ -302,11 +302,12 @@ local function fill_shop_item(item_row, level, max_level, price_gold_beans)
   item_row.at_max_level = level >= max_level
 end
 
-local function fill_upgrade_row(levels, upgrades_row, shop_row, key)
+local function fill_upgrade_row(levels, upgrades_row, shop_row, key, unavailable)
   local level = levels ~= nil and levels[key] or 0
   upgrades_row[key] = level
   local cfg = Config.PERMANENT_UPGRADES[key]
   fill_shop_item(shop_row[key], level, cfg.MAX_LEVELS, cfg.PRICE_GOLD_BEANS)
+  shop_row[key].unavailable = unavailable[key]
 end
 
 local function fill_local_player_row(encoder, state, account_id, session)
@@ -321,18 +322,19 @@ local function fill_local_player_row(encoder, state, account_id, session)
   row.session_revive_count = session.session_revive_count or 0
   local upgrades_row = row.upgrades
   local shop_row = row.shop
-  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.SNAKE_BODY)
-  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.SPEED)
-  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.SIZE)
-  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.MAGNET)
-  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.REVIVE_TIME_CARD)
+  local unavailable = state.unavailable_products
+  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.SNAKE_BODY, unavailable)
+  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.SPEED, unavailable)
+  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.SIZE, unavailable)
+  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.MAGNET, unavailable)
+  fill_upgrade_row(levels, upgrades_row, shop_row, Protocol.UPGRADES.REVIVE_TIME_CARD, unavailable)
   local waiting = session.revive_waiting
   local revive_row = row.revive_backing
   if waiting ~= nil then
     revive_row.remaining_ticks = Revive.remaining_ticks(state, session)
     revive_row.total_ticks = waiting.total_ticks
     local modes = revive_row.available_modes
-    local mode_count = Revive.fill_modes(state, account_id, modes)
+    local mode_count = Revive.fill_modes(state, modes)
     for i = mode_count + 1, encoder.local_mode_count do
       modes[i] = nil
     end

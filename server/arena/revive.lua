@@ -3,7 +3,6 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Accounts = require("server.arena.accounts")
 
-local Config = Kernel.Config
 local Formulas = Kernel.Formulas
 
 local Revive = {}
@@ -86,21 +85,16 @@ function Revive.refresh_waiting(state, account_id)
 end
 
 ---@param state SimulationState
----@param account_id string
 ---@param target table
 ---@return integer
-function Revive.fill_modes(state, account_id, target)
-  local count = 1
+function Revive.fill_modes(state, target)
   target[1] = Protocol.REVIVE_MODES.FREE
-  local account = state.account_contexts[account_id]
-  if account == nil then
-    return count
-  end
-  if account.paradise_coins >= Config.REVIVE.PARADISE_COIN_REVIVE_PRICE then
+  local count = 1
+  if not state.unavailable_products[Protocol.REVIVE_MODES.PARADISE_COIN] then
     count = count + 1
     target[count] = Protocol.REVIVE_MODES.PARADISE_COIN
   end
-  if account.gold_beans >= Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS then
+  if not state.unavailable_products[Protocol.REVIVE_MODES.KEEP_REVIVE] then
     count = count + 1
     target[count] = Protocol.REVIVE_MODES.KEEP_REVIVE
   end
@@ -108,11 +102,10 @@ function Revive.fill_modes(state, account_id, target)
 end
 
 ---@param state SimulationState
----@param account_id string
 ---@return string[]
-function Revive.available_modes(state, account_id)
+function Revive.available_modes(state)
   local modes = {}
-  local count = Revive.fill_modes(state, account_id, modes)
+  local count = Revive.fill_modes(state, modes)
   for i = count + 1, #modes do
     modes[i] = nil
   end
@@ -185,12 +178,15 @@ function Revive.build_local_player(state, account_id, session)
     },
     shop = Accounts.shop_state(account),
   }
+  for product, item in pairs(player.shop) do
+    item.unavailable = state.unavailable_products[product]
+  end
   local waiting = session.revive_waiting
   if waiting ~= nil then
     player.revive = {
       remaining_ticks = Revive.remaining_ticks(state, session),
       total_ticks = waiting.total_ticks,
-      available_modes = Revive.available_modes(state, account_id),
+      available_modes = Revive.available_modes(state),
     }
   end
   return player

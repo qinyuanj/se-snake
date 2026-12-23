@@ -172,7 +172,7 @@ describe("server.gate Persistence 持久化端口与重试", function()
     local inject_ok, inject_err = sim:set_account_context("acc-fail", ctx)
     assert.is_true(inject_ok, tostring(inject_err))
     local quote = sim:validate_purchase("acc-fail", Protocol.UPGRADES.SNAKE_BODY)
-    assert.are.equal(88, quote.balance)
+    assert.are.equal(0, quote.balance)
     assert.are.equal(3, quote.level)
   end)
 

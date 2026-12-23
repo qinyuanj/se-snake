@@ -61,7 +61,6 @@
 | `revive_root` | EUILayout | 无 | 复活界面根容器 |
 | `revive_modal_mask` / `revive_modal_bg` | EUIImage | `revive_root` | 遮罩与底板 |
 | `revive_countdown_caption` / `revive_countdown_value` | EUITextLabel | `revive_modal_bg` | 复活等待倒计时 |
-| `revive_gold_beans_value` / `revive_paradise_coins_value` | EUITextLabel | `revive_modal_bg` | 金豆与乐园币余额 |
 | `revive_penalty_card` / `revive_penalty_text` | EUIImage / EUITextLabel | `revive_modal_bg` | 等待代价 |
 | `revive_shop_title` / `revive_shop_card` | EUITextLabel / EUIImage | `revive_modal_bg` | 复活商城标题与卡片 |
 | `revive_shop_<KEY>_level` | EUITextLabel | `revive_shop_card` | 永久强化当前等级 |
@@ -91,7 +90,7 @@
 - **选色**：单击 `color_N_swatch` 或 `color_N_button` 即刻发送选色指令，无二次确认；服务端确认后面板隐藏，战斗 HUD 出现。
 - **HUD**：数值与状态行随快照刷新；持有头顶技能时右上技能卡显示技能名与图标，无技能时整卡隐藏、右下技能键置灰。
 - **榜单**：`btn_toggle_leaderboard` 点击切换榜单模态；榜单展开时收起 GM 抽屉并隐藏 GM 入口。
-- **复活**：玩家阵亡后 `revive_root` 可见并展示倒计时、余额与复活商城；`revive_shop_<KEY>_button` 点击发送购买请求，等级满时按钮禁用。
+- **复活**：玩家阵亡后 `revive_root` 展示倒计时与复活商城。点击 `revive_shop_<KEY>_button` 发起平台购买，满级和不可售商品的按钮禁用。
 - **GM 抽屉**：`gm_toggle` 点击展开/收起；Tab 按钮切换页容器，同一时刻只有一个页可见；控件点击通过开发通道发送指令，客户端状态行先显示「已发送：<动作>」，随后被服务端 `GM_INJECT` 回执覆盖为实际结果（如「速度档位 → 1」「无敌锁开启 10 秒」）。
 - **GM 联动**：属性加档、改分、发技能、开无敌后，服务端权威状态回灌快照，HUD 的速度档位、积分、头顶技能卡与增益行（金钟罩倒计时）必须同步变化。
 - **按钮结构**：`EUIImage` 色块承载点击与染色（`TouchEnabled` + `OnClicked`），文案一律挂在子 `EUITextLabel`（`<name>_text`），因此按钮自身的 `FontSize` 为空，字号断言必须读子标签。

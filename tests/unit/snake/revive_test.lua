@@ -262,7 +262,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     local expected_total_ticks = Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE
     assert.are.equal(expected_total_ticks, player.revive.remaining_ticks)
     assert.are.equal(expected_total_ticks, player.revive.total_ticks)
-    assert.are.same({ Protocol.REVIVE_MODES.FREE }, player.revive.available_modes)
+    assert.are.same({ Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE }, player.revive.available_modes)
 
     local wire, encode_err = Protocol.encode(Protocol.new_message(
       Protocol.MESSAGE_TYPES.SNAPSHOT,
@@ -453,7 +453,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, next_waiting.total_ticks)
   end)
 
-  it("存活中与非 free 模式不会绕过等待或消耗复活次数", function()
+  it("存活时复活请求被拒绝，等待态免费复活正常", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-1")
     local initial = sim:snapshot().snakes[1]
@@ -472,17 +472,6 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     sim:drain_events()
     local waiting = find_revive_waiting(sim:snapshot(), "acc-1")
     step_many(sim, waiting.total_ticks)
-
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(4, "keep-revive-unsupported", Protocol.REVIVE_MODES.KEEP_REVIVE)
-    ))
-    sim:step()
-    local still_waiting = sim:snapshot("acc-1")
-    assert.are.same({}, still_waiting.snakes)
-    assert.are.equal(1, #still_waiting.revive_waiting)
-    assert.are.equal(0, still_waiting.local_player.session_revive_count)
-    assert.are.same({}, sim:drain_events())
 
     assert.are.equal(true, sim:submit(
       "acc-1",
@@ -585,26 +574,11 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.same(player.revive.available_modes, decoded.local_player.revive.available_modes)
   end)
 
-  it("余额不足时 available_modes 只列出当前可用的复活方式", function()
+  it("历史余额不影响复活方式", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", {
-      gold_beans = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS - 1,
-      paradise_coins = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE - 1,
-    }))
     spawn_at_wall(sim, "acc-1")
     step_until_tick(sim, SPAWN_TICK + SPAWN_PROTECTION_TICKS)
-    assert.are.same(
-      { Protocol.REVIVE_MODES.FREE },
-      sim:snapshot("acc-1").local_player.revive.available_modes
-    )
-
-    assert.is_true(sim:set_account_context("acc-1", {
-      paradise_coins = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
-    }))
-    assert.are.same({
-      Protocol.REVIVE_MODES.FREE,
-      Protocol.REVIVE_MODES.PARADISE_COIN,
-    }, sim:snapshot("acc-1").local_player.revive.available_modes)
+    assert.are.same({ Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE }, sim:snapshot("acc-1").local_player.revive.available_modes)
   end)
 
   it("账号上下文注入拒绝非法字段与非法值且不产生部分写入", function()
@@ -726,7 +700,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
 
     local player = snapshot.local_player
     assert.are.equal(8, player.gold_beans)
-    assert.are.equal(30, player.paradise_coins)
+    assert.are.equal(Config.REVIVE.PARADISE_COIN_REVIVE_PRICE + 30, player.paradise_coins)
     assert.are.equal(1, player.session_revive_count)
     assert.are.equal(7, player.lifetime_revive_count)
     assert.is_nil(player.revive)
@@ -875,6 +849,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     sim:drain_events()
     assert.are.same({
       Protocol.REVIVE_MODES.FREE,
+      Protocol.REVIVE_MODES.PARADISE_COIN,
       Protocol.REVIVE_MODES.KEEP_REVIVE,
     }, sim:snapshot("acc-1").local_player.revive.available_modes)
 
@@ -915,7 +890,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     )
 
     local player = snapshot.local_player
-    assert.are.equal(7, player.gold_beans)
+    assert.are.equal(12, player.gold_beans)
     assert.are.equal(20, player.paradise_coins)
     assert.are.equal(1, player.session_revive_count)
     assert.are.equal(8, player.lifetime_revive_count)
@@ -956,62 +931,6 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
       { events = events }
     ))
     assert.is_string(wire, tostring(encode_err))
-  end)
-
-  it("余额不足时乐园币与 KeepRevive 被拒绝且无副作用，等待态仍可继续免费复活", function()
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    local gold_beans = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS - 1
-    local paradise_coins = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE - 1
-    assert.is_true(sim:set_account_context("acc-1", {
-      gold_beans = gold_beans,
-      paradise_coins = paradise_coins,
-      lifetime_revive_count = 2,
-    }))
-    spawn_at_wall(sim, "acc-1")
-    local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
-    sim:drain_events()
-    local waiting_before = find_revive_waiting(sim:snapshot(), "acc-1")
-    assert.is_not_nil(waiting_before)
-
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "paradise-insufficient", Protocol.REVIVE_MODES.PARADISE_COIN),
-      death_tick + 1
-    ))
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(4, "keep-insufficient", Protocol.REVIVE_MODES.KEEP_REVIVE),
-      death_tick + 1
-    ))
-    assert.are.equal(death_tick + 1, sim:step())
-
-    local rejected = sim:snapshot("acc-1")
-    assert.are.same({}, rejected.snakes)
-    local waiting_after = find_revive_waiting(rejected, "acc-1")
-    assert.are.equal(waiting_before.remaining_ticks - 1, waiting_after.remaining_ticks)
-    local player = rejected.local_player
-    assert.are.equal(gold_beans, player.gold_beans)
-    assert.are.equal(paradise_coins, player.paradise_coins)
-    assert.are.equal(2, player.lifetime_revive_count)
-    assert.are.equal(0, player.session_revive_count)
-    assert.are.same({}, sim:drain_events())
-
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(5, "free-after-insufficient"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
-    local revived = sim:snapshot("acc-1")
-    assert.are.equal(1, #revived.snakes)
-    assert.are.equal(3, revived.local_player.lifetime_revive_count)
-    assert.are.equal(1, revived.local_player.session_revive_count)
-    local events = sim:drain_events()
-    assert.are.equal(2, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.REVIVE, events[1].event_type)
-    assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[2].event_type)
   end)
 
   it("存活中、非法模式与无效请求均被拒绝且不产生副作用", function()
@@ -1111,7 +1030,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
 
     local revived = sim:snapshot("acc-1")
     assert.are.equal(1, #revived.snakes)
-    assert.are.equal(7, revived.local_player.gold_beans)
+    assert.are.equal(Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS + 7, revived.local_player.gold_beans)
     assert.are.equal(1, revived.local_player.session_revive_count)
     assert.are.equal(6, revived.local_player.lifetime_revive_count)
     local events = sim:drain_events()
@@ -1129,13 +1048,13 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     local replayed = sim:snapshot("acc-1")
     assert.are.equal(1, #replayed.snakes)
     assert.are.equal(entity_id, replayed.snakes[1].entity_id)
-    assert.are.equal(7, replayed.local_player.gold_beans)
+    assert.are.equal(Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS + 7, replayed.local_player.gold_beans)
     assert.are.equal(1, replayed.local_player.session_revive_count)
     assert.are.equal(6, replayed.local_player.lifetime_revive_count)
     assert.are.same({}, sim:drain_events())
   end)
 
-  it("三种复活依次使用均递增会话与累计复活次数，并随余额变化收缩 available_modes", function()
+  it("三种复活依次使用均递增会话与累计复活次数，且历史余额恒定", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", {
       gold_beans = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS,
@@ -1163,10 +1082,11 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     step_until_tick(sim, second_death_tick)
     sim:drain_events()
     local second_waiting = sim:snapshot("acc-1")
-    assert.are.equal(0, second_waiting.local_player.gold_beans)
+    assert.are.equal(Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS, second_waiting.local_player.gold_beans)
     assert.are.same({
       Protocol.REVIVE_MODES.FREE,
       Protocol.REVIVE_MODES.PARADISE_COIN,
+      Protocol.REVIVE_MODES.KEEP_REVIVE,
     }, second_waiting.local_player.revive.available_modes)
     assert.are.equal(true, sim:submit(
       "acc-1",
@@ -1180,9 +1100,11 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     step_until_tick(sim, third_death_tick)
     sim:drain_events()
     local third_waiting = sim:snapshot("acc-1")
-    assert.are.equal(0, third_waiting.local_player.paradise_coins)
+    assert.are.equal(Config.REVIVE.PARADISE_COIN_REVIVE_PRICE, third_waiting.local_player.paradise_coins)
     assert.are.same({
       Protocol.REVIVE_MODES.FREE,
+      Protocol.REVIVE_MODES.PARADISE_COIN,
+      Protocol.REVIVE_MODES.KEEP_REVIVE,
     }, third_waiting.local_player.revive.available_modes)
     assert.are.equal(2, third_waiting.local_player.session_revive_count)
     assert.are.equal(2, third_waiting.local_player.lifetime_revive_count)

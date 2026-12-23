@@ -29,12 +29,7 @@ local BUTTON_HEIGHT = 44
 local SHOP_BUTTON_WIDTH = 200
 local COUNTDOWN_CAPTION_WIDTH = 160
 local COUNTDOWN_VALUE_WIDTH = 100
-local GOLD_CAPTION_WIDTH = 72
-local GOLD_VALUE_WIDTH = 120
-local COIN_CAPTION_WIDTH = 96
-local COIN_VALUE_WIDTH = 140
 local INLINE_GAP = 8
-local WALLET_GAP = 16
 local MIN_FONT_SIZE = 12
 
 ---@class ClientReviveNodeAdapter
@@ -84,10 +79,6 @@ local MIN_FONT_SIZE = 12
 ---@field _penalty_card ClientReviveNodeAdapter
 ---@field _countdown_caption ClientReviveNodeAdapter
 ---@field _countdown_value ClientReviveNodeAdapter
----@field _gold_caption ClientReviveNodeAdapter
----@field _gold_value ClientReviveNodeAdapter
----@field _coin_caption ClientReviveNodeAdapter
----@field _coin_value ClientReviveNodeAdapter
 ---@field _penalty_text ClientReviveNodeAdapter
 ---@field _shop_title ClientReviveNodeAdapter
 ---@field _shop_card ClientReviveNodeAdapter
@@ -122,12 +113,6 @@ local function apply_view(panel, view)
   panel._countdown_caption:set_visible(visible)
   panel._countdown_value:set_text(view.countdown_text)
   panel._countdown_value:set_visible(visible)
-  panel._gold_caption:set_visible(visible)
-  panel._gold_value:set_text(view.gold_beans_text)
-  panel._gold_value:set_visible(visible)
-  panel._coin_caption:set_visible(visible)
-  panel._coin_value:set_text(view.paradise_coins_text)
-  panel._coin_value:set_visible(visible)
   panel._penalty_text:set_text(view.penalty_text)
   panel._penalty_text:set_visible(visible)
   panel._shop_title:set_visible(visible)
@@ -265,53 +250,6 @@ function RevivePanel:Init()
   }), "revive_countdown_value")
   countdown_value:set_visible(false)
   self._countdown_value = countdown_value
-  local gold_caption = require_node(factory:create_label("revive_gold_beans_caption", {
-    parent = modal_bg,
-    text = ReviveConfig.GOLD_BEAN_LABEL,
-    color = Tokens.COLOR.TEXT_SUB,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = "left",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
-  }), "revive_gold_beans_caption")
-  gold_caption:set_visible(false)
-  self._gold_caption = gold_caption
-  local gold_value = require_node(factory:create_label("revive_gold_beans_value", {
-    parent = modal_bg,
-    text = EMPTY_TEXT,
-    color = Tokens.COLOR.TEXT_GOLD,
-    bold = true,
-    font_size = Tokens.FONT_SIZE.BODY,
-    align_h = "left",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
-  }), "revive_gold_beans_value")
-  gold_value:set_visible(false)
-  self._gold_value = gold_value
-  local coin_caption = require_node(factory:create_label("revive_paradise_coins_caption", {
-    parent = modal_bg,
-    text = ReviveConfig.PARADISE_COIN_LABEL,
-    color = Tokens.COLOR.TEXT_SUB,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = "left",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
-  }), "revive_paradise_coins_caption")
-  coin_caption:set_visible(false)
-  self._coin_caption = coin_caption
-  local coin_value = require_node(factory:create_label("revive_paradise_coins_value", {
-    parent = modal_bg,
-    text = EMPTY_TEXT,
-    color = Tokens.COLOR.TEXT_DARK,
-    bold = true,
-    font_size = Tokens.FONT_SIZE.BODY,
-    align_h = "left",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
-  }), "revive_paradise_coins_value")
-  coin_value:set_visible(false)
-  self._coin_value = coin_value
-
   local penalty_card = require_node(factory:create_image("revive_penalty_card", {
     parent = modal_bg,
     image = Tokens.ASSET.ROUND_RECT,
@@ -658,7 +596,6 @@ function RevivePanel:Relayout(sw, sh)
   local card_pad = math.max(8, round4(CARD_PAD * scale))
   local card_gap = math.max(4, round4(CARD_GAP * scale))
   local inline_gap = math.max(4, round4(INLINE_GAP * scale))
-  local wallet_gap = math.max(8, round4(WALLET_GAP * scale))
   local header_h = math.max(round4(HEADER_HEIGHT * scale), title_font + 8)
   local penalty_h = math.max(round4(PENALTY_HEIGHT * scale), caption_font + 20)
   local mode_title_h = math.max(round4(MODE_TITLE_HEIGHT * scale), title_font + 4)
@@ -701,17 +638,8 @@ function RevivePanel:Relayout(sw, sh)
   local shop_card_y = shop_title_y + shop_title_h + gap_sm
   local feedback_y = shop_card_y + shop_card_h + gap_sm
 
-  local content_right = panel_w - padding
   local countdown_caption_w = round4(COUNTDOWN_CAPTION_WIDTH * scale)
   local countdown_value_w = round4(COUNTDOWN_VALUE_WIDTH * scale)
-  local gold_caption_w = round4(GOLD_CAPTION_WIDTH * scale)
-  local gold_value_w = round4(GOLD_VALUE_WIDTH * scale)
-  local coin_caption_w = round4(COIN_CAPTION_WIDTH * scale)
-  local coin_value_w = round4(COIN_VALUE_WIDTH * scale)
-  local coin_value_x = content_right - coin_value_w
-  local coin_caption_x = coin_value_x - inline_gap - coin_caption_w
-  local gold_value_x = coin_caption_x - wallet_gap - gold_value_w
-  local gold_caption_x = gold_value_x - inline_gap - gold_caption_w
   local countdown_caption_x = padding
   local countdown_value_x = countdown_caption_x + countdown_caption_w + inline_gap
 
@@ -723,23 +651,6 @@ function RevivePanel:Relayout(sw, sh)
   countdown_value:set_position(countdown_value_x, header_y)
   countdown_value:set_size(countdown_value_w, header_h)
   countdown_value:set_font_size(title_font)
-  local gold_caption = self._gold_caption
-  gold_caption:set_position(gold_caption_x, header_y)
-  gold_caption:set_size(gold_caption_w, header_h)
-  gold_caption:set_font_size(caption_font)
-  local gold_value = self._gold_value
-  gold_value:set_position(gold_value_x, header_y)
-  gold_value:set_size(gold_value_w, header_h)
-  gold_value:set_font_size(body_font)
-  local coin_caption = self._coin_caption
-  coin_caption:set_position(coin_caption_x, header_y)
-  coin_caption:set_size(coin_caption_w, header_h)
-  coin_caption:set_font_size(caption_font)
-  local coin_value = self._coin_value
-  coin_value:set_position(coin_value_x, header_y)
-  coin_value:set_size(coin_value_w, header_h)
-  coin_value:set_font_size(body_font)
-
   local penalty_card = self._penalty_card
   penalty_card:set_position(padding, penalty_y)
   penalty_card:set_size(inner_w, penalty_h)

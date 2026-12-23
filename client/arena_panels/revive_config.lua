@@ -42,8 +42,6 @@ ReviveConfig.STATUS_REVIVE_FAILED = "复活失败"
 ReviveConfig.GOLD_BEAN_UNIT = " 金豆"
 ReviveConfig.PARADISE_COIN_UNIT = " 乐园币"
 ReviveConfig.FREE_PRICE_TEXT = "免费"
-ReviveConfig.GOLD_BEAN_LABEL = "金豆"
-ReviveConfig.PARADISE_COIN_LABEL = "乐园币"
 ReviveConfig.COUNTDOWN_CAPTION = "复活倒计时"
 ReviveConfig.SHOP_TITLE = "复活商城"
 
@@ -110,6 +108,7 @@ local REASON_LABELS = {
   [REASONS.INSUFFICIENT_FUNDS] = "余额不足",
   [REASONS.MAX_LEVEL] = "已满级",
   [REASONS.NOT_FOUND] = "商品不存在",
+  [REASONS.NOT_FOR_SALE] = "商品未在售",
   [REASONS.DUPLICATE] = "请勿重复提交",
   [REASONS.RATE_LIMITED] = "操作过快",
   [REASONS.CONFLICT] = "请求冲突",

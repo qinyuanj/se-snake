@@ -7,6 +7,14 @@ local Transactions = require("server.gate.transactions")
 
 local Config = Kernel.Config
 local GOLD_BEANS = Protocol.CURRENCIES.GOLD_BEANS
+local PAID_REVIVES = {
+  [Protocol.REVIVE_MODES.KEEP_REVIVE] = {
+    currency = GOLD_BEANS, price = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS,
+  },
+  [Protocol.REVIVE_MODES.PARADISE_COIN] = {
+    currency = Protocol.CURRENCIES.PARADISE_COINS, price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+  },
+}
 local REJECTION_REASONS = Protocol.REJECTION_REASONS
 local DEFAULT_SHOW_TIME_S = 10
 local DEFAULT_MAX_ERRORS = 100
@@ -40,6 +48,13 @@ local function valid_string(value)
 end
 
 local function build_failure_receipt(account_id, request_id, quote, reason)
+  if quote ~= nil and PAID_REVIVES[quote.product] ~= nil then
+    return {
+      account_id = account_id, request_id = request_id,
+      entity_id = quote.entity_id or Protocol.LIMITS.MIN_ENTITY_ID,
+      mode = quote.product, ok = false, reason = reason,
+    }
+  end
   if quote == nil
     or not VALID_PRODUCTS[quote.product]
     or math.type(quote.entity_id) ~= "integer"
@@ -58,7 +73,7 @@ local function build_failure_receipt(account_id, request_id, quote, reason)
     max_level = math.max(1, quote.max_level or 1),
     cost = 0,
     currency = GOLD_BEANS,
-    balance = quote.balance or 0,
+    balance = 0,
   }
   if quote.revive_remaining_ticks ~= nil then
     fields.revive_remaining_ticks = quote.revive_remaining_ticks
@@ -66,7 +81,7 @@ local function build_failure_receipt(account_id, request_id, quote, reason)
   return fields
 end
 
-local function build_success_receipt(pending, next_balance, next_level, max_level, price)
+local function build_success_receipt(pending, next_level, max_level, price)
   local fields = {
     request_id = pending.request_id,
     entity_id = pending.quote.entity_id,
@@ -77,7 +92,7 @@ local function build_success_receipt(pending, next_balance, next_level, max_leve
     max_level = max_level,
     cost = price,
     currency = GOLD_BEANS,
-    balance = next_balance,
+    balance = 0,
   }
   return fields
 end
@@ -101,6 +116,8 @@ Purchase.__index = Purchase
 ---@class SnakePurchaseArena
 ---@field validate_purchase fun(self: SnakePurchaseArena, account_id: string, product: string): table?
 ---@field apply_purchase fun(self: SnakePurchaseArena, account_id: string, product: string, request_id: string): table?
+---@field validate_revive fun(self: SnakePurchaseArena, account_id: string): integer?
+---@field apply_paid_revive fun(self: SnakePurchaseArena, account_id: string, mode: string, request_id: string): table?
 ---@field sync_account_context fun(self: SnakePurchaseArena, account_id: string, context: table): boolean, string?
 
 ---@param options table
@@ -196,23 +213,42 @@ function Purchase:_emit_receipt(player, account_id, request_id, fields)
   self._send_receipt(player, deep_copy(fields))
 end
 
-function Purchase:_validate_goods(product, expected_price)
+function Purchase:_validate_goods(product, expected_price, currency)
   local raw_id = self._commerce.get_goods_id(product)
   if not valid_string(raw_id) then
+    self:_record_error("get_goods_info", nil, nil, "missing goods mapping: " .. tostring(product))
     return nil, REJECTION_REASONS.NOT_FOUND
   end
   local info, err = self._commerce.get_goods_info(raw_id)
   if info == nil then
-    self:_record_error("get_goods_info", nil, nil, err or "goods_not_found")
+    self:_record_error("get_goods_info", nil, nil, raw_id .. ": " .. (err or "goods_not_found"))
     return nil, REJECTION_REASONS.NOT_FOUND
   end
   if info.is_for_sale ~= true then
-    return nil, REJECTION_REASONS.INVALID_STATE
+    self:_record_error("get_goods_info", nil, nil, raw_id .. ": not_for_sale")
+    return nil, REJECTION_REASONS.NOT_FOR_SALE
   end
-  if info.currency ~= GOLD_BEANS or info.price ~= expected_price then
+  if info.raw_id ~= raw_id or info.currency ~= currency or info.price ~= expected_price then
+    self:_record_error("get_goods_info", nil, nil, raw_id .. ": quote_mismatch")
     return nil, REJECTION_REASONS.CONFLICT
   end
   return raw_id, nil
+end
+
+function Purchase:check_catalog()
+  local unavailable = {}
+  for _, product in pairs(Protocol.UPGRADES) do
+    local spec = Config.PERMANENT_UPGRADES[product]
+    if self:_validate_goods(product, spec.PRICE_GOLD_BEANS, GOLD_BEANS) == nil then
+      unavailable[product] = true
+    end
+  end
+  for mode, spec in pairs(PAID_REVIVES) do
+    if self:_validate_goods(mode, spec.price, spec.currency) == nil then
+      unavailable[mode] = true
+    end
+  end
+  return unavailable
 end
 
 local function remove_ordered_id(order, target)
@@ -227,7 +263,7 @@ local function remove_ordered_id(order, target)
   end
 end
 
--- 核心应用失败时补偿已提交的本地扣费与等级写入；平台侧扣费仍需人工复核。
+-- 核心应用失败时补偿已提交的等级写入；平台侧扣费仍需人工复核。
 function Purchase:_rollback_committed_purchase(pending)
   local rolled_back = false
   local ok, _, err = self._persistence:update_account(pending.account_id, function(record)
@@ -235,10 +271,6 @@ function Purchase:_rollback_committed_purchase(pending)
     local stored = record.processed_requests[pending.request_id]
     if stored == nil then
       return nil
-    end
-    local cost = math.tointeger(stored.cost)
-    if cost ~= nil and cost > 0 then
-      record.gold_beans = record.gold_beans + cost
     end
     local stored_level = math.tointeger(stored.level)
     local current_level = math.tointeger(record.permanent_levels[pending.product]) or 0
@@ -265,6 +297,19 @@ function Purchase:get_errors()
   return deep_copy(self._errors)
 end
 
+function Purchase:_quote(account_id, product)
+  local spec = PAID_REVIVES[product]
+  if spec == nil then
+    return self._arena:validate_purchase(account_id, product)
+  end
+  local entity_id = self._arena:validate_revive(account_id)
+  return {
+    product = product, entity_id = entity_id, ok = entity_id ~= nil,
+    reason = entity_id == nil and REJECTION_REASONS.INVALID_STATE or nil,
+    cost = spec.price, currency = spec.currency,
+  }
+end
+
 ---@param player any
 ---@param account_id string
 ---@param message table
@@ -274,7 +319,7 @@ function Purchase:request_purchase(player, account_id, message)
     return false, REJECTION_REASONS.INVALID_PAYLOAD
   end
   local request_id = message.request_id
-  local product = message.product
+  local product = message.product or message.mode
   if not valid_string(request_id) then
     return false, REJECTION_REASONS.INVALID_PAYLOAD
   end
@@ -291,7 +336,7 @@ function Purchase:request_purchase(player, account_id, message)
     if existing_pending.request_id == request_id then
       return true, REJECTION_REASONS.DUPLICATE
     end
-    local conflict_quote = self._arena:validate_purchase(account_id, product)
+    local conflict_quote = self:_quote(account_id, product)
     self:_emit_receipt(
       player,
       account_id,
@@ -302,7 +347,7 @@ function Purchase:request_purchase(player, account_id, message)
   end
 
   if self._persistence:get_status(account_id) ~= Persistence.STATUS.LOADED then
-    local quote = self._arena:validate_purchase(account_id, product)
+    local quote = self:_quote(account_id, product)
     self:_emit_receipt(
       player,
       account_id,
@@ -312,7 +357,7 @@ function Purchase:request_purchase(player, account_id, message)
     return false, "account_not_loaded"
   end
 
-  local quote = self._arena:validate_purchase(account_id, product)
+  local quote = self:_quote(account_id, product)
   if quote == nil or not quote.ok then
     local reason = quote ~= nil and quote.reason or REJECTION_REASONS.INVALID_STATE
     self:_emit_receipt(
@@ -324,7 +369,7 @@ function Purchase:request_purchase(player, account_id, message)
     return false, reason
   end
 
-  local raw_goods_id, goods_reason = self:_validate_goods(product, quote.price_gold_beans)
+  local raw_goods_id, goods_reason = self:_validate_goods(product, quote.cost, quote.currency)
   if raw_goods_id == nil then
     self:_emit_receipt(
       player,
@@ -397,15 +442,9 @@ function Purchase:_persist_and_commit(pending)
       outcome = { rejected = true, reason = REJECTION_REASONS.MAX_LEVEL }
       return nil
     end
-    if record.gold_beans < price then
-      outcome = { rejected = true, reason = REJECTION_REASONS.INSUFFICIENT_FUNDS }
-      return nil
-    end
-    local next_balance = record.gold_beans - price
     local next_level = level + 1
-    record.gold_beans = next_balance
     record.permanent_levels[pending.product] = next_level
-    local receipt = build_success_receipt(pending, next_balance, next_level, max_level, price)
+    local receipt = build_success_receipt(pending, next_level, max_level, price)
     record.processed_requests[pending.request_id] = deep_copy(receipt)
     record.processed_request_order[#record.processed_request_order + 1] = pending.request_id
     outcome = { committed = true, receipt = receipt }
@@ -508,13 +547,29 @@ function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num)
     self:_record_error("invalid_goods_num", account_id, pending.request_id, tostring(goods_num))
     return false, "invalid_goods_num"
   end
-  local quote = self._arena:validate_purchase(account_id, pending.product)
-  if quote == nil or not quote.ok then
+  local paid_revive = PAID_REVIVES[pending.product] ~= nil
+  local quote = self:_quote(account_id, pending.product)
+  local goods_id, goods_reason = self:_validate_goods(pending.product, pending.quote.cost, pending.quote.currency)
+  if goods_id ~= pending.raw_goods_id or quote == nil or not quote.ok
+    or (paid_revive and quote.entity_id ~= pending.quote.entity_id) then
     -- 平台完成扣费后若核心状态已失效，禁止虚假发货或返回成功回执。
     pending.phase = PHASE.MANUAL_REVIEW
-    pending.last_error = quote ~= nil and quote.reason or REJECTION_REASONS.INVALID_STATE
+    pending.last_error = goods_reason or (quote ~= nil and quote.reason) or REJECTION_REASONS.INVALID_STATE
     self:_record_error("post_charge_invalid", account_id, pending.request_id, pending.last_error)
     return false, pending.last_error
+  end
+  if paid_revive then
+    pending.phase = PHASE.PERSISTING
+    local result = self._arena:apply_paid_revive(account_id, pending.product, pending.request_id)
+    if result == nil or not result.ok then
+      pending.phase = PHASE.MANUAL_REVIEW
+      pending.last_error = result ~= nil and result.reason or REJECTION_REASONS.INVALID_STATE
+      self:_record_error("apply_core", account_id, pending.request_id, pending.last_error)
+      return false, pending.last_error
+    end
+    self._pending[account_id] = nil
+    self:_emit_receipt(pending.player, account_id, pending.request_id, result)
+    return true, "completed"
   end
   pending.quote = deep_copy(quote)
   return self:_persist_and_commit(pending)

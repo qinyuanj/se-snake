@@ -25,6 +25,7 @@ local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 ---@field sessions table<string, table>
 ---@field session_order string[]
 ---@field account_contexts table<string, SnakeAccountContext>
+---@field unavailable_products table<string, boolean>
 ---@field pickups PickupState
 ---@field natural_spawn NaturalSpawnState
 ---@field projectiles ProjectilePool
@@ -183,6 +184,7 @@ function State.new(options)
     sessions = {},
     session_order = {},
     account_contexts = {},
+    unavailable_products = {},
     pickups = pickups,
     natural_spawn = NaturalSpawn.new({ rng = rng }),
     placed = {},

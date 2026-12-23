@@ -264,9 +264,9 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_false(factory.nodes.revive_countdown_caption.TouchEnabled)
 
     assert.are.equal("6.0s", countdown_node.Text)
+    assert.is_nil(factory.nodes.revive_gold_beans_value)
+    assert.is_nil(factory.nodes.revive_paradise_coins_value)
     assert.are.equal(EXPECTED_PENALTY_TEXT, factory.nodes.revive_penalty_text.Text)
-    assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
-    assert.are.equal("80", factory.nodes.revive_paradise_coins_value.Text)
 
     assert_button_state(free_button, false, Tokens.COLOR.BTN_GOLD, "免费复活按钮")
     assert.are.equal("等待中", factory.nodes.revive_mode_free_status.Text)
@@ -312,9 +312,8 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.equal("复活等待 -5s", factory.nodes.revive_shop_REVIVE_TIME_CARD_status.Text)
     assert.are.equal("待确认", button_label(card_button).Text)
     assert.are.equal("6.0s", countdown_node.Text)
-    assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
 
-    -- 非匹配 request_id 回执不得解锁按钮或修改等级/余额。
+    -- 非匹配 request_id 回执不得解锁按钮或修改等级。
     assert.is_false(panel:apply_receipt({
       type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
       request_id = "wrong-buy-req",
@@ -328,7 +327,6 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     }))
     assert_button_state(card_button, false, Tokens.COLOR.BTN_BLUE, "减时卡按钮")
     assert.are.equal("0/12", factory.nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
-    assert.are.equal("20", factory.nodes.revive_gold_beans_value.Text)
 
     assert.is_true(panel:apply_receipt({
       type = Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
@@ -344,13 +342,12 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     }))
     assert_button_state(card_button, true, Tokens.COLOR.BTN_BLUE, "减时卡按钮")
     assert.are.equal("1/12", factory.nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
-    assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("0.0s", countdown_node.Text)
     assert_button_state(free_button, true, Tokens.COLOR.BTN_GOLD, "免费复活按钮")
     assert.are.equal("可复活", factory.nodes.revive_mode_free_status.Text)
     assert.are.equal("购买成功", factory.nodes.revive_feedback_text.Text)
 
-    -- 同 tick 或更早的旧快照不得覆盖刚确认的回执余额、等级与减时后倒计时。
+    -- 同 tick 或更早的旧快照不得覆盖刚确认的回执等级与减时后倒计时。
     panel:Update(make_snapshot({
       tick = 100,
       gold_beans = 20,
@@ -364,7 +361,6 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
         available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
       },
     }))
-    assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("1/12", factory.nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
     assert.are.equal("0.0s", countdown_node.Text)
     assert_button_state(free_button, true, Tokens.COLOR.BTN_GOLD, "免费复活按钮")
@@ -382,7 +378,6 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       balance = 77,
     }))
     assert.are.equal("2/30", factory.nodes.revive_shop_SPEED_level.Text)
-    assert.are.equal("15", factory.nodes.revive_gold_beans_value.Text)
     assert.are.equal("购买失败: 余额不足", factory.nodes.revive_feedback_text.Text)
     local speed_button = factory.nodes.revive_shop_SPEED_button
     assert.is_false(panel:view().shop_by_id.SPEED.pending)
@@ -453,7 +448,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
         SNAKE_BODY = { level = 20, max_level = 20, price_gold_beans = 5, at_max_level = true },
         SPEED = { level = 3, max_level = 30, price_gold_beans = 15, at_max_level = false },
         SIZE = { level = 30, max_level = 30, price_gold_beans = 10, at_max_level = true },
-        MAGNET = { level = 1, max_level = 30, price_gold_beans = 20, at_max_level = false },
+        MAGNET = { level = 1, max_level = 30, price_gold_beans = 20, at_max_level = false, unavailable = true },
         REVIVE_TIME_CARD = { level = 2, max_level = 12, price_gold_beans = 5, at_max_level = false },
       }),
       revive = {
@@ -464,7 +459,6 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     }))
     assert.is_true(factory.nodes.revive_countdown_value:is_effectively_visible())
     assert.are.equal("0.0s", countdown_node.Text)
-    assert.are.equal("100", factory.nodes.revive_paradise_coins_value.Text)
     assert_button_state(free_button, true, Tokens.COLOR.BTN_GOLD, "免费复活按钮")
     assert.are.equal("可复活", factory.nodes.revive_mode_free_status.Text)
     local coin_button = factory.nodes.revive_mode_paradise_coin_button
@@ -479,7 +473,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       { id = "SNAKE_BODY", label = "永久蛇身", price = "5 金豆", level = "20/20", effect = "出生蛇身 +1 节", status = "已满级", disabled = true },
       { id = "SPEED", label = "永久加速", price = "15 金豆", level = "3/30", effect = "出生速度 +10%", status = "购买", disabled = false },
       { id = "SIZE", label = "永久变大", price = "10 金豆", level = "30/30", effect = "体型间距 +10%", status = "已满级", disabled = true },
-      { id = "MAGNET", label = "永久吸力", price = "20 金豆", level = "1/30", effect = "吸收半径 +0.5m", status = "购买", disabled = false },
+      { id = "MAGNET", label = "永久吸力", price = "20 金豆", level = "1/30", effect = "吸收半径 +0.5m", status = "不可用", disabled = true },
       { id = "REVIVE_TIME_CARD", label = "减时卡", price = "5 金豆", level = "2/12", effect = "复活等待 -5s", status = "购买", disabled = false },
     }
     for i, expected in ipairs(shop_expectations) do
@@ -756,7 +750,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
       local button_font = expected_fonts.button
       local caption_font = expected_fonts.caption
       assert.are.equal(title_font, factory.nodes.revive_countdown_caption.FontSize)
-      assert.are.equal(caption_font, factory.nodes.revive_gold_beans_caption.FontSize)
+      assert.are.equal(caption_font, factory.nodes.revive_penalty_text.FontSize)
       assert.are.equal(body_font, factory.nodes.revive_shop_SNAKE_BODY_name.FontSize)
       assert.are.equal(button_font, button_label(factory.nodes.revive_shop_SNAKE_BODY_button).FontSize)
       assert.is_true(title_font >= 12 and body_font >= 12 and button_font >= 12 and caption_font >= 12)

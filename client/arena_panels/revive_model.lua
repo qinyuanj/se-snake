@@ -7,24 +7,15 @@ local ReviveConfig = require("client.arena_panels.revive_config")
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
 local MAX_WAIT_TENTHS = math.tointeger(Config.REVIVE.WAIT_MAX_S * 10) or 600
-local NUMBER_PRECOMPUTE_MAX = 200
 local MODE_ROWS = ReviveConfig.MODE_ROWS
 local SHOP_ROWS = ReviveConfig.SHOP_ROWS
 local FREE_MODE = Protocol.REVIVE_MODES.FREE
-local GOLD_BEANS = Protocol.CURRENCIES.GOLD_BEANS
-local PARADISE_COINS = Protocol.CURRENCIES.PARADISE_COINS
 local PURCHASE_RESULT_TYPE = Protocol.MESSAGE_TYPES.PURCHASE_RESULT
 local REVIVE_RESULT_TYPE = Protocol.MESSAGE_TYPES.REVIVE_RESULT
 
 local COUNTDOWN_TEXT = {}
 for tenth = 0, MAX_WAIT_TENTHS do
   COUNTDOWN_TEXT[tenth] = tostring(math.floor(tenth / 10)) .. "." .. tostring(tenth % 10) .. "s"
-end
-
-local NUMBER_TEXT = {}
-local NUMBER_CACHE = {}
-for value = 0, NUMBER_PRECOMPUTE_MAX do
-  NUMBER_TEXT[value] = tostring(value)
 end
 
 local PRICE_TEXT_CACHE = {}
@@ -39,19 +30,6 @@ for i = 1, #SHOP_ROWS do
     levels[level] = tostring(level) .. "/" .. tostring(max_level)
   end
   LEVEL_TEXT_CACHE[max_level] = levels
-end
-
-local function number_text(value)
-  local text = NUMBER_TEXT[value]
-  if text ~= nil then
-    return text
-  end
-  text = NUMBER_CACHE[value]
-  if text == nil then
-    text = tostring(value)
-    NUMBER_CACHE[value] = text
-  end
-  return text
 end
 
 local function countdown_text(remaining_ticks)
@@ -143,7 +121,6 @@ end
 ---@field _last_snapshot_tick number?
 ---@field _revive_confirmed_tick number?
 ---@field _remaining_confirmed_tick number?
----@field _balance_confirmed_tick table
 ---@field _shop_confirmed_tick table
 ---@field _view table
 local ReviveModel = {}
@@ -189,12 +166,12 @@ local function refresh_shop_entry(model, id)
   local at_max_level = entry.at_max_level
   entry.pending = pending
   entry.grayed = at_max_level
-  entry.enabled = visible and not at_max_level and not pending
+  entry.enabled = visible and not at_max_level and not pending and not entry.unavailable
   if at_max_level then
     entry.status_text = ReviveConfig.STATUS_MAX_LEVEL
   elseif pending then
     entry.status_text = ReviveConfig.STATUS_PENDING
-  elseif visible then
+  elseif visible and not entry.unavailable then
     entry.status_text = ReviveConfig.STATUS_BUY
   else
     entry.status_text = ReviveConfig.STATUS_UNAVAILABLE
@@ -220,13 +197,6 @@ local function set_countdown(backing, remaining_ticks)
   end
   backing.remaining_ticks = ticks
   backing.countdown_text = countdown_text(ticks)
-end
-
-local function set_balances(backing, gold_beans, paradise_coins)
-  backing.gold_beans = gold_beans
-  backing.gold_beans_text = number_text(gold_beans)
-  backing.paradise_coins = paradise_coins
-  backing.paradise_coins_text = number_text(paradise_coins)
 end
 
 ---@return ClientReviveModel
@@ -268,6 +238,7 @@ function ReviveModel.new()
       price_gold_beans = row.default_price,
       price_text = price_text_of(row.default_price),
       at_max_level = false,
+      unavailable = false,
       pending = false,
       enabled = false,
       grayed = false,
@@ -285,10 +256,6 @@ function ReviveModel.new()
     total_ticks = 0,
     countdown_text = COUNTDOWN_TEXT[0],
     penalty_text = ReviveConfig.PENALTY_TEXT,
-    gold_beans = 0,
-    gold_beans_text = NUMBER_TEXT[0],
-    paradise_coins = 0,
-    paradise_coins_text = NUMBER_TEXT[0],
     feedback_text = ReviveConfig.STATUS_EMPTY,
     modes = ReadOnly.wrap(mode_list),
     modes_by_id = ReadOnly.wrap(mode_views),
@@ -308,7 +275,6 @@ function ReviveModel.new()
     _last_snapshot_tick = nil,
     _revive_confirmed_tick = nil,
     _remaining_confirmed_tick = nil,
-    _balance_confirmed_tick = {},
     _shop_confirmed_tick = {},
     _view = ReadOnly.wrap(backing),
   }, ReviveModel)
@@ -338,18 +304,6 @@ function ReviveModel:update(source)
     end
     return self._view
   end
-
-  local gold_beans = backing.gold_beans
-  if not protected_by_receipt(self._balance_confirmed_tick[GOLD_BEANS], source_tick) then
-    self._balance_confirmed_tick[GOLD_BEANS] = nil
-    gold_beans = local_player.gold_beans or 0
-  end
-  local paradise_coins = backing.paradise_coins
-  if not protected_by_receipt(self._balance_confirmed_tick[PARADISE_COINS], source_tick) then
-    self._balance_confirmed_tick[PARADISE_COINS] = nil
-    paradise_coins = local_player.paradise_coins or 0
-  end
-  set_balances(backing, gold_beans, paradise_coins)
 
   if not protected_by_receipt(self._revive_confirmed_tick, source_tick) then
     self._revive_confirmed_tick = nil
@@ -396,6 +350,7 @@ function ReviveModel:update(source)
         entry.price_gold_beans = price
         entry.price_text = price_text_of(price)
         entry.at_max_level = item.at_max_level == true or level >= max_level
+        entry.unavailable = item.unavailable == true
       else
         local level = type(upgrades) == "table" and (upgrades[id] or 0) or 0
         local max_level = row.default_max_level
@@ -406,6 +361,7 @@ function ReviveModel:update(source)
         entry.price_gold_beans = price
         entry.price_text = price_text_of(price)
         entry.at_max_level = level >= max_level
+        entry.unavailable = false
       end
     end
     refresh_shop_entry(self, id)
@@ -426,7 +382,7 @@ function ReviveModel:begin_purchase(product, request_id)
     return false
   end
   local entry = self._shop_backings[product]
-  if entry == nil or entry.at_max_level or self._pending_purchases[product] ~= nil then
+  if entry == nil or not entry.enabled then
     return false
   end
   self._pending_purchases[product] = request_id
@@ -486,17 +442,6 @@ function ReviveModel:apply_purchase_result(receipt)
     entry.level_text = level_text_of(level, max_level)
     entry.at_max_level = level >= max_level
     self._shop_confirmed_tick[product] = confirmed_tick
-  end
-  if receipt.balance ~= nil then
-    if receipt.currency == GOLD_BEANS then
-      backing.gold_beans = receipt.balance
-      backing.gold_beans_text = number_text(receipt.balance)
-      self._balance_confirmed_tick[GOLD_BEANS] = confirmed_tick
-    elseif receipt.currency == PARADISE_COINS then
-      backing.paradise_coins = receipt.balance
-      backing.paradise_coins_text = number_text(receipt.balance)
-      self._balance_confirmed_tick[PARADISE_COINS] = confirmed_tick
-    end
   end
   if receipt.revive_remaining_ticks ~= nil then
     set_countdown(backing, receipt.revive_remaining_ticks)

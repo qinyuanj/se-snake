@@ -132,16 +132,8 @@ function Session.choose_revive(state, account_id, mode)
     return nil, nil, "玩家仍存活"
   end
   local account = Accounts.ensure(state, account_id)
-  if mode == Protocol.REVIVE_MODES.FREE then
-    if Revive.remaining_ticks(state, session) > 0 then
-      return nil, nil, "复活倒计时尚未归零"
-    end
-  elseif mode == Protocol.REVIVE_MODES.PARADISE_COIN then
-    if account.paradise_coins < Config.REVIVE.PARADISE_COIN_REVIVE_PRICE then
-      return nil, nil, "乐园币不足"
-    end
-  elseif account.gold_beans < Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS then
-    return nil, nil, "金豆不足"
+  if mode == Protocol.REVIVE_MODES.FREE and Revive.remaining_ticks(state, session) > 0 then
+    return nil, nil, "复活倒计时尚未归零"
   end
   local restore = nil
   if mode == Protocol.REVIVE_MODES.KEEP_REVIVE then
@@ -167,15 +159,6 @@ function Session.choose_revive(state, account_id, mode)
   local snake = Spawn.spawn_player(state, account_id, session.color_index, restore)
   if snake == nil then
     return nil, nil, "出生点分配失败"
-  end
-  if mode == Protocol.REVIVE_MODES.PARADISE_COIN then
-    account.paradise_coins = assert(math.tointeger(
-      account.paradise_coins - Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
-    ))
-  elseif mode == Protocol.REVIVE_MODES.KEEP_REVIVE then
-    account.gold_beans = assert(math.tointeger(
-      account.gold_beans - Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
-    ))
   end
   session.session_revive_count = session.session_revive_count + 1
   account.lifetime_revive_count = account.lifetime_revive_count + 1

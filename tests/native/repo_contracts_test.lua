@@ -1350,6 +1350,7 @@ describe("repo mechanical contracts", function()
     assert.is_nil(persistence_module.new_default_record)
     assert.is_nil(persistence_module.to_account_context)
     assert.is_nil(persistence_module.get_account)
+    assert.is_nil(persistence_module.record_currency_spend)
 
     local persistence_options = setmetatable({}, {
       __index = function(_, key)
