@@ -10,7 +10,8 @@ local SNAPSHOT_INTERVAL_TICKS = Protocol.SNAPSHOT.INTERVAL_TICKS
 ---@class SnakeRuntimeTransport
 ---@field broadcast fun(channel_name: string, wire: string): boolean, string?
 ---@field send_snapshot (fun(): boolean, string?)?
----@field deliver (fun(account_id: string, message: table): boolean, string?)?
+---@field recipient fun(account_id: string): any
+---@field deliver fun(recipient: any, message: table): boolean, string?
 
 ---@class SnakeRuntime
 ---@field _simulation SnakeSimulation?
@@ -151,10 +152,7 @@ function Runtime:_send_events(events)
     if wire == nil then
       return false, encode_err
     end
-    local ok, broadcast_err = transport.broadcast(Protocol.CHANNELS.EVENT, wire)
-    if not ok then
-      return false, broadcast_err
-    end
+    transport.broadcast(Protocol.CHANNELS.EVENT, wire)
     first = first + count
   end
   return true
@@ -200,15 +198,12 @@ function Runtime:snapshot_wire(local_account_id)
 end
 
 ---@return boolean, string?, string?
-function Runtime:_deliver_command_results()
-  local simulation = self._simulation
-  local transport = self._transport
-  if simulation == nil or transport == nil or transport.deliver == nil then
-    return true
-  end
-  local results = simulation:drain_command_results()
+function Runtime:_deliver_command_results(transport, results)
   for i = 1, #results do
     local result = results[i]
+    if result.recipient == nil then
+      goto continue
+    end
     local fields = {
       request_id = result.request_id,
       entity_id = result.entity_id,
@@ -227,10 +222,8 @@ function Runtime:_deliver_command_results()
     if message == nil then
       return false, message_err
     end
-    local ok, deliver_err = transport.deliver(result.account_id, message)
-    if not ok then
-      return false, deliver_err
-    end
+    transport.deliver(result.recipient, message)
+    ::continue::
   end
   return true
 end
@@ -243,6 +236,14 @@ function Runtime:_step_once()
   end
   local tick = simulation:step()
   local events = simulation:drain_events()
+  local transport = self._transport
+  local results = simulation:drain_command_results()
+  if transport ~= nil then
+    for index = 1, #results do
+      local result = results[index]
+      result.recipient = transport.recipient(result.account_id)
+    end
+  end
   local observer = self._event_observer
   if #events > 0 and observer ~= nil then
     observer(events)
@@ -251,9 +252,11 @@ function Runtime:_step_once()
   if not events_ok then
     return false, events_err
   end
-  local results_ok, results_err = self:_deliver_command_results()
-  if not results_ok then
-    return false, results_err
+  if self._transport ~= nil and transport ~= nil then
+    local results_ok, results_err = self:_deliver_command_results(transport, results)
+    if not results_ok then
+      return false, results_err
+    end
   end
   if tick % SNAPSHOT_INTERVAL_TICKS == 0 then
     return self:_send_snapshot()
@@ -327,7 +330,7 @@ function Runtime:advance(delta_seconds)
 
   self._accumulator_s = self._accumulator_s + delta_seconds
   local steps = 0
-  while self._accumulator_s + ACCUMULATOR_EPSILON_S >= FIXED_STEP_S do
+  while self._simulation ~= nil and self._accumulator_s + ACCUMULATOR_EPSILON_S >= FIXED_STEP_S do
     self._accumulator_s = self._accumulator_s - FIXED_STEP_S
     if self._accumulator_s < 0 then
       self._accumulator_s = 0

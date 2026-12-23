@@ -33,18 +33,18 @@ function AccountTransactions:sync_context(account_id)
   return ok, err
 end
 
-function AccountTransactions:reload(account_id)
+function AccountTransactions:reload(account_id, is_current)
   self._context_synced[account_id] = nil
-  local ok, _, err = self._persistence:load_account(account_id)
+  local ok, _, err = self._persistence:load_account(account_id, is_current)
   if not ok then
     return false, err
   end
   return self:sync_context(account_id)
 end
 
-function AccountTransactions:ensure_ready(account_id)
+function AccountTransactions:ensure_ready(account_id, is_current)
   if self:needs_load(account_id) then
-    return self:reload(account_id)
+    return self:reload(account_id, is_current)
   end
   if self._persistence:get_status(account_id) ~= Persistence.STATUS.LOADED then
     self._context_synced[account_id] = nil
@@ -66,7 +66,7 @@ function LeaderboardTransactions.new(options)
   assert(type(options.run_nonce) == "string", "LeaderboardTransactions.new 缺少 run_nonce")
   assert(type(options.spawn) == "function", "LeaderboardTransactions.new 缺少 spawn")
   assert(type(options.is_session_active) == "function", "LeaderboardTransactions.new 缺少 is_session_active")
-  assert(type(options.is_player_online) == "function", "LeaderboardTransactions.new 缺少 is_player_online")
+  assert(type(options.player_epoch) == "function", "LeaderboardTransactions.new 缺少 player_epoch")
   if options.on_boards_changed ~= nil then
     assert(type(options.on_boards_changed) == "function", "on_boards_changed 必须是函数")
   end
@@ -78,19 +78,22 @@ function LeaderboardTransactions.new(options)
     _run_nonce = options.run_nonce,
     _spawn = options.spawn,
     _is_session_active = options.is_session_active,
-    _is_player_online = options.is_player_online,
+    _player_epoch = options.player_epoch,
     _on_boards_changed = options.on_boards_changed,
     _on_player_spawn = options.on_player_spawn,
   }, LeaderboardTransactions)
 end
 
-function LeaderboardTransactions:_consume(events)
+function LeaderboardTransactions:_consume(events, epochs)
   if not self._is_session_active() then
     return
   end
   local delta_ordinals = {}
   local changed_boards = nil
   for i = 1, #events do
+    if not self._is_session_active() then
+      break
+    end
     local event = events[i]
     if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
       local account_id = event.account_id
@@ -116,12 +119,14 @@ function LeaderboardTransactions:_consume(events)
           .. account_id
           .. ":"
           .. tostring(ordinal)
-        if self._is_player_online(account_id) then
+        local epoch = epochs[account_id]
+        if epoch ~= nil and epoch.is_current() then
           local ok = self._persistence:record_leaderboard_delta(
             board,
             account_id,
             delta,
-            delta_id
+            delta_id,
+            epoch.is_current
           )
           if ok then
             if changed_boards == nil then
@@ -147,7 +152,7 @@ function LeaderboardTransactions:_consume(events)
   end
 end
 
-function LeaderboardTransactions:_sync_spawns(events)
+function LeaderboardTransactions:_sync_spawns(events, epochs)
   if self._on_player_spawn == nil or not self._is_session_active() then
     return
   end
@@ -156,32 +161,36 @@ function LeaderboardTransactions:_sync_spawns(events)
     if event.event_type == Protocol.EVENT_TYPES.SPAWN
       and event.kind == Protocol.ENTITY_KINDS.PLAYER
       and type(event.account_id) == "string"
-      and self._is_session_active()
-      and self._is_player_online(event.account_id)
     then
-      self._on_player_spawn(event.account_id)
+      local epoch = epochs[event.account_id]
+      if epoch ~= nil and epoch.is_current() then
+        self._on_player_spawn(epoch)
+      end
     end
   end
 end
 
 function LeaderboardTransactions:observe(events)
-  local needs_task = false
+  local epochs
   for i = 1, #events do
     local event = events[i]
     if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA
       or (event.event_type == Protocol.EVENT_TYPES.SPAWN
         and event.kind == Protocol.ENTITY_KINDS.PLAYER)
     then
-      needs_task = true
-      break
+      local epoch = self._player_epoch(event.account_id)
+      if epoch ~= nil and epoch.is_current() then
+        epochs = epochs or {}
+        epochs[event.account_id] = epoch
+      end
     end
   end
-  if not needs_task then
+  if epochs == nil then
     return
   end
   self._spawn(function()
-    self:_consume(events)
-    self:_sync_spawns(events)
+    self:_consume(events, epochs)
+    self:_sync_spawns(events, epochs)
   end)
 end
 

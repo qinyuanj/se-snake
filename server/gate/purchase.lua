@@ -130,6 +130,7 @@ end
 ---@field _commerce table
 ---@field _arena SnakePurchaseArena
 ---@field _account_transactions table
+---@field _is_session_alive (fun(): boolean)?
 ---@field _send_receipt (fun(fields: table): boolean, string?)?
 ---@field _show_time_s number
 ---@field _max_errors integer
@@ -189,6 +190,7 @@ function Purchase.new(options)
       arena = options.arena,
     }),
     _send_receipt = options.send_receipt,
+    _is_session_alive = options.is_session_alive,
     _show_time_s = show_time_s,
     _max_errors = max_errors,
     _max_tracked_receipts = max_tracked,
@@ -719,6 +721,9 @@ function Purchase:_persist_and_commit(pending)
     return record
   end)
 
+  if self._is_session_alive ~= nil and not self._is_session_alive() then
+    return false, "not_mounted"
+  end
   if not ok then
     pending.phase = PHASE.PERSIST_FAILED
     pending.last_error = err or "persist_failed"
@@ -791,6 +796,9 @@ function Purchase:_complete(pending)
   local account_id = pending.account_id
   local paid_revive = PAID_REVIVES[pending.product] ~= nil
   local goods_id, goods_reason = self:_validate_goods(pending.product, pending.quote.cost, pending.quote.currency)
+  if self._is_session_alive ~= nil and not self._is_session_alive() then
+    return false, "not_mounted"
+  end
   local quote = self:_quote(account_id, pending.product)
   if goods_id ~= pending.raw_goods_id or quote == nil
     or (not is_state_independent_upgrade(pending.product) and (not quote.ok or quote.entity_id ~= pending.quote.entity_id)) then
@@ -832,6 +840,9 @@ function Purchase:_process(pending, retry)
   local index = 1
   repeat
     local called, ok, err = pcall(process, self, pending)
+    if self._is_session_alive ~= nil and not self._is_session_alive() then
+      return false, "not_mounted"
+    end
     self:_release(pending)
     if not called then
       local cause = ok
