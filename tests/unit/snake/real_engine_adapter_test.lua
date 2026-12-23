@@ -775,6 +775,39 @@ describe("真实引擎宿主接入与入口启动", function()
     joystick.OnTouchMoved:Fire({ TouchID = id, MovedPosition = { x = 100 + radius, y = 100 } })
   end
 
+  it("同帧先阵亡再复活仍释放捕获并归零摇杆", function()
+    local joystick, directions, knob, engine = mount_joystick()
+    push_known_snake_snapshot(fake, 0, 0)
+    local center = knob.Position
+    drag_right(joystick, 7)
+    assert.are.same({ { -1, 0 } }, directions)
+    local camera = engine.camera
+    local visibility = {}
+    ClientApp.Bootstrap.on_message(function()
+      visibility[#visibility + 1] = joystick.Visible
+    end)
+    camera.Pitch = nil
+    setmetatable(camera, {
+      __newindex = function(node, key, value)
+        rawset(node, key, value)
+        if key == "Pitch" then
+          push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+          push_known_snake_snapshot(fake, 0, 0, false, 3)
+        end
+      end,
+    })
+
+    fake:advance_frame(FIXED_STEP_S)
+    assert.are.same({ false, true }, visibility)
+    assert.are.same({ { -1, 0 }, { 0, 0 } }, directions)
+    assert.are.same(center, knob.Position)
+    joystick.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = { x = 20, y = 100 } })
+    joystick.OnTouchEnded:Fire({ TouchID = 7 })
+    assert.are.equal(2, #directions)
+    drag_right(joystick, 8)
+    assert.are.same({ -1, 0 }, directions[3])
+  end)
+
   it("摇杆阵亡后未补发 Ended，复活时 TouchID=8 立即从新落点转向", function()
     local joystick, directions = mount_joystick()
     push_known_snake_snapshot(fake, 0, 0)
@@ -1553,6 +1586,39 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(hud_card.Visible, "入场后应显示常驻 HUD")
     assert.is_true(skill_button.Visible, "入场后应显示技能键")
     assert.is_true(joystick.Visible, "入场后应显示摇杆")
+  end)
+
+  it("摇杆显隐写入异常后下行继续投影并更新界面", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local joystick = assert(find_node(engine, "joystick_move"))
+    assert.is_false(joystick.Visible)
+    joystick.Visible = nil
+    local writes = 0
+    setmetatable(joystick, {
+      __newindex = function(node, key, value)
+        if key == "Visible" then
+          writes = writes + 1
+          if writes == 1 then
+            error("引擎拒绝显隐写入")
+          end
+        end
+        rawset(node, key, value)
+      end,
+    })
+    local received = {}
+    ClientApp.Bootstrap.on_message(function(message)
+      received[#received + 1] = message.seq
+    end)
+
+    push_known_snake_snapshot(fake, 10, 20, false, 1)
+    assert.are.equal(1, writes)
+    assert.are.same({ 1 }, received)
+    push_known_snake_snapshot(fake, 11, 20, false, 2)
+    assert.are.equal(2, writes)
+    assert.are.same({ 1, 2 }, received)
+    assert.is_true(joystick.Visible)
   end)
 
   it("#101 出生首条入场快照即同刻显示状态卡底板与出生保护行", function()
@@ -2430,6 +2496,8 @@ describe("真实引擎宿主接入与入口启动", function()
   end)
 
   it("Bootstrap.init 首发 enter_room 或 FrameUpdate:Connect 失败回滚且重试成功", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
     local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
     local original_fire = command_remote.FireServer
     command_remote.FireServer = function()
@@ -2440,6 +2508,14 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_string(err_enter)
     assert.is_nil(ClientApp.Bootstrap.view())
     assert_no_client_subscriptions(fake)
+    assert.is_true(#engine.nodes > 0)
+    for _, node in ipairs(engine.nodes) do
+      assert.is_true(node.removed_from_parent, node.Name)
+      assert.are.equal(0, node.OnClicked:listener_count(), node.Name)
+      assert.are.equal(0, node.OnTouchBegan:listener_count(), node.Name)
+      assert.are.equal(0, node.OnTouchMoved:listener_count(), node.Name)
+      assert.are.equal(0, node.OnTouchEnded:listener_count(), node.Name)
+    end
     command_remote.FireServer = original_fire
 
     local frame_signal = fake.run_service.FrameUpdate

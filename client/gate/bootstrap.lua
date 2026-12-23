@@ -4,6 +4,7 @@ local UiKit = require("client.arena_panels.api")
 local Channel = require("client.gate.channel")
 local Input = require("client.gate.input")
 local ArenaViewApi = require("client.arena_view.api")
+local Spoke = require("common.packages.spoke.api")
 
 local Bootstrap = {}
 
@@ -75,17 +76,58 @@ local function safe_connect_client(signal, callback)
   if signal == nil or signal.Connect == nil then
     return nil
   end
-  local ok, connection = pcall(signal.Connect, signal, callback)
+  local ok, connection = pcall(signal.Connect, signal, function(...)
+    pcall(callback, ...)
+  end)
   if not ok or connection == nil then
     return nil
   end
   return connection
 end
 
+local function disconnect_local(connection)
+  if connection ~= nil and connection.Disconnect ~= nil then
+    connection:Disconnect()
+  end
+end
+
+local function dispose_listener(listener)
+  listener:dispose()
+end
+
+local function dispose_node(node)
+  if node.RemoveFromParent ~= nil then
+    node:RemoveFromParent()
+  elseif node.Destroy ~= nil then
+    node:Destroy()
+  end
+end
+
+---@class ClientCleanup
+---@field release function
+---@field resource any
+
+---@param cleanups ClientCleanup[]
+local function retain(cleanups, release, resource)
+  if resource ~= nil then
+    cleanups[#cleanups + 1] = { release = release, resource = resource }
+  end
+  return resource
+end
+
+---@param cleanups ClientCleanup[]
+local function release_after(cleanups, retained_count)
+  for index = #cleanups, retained_count + 1, -1 do
+    local cleanup = cleanups[index]
+    cleanups[index] = nil
+    pcall(cleanup.release, cleanup.resource)
+  end
+end
+
 ---@param remote any
 local function destroy_remote(remote)
-  if remote ~= nil and remote.Destroy ~= nil then
-    pcall(remote.Destroy, remote)
+  if remote.Destroy ~= nil then
+    remote:Destroy()
   end
 end
 
@@ -464,7 +506,7 @@ end
 ---@param callback fun()
 ---@return any?
 function EuiNodeAdapter:on_click(callback)
-  return safe_connect_client(self._node.OnClicked, callback)
+  return self._factory:connect(self._node.OnClicked, callback)
 end
 
 EuiNodeAdapter.set_position = adapter_set_position
@@ -598,7 +640,7 @@ EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
 
 function EuiButtonAdapter:on_click(callback)
-  return safe_connect_client(self._node.OnClicked, callback)
+  return self._factory:connect(self._node.OnClicked, callback)
 end
 
 ---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
@@ -608,35 +650,31 @@ local function bind_button_press(adapter)
   if node == nil then
     return
   end
-  local began = node.OnTouchBegan
-  if began ~= nil and began.Connect ~= nil then
-    began:Connect(function()
-      if adapter._disabled then
-        return
-      end
-      if adapter._press_rgba ~= nil then
-        apply_adapter_color(adapter, node, "Color", "_applied_color_rgba", adapter._press_rgba)
-      end
-    end)
-  end
-  local ended = node.OnTouchEnded
-  if ended ~= nil and ended.Connect ~= nil then
-    ended:Connect(function()
-      local rgba = adapter._disabled and adapter._disable_rgba or adapter._normal_rgba
-      if rgba ~= nil then
-        apply_adapter_color(adapter, node, "Color", "_applied_color_rgba", rgba)
-      end
-    end)
-  end
+  local factory = adapter._factory
+  factory:connect(node.OnTouchBegan, function()
+    if not adapter._disabled and adapter._press_rgba ~= nil then
+      apply_adapter_color(adapter, node, "Color", "_applied_color_rgba", adapter._press_rgba)
+    end
+  end)
+  factory:connect(node.OnTouchEnded, function()
+    local rgba = adapter._disabled and adapter._disable_rgba or adapter._normal_rgba
+    if rgba ~= nil then
+      apply_adapter_color(adapter, node, "Color", "_applied_color_rgba", rgba)
+    end
+  end)
 end
 
 ---@class ClientEuiUiFactory
 ---@field _parent any
 ---@field _world any
 ---@field _layout { width: number, height: number }
----@field _nodes any[]
+---@field _cleanups ClientCleanup[]
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
+
+function EuiUiFactory:connect(signal, callback)
+  return retain(self._cleanups, disconnect_local, safe_connect_client(signal, callback))
+end
 
 ---@param factory ClientEuiUiFactory
 ---@param parent_opt any?
@@ -672,7 +710,6 @@ local function wrap_eui_node(factory, node, parent_adapter, initial)
     return nil
   end
   initial = initial or {}
-  factory._nodes[#factory._nodes + 1] = node
   local adapter = setmetatable({
     _factory = factory,
     _node = node,
@@ -712,7 +749,6 @@ local function wrap_eui_button(factory, node, parent_adapter, stretch, initial)
     return nil
   end
   initial = initial or {}
-  factory._nodes[#factory._nodes + 1] = node
   local adapter = setmetatable({
     _factory = factory,
     _node = node,
@@ -749,7 +785,7 @@ function EuiUiFactory:_create_unit(unit_type, values)
   if not ok then
     return nil
   end
-  return node
+  return retain(self._cleanups, dispose_node, node)
 end
 
 function EuiUiFactory:create_container(name, options)
@@ -887,18 +923,7 @@ function EuiUiFactory:set_layout_size(screen_width, screen_height)
 end
 
 function EuiUiFactory:dispose()
-  local nodes = self._nodes
-  for i = #nodes, 1, -1 do
-    local node = nodes[i]
-    if node ~= nil then
-      if node.RemoveFromParent ~= nil then
-        pcall(node.RemoveFromParent, node)
-      elseif node.Destroy ~= nil then
-        pcall(node.Destroy, node)
-      end
-    end
-  end
-  self._nodes = {}
+  release_after(self._cleanups, 0)
   return true
 end
 
@@ -1706,11 +1731,6 @@ local function relayout_mobile_controls(session, screen_width, screen_height)
   if not UiKit.Layout.compute_into(screen_width, screen_height, frame) then
     return false
   end
-  -- set_layout_size 必须早于任何 set_position：左下原点换算依赖工厂当前屏幕高度。
-  local factories = session.ui_factories
-  for i = 1, #factories do
-    factories[i]:set_layout_size(screen_width, screen_height)
-  end
   local joystick = frame.joystick
   if session.joystick ~= nil then
     -- 触控底盘采用引擎左下角原点，由逻辑左上角换算 y_eui = screen_height - y - h。
@@ -1780,18 +1800,6 @@ local function refresh_resolution(session, force)
     return true
   end
   return false
-end
-
----@param node any
-local function dispose_node(node)
-  if node == nil then
-    return
-  end
-  if node.RemoveFromParent ~= nil then
-    pcall(node.RemoveFromParent, node)
-  elseif node.Destroy ~= nil then
-    pcall(node.Destroy, node)
-  end
 end
 
 local function read_touch_field(value, key)
@@ -1868,12 +1876,6 @@ local function screen_drag_to_world_direction(dx, dy)
   return rx * dx + lx * dy, rz * dx + lz * dy
 end
 
-local function disconnect_local(connection)
-  if connection ~= nil and connection.Disconnect ~= nil then
-    pcall(connection.Disconnect, connection)
-  end
-end
-
 ---@param session ClientBootstrapSession
 ---@return any?
 local function create_joystick(session)
@@ -1906,6 +1908,7 @@ local function create_joystick(session)
   if not ok or joystick == nil then
     return nil
   end
+  retain(session.cleanups, dispose_node, joystick)
   local knob_ok, knob = pcall(world.CreateUnit, world, "EUIImage", {
     Parent = joystick,
     Name = "joystick_move_knob",
@@ -1917,9 +1920,9 @@ local function create_joystick(session)
     SwallowTouchEnabled = false,
   })
   if not knob_ok or knob == nil then
-    dispose_node(joystick)
     return nil
   end
+  retain(session.cleanups, dispose_node, knob)
   local props_ok = pcall(function()
     joystick.Anchor = Vector2.New(0, 0)
     joystick.Position = Vector2.New(0, 0)
@@ -1931,8 +1934,6 @@ local function create_joystick(session)
     knob.Opacity = 0.95
   end)
   if not props_ok then
-    dispose_node(knob)
-    dispose_node(joystick)
     return nil
   end
 
@@ -1952,6 +1953,7 @@ local function create_joystick(session)
     session.joystick_origin_y = by
     set_knob_offset(knob, session.joystick_size or size, 0, 0)
   end)
+  retain(session.cleanups, disconnect_local, began_connection)
   local moved_connection = began_connection ~= nil and safe_connect_client(joystick.OnTouchMoved, function(touch)
     local origin_x = session.joystick_origin_x
     local origin_y = session.joystick_origin_y
@@ -1978,6 +1980,7 @@ local function create_joystick(session)
     session.input:set_direction(world_dx, world_dz)
     set_knob_offset(knob, current_size, dx * radius, dy * radius)
   end) or nil
+  retain(session.cleanups, disconnect_local, moved_connection)
   local ended_connection = moved_connection ~= nil and safe_connect_client(joystick.OnTouchEnded, function(touch)
     if active_session ~= session or session.input == nil then
       return
@@ -1987,23 +1990,14 @@ local function create_joystick(session)
     end
     clear_joystick_touch(session)
   end) or nil
+  retain(session.cleanups, disconnect_local, ended_connection)
 
   if began_connection == nil or moved_connection == nil or ended_connection == nil then
-    disconnect_local(ended_connection)
-    disconnect_local(moved_connection)
-    disconnect_local(began_connection)
-    dispose_node(knob)
-    dispose_node(joystick)
     return nil
   end
-  session.connections[#session.connections + 1] = began_connection
-  session.connections[#session.connections + 1] = moved_connection
-  session.connections[#session.connections + 1] = ended_connection
   session.joystick = joystick
   session.joystick_knob = knob
   session.joystick_size = size
-  session.mobile_nodes[#session.mobile_nodes + 1] = joystick
-  session.mobile_nodes[#session.mobile_nodes + 1] = knob
   return joystick
 end
 
@@ -2141,14 +2135,11 @@ local function create_gm_panel(session, parent)
   if not init_ok then
     return nil, tostring(init_err)
   end
-  local listener = Bootstrap.on_message(function(message)
+  local listener = session.channel:on_message(function(message)
     if active_session ~= session or panel == nil then
       return
     end
     local current_panel = panel
-    if message.type ~= Protocol.MESSAGE_TYPES.EVENT then
-      return
-    end
     local events = message.events
     if type(events) ~= "table" then
       return
@@ -2162,10 +2153,8 @@ local function create_gm_panel(session, parent)
         end
       end
     end
-  end)
-  if listener ~= nil then
-    session.panel_listeners[#session.panel_listeners + 1] = listener
-  end
+  end, Protocol.CHANNELS.EVENT)
+  retain(session.cleanups, dispose_listener, listener)
   return panel
 end
 
@@ -2175,33 +2164,12 @@ end
 ---@param arg any
 ---@return any?
 local function run_mount_step(session, fn, arg)
-  local factory_count = #session.ui_factories
-  local listener_count = #session.panel_listeners
-  local connection_count = #session.connections
-  local mobile_count = #session.mobile_nodes
+  local retained_count = #session.cleanups
   local ok, result = pcall(fn, arg)
   if ok and result ~= nil then
     return result
   end
-  for i = #session.ui_factories, factory_count + 1, -1 do
-    session.ui_factories[i]:dispose()
-    session.ui_factories[i] = nil
-  end
-  for i = #session.panel_listeners, listener_count + 1, -1 do
-    session.panel_listeners[i]:dispose()
-    session.panel_listeners[i] = nil
-  end
-  for i = #session.connections, connection_count + 1, -1 do
-    local connection = session.connections[i]
-    if connection ~= nil and connection.Disconnect ~= nil then
-      pcall(connection.Disconnect, connection)
-    end
-    session.connections[i] = nil
-  end
-  for i = #session.mobile_nodes, mobile_count + 1, -1 do
-    dispose_node(session.mobile_nodes[i])
-    session.mobile_nodes[i] = nil
-  end
+  release_after(session.cleanups, retained_count)
   return nil
 end
 
@@ -2270,18 +2238,19 @@ end
 
 ---@class ClientBootstrapSession
 ---@field command_remote ClientBootstrapRemoteEvent?
----@field inbound_remotes ClientBootstrapRemoteEvent[]
----@field connections ClientBootstrapConnection[]
+---@field tree SpokeTreeInstance?
+---@field channel ClientMessageChannel
+---@field cleanups ClientCleanup[]
+---@field in_frame boolean?
+---@field flushing boolean?
+---@field control_error string?
+---@field init_error string?
 ---@field arena_view ClientArenaView?
 ---@field input ClientInput?
----@field projection_listener ClientMessageListener?
 ---@field visual_attached boolean
----@field panel_listeners ClientMessageListener[]
 ---@field local_account_id string?
 ---@field ui_layout { width: number, height: number }
 ---@field ui_frame table?
----@field ui_factories table[]
----@field mobile_nodes any[]
 ---@field hud_panel table?
 ---@field color_panel table?
 ---@field revive_panel table?
@@ -2318,189 +2287,253 @@ end
 table.sort(SERVER_TO_CLIENT_CHANNELS)
 
 local channel = Channel.new()
----@type ClientBootstrapSession?
-local pending_dispose_session = nil
+---@type ClientArenaView?
+local pending_render_dispose = nil
 
----@param session ClientBootstrapSession
-local function disconnect_all(session)
-  local connections = session.connections
-  for i = #connections, 1, -1 do
-    local connection = connections[i]
-    if connection ~= nil and connection.Disconnect ~= nil then
-      pcall(connection.Disconnect, connection)
-    end
+---@param arena_view ClientArenaView
+local function dispose_arena_view(arena_view)
+  local ok, disposed, err = pcall(arena_view.dispose, arena_view)
+  if ok and disposed then
+    pending_render_dispose = nil
+    return true
   end
-  session.connections = {}
+  pending_render_dispose = arena_view
+  return false, err or "render_dispose_failed"
 end
 
 ---@param session ClientBootstrapSession
-local function cleanup_client_session(session)
-  if session.projection_listener ~= nil then
-    session.projection_listener:dispose()
+local function flush_control(session)
+  local tree = session.tree
+  if tree == nil or session.in_frame or session.flushing or not tree:has_pending() then
+    return
   end
-  local panel_listeners = session.panel_listeners
-  if panel_listeners ~= nil then
-    for i = #panel_listeners, 1, -1 do
-      panel_listeners[i]:dispose()
+  session.flushing = true
+  local ok, err = pcall(tree.flush, tree)
+  session.flushing = false
+  if not ok or tree.fault ~= nil then
+    session.control_error = tostring(tree.fault or err)
+  end
+end
+
+---@param session ClientBootstrapSession
+local function advance(session, delta_seconds)
+  local valid_delta = is_finite_number(delta_seconds)
+  if session.ui_mount_retry_cooldown_s > 0 and valid_delta and delta_seconds > 0 then
+    session.ui_mount_retry_cooldown_s = math.max(0, session.ui_mount_retry_cooldown_s - delta_seconds)
+  end
+  if session.local_account_id == nil then
+    local resolved_account_id = resolve_local_account_id()
+    if resolved_account_id ~= nil then
+      session.local_account_id = resolved_account_id
+      if session.arena_view ~= nil then
+        session.arena_view:set_local_account_id(resolved_account_id)
+      end
     end
-    session.panel_listeners = {}
   end
-  disconnect_all(session)
-  local view_disposed = true
-  ---@type string?
-  local view_dispose_error = nil
-  if session.arena_view ~= nil then
-    local ok, disposed, dispose_error = pcall(session.arena_view.dispose, session.arena_view)
-    if ok and disposed then
-      session.arena_view = nil
+  if session.auto_mount_ui and not session.auto_mount_done and session.ui_mount_retry_cooldown_s <= 0 then
+    if not session.visual_attached then
+      run_mount_step(session, Bootstrap.attach_visual_factory, nil)
+    end
+    if resolve_eui_manager() ~= nil then
+      local mount_ok = auto_mount_session(session)
+      session.auto_mount_done = mount_ok
+      if mount_ok then
+        pcall(refresh_resolution, session, true)
+      else
+        session.ui_mount_retry_cooldown_s = UI_MOUNT_RETRY_INTERVAL_S
+      end
+    end
+  end
+  if valid_delta and session.arena_view ~= nil then
+    session.arena_view:advance(delta_seconds)
+  end
+  if valid_delta and session.input ~= nil then
+    session.input:advance(delta_seconds)
+  end
+  if session.auto_enter_room
+    and session.arena_view ~= nil
+    and session.input ~= nil
+    and session.arena_view:view().local_player == nil
+  then
+    if valid_delta then
+      session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
+    end
+    if session.enter_room_elapsed_s >= ENTER_ROOM_RETRY_INTERVAL_S then
+      session.enter_room_elapsed_s = 0
+      pcall(session.input.enter_room, session.input)
+    end
+  end
+  pcall(sync_camera, session)
+  session.frame_counter = session.frame_counter + 1
+  if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
+    session.frame_counter = 0
+    pcall(refresh_resolution, session, false)
+  end
+end
+
+local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
+  auto_arm_tick_after_init = false,
+  init = function(root, builder)
+    local session = root.session
+    local function require_mount(resource, code)
+      if resource == nil then
+        session.init_error = code
+        error(code, 0)
+      end
+      return resource
+    end
+    local function mount_remote(channel_name)
+      local remote = require_mount(new_client_remote(channel_name), "remote_event_unavailable")
+      builder:on_cleanup(function()
+        pcall(destroy_remote, remote)
+      end)
+      return remote
+    end
+    local function mount_connection(signal, callback, code)
+      local connection = require_mount(safe_connect_client(signal, callback), code)
+      builder:on_cleanup(function()
+        pcall(disconnect_local, connection)
+      end)
+    end
+    builder:use(session.channel)
+    local command_remote = mount_remote(Protocol.CHANNELS.COMMAND)
+    require_mount(type(command_remote.FireServer) == "function" and command_remote or nil, "remote_event_unavailable")
+    session.command_remote = command_remote
+    if dev_gm_enabled() then
+      session.gm_remote = mount_remote(DEV_GM_CHANNEL)
+    end
+
+    local account_id = root.options.local_account_id
+    if account_id == nil then
+      account_id = resolve_local_account_id()
     else
-      view_disposed = false
-      view_dispose_error = dispose_error
+      account_id = Kernel.AccountToken.encode(account_id)
     end
-  end
-  local ui_factories = session.ui_factories
-  if ui_factories ~= nil then
-    for i = #ui_factories, 1, -1 do
-      ui_factories[i]:dispose()
-    end
-    session.ui_factories = {}
-  end
-  local mobile_nodes = session.mobile_nodes
-  if mobile_nodes ~= nil then
-    for i = #mobile_nodes, 1, -1 do
-      dispose_node(mobile_nodes[i])
-    end
-    session.mobile_nodes = {}
-  end
-  destroy_remote(session.command_remote)
-  destroy_remote(session.gm_remote)
-  for i = 1, #session.inbound_remotes do
-    destroy_remote(session.inbound_remotes[i])
-  end
-  session.command_remote = nil
-  session.inbound_remotes = {}
-  session.input = nil
-  session.projection_listener = nil
-  session.visual_attached = false
-  session.hud_panel = nil
-  session.color_panel = nil
-  session.revive_panel = nil
-  session.leaderboard_panel = nil
-  session.gm_panel = nil
-  session.gm_remote = nil
-  session.gm_seq = 0
-  session.joystick = nil
-  session.joystick_knob = nil
-  session.joystick_size = nil
-  session.skill_button = nil
-  session.leaderboard_toggle = nil
-  session.held_skill = nil
-  session.leaderboard_visible = false
-  session.auto_enter_room = false
-  session.auto_mount_ui = false
-  session.auto_mount_done = false
-  session.ui_mount_retry_cooldown_s = 0
-  session.enter_room_elapsed_s = 0
-  session.camera_vectors = nil
-  if not view_disposed then
-    return false, view_dispose_error or "render_dispose_failed"
-  end
-  return true
-end
+    session.local_account_id = account_id
+    local arena_view = assert(ArenaViewApi.ArenaView.new({
+      local_account_id = account_id,
+      config = root.options.visual_config,
+    }))
+    session.arena_view = arena_view
+    local input = Input.new({
+      send = function(message)
+        if active_session ~= session then
+          return false, "not_initialized"
+        end
+        return Bootstrap.send(message)
+      end,
+    })
+    session.input = input
 
--- 客户端编排初始化入口：幂等建立全部服务端下行通道订阅。
+    local ports = builder:ports()
+    local function dispatch(message)
+      if message.channel == Protocol.CHANNELS.SNAPSHOT then
+        pcall(sync_visible_panels, session)
+      end
+      session.channel:dispatch(message)
+    end
+    for _, pulse in ipairs(session.channel.triggers) do
+      builder:use(pulse:subscribe(dispatch))
+    end
+    for _, channel_name in ipairs(SERVER_TO_CLIENT_CHANNELS) do
+      local remote = mount_remote(channel_name)
+      mount_connection(remote.OnClientEvent, function(payload)
+        if active_session ~= session then
+          return
+        end
+        local message = session.channel:receive_wire(payload, channel_name)
+        if message ~= nil then
+          session.channel:enqueue(message)
+          ports:request_tick()
+          flush_control(session)
+        end
+      end, "remote_event_unavailable")
+    end
+    mount_connection(root.frame_signal, function(delta_seconds)
+      if active_session ~= session or session.tree == nil or session.in_frame then
+        return
+      end
+      session.in_frame = true
+      pcall(advance, session, delta_seconds)
+      session.in_frame = false
+      flush_control(session)
+    end, "frame_update_unavailable")
+
+    builder:on_cleanup(function()
+      if active_session == session then
+        pcall(clear_joystick_touch, session)
+        active_session = nil
+      end
+      release_after(session.cleanups, 0)
+      session.tree = nil
+      session.arena_view = nil
+      session.input = nil
+      session.command_remote = nil
+      session.gm_remote = nil
+      session.hud_panel = nil
+      session.color_panel = nil
+      session.revive_panel = nil
+      session.leaderboard_panel = nil
+      session.gm_panel = nil
+      session.joystick = nil
+      session.joystick_knob = nil
+      session.skill_button = nil
+      session.leaderboard_toggle = nil
+      session.camera_vectors = nil
+    end)
+    active_session = session
+    pcall(refresh_resolution, session, true)
+    if session.auto_mount_ui then
+      session.auto_mount_done = auto_mount_session(session)
+      local enter_ok, err = input:enter_room()
+      require_mount(enter_ok and input or nil, err or "enter_room_failed")
+    end
+
+    local function consume(message)
+      local channel_name = message.channel
+      if channel_name == Protocol.CHANNELS.SNAPSHOT or channel_name == Protocol.CHANNELS.EVENT then
+        local ok, accepted = pcall(arena_view.receive_channel_message, arena_view, message)
+        if channel_name == Protocol.CHANNELS.SNAPSHOT and (not ok or not accepted) then
+          return
+        end
+      end
+      session.channel:publish(message)
+    end
+    return function()
+      session.channel:drain(consume)
+    end
+  end,
+})
+
 ---@param options table?
 ---@return boolean, string?
 function Bootstrap.init(options)
-  if pending_dispose_session ~= nil then
-    local cleaned, cleanup_error = cleanup_client_session(pending_dispose_session)
+  if active_session ~= nil then
+    local err = active_session.control_error
+    return err == nil, err
+  end
+  if pending_render_dispose ~= nil then
+    local cleaned, cleanup_error = dispose_arena_view(pending_render_dispose)
     if not cleaned then
       return false, cleanup_error
     end
-    pending_dispose_session = nil
   end
-  if active_session ~= nil then
-    return true
-  end
-  if game == nil or type(game.GetService) ~= "function" then
-    return false, "host_unavailable"
-  end
-  if RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
+  if game == nil or type(game.GetService) ~= "function" or RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
     return false, "host_unavailable"
   end
   local run_service = get_game_service("RunService")
   if run_service == nil or run_service.FrameUpdate == nil or run_service.FrameUpdate.Connect == nil then
     return false, "run_service_unavailable"
   end
-  ---@type ClientBootstrapRemoteEvent?
-  local command_remote = new_client_remote(Protocol.CHANNELS.COMMAND)
-  if command_remote == nil or type(command_remote.FireServer) ~= "function" then
-    destroy_remote(command_remote)
-    return false, "remote_event_unavailable"
-  end
-  -- 开发期 GM 传输通道：生产构建不创建，普通玩家无从伪造 GM 指令。
-  local gm_remote = nil
-  if dev_gm_enabled() then
-    gm_remote = new_client_remote(DEV_GM_CHANNEL)
-    if gm_remote == nil then
-      destroy_remote(command_remote)
-      return false, "remote_event_unavailable"
-    end
-  end
-
-  local local_account_id = nil
-  local visual_config = nil
-  local auto_mount = false
-  if type(options) == "table" then
-    local_account_id = options.local_account_id
-    visual_config = options.visual_config
-    auto_mount = options.auto_mount == true
-  end
-  if local_account_id == nil then
-    local_account_id = resolve_local_account_id()
-  else
-    local_account_id = Kernel.AccountToken.encode(local_account_id)
-  end
-  local arena_view = assert(ArenaViewApi.ArenaView.new({
-    local_account_id = local_account_id,
-    config = visual_config,
-  }))
-  local input = Input.new({
-    send = function(message)
-      return Bootstrap.send(message)
-    end,
-  })
-
+  options = type(options) == "table" and options or {}
+  local auto_mount = options.auto_mount == true
   ---@type ClientBootstrapSession
   local session = {
-    command_remote = command_remote,
-    gm_remote = gm_remote,
-    inbound_remotes = {},
-    connections = {},
-    arena_view = arena_view,
-    input = input,
+    channel = channel,
+    cleanups = {},
     visual_attached = false,
-    panel_listeners = {},
-    local_account_id = local_account_id,
     ui_layout = { width = 0, height = 0 },
-    ui_frame = nil,
-    ui_factories = {},
-    mobile_nodes = {},
-    hud_panel = nil,
-    color_panel = nil,
-    revive_panel = nil,
-    leaderboard_panel = nil,
-    gm_panel = nil,
     gm_seq = 0,
-    joystick = nil,
-    joystick_knob = nil,
-    joystick_size = nil,
-    joystick_touch_id = nil,
-    joystick_origin_x = nil,
-    joystick_origin_y = nil,
-    skill_button = nil,
-    leaderboard_toggle = nil,
-    held_skill = nil,
     leaderboard_visible = false,
     auto_enter_room = auto_mount,
     auto_mount_ui = auto_mount,
@@ -2508,158 +2541,51 @@ function Bootstrap.init(options)
     ui_mount_retry_cooldown_s = 0,
     enter_room_elapsed_s = 0,
     frame_counter = 0,
-    camera_vectors = nil,
   }
-  for i = 1, #SERVER_TO_CLIENT_CHANNELS do
-    local channel_name = SERVER_TO_CLIENT_CHANNELS[i]
-    local remote = new_client_remote(channel_name)
-    if remote == nil then
-      cleanup_client_session(session)
-      return false, "remote_event_unavailable"
+  local root = ClientSessionRoot.new()
+  root.session = session
+  root.options = options
+  root.frame_signal = run_service.FrameUpdate
+  local tree, fault = Spoke.SpokeTree.spawn_manual(root, nil, { rollback_on_error = true })
+  if fault ~= nil or active_session ~= session then
+    if fault == nil then
+      tree:dispose()
     end
-    session.inbound_remotes[#session.inbound_remotes + 1] = remote
-    if remote.OnClientEvent == nil or remote.OnClientEvent.Connect == nil then
-      cleanup_client_session(session)
-      return false, "remote_event_unavailable"
+    if channel == session.channel then
+      channel = Channel.new()
     end
-    local connection = safe_connect_client(remote.OnClientEvent, function(payload)
-      if active_session ~= session then
-        return
-      end
-      channel:receive_wire(payload, channel_name)
-    end)
-    if connection == nil then
-      cleanup_client_session(session)
-      return false, "remote_event_unavailable"
-    end
-    session.connections[#session.connections + 1] = connection
+    return false, session.init_error or (fault and tostring(fault)) or "disposed"
   end
-
-  local projection_listener, listener_error = channel:on_message(function(message)
-    if active_session ~= session then
-      return
-    end
-    local accepted = arena_view:receive_channel_message(message)
-    if accepted then
-      pcall(sync_visible_panels, session)
-    end
-  end)
-  if projection_listener == nil then
-    cleanup_client_session(session)
-    return false, listener_error
-  end
-  session.projection_listener = projection_listener
-
-  local frame_connection = safe_connect_client(run_service.FrameUpdate, function(delta_seconds)
-    if active_session ~= session then
-      return
-    end
-    local valid_delta = is_finite_number(delta_seconds)
-    if session.ui_mount_retry_cooldown_s > 0 and valid_delta and delta_seconds > 0 then
-      session.ui_mount_retry_cooldown_s = math.max(0, session.ui_mount_retry_cooldown_s - delta_seconds)
-    end
-    if session.local_account_id == nil then
-      local resolved_account_id = resolve_local_account_id()
-      if resolved_account_id ~= nil then
-        session.local_account_id = resolved_account_id
-        if session.arena_view ~= nil then
-          session.arena_view:set_local_account_id(resolved_account_id)
-        end
-      end
-    end
-    if session.auto_mount_ui and not session.auto_mount_done and session.ui_mount_retry_cooldown_s <= 0 then
-      if not session.visual_attached then
-        run_mount_step(session, Bootstrap.attach_visual_factory, nil)
-      end
-      if resolve_eui_manager() ~= nil then
-        local mount_ok = auto_mount_session(session)
-        session.auto_mount_done = mount_ok
-        if mount_ok then
-          pcall(refresh_resolution, session, true)
-        else
-          session.ui_mount_retry_cooldown_s = UI_MOUNT_RETRY_INTERVAL_S
-        end
-      end
-    end
-    if valid_delta and session.arena_view ~= nil then
-      session.arena_view:advance(delta_seconds)
-    end
-    if valid_delta and session.input ~= nil then
-      session.input:advance(delta_seconds)
-    end
-    if session.auto_enter_room
-      and session.arena_view ~= nil
-      and session.input ~= nil
-      and session.arena_view:view().local_player == nil
-    then
-      if valid_delta then
-        session.enter_room_elapsed_s = session.enter_room_elapsed_s + delta_seconds
-      end
-      if session.enter_room_elapsed_s >= ENTER_ROOM_RETRY_INTERVAL_S then
-        session.enter_room_elapsed_s = 0
-        pcall(session.input.enter_room, session.input)
-      end
-    end
-    pcall(sync_camera, session)
-    session.frame_counter = session.frame_counter + 1
-    if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
-      session.frame_counter = 0
-      pcall(refresh_resolution, session, false)
-    end
-  end)
-  if frame_connection == nil then
-    cleanup_client_session(session)
-    return false, "frame_update_unavailable"
-  end
-  session.connections[#session.connections + 1] = frame_connection
-
-  active_session = session
-  pcall(refresh_resolution, session, true)
-  if auto_mount then
-    local mount_ok = auto_mount_session(session)
-    session.auto_mount_done = mount_ok
-    local enter_ok, enter_err = input:enter_room()
-    if not enter_ok then
-      Bootstrap.dispose()
-      return false, enter_err or "enter_room_failed"
-    end
+  session.tree = tree
+  flush_control(session)
+  if session.control_error ~= nil then
+    Bootstrap.dispose()
+    return false, session.control_error
   end
   return true
 end
 
--- 客户端编排释放入口：幂等断开网络订阅并清空消息通道监听器。
 ---@return boolean, string?
 function Bootstrap.dispose()
   local session = active_session
   if session ~= nil then
-    clear_joystick_touch(session)
+    pcall(clear_joystick_touch, session)
   end
   active_session = nil
-  local all_disposed = true
-  local dispose_error = nil
-  if pending_dispose_session ~= nil then
-    local cleaned, cleanup_error = cleanup_client_session(pending_dispose_session)
-    if cleaned then
-      pending_dispose_session = nil
-    else
-      all_disposed = false
-      dispose_error = cleanup_error
-    end
+  local cleaned, err = true, nil
+  if pending_render_dispose ~= nil then
+    cleaned, err = dispose_arena_view(pending_render_dispose)
   end
-  if session ~= nil then
-    local cleaned, cleanup_error = cleanup_client_session(session)
-    if not cleaned then
-      all_disposed = false
-      dispose_error = dispose_error or cleanup_error
-      pending_dispose_session = session
-    end
+  if session ~= nil and session.tree ~= nil then
+    session.tree:dispose()
+  else
+    channel:dispose()
   end
-  channel:dispose()
   channel = Channel.new()
-  if not all_disposed then
-    return false, dispose_error or "render_dispose_failed"
+  if pending_render_dispose ~= nil then
+    return false, err or "render_dispose_failed"
   end
-  return true
+  return cleaned, err
 end
 
 ---@return table?
@@ -2693,7 +2619,7 @@ function Bootstrap.send(message)
   if session == nil then
     return false, "not_initialized"
   end
-  return channel:send(session.command_remote, message)
+  return session.channel:send(session.command_remote, message)
 end
 
 -- 开发期 GM 指令下发：走独立的开发通道，生产构建直接拒绝。
@@ -2776,10 +2702,10 @@ function Bootstrap.create_ui_factory(parent)
     _parent = root,
     _world = world,
     _layout = layout,
-    _nodes = {},
+    _cleanups = {},
   }, EuiUiFactory)
   if session ~= nil then
-    session.ui_factories[#session.ui_factories + 1] = factory
+    retain(session.cleanups, EuiUiFactory.dispose, factory)
   end
   return factory
 end
@@ -2863,15 +2789,13 @@ function Bootstrap.create_leaderboard_panel(parent)
     return nil, tostring(init_err)
   end
   if session ~= nil then
-    local listener = channel:on_message(function(message)
+    local listener = session.channel:on_message(function(message)
       if active_session ~= session then
         return
       end
       panel:apply_message(message)
-    end)
-    if listener ~= nil then
-      session.panel_listeners[#session.panel_listeners + 1] = listener
-    end
+    end, Protocol.CHANNELS.LEADERBOARD)
+    retain(session.cleanups, dispose_listener, listener)
   end
   layout_and_sync_panel(panel, session)
   return panel
@@ -2912,15 +2836,13 @@ function Bootstrap.create_revive_panel(parent)
     return nil, tostring(init_err)
   end
   if session ~= nil then
-    local listener = channel:on_message(function(message)
+    local listener = session.channel:on_message(function(message)
       if active_session ~= session then
         return
       end
       panel:apply_receipt(message)
-    end)
-    if listener ~= nil then
-      session.panel_listeners[#session.panel_listeners + 1] = listener
-    end
+    end, Protocol.CHANNELS.REVIVE)
+    retain(session.cleanups, dispose_listener, listener)
   end
   layout_and_sync_panel(panel, session)
   return panel
@@ -2962,7 +2884,10 @@ function Bootstrap.attach_visual_factory(options)
   if not attached then
     return nil, attach_error
   end
-  session.visual_attached = true
+  if not session.visual_attached then
+    retain(session.cleanups, dispose_arena_view, session.arena_view)
+    session.visual_attached = true
+  end
   return true
 end
 
