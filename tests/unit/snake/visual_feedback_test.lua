@@ -926,6 +926,46 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.same({ r = 180, g = 130, b = 70 }, unit.rendered_color1)
   end)
 
+  it("AutoTurret 使用官方加农炮并按实测包围盒等比贴地", function()
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    assert.is_true(ClientApp.Bootstrap.init())
+    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
+    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
+      placed = {
+        {
+          entity_id = 90,
+          kind = Protocol.PLACED_KINDS.AUTO_TURRET,
+          owner_id = 7,
+          color_index = 8,
+          x_m = 2,
+          y_m = 3,
+          radius_m = 10,
+          remaining_ticks = 900,
+          activation_ticks = 0,
+          cooldown_ticks = 8,
+        },
+      },
+    }))))
+
+    assert.are.equal(1, #world.created)
+    local turret = world.created[1]
+    assert.are.same({ "official://mesh/57287" }, turret.mesh_attempts)
+    assert.are.equal("official://skin/57287_0", turret.SkinId)
+    assert.are.same({ x = 2, y = 0, z = 3 }, turret.Position)
+    assert.is_near(0.3, turret.Scale.x, 1e-9)
+    assert.is_near(0.3, turret.Scale.y, 1e-9)
+    assert.is_near(0.3, turret.Scale.z, 1e-9)
+    assert.is_near(0.75, turret.Size.x, 1e-6)
+    assert.is_near(1.2, turret.Size.y, 1e-6)
+    assert.is_near(1.2, turret.Size.z, 1e-6)
+    assert.are.same({ r = 210, g = 170, b = 123 }, turret.default_tint1)
+    assert.are.same({ r = 67, g = 97, b = 238 }, turret.rendered_color1)
+    assert.are.equal(0, turret.secondary_slot_writes)
+  end)
+
   it("食物按包围盒归一并贴地保留自然槽色且伪装地雷与 Food5 完全一致", function()
     local world
     world, restore_world = FakeWorld.install(fake)

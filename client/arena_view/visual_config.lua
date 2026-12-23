@@ -93,11 +93,11 @@ VisualConfig.MESH_SPECS = {
     pivot = "bottom",
     tint1 = { r = 229, g = 10, b = 32 },
   },
-  ["official://mesh/50002"] = {
-    size = { x = 4.5, y = 5, z = 5 },
-    skin = "official://skin/50002_0",
+  ["official://mesh/57287"] = {
+    size = { x = 2.5, y = 4, z = 4 },
+    skin = "official://skin/57287_0",
     pivot = "bottom",
-    tint1 = { r = 255, g = 255, b = 255 },
+    tint1 = { r = 210, g = 170, b = 123 },
   },
   ["official://mesh/58038"] = {
     size = { x = 1.5, y = 3, z = 2 },
@@ -146,7 +146,7 @@ VisualConfig.MODELS = {
   SizePickup = "official://mesh/59274",
   MagnetPickup = "official://mesh/59274",
   InkBomb = "official://mesh/400808",
-  AutoTurret = "official://mesh/50002",
+  AutoTurret = "official://mesh/57287",
   Scalpel = "official://mesh/58038",
   GoldenBell = "official://mesh/50299",
   Vacuum = "official://mesh/7000250",

@@ -169,13 +169,15 @@ API 支持度：`EggyAPI.lua`与云端`game-api`文档确认`CustomAppearance`�
 | InkBomb | `official://effect/7188`，`Effect` | `official://mesh/400808`，`Mesh`；`official://image/16577`，`Image` | `official://effect/1530`、`official://effect/325`，`Effect`；`official://audio/10745`，`Audio` | 官方直用 | 预警圈`Y=0.06`，对齐`R=5 m`时 XZ 缩放约`0.55`；抛投`20 m`/`0.6 s` | 官方目录直用 | 仅敌方 SnakeHead 命中；不对自身生效 |
 | FireRing | `official://effect/94`，`Effect` | `official://image/14008`，`Image` | `official://effect/1290`，`Effect`；`official://audio/4881`，`Audio` | 官方直用 | 以蛇头为中心`R=5 m`，`0.3 s`扩散；地表层不遮挡蛇体 | 官方目录直用 | 瞬发；只判敌方 SnakeHead |
 | MudSwamp | `official://effect/4150`、`official://effect/2257`，`Effect`；`official://mesh/55120`，`Mesh` | `official://image/21675`，`Image` | `official://effect/325`，`Effect` | 官方直用；精确泥坑造型待制作 | 落点前方`10 m`，`0.4 s`落地，`R=10 m`，地表`Y=0.03` | 官方目录直用；精确泥坑造型`待制作` | 禁用`official://effect/2422`；敌方锁速`5 m/s`，GoldenBell 免疫 |
-| AutoTurret | `official://mesh/50002`，`Mesh`；`official://effect/5219`，`Effect` | `official://mesh/50002`缩小版，精确图标 URI `待制作` | `official://audio/5128`，`Audio` | 官方直用 | 脚下放置；`Scale=3.0`对齐`R=10 m`范围圈；同色来自玩家调色板 | 精确图标`待制作` | 单人上限`3`座；优先锁敌方 SnakeSegment |
+| AutoTurret | `official://mesh/57287`（加农炮），`Mesh`；`official://effect/5219`，`Effect` | `official://mesh/57287` 缩小版，精确图标 URI `待制作` | `official://audio/5128`，`Audio` | 官方直用 | 底部轴心贴地，模型最长边 `1.2 m`，槽 1 使用施放者配色。范围圈特效以 `Scale=3.0` 对齐 `R=10 m` | 精确图标`待制作` | 单人上限`3`座；优先锁敌方 SnakeSegment |
 | Scalpel | 斩击带`official://effect/2276`，`Effect` | `official://mesh/58038`，`Mesh`（削笔刀替代，非写实手术刀） | `official://effect/2484`，`Effect`；`official://audio/10740`，`Audio` | 官方基底改地图皮肤或材质；写实手术刀`待制作` | 地面斩击带`10 m × 2 m`，中心在蛇头前方`5 m`，半宽`1 m` | 官方目录直用；写实手术刀`待制作` | v1 用削笔刀作为辨识替代；金钟罩/出生保护整蛇免疫 |
 | GoldenBell | `official://effect/713`，`Effect` | `official://mesh/50299`，`Mesh`；`official://image/14095`，`Image` | `official://audio/10741`，`Audio` | 官方直用 | 头顶铃铛`Y≥直径+0.6`；护盾包住整条蛇 | 官方目录直用 | 持续`10 s`；重复释放只刷新时长 |
 | Vacuum | `official://effect/6079`，`Effect`；`official://effect/5349`，`Effect` | `official://mesh/7000250`，`Mesh`；`official://image/14122`，`Image` | `official://audio/5095`，`Audio` | 官方基底改地图皮肤或材质；严格吸尘器造型`待制作` | 前方`180°`扇形`R=25 m`上限；地表`Y=0.06`，不吸附 DisguiseMine | 官方目录直用；严格吸尘器造型`待制作` | 持续`30 s`；半径额外`+10 m` |
 | SpeedBoots | `official://effect/1648`，`Effect` | `official://mesh/400807`，`Mesh`；`official://image/14050`，`Image` | `official://effect/2423`，`Effect`；`official://audio/5067`，`Audio` | 官方直用 | 头顶鞋模`Y≥直径+0.6`；加速箭头贴地不盖蛇体 | 官方目录直用 | 持续`30 s`；`+100%`速度；MudSwamp 仍锁速`5 m/s` |
 | Giantize | `official://effect/4134`、`official://effect/4345`，`Effect` | `official://mesh/400895`，`Mesh`；`official://image/14202`，`Image` | `official://audio/10763`，`Audio` | 官方直用 | 体型变化后蛇头与所有节段同步`Scale`，碰撞半径同步更新 | 官方目录直用 | 持续`30 s`；`+100%`体型；与基础上限共用 |
 | DisguiseMine | **无独立地表模型**：复用`Food5`的`official://mesh/58149` | 无头顶模型，放置后从蛇头移除 | `official://effect/326`，`Effect`；`official://audio/10739`，`Audio` | 官方直用 | 蛇头身后`2 m`，底部贴地；Mesh/Skin/Scale/材质与 Food5 完全一致 | 官方目录直用 | 持续`60 s`；单人上限`5`；只敌方 SnakeHead 触碰引爆；不受吸附 |
+
+AutoTurret 实机测量：`Scale=(1,1,1)` 时，`Size=(2.5,4,4) m`（XYZ 完整包围盒）。轴心在底部，默认皮肤 `official://skin/57287_0` 可正常加载，`ModelColor1` 默认 RGB 为 `(210,170,123)`。
 
 ### 6.5 4 种 Buff / Debuff 状态
 
