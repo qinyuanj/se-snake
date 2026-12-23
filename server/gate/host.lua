@@ -63,6 +63,13 @@ for _, pickup_kind in pairs(Protocol.PICKUP_KINDS) do
 end
 
 local Host = {}
+Host.LEADERBOARD = {
+  CACHE_TTL_S = 2,
+  REFRESH_COOLDOWN_S = 0.5,
+}
+
+local LEADERBOARD_BOARDS = { Protocol.LEADERBOARD_BOARDS.KILLS, Protocol.LEADERBOARD_BOARDS.REVIVES }
+local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 
 ---@class ServerHostConnection
 ---@field Disconnect fun(self: ServerHostConnection)
@@ -91,6 +98,8 @@ local Host = {}
 ---@field outbound table<string, ServerHostRemoteEvent>
 ---@field connections ServerHostConnection[]
 ---@field gm_seq integer
+---@field leaderboards table<string, table>
+---@field leaderboard_time_s number
 
 ---@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
@@ -342,7 +351,7 @@ local function sanitize_display_name(value)
   return result
 end
 
-local function online_display_name(session, account_id)
+local function online_raw_name(session, account_id)
   local player = session.players[account_id]
   if player == nil or session.offline_players[player] then
     return nil
@@ -351,15 +360,59 @@ local function online_display_name(session, account_id)
   if not ok then
     return nil
   end
-  return sanitize_display_name(raw_name)
+  return raw_name
 end
 
----@param session ServerHostSession
----@param board string
----@param limit integer?
----@param target_account_id string?
----@return boolean, table?, string?
-local function push_leaderboard_snapshot(session, board, limit, target_account_id)
+local function leaderboard_payload(session, cache)
+  local snapshot = cache.snapshot
+  for index, entry in ipairs(snapshot.entries) do
+    local raw_name = online_raw_name(session, entry.account_id)
+    if raw_name ~= cache.raw_names[index] then
+      cache.raw_names[index] = raw_name
+      local name = sanitize_display_name(raw_name)
+      if name ~= cache.names[index] then
+        cache.names[index] = name
+        cache.envelope = nil
+      end
+    end
+  end
+  if cache.envelope ~= nil then
+    return cache.envelope
+  end
+  local entries = {}
+  for index, entry in ipairs(snapshot.entries) do
+    entries[index] = {
+      rank = entry.rank,
+      account_id = entry.account_id,
+      value = entry.value,
+      display_name = cache.names[index],
+    }
+  end
+  local message, message_err = Protocol.new_message(
+    Protocol.MESSAGE_TYPES.LEADERBOARD,
+    session.runtime:next_outbound_seq(),
+    { board = snapshot.board, data_version = snapshot.data_version, entries = entries }
+  )
+  if message == nil then
+    return nil, nil, message_err
+  end
+  local envelope, encode_err = encode_message_envelope(message)
+  cache.envelope = envelope
+  return envelope, message, encode_err
+end
+
+local function send_waiting_leaderboard(session, state, envelope)
+  local waiting = state.waiting
+  state.waiting = {}
+  local remote = session.outbound[Protocol.CHANNELS.LEADERBOARD]
+  for account_id, player in pairs(waiting) do
+    if active_session == session and session.players[account_id] == player then
+      remote:FireClient(player, envelope)
+    end
+  end
+end
+
+local function read_and_push_leaderboard(session, board, state, limit, broadcast)
   if active_session ~= session then
     return false, nil, "not_mounted"
   end
@@ -370,41 +423,110 @@ local function push_leaderboard_snapshot(session, board, limit, target_account_i
   if active_session ~= session then
     return false, nil, "not_mounted"
   end
-  local entries = snapshot.entries
-  if type(entries) == "table" then
-    for i = 1, #entries do
-      local entry = entries[i]
-      local display_name = online_display_name(session, entry.account_id)
-      if display_name ~= nil then
-        entry.display_name = display_name
-      end
-    end
+  if snapshot.data_version < state.last_version then
+    return false, nil, "stale_leaderboard_version"
   end
-  local target_player = nil
-  if target_account_id ~= nil then
-    target_player = session.players[target_account_id]
-    if target_player == nil or session.offline_players[target_player] then
-      return false, nil, "player_offline"
-    end
-  end
-  local message, message_err = Protocol.new_message(
-    Protocol.MESSAGE_TYPES.LEADERBOARD,
-    session.runtime:next_outbound_seq(),
-    snapshot
-  )
-  if message == nil then
-    return false, nil, message_err
-  end
-  local remote, envelope, encode_err = encode_and_resolve(session, message)
-  if remote == nil then
+  local cache = {
+    snapshot = snapshot,
+    raw_names = {},
+    names = {},
+    expires_s = session.leaderboard_time_s + Host.LEADERBOARD.CACHE_TTL_S,
+  }
+  local envelope, message, encode_err = leaderboard_payload(session, cache)
+  if envelope == nil then
     return false, nil, encode_err
   end
-  if target_player ~= nil then
-    remote:FireClient(target_player, envelope)
+  state.last_version = snapshot.data_version
+  state.cache = limit == nil and cache or nil
+  if broadcast then
+    if limit == nil then
+      state.waiting = {}
+    end
+    session.outbound[Protocol.CHANNELS.LEADERBOARD]:FireAllClients(envelope)
   else
-    remote:FireAllClients(envelope)
+    send_waiting_leaderboard(session, state, envelope)
   end
   return true, message, nil
+end
+
+local function finish_leaderboard_refresh(session, board, state, limit, broadcast)
+  local consumed_dirty = broadcast and limit == nil and state.dirty
+  if consumed_dirty then
+    state.dirty = false
+  end
+  local ok, message, err = read_and_push_leaderboard(session, board, state, limit, broadcast)
+  if not ok and err ~= "ordered_page_limit_exceeded" then
+    state.dirty = state.dirty or consumed_dirty
+  end
+  if err == "ordered_page_limit_exceeded" then
+    state.waiting = {}
+  end
+  if consumed_dirty or (not ok and not broadcast) then
+    state.refresh_after_s = session.leaderboard_time_s + Host.LEADERBOARD.REFRESH_COOLDOWN_S
+  end
+  return ok, message, err
+end
+
+local function run_leaderboard_refresh(session, board, state, limit, broadcast)
+  local ok, message, err = finish_leaderboard_refresh(session, board, state, limit, broadcast)
+  local forced = state.forced_limits
+  local index = 1
+  while active_session == session and index <= #forced do
+    finish_leaderboard_refresh(session, board, state, forced[index].limit, true)
+    index = index + 1
+  end
+  state.forced_limits = {}
+  state.in_flight = false
+  return ok, message, err
+end
+
+local function flush_leaderboard(session, board, in_task)
+  local state = session.leaderboards[board]
+  if state.in_flight or session.leaderboard_time_s < state.refresh_after_s then
+    return
+  end
+  local broadcast = state.dirty
+  if not broadcast and next(state.waiting) == nil then
+    return
+  end
+  state.in_flight = true
+  if in_task then
+    run_leaderboard_refresh(session, board, state, nil, broadcast)
+  else
+    run_spawned(session.task_service, function()
+      run_leaderboard_refresh(session, board, state, nil, broadcast)
+    end)
+  end
+end
+
+local function leaderboard_boards_changed(session, boards)
+  if active_session ~= session then
+    return
+  end
+  for _, board in ipairs(boards) do
+    session.leaderboards[board].dirty = true
+  end
+  for _, board in ipairs(boards) do
+    flush_leaderboard(session, board, true)
+  end
+end
+
+local function send_spawn_leaderboard(session, board, account_id)
+  local player = session.players[account_id]
+  if player == nil or session.offline_players[player] then
+    return
+  end
+  local state = session.leaderboards[board]
+  local cache = state.cache
+  if cache ~= nil and session.leaderboard_time_s < cache.expires_s then
+    local envelope = leaderboard_payload(session, cache)
+    if envelope ~= nil then
+      session.outbound[Protocol.CHANNELS.LEADERBOARD]:FireClient(player, envelope)
+      return
+    end
+  end
+  state.waiting[account_id] = player
+  flush_leaderboard(session, board, true)
 end
 
 local function build_account_port(account_store)
@@ -426,35 +548,30 @@ local function build_account_port(account_store)
   }
 end
 
-local function read_ordered_entries(ordered_store, ascending, page_size)
-  local pages = ordered_store:GetSortedAsync(ascending, page_size)
+local function visit_ordered_entries(ordered_store, page_size, max_pages, visit)
+  local pages = ordered_store:GetSortedAsync(false, page_size)
   if pages == nil then
     error("ordered_pages_unavailable")
   end
-  local entries = {}
-  while true do
+  for page_number = 1, max_pages do
     local page = pages:GetCurrentPage()
     if type(page) ~= "table" then
       error("ordered_page_invalid")
     end
     for i = 1, #page do
       local item = page[i]
-      if type(item) == "table" then
-        entries[#entries + 1] = {
-          account_id = item.Key,
-          value = item.Value,
-        }
+      if type(item) == "table" and visit(item.Key, item.Value) then
+        return true
       end
     end
     if pages.IsFinished then
-      break
+      return true
     end
-    local advanced = pages:AdvanceToNextPageAsync()
-    if not advanced then
-      break
+    if page_number < max_pages and not pages:AdvanceToNextPageAsync() then
+      error("ordered_page_advance_failed")
     end
   end
-  return entries
+  return false
 end
 
 local function build_ordered_port(ordered_store)
@@ -466,17 +583,18 @@ local function build_ordered_port(ordered_store)
       end
       return true, version_or_err, nil
     end,
-    list_async = function(ascending, page_size)
-      local ok, entries_or_err = pcall(
-        read_ordered_entries,
+    list_async = function(page_size, max_pages, visit)
+      local ok, complete_or_err = pcall(
+        visit_ordered_entries,
         ordered_store,
-        ascending,
-        page_size
+        page_size,
+        max_pages,
+        visit
       )
       if not ok then
-        return false, nil, tostring(entries_or_err)
+        return false, nil, tostring(complete_or_err)
       end
-      return true, entries_or_err, nil
+      return true, complete_or_err, nil
     end,
   }
 end
@@ -569,6 +687,9 @@ end
 local function cleanup_session_player(session, account_id)
   detach_player_connections(session, account_id)
   session.players[account_id] = nil
+  for _, state in pairs(session.leaderboards) do
+    state.waiting[account_id] = nil
+  end
   remove_player_order(session, account_id)
   if session.runtime ~= nil then
     session.runtime:leave(account_id)
@@ -961,7 +1082,19 @@ function Host.mount()
     outbound = {},
     connections = {},
     gm_seq = 0,
+    leaderboards = {},
+    leaderboard_time_s = 0,
   }
+  for _, board in ipairs(LEADERBOARD_BOARDS) do
+    session.leaderboards[board] = {
+      dirty = false,
+      in_flight = false,
+      refresh_after_s = 0,
+      last_version = 0,
+      waiting = {},
+      forced_limits = {},
+    }
+  end
   local purchase = Purchase.new({
     persistence = persistence,
     commerce = build_commerce_port(commodity_service),
@@ -1048,19 +1181,18 @@ function Host.mount()
       return session.players[account_id] ~= nil
     end,
     on_boards_changed = function(boards)
-      for i = 1, #boards do
-        if active_session ~= session then
-          return
-        end
-        push_leaderboard_snapshot(session, boards[i], nil, nil)
-      end
+      leaderboard_boards_changed(session, boards)
     end,
     on_player_spawn = function(account_id)
       if active_session ~= session then
         return
       end
-      push_leaderboard_snapshot(session, Protocol.LEADERBOARD_BOARDS.KILLS, nil, account_id)
-      push_leaderboard_snapshot(session, Protocol.LEADERBOARD_BOARDS.REVIVES, nil, account_id)
+      for _, board in ipairs(LEADERBOARD_BOARDS) do
+        if active_session ~= session then
+          return
+        end
+        send_spawn_leaderboard(session, board, account_id)
+      end
     end,
   })
   runtime:bind_event_observer(function(events)
@@ -1193,7 +1325,15 @@ function Host.mount()
       if active_session ~= session then
         return
       end
+      if is_finite_number(delta_seconds) and delta_seconds > 0 then
+        session.leaderboard_time_s = session.leaderboard_time_s + delta_seconds
+      end
       runtime:advance(delta_seconds)
+      if active_session == session then
+        for _, board in ipairs(LEADERBOARD_BOARDS) do
+          flush_leaderboard(session, board, false)
+        end
+      end
     end)
 
   if not connected then
@@ -1271,7 +1411,9 @@ function Host.retry_pending_leaderboards()
     return false, "not_mounted"
   end
   return run_spawned(session.task_service, function()
-    return session.persistence:retry_pending_leaderboards()
+    local ok, err, changed_boards = session.persistence:retry_pending_leaderboards()
+    leaderboard_boards_changed(session, changed_boards)
+    return ok, err
   end)
 end
 
@@ -1283,10 +1425,25 @@ function Host.refresh_leaderboard(board, limit)
   if session == nil then
     return false, nil, "not_mounted"
   end
+  local state = session.leaderboards[board]
+  if state == nil then
+    return false, nil, "unknown_leaderboard"
+  end
+  if limit ~= nil and (math.type(limit) ~= "integer" or limit < 1) then
+    return false, nil, "invalid_leaderboard_limit"
+  end
+  if limit == nil or limit >= MAX_LEADERBOARD_ENTRIES then
+    limit = nil
+  end
+  if state.in_flight then
+    state.forced_limits[#state.forced_limits + 1] = { limit = limit }
+    return true, nil, nil
+  end
+  state.in_flight = true
   local completed = false
   local result_ok, result_message, result_err = false, nil, nil
   local function task_fn()
-    result_ok, result_message, result_err = push_leaderboard_snapshot(session, board, limit, nil)
+    result_ok, result_message, result_err = run_leaderboard_refresh(session, board, state, limit, true)
     completed = true
   end
   if session.task_service ~= nil and session.task_service.Spawn ~= nil then

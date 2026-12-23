@@ -14,6 +14,19 @@ local WALL_COLLISION_MARGIN_S = 10
 
 local make_account_record = HostTestHelpers.make_account_record
 local find_snake_by_account = HostTestHelpers.find_snake_by_account
+local KILLS_BOARD = Protocol.LEADERBOARD_BOARDS.KILLS
+local REVIVES_BOARD = Protocol.LEADERBOARD_BOARDS.REVIVES
+local LEADERBOARD_META_KEY = "__snake_leaderboard_meta__"
+
+local function count_store_calls(store, op, key)
+  local count = 0
+  for _, call in ipairs(store.calls) do
+    if call.op == op and (key == nil or call.key == key) then
+      count = count + 1
+    end
+  end
+  return count
+end
 
 local function send_command(fake, message)
   local wire = assert(Protocol.encode(message))
@@ -22,6 +35,43 @@ end
 
 local function send_command_as(fake, player, message)
   HostTestHelpers.send_command_as(fake, player, message)
+end
+
+local function spawn_board_player(fake, player)
+  fake:add_player(player)
+  send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+    request_id = "board-enter",
+  }))
+  send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+    request_id = "board-color",
+    color_index = 1,
+  }))
+end
+
+local function player_leaderboards(fake)
+  local by_player = {}
+  for _, outbound in ipairs(fake:outbound(Protocol.CHANNELS.LEADERBOARD)) do
+    if outbound.player ~= nil then
+      local message = assert(Protocol.decode(outbound.payload))
+      local boards = by_player[outbound.player] or {}
+      boards[message.board] = message
+      by_player[outbound.player] = boards
+    end
+  end
+  return by_player
+end
+
+local function leaderboard_broadcasts(fake, board)
+  local messages = {}
+  for _, outbound in ipairs(fake:outbound(Protocol.CHANNELS.LEADERBOARD)) do
+    if outbound.broadcast then
+      local message = assert(Protocol.decode(outbound.payload))
+      if message.board == board then
+        messages[#messages + 1] = message
+      end
+    end
+  end
+  return messages
 end
 
 local function latest_snapshot_for(fake, player)
@@ -427,6 +477,146 @@ describe("server.gate Host 持久化与商业化集成", function()
     local platform_ok, _, platform_err = ServerApp.Host.refresh_leaderboard("contribution")
     assert.is_false(platform_ok)
     assert.are.equal("unknown_leaderboard", platform_err)
+  end)
+
+  it("榜单普通边界及时停页并处理两千条中的跨页同分", function()
+    local store = fake:ordered_store("snake_kills")
+    store.reverse_ties = true
+    for index = 1, 2000 do
+      store.data[("acc-%04d"):format(index)] = 3000 - index
+    end
+    assert.is_true(ServerApp.Host.mount())
+
+    local limit = 100
+    local expected = {}
+    for rank = 1, limit do
+      expected[rank] = { rank = rank, account_id = ("acc-%04d"):format(rank), value = 3000 - rank }
+    end
+    local ok, message, err = ServerApp.Host.refresh_leaderboard(KILLS_BOARD, limit)
+    assert.is_true(ok, err)
+    assert.are.same(expected, message.entries)
+    local page_size = store.calls[1].value.page_size
+    assert.are.equal(math.ceil(limit / page_size) + 1, count_store_calls(store, "GetCurrentPage"))
+
+    for index = 99, 225 do
+      store.data[("acc-%04d"):format(index)] = 2901
+    end
+    expected[100].value = 2901
+    local before = count_store_calls(store, "GetCurrentPage")
+    local tied_ok, tied, tied_err = ServerApp.Host.refresh_leaderboard(KILLS_BOARD, limit)
+    assert.is_true(tied_ok, tied_err)
+    assert.are.same(expected, tied.entries)
+    assert.are.equal(3, count_store_calls(store, "GetCurrentPage") - before)
+  end)
+
+  it("榜单翻页硬上限覆盖两千条全同分，超过预算时不广播未证实排名", function()
+    local store = fake:ordered_store("snake_kills")
+    store.reverse_ties = true
+    for index = 1, 2000 do
+      store.data[("acc-%05d"):format(index)] = 7
+    end
+    assert.is_true(ServerApp.Host.mount())
+    local ok, message, err = ServerApp.Host.refresh_leaderboard(KILLS_BOARD, 2)
+    assert.is_true(ok, err)
+    assert.are.same({
+      { rank = 1, account_id = "acc-00001", value = 7 },
+      { rank = 2, account_id = "acc-00002", value = 7 },
+    }, message.entries)
+    assert.are.equal(20, count_store_calls(store, "GetCurrentPage"))
+
+    for index = 2001, 7000 do
+      store.data[("acc-%05d"):format(index)] = 7
+    end
+    local before = count_store_calls(store, "GetCurrentPage")
+    local rejected, unavailable, cap_err = ServerApp.Host.refresh_leaderboard(KILLS_BOARD, 2)
+    assert.is_false(rejected)
+    assert.is_nil(unavailable)
+    assert.are.equal("ordered_page_limit_exceeded", cap_err)
+    assert.are.equal(64, count_store_calls(store, "GetCurrentPage") - before)
+    assert.are.equal(2, count_store_calls(store, "GetSortedAsync"))
+    assert.are.equal(1, #fake:outbound(Protocol.CHANNELS.LEADERBOARD))
+  end)
+
+  it("百人出生共享在途榜单读取和缓存报文，昵称更新不读库", function()
+    local kills_store = fake:ordered_store("snake_kills")
+    local revives_store = fake:ordered_store("snake_revives")
+    local account_store = fake:account_store()
+    kills_store.data["board-001"] = 9
+    revives_store.data["offline"] = 4
+    assert.is_true(ServerApp.Host.mount())
+
+    local suspended
+    fake.task_service.Spawn = function(_, fn)
+      local task = coroutine.create(fn)
+      assert(coroutine.resume(task))
+      if coroutine.status(task) == "suspended" then
+        assert.is_nil(suspended)
+        suspended = task
+      end
+      return true
+    end
+    kills_store.on_call = function(op)
+      if op == "GetCurrentPage" then
+        kills_store.on_call = nil
+        coroutine.yield()
+      end
+    end
+
+    local players = {}
+    for index = 1, 100 do
+      local player = fake:make_player(("board-%03d"):format(index))
+      players[index] = player
+      if index == 1 then
+        player.Name = "初\n始"
+      end
+      spawn_board_player(fake, player)
+      if index % 10 == 0 then
+        fake:advance_time(FIXED_STEP_S)
+      end
+    end
+    assert.is_not_nil(suspended)
+    assert.are.equal(1, count_store_calls(kills_store, "GetSortedAsync"))
+    assert(coroutine.resume(suspended))
+    assert.are.equal("dead", coroutine.status(suspended))
+    assert.is_true(10 * FIXED_STEP_S < ServerApp.Host.LEADERBOARD.CACHE_TTL_S)
+
+    local by_player = player_leaderboards(fake)
+    local kills_seq = by_player[players[1]][KILLS_BOARD].seq
+    local revives_seq = by_player[players[1]][REVIVES_BOARD].seq
+    for _, player in ipairs(players) do
+      local boards = assert(by_player[player])
+      assert.are.equal(kills_seq, boards[KILLS_BOARD].seq)
+      assert.are.equal(revives_seq, boards[REVIVES_BOARD].seq)
+      assert.are.same({ { rank = 1, account_id = "board-001", value = 9, display_name = "初始" } },
+        boards[KILLS_BOARD].entries)
+      assert.are.same({ { rank = 1, account_id = "offline", value = 4 } }, boards[REVIVES_BOARD].entries)
+    end
+    assert.are.equal(200, #fake:outbound(Protocol.CHANNELS.LEADERBOARD))
+    assert.are.equal(1, count_store_calls(kills_store, "GetSortedAsync"))
+    assert.are.equal(1, count_store_calls(revives_store, "GetSortedAsync"))
+    assert.are.equal(2, count_store_calls(account_store, "GetAsync", LEADERBOARD_META_KEY))
+
+    fake:remove_player(players[100])
+    players[1].Name = "新\t昵称"
+    local newcomer = fake:make_player("board-newcomer")
+    spawn_board_player(fake, newcomer)
+    fake:advance_time(FIXED_STEP_S)
+    local renamed = player_leaderboards(fake)[newcomer][KILLS_BOARD]
+    assert.are.equal("新昵称", renamed.entries[1].display_name)
+    assert.is_true(renamed.seq > kills_seq)
+    assert.are.equal(1, count_store_calls(kills_store, "GetSortedAsync"))
+    assert.are.equal(2, count_store_calls(account_store, "GetAsync", LEADERBOARD_META_KEY))
+
+    fake:remove_player(players[1])
+    fake:remove_player(players[99])
+    kills_store.data["board-001"] = 10
+    fake:advance_time(ServerApp.Host.LEADERBOARD.CACHE_TTL_S + FIXED_STEP_S)
+    local later = fake:make_player("board-later")
+    spawn_board_player(fake, later)
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.same({ { rank = 1, account_id = "board-001", value = 10 } },
+      player_leaderboards(fake)[later][KILLS_BOARD].entries)
+    assert.are.equal(2, count_store_calls(kills_store, "GetSortedAsync"))
   end)
 
   it("榜单投影失败记录错误并可经 Host 幂等补写且数据版本只推进一次", function()
@@ -1256,7 +1446,7 @@ describe("server.gate Host 持久化与商业化集成", function()
     }, latest_by_board.kills.entries)
   end)
 
-  it("复活增量写入后在原榜单事务任务内自动广播最新复活榜且不嵌套 Spawn", function()
+  it("空闲复活榜在首次增量落库后立即广播", function()
     local account_store = fake:account_store()
     local revives_store = fake:ordered_store("snake_revives")
     account_store.data["acc-1"] = make_account_record(
@@ -1292,21 +1482,13 @@ describe("server.gate Host 持久化与商业化集成", function()
     }))
     fake.commodity_service:complete_purchase("paradise_coin_revive", 1, player)
 
-    local base_spawn = fake.task_service.Spawn
-    local spawn_calls = 0
-    fake.task_service.Spawn = function(service, fn)
-      spawn_calls = spawn_calls + 1
-      return base_spawn(service, fn)
-    end
     tasks.pause()
     fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(1, tasks.pending_count())
-    assert.are.equal(1, spawn_calls)
+    assert.are.equal(0, #messages)
 
     tasks.resume()
-    assert.are.equal(1, tasks.flush())
-    assert.are.equal(1, spawn_calls, "榜单广播必须复用当前事务任务而不是嵌套 Spawn")
-    assert.is_true(#messages > 0, "复活增量落库后应自动收到复活榜推送")
+    tasks.flush()
+    assert.are.equal(1, #messages, "复活增量落库后应立即收到复活榜广播")
     assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
     local last_message = messages[#messages]
     assert.is_string(assert(Protocol.encode(last_message)))
@@ -1316,6 +1498,117 @@ describe("server.gate Host 持久化与商业化集成", function()
       { rank = 1, account_id = "acc-other", value = 5 },
       { rank = 2, account_id = "acc-1", value = 1 },
     }, last_message.entries)
+  end)
+
+  it("二十次复活写榜在冷却窗口合批且末次读取保持单飞", function()
+    local board = Protocol.LEADERBOARD_BOARDS.REVIVES
+    local store = fake:ordered_store("snake_revives")
+    local account_store = fake:account_store()
+    local players = {}
+    assert.is_true(ServerApp.Host.mount())
+    for index = 1, 21 do
+      local player = fake:make_player(("reviver-%02d"):format(index))
+      players[index] = player
+      spawn_board_player(fake, player)
+    end
+    wait_until_revive_waiting(fake, players)
+    local remaining_ticks = 0
+    for _, player in ipairs(players) do
+      local waiting = latest_snapshot_for(fake, player).local_player.revive
+      remaining_ticks = math.max(remaining_ticks, waiting.remaining_ticks)
+    end
+    fake:advance_time(remaining_ticks * FIXED_STEP_S)
+    assert.is_true(ServerApp.Host.refresh_leaderboard(KILLS_BOARD))
+
+    local function revive(index)
+      send_command_as(fake, players[index], Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+        request_id = "board-revive",
+        mode = Protocol.REVIVE_MODES.FREE,
+      }))
+    end
+    local read_start = count_store_calls(store, "GetSortedAsync")
+    local meta_start = count_store_calls(account_store, "GetAsync", LEADERBOARD_META_KEY)
+    revive(1)
+    fake:advance_time(FIXED_STEP_S)
+    local first = leaderboard_broadcasts(fake, board)
+    assert.are.equal(1, #first)
+    assert.are.equal(1, first[1].data_version)
+    assert.are.same({ { rank = 1, account_id = "reviver-01", value = 1 } }, first[1].entries)
+
+    for index = 2, 20 do
+      revive(index)
+      if index % 2 == 1 or index == 20 then
+        fake:advance_time(FIXED_STEP_S)
+      end
+    end
+    assert.are.equal(1, #leaderboard_broadcasts(fake, board))
+    assert.are.equal(1, count_store_calls(store, "GetSortedAsync") - read_start)
+    for index = 1, 20 do
+      assert.are.equal(1, store.data[players[index].UserId])
+    end
+
+    local newcomer = fake:make_player("revive-newcomer")
+    spawn_board_player(fake, newcomer)
+    fake:advance_time(FIXED_STEP_S)
+    local on_spawn = player_leaderboards(fake)[newcomer][board]
+    assert.are.equal(1, on_spawn.data_version)
+    assert.are.same(first[1].entries, on_spawn.entries)
+
+    local suspended
+    local base_spawn = fake.task_service.Spawn
+    fake.task_service.Spawn = function(_, fn)
+      local task = coroutine.create(fn)
+      assert(coroutine.resume(task))
+      if coroutine.status(task) == "suspended" then
+        assert.is_nil(suspended)
+        suspended = task
+      end
+      return true
+    end
+    store.on_call = function(op)
+      if op == "GetCurrentPage" then
+        store.on_call = nil
+        coroutine.yield()
+      end
+    end
+    local cooldown = ServerApp.Host.LEADERBOARD.REFRESH_COOLDOWN_S
+    fake:advance_time(cooldown)
+    assert.is_not_nil(suspended)
+    revive(21)
+    fake:advance_time(cooldown)
+    assert.are.equal(1, store.data[players[21].UserId])
+    assert.are.equal(1, #leaderboard_broadcasts(fake, board))
+    assert.are.equal(2, count_store_calls(store, "GetSortedAsync") - read_start)
+    assert(coroutine.resume(suspended))
+    assert.are.equal("dead", coroutine.status(suspended))
+    fake.task_service.Spawn = base_spawn
+
+    local batches = leaderboard_broadcasts(fake, board)
+    assert.are.equal(2, #batches)
+    assert.are.equal(20, batches[2].data_version)
+    assert.is_true(batches[2].data_version > on_spawn.data_version)
+    local expected = {}
+    for rank = 1, 20 do
+      expected[rank] = { rank = rank, account_id = players[rank].UserId, value = 1 }
+    end
+    assert.are.same(expected, batches[2].entries)
+    assert.are.equal(2, count_store_calls(account_store, "GetAsync", LEADERBOARD_META_KEY) - meta_start)
+
+    fake:advance_time(cooldown + FIXED_STEP_S)
+    local after_in_flight = leaderboard_broadcasts(fake, board)
+    assert.are.equal(3, #after_in_flight)
+    assert.are.equal(21, after_in_flight[3].data_version)
+    expected[21] = { rank = 21, account_id = players[21].UserId, value = 1 }
+    assert.are.same(expected, after_in_flight[3].entries)
+    assert.are.equal(3, count_store_calls(store, "GetSortedAsync") - read_start)
+
+    store.data["external"] = 9
+    local force_ok, force_message, force_err = ServerApp.Host.refresh_leaderboard(board)
+    assert.is_true(force_ok, force_err)
+    assert.are.equal(21, force_message.data_version)
+    assert.are.same({ rank = 1, account_id = "external", value = 9 }, force_message.entries[1])
+    assert.are.equal(4, #leaderboard_broadcasts(fake, board))
+    assert.are.equal(4, count_store_calls(store, "GetSortedAsync") - read_start)
   end)
 end)
 

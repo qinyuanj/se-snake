@@ -13,6 +13,7 @@ local SCHEMA_VERSION = 2
 local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 -- OrderedDataStore:GetSortedAsync 的 pageSize 平台上限为 100。
 local ORDERED_STORE_PAGE_SIZE = 100
+local ORDERED_STORE_MAX_PAGES = 64
 -- 复用账号 DataStore 保存榜单数据版本与去重记录，不另建存储集合。
 local LEADERBOARD_META_KEY = "__snake_leaderboard_meta__"
 local LEADERBOARD_META_SCHEMA_VERSION = 1
@@ -780,6 +781,7 @@ function Persistence:_clear_pending_leaderboard_delta(account_id, delta_id)
 end
 
 function Persistence:retry_pending_leaderboards()
+  local changed_boards = {}
   ---@type string[]
   local keys = {}
   for key in pairs(self._pending_leaderboard_deltas) do
@@ -793,11 +795,12 @@ function Persistence:retry_pending_leaderboards()
     if entry ~= nil then
       local ok, _, err = self:record_leaderboard_delta(entry.board, entry.account_id, entry.delta, entry.delta_id)
       if not ok then
-        return false, err
+        return false, err, changed_boards
       end
+      changed_boards[#changed_boards + 1] = entry.board
     end
   end
-  return true, nil
+  return true, nil, changed_boards
 end
 
 -- 先以账号 DataStore 为真源累加计数，再把最新整数投影写入 OrderedDataStore（非跨库原子）。
@@ -915,41 +918,41 @@ function Persistence:read_leaderboard(board, limit)
     )
     return false, nil, "ordered_store_read_unavailable"
   end
-  local read_ok, raw_entries, read_err = self:_with_retry(
+  local meta_ok, meta, meta_err = self:_read_leaderboard_meta(true)
+  if not meta_ok then
+    return false, nil, meta_err
+  end
+  local entries = {}
+  local read_ok, complete, read_err = self:_with_retry(
     "ordered_get_sorted",
     nil,
     board,
     function()
-      return store.list_async(false, ORDERED_STORE_PAGE_SIZE)
+      entries = {}
+      local boundary_value
+      return store.list_async(ORDERED_STORE_PAGE_SIZE, ORDERED_STORE_MAX_PAGES, function(account_id, value)
+        if math.type(value) ~= "integer" then
+          return false
+        end
+        if boundary_value ~= nil and value < boundary_value then
+          return true
+        end
+        if valid_account_id(account_id) and value >= 0 and value <= MAX_SCORE then
+          entries[#entries + 1] = { account_id = account_id, value = value }
+          if #entries == limit then
+            boundary_value = value
+          end
+        end
+        return false
+      end)
     end
   )
   if not read_ok then
     return false, nil, read_err
   end
-  if type(raw_entries) ~= "table" then
-    self:_record_error("ordered_get_sorted", nil, board, 1, 1, "invalid_ordered_entries")
-    return false, nil, "invalid_ordered_entries"
-  end
-  local entries = {}
-  for i = 1, #raw_entries do
-    local raw = raw_entries[i]
-    if type(raw) == "table" then
-      local account_id = raw.account_id or raw.Key or raw.key
-      local value = raw.value
-      if value == nil then
-        value = raw.Value
-      end
-      if valid_account_id(account_id)
-        and math.type(value) == "integer"
-        and value >= 0
-        and value <= MAX_SCORE
-      then
-        entries[#entries + 1] = {
-          account_id = account_id,
-          value = value,
-        }
-      end
-    end
+  if not complete then
+    self:_record_error("ordered_get_sorted", nil, board, 1, 1, "ordered_page_limit_exceeded")
+    return false, nil, "ordered_page_limit_exceeded"
   end
   -- 真实 OrderedDataStore 不保证同分稳定顺序，必须在应用层按数值降序、账号 ID 升序重排。
   table.sort(entries, function(left, right)
@@ -958,19 +961,11 @@ function Persistence:read_leaderboard(board, limit)
     end
     return left.account_id < right.account_id
   end)
-  if #entries > limit then
-    local trimmed = {}
-    for i = 1, limit do
-      trimmed[i] = entries[i]
-    end
-    entries = trimmed
+  for i = #entries, limit + 1, -1 do
+    entries[i] = nil
   end
   for i = 1, #entries do
     entries[i].rank = i
-  end
-  local meta_ok, meta, meta_err = self:_read_leaderboard_meta(true)
-  if not meta_ok then
-    return false, nil, meta_err
   end
   return true, {
     board = board,

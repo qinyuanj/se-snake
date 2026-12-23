@@ -203,7 +203,10 @@ function FakeDataStore:GetSortedAsync(ascending, page_size, min_value, max_value
   end
   local pages = {}
   pages.IsFinished = total <= limit
-  pages.GetCurrentPage = current_page
+  pages.GetCurrentPage = function()
+    self:_record("GetCurrentPage", "", nil)
+    return current_page()
+  end
   pages.AdvanceToNextPageAsync = function()
     if pages.IsFinished then
       return false

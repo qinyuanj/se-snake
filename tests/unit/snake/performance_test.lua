@@ -441,6 +441,81 @@ describe("满员性能与热路径契约", function()
     )
   end)
 
+  it("三头同拍互撞结算边界拍复用预分配缓冲，零新增堆分配并产出完整事件", function()
+    local Helpers = require("tests.support.arena_test_helpers")
+    local collision_tick = 95
+    local spawns = {
+      Helpers.spawn_for_position_at("acc-a", 0, 0, 0, collision_tick),
+      Helpers.spawn_for_position_at("acc-b", 0.3, 0.8, -math.pi / 2, collision_tick),
+      Helpers.spawn_for_position_at("acc-c", -0.1, -0.8, math.pi / 2, collision_tick),
+    }
+    local function new_cluster_sim()
+      local sim = Core.Simulation.new({
+        rng = FakeRng.new({
+          unit_values = {
+            Helpers.unit_for_heading(spawns[1].heading_rad),
+            Helpers.unit_for_spawn_x(spawns[1].x_m),
+            Helpers.unit_for_spawn_y(spawns[1].y_m),
+            Helpers.unit_for_heading(spawns[2].heading_rad),
+            Helpers.unit_for_spawn_x(spawns[2].x_m),
+            Helpers.unit_for_spawn_y(spawns[2].y_m),
+            Helpers.unit_for_heading(spawns[3].heading_rad),
+            Helpers.unit_for_spawn_x(spawns[3].x_m),
+            Helpers.unit_for_spawn_y(spawns[3].y_m),
+          },
+          unit_default = 0.0,
+          int_default = 1,
+        }),
+        npc_enabled = false,
+      })
+      for index, account_id in ipairs({ "acc-a", "acc-b", "acc-c" }) do
+        assert(sim:submit(account_id, enter_room_message(1, account_id .. "-enter"), 1))
+        assert(sim:submit(account_id, select_color_message(2, account_id .. "-color", index), 1))
+      end
+      assert(sim:step() == 1)
+      sim:drain_events()
+      for tick = 2, collision_tick - 1 do
+        assert(sim:step() == tick)
+        sim:drain_events()
+      end
+      assert.are.equal(3, #sim:snapshot().snakes)
+      return sim
+    end
+
+    for _ = 1, 3 do
+      local warmup_sim = new_cluster_sim()
+      assert(warmup_sim:step() == collision_tick)
+      warmup_sim:drain_events()
+    end
+
+    local total_delta_kb = 0
+    for _ = 1, 4 do
+      local sim = new_cluster_sim()
+      collectgarbage("collect")
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before_kb = heap_kb()
+      assert(sim:step() == collision_tick)
+      local delta_kb = heap_kb() - before_kb
+      collectgarbage("restart")
+      total_delta_kb = total_delta_kb + delta_kb
+
+      local counts = {}
+      for _, event in ipairs(sim:drain_events()) do
+        counts[event.event_type] = (counts[event.event_type] or 0) + 1
+      end
+      assert.are.equal(3, counts[Protocol.EVENT_TYPES.DEATH])
+      assert.are.equal(3, counts[Protocol.EVENT_TYPES.KILL])
+      assert.are.equal(3, counts[Protocol.EVENT_TYPES.LEADERBOARD_DELTA])
+      assert.are.equal(3, counts[Protocol.EVENT_TYPES.DROP])
+      assert.are.same({}, sim:snapshot().snakes)
+    end
+    assert.is_true(
+      total_delta_kb <= 0.5,
+      "三头同拍互撞结算拍累计堆增长应接近 0 KB，实际 " .. tostring(total_delta_kb) .. " KB"
+    )
+  end)
+
   it("NPC 决策热路径在满员拾取物与放置物场景稳态零新增堆分配", function()
     local room = FullRoom.new({ npc_count = 20 })
     for _ = 1, 30 do
@@ -480,6 +555,10 @@ describe("满员性能与热路径契约", function()
     assert.are.equal(Protocol.LIMITS.MAX_PLACED, #grid.placed_next)
     assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.candidate_stamp)
     assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.candidate_slots)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.head_death_flag)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.head_best_distance_sq)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.head_best_killer_id)
+    assert.are.equal(Protocol.LIMITS.MAX_SNAKES, #grid.head_best_killer_slot)
     for i = 1, state.snake_capacity do
       local snake = state.snakes[i]
       assert.is_not_nil(snake.segment_grid_next)

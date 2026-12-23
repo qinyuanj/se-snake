@@ -27,6 +27,10 @@ local CANDIDATE_TOKEN_LIMIT = 1000000000
 ---@field placed_next integer[]
 ---@field candidate_stamp integer[]
 ---@field candidate_slots integer[]
+---@field head_death_flag boolean[]
+---@field head_best_distance_sq number[]
+---@field head_best_killer_id integer[]
+---@field head_best_killer_slot integer[]
 ---@field perimeter_cells integer[]
 ---@field candidate_token integer
 ---@field candidate_count integer
@@ -100,6 +104,10 @@ function SpatialGrid.new()
     placed_next = zero_array(MAX_PLACED),
     candidate_stamp = zero_array(MAX_SNAKES),
     candidate_slots = zero_array(MAX_SNAKES),
+    head_death_flag = zero_array(MAX_SNAKES),
+    head_best_distance_sq = zero_array(MAX_SNAKES),
+    head_best_killer_id = zero_array(MAX_SNAKES),
+    head_best_killer_slot = zero_array(MAX_SNAKES),
     perimeter_cells = zero_array(CELL_COUNT),
     candidate_token = 0,
     candidate_count = 0,
