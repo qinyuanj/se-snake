@@ -15,7 +15,7 @@
 - **双引擎同一语义与同一计数**：`fast_runner` 与 `busted` 共用真实 `luassert`（`tests/native/helper.lua` 固定同一断言实例）。交付前全量分别运行 `lua tools/cli.lua test full --no-cache --compact` 与 `busted --run=full`，两边必须零 failure/error/pending 且 successes 总数完全一致。
 - **只读代理与 `luassert`**：原始键为空、`__metatable=false` 的只读代理不能直接靠 `next` 或未包装的深比较判等，否则 `are.same({}, proxy)` 会空转；比较前使用 `tests/native/helper.lua` 的物化语义，禁止 `nil == nil` 自证。`__pairs` 不得返回 `next, backing, nil` 泄漏底表；需要检查 `pairs` 返回的 `state` 为 table 时，只能用普通赋值配 `pcall` 探测写入是否报错或未生效，禁止用 `rawset` 绕过 `__newindex`，并断言枚举与代理无残留污染。
 - **公开运维 API 不是测试观察后门**：`server/gate/api.lua` 的 `Host` 中，`load_account`、`retry_pending_purchase`、`retry_pending_leaderboards`、`refresh_leaderboard` 与 `get_account_status`、`get_account_errors` 是面向运维的公开 API（对应 open issue #61 User Story 9），承载档案重载、待决购买/榜单幂等补写、榜单广播刷新与排障状态/错误副本查询，予以保留。判断接缝去留看其公开运维/宿主职责与文档契约，不能只看当前非测试 Lua 直调数；纯测试观察仍只能走公开只读快照或宿主端口，不得借机暴露内部可变表。
-- **变异与控制证明**：新增或恢复关键契约、修复空转断言以及拆除测试接缝后，必须对生产属主做一次非等价变异，确认目标 keeper 真实变红，再逐字节恢复并用 SHA-256 校验一致。选择变异时注意量化语义（例如布局 `round4` 实际按 4 像素栅格取整，`+1` 可能被量化回原值）；修产品缺陷还须保留修复/回退对照证明同一用例先红后绿。
+- **变异与控制证明**：新增或恢复关键契约、修复空转断言以及拆除测试接缝后，必须对生产属主做一次非等价变异，确认目标 keeper 真实变红，再逐字节恢复并用 SHA-256 校验一致。变异测试不能自动跑，执行前必须先向用户申请授权，获准后再跑。选择变异时注意量化语义（例如布局 `round4` 实际按 4 像素栅格取整，`+1` 可能被量化回原值）；修产品缺陷还须保留修复/回退对照证明同一用例先红后绿。
 
 ## Agent skills
 
