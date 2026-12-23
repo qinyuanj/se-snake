@@ -1,6 +1,17 @@
 -- 账号档案与榜单事务协作：统一状态门控、上下文同步和稳定增量身份。
 local Protocol = require("common.arena_messages.api").Protocol
+local Kernel = require("common.arena_rules.api")
 local Persistence = require("server.gate.persistence")
+
+local Config = Kernel.Config
+local CURRENCY_FIELD_BY_REVIVE_MODE = {
+  [Protocol.REVIVE_MODES.PARADISE_COIN] = "paradise_coins",
+  [Protocol.REVIVE_MODES.KEEP_REVIVE] = "gold_beans",
+}
+local CURRENCY_AMOUNT_BY_REVIVE_MODE = {
+  [Protocol.REVIVE_MODES.PARADISE_COIN] = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE,
+  [Protocol.REVIVE_MODES.KEEP_REVIVE] = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS,
+}
 
 local AccountTransactions = {}
 AccountTransactions.__index = AccountTransactions
@@ -89,15 +100,19 @@ function LeaderboardTransactions:_consume(events)
     return
   end
   local delta_ordinals = {}
+  local revive_modes = {}
   local changed_boards = nil
   for i = 1, #events do
     local event = events[i]
-    if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
+    if event.event_type == Protocol.EVENT_TYPES.REVIVE
+      and type(event.account_id) == "string"
+    then
+      revive_modes[event.account_id] = event.mode
+    elseif event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
       local account_id = event.account_id
       local board = event.board
       local delta = event.delta
       if type(account_id) == "string"
-        and self._is_player_online(account_id)
         and self._persistence:get_status(account_id) == Persistence.STATUS.LOADED
         and (board == Protocol.LEADERBOARD_BOARDS.KILLS
           or board == Protocol.LEADERBOARD_BOARDS.REVIVES)
@@ -117,12 +132,39 @@ function LeaderboardTransactions:_consume(events)
           .. account_id
           .. ":"
           .. tostring(ordinal)
-        local ok = self._persistence:record_leaderboard_delta(board, account_id, delta, delta_id)
-        if ok then
-          if changed_boards == nil then
-            changed_boards = {}
+        local currency_field = nil
+        local currency_amount = nil
+        if board == Protocol.LEADERBOARD_BOARDS.REVIVES then
+          local mode = revive_modes[account_id]
+          revive_modes[account_id] = nil
+          currency_field = CURRENCY_FIELD_BY_REVIVE_MODE[mode]
+          currency_amount = CURRENCY_AMOUNT_BY_REVIVE_MODE[mode]
+        end
+        if self._is_player_online(account_id) then
+          local ok = self._persistence:record_leaderboard_delta(
+            board,
+            account_id,
+            delta,
+            delta_id,
+            currency_field,
+            currency_amount
+          )
+          if ok then
+            if changed_boards == nil then
+              changed_boards = {}
+            end
+            changed_boards[board] = true
           end
-          changed_boards[board] = true
+        elseif board == Protocol.LEADERBOARD_BOARDS.REVIVES
+          and currency_field ~= nil
+          and currency_amount ~= nil
+        then
+          self._persistence:record_currency_spend(
+            account_id,
+            delta_id,
+            currency_field,
+            currency_amount
+          )
         end
       end
     end

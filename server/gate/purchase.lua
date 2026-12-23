@@ -8,13 +8,9 @@ local Transactions = require("server.gate.transactions")
 local Config = Kernel.Config
 local GOLD_BEANS = Protocol.CURRENCIES.GOLD_BEANS
 local REJECTION_REASONS = Protocol.REJECTION_REASONS
-local TIME_CARD_PRODUCT = Protocol.UPGRADES.REVIVE_TIME_CARD
 local DEFAULT_SHOW_TIME_S = 10
 local DEFAULT_MAX_ERRORS = 100
 local DEFAULT_MAX_TRACKED_RECEIPTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
-local TIME_CARD_REDUCTION_TICKS = assert(math.tointeger(
-  Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL * Config.TICK_RATE
-))
 
 local PHASE = {
   AWAITING_CHARGE = "awaiting_charge",
@@ -83,13 +79,6 @@ local function build_success_receipt(pending, next_balance, next_level, max_leve
     currency = GOLD_BEANS,
     balance = next_balance,
   }
-  if pending.product == TIME_CARD_PRODUCT and pending.quote.revive_remaining_ticks ~= nil then
-    local remaining = pending.quote.revive_remaining_ticks - TIME_CARD_REDUCTION_TICKS
-    if remaining < 0 then
-      remaining = 0
-    end
-    fields.revive_remaining_ticks = assert(math.tointeger(remaining))
-  end
   return fields
 end
 
@@ -452,32 +441,41 @@ function Purchase:_persist_and_commit(pending)
     self:_record_error("persist", pending.account_id, pending.request_id, pending.last_error)
     return false, pending.last_error
   end
-  local applied = self._arena:apply_purchase(pending.account_id, pending.product, pending.request_id)
-  if applied == nil or applied.ok ~= true then
-    local reason = applied ~= nil and applied.reason or "apply_failed"
-    pending.phase = PHASE.MANUAL_REVIEW
-    pending.last_error = reason
-    self:_record_error("apply_core", pending.account_id, pending.request_id, reason)
-    local rollback_ok, rollback_err = self:_rollback_committed_purchase(pending)
-    if not rollback_ok then
-      self:_record_error("apply_rollback", pending.account_id, pending.request_id, rollback_err)
-    else
-      self:_emit_receipt(
-        pending.player,
-        pending.account_id,
-        pending.request_id,
-        build_failure_receipt(
+  local current_quote = outcome.already_committed
+    and self._arena:validate_purchase(pending.account_id, pending.product)
+    or nil
+  local already_in_core = current_quote ~= nil
+    and current_quote.level ~= nil
+    and receipt.level ~= nil
+    and current_quote.level >= receipt.level
+  if not already_in_core then
+    local applied = self._arena:apply_purchase(pending.account_id, pending.product, pending.request_id)
+    if applied == nil or applied.ok ~= true then
+      local reason = applied ~= nil and applied.reason or "apply_failed"
+      pending.phase = PHASE.MANUAL_REVIEW
+      pending.last_error = reason
+      self:_record_error("apply_core", pending.account_id, pending.request_id, reason)
+      local rollback_ok, rollback_err = self:_rollback_committed_purchase(pending)
+      if not rollback_ok then
+        self:_record_error("apply_rollback", pending.account_id, pending.request_id, rollback_err)
+      else
+        self:_emit_receipt(
+          pending.player,
           pending.account_id,
           pending.request_id,
-          pending.quote,
-          reason
+          build_failure_receipt(
+            pending.account_id,
+            pending.request_id,
+            pending.quote,
+            reason
+          )
         )
-      )
+      end
+      return false, reason
     end
-    return false, reason
-  end
-  if applied.revive_remaining_ticks ~= nil then
     receipt.revive_remaining_ticks = applied.revive_remaining_ticks
+  else
+    receipt.revive_remaining_ticks = current_quote ~= nil and current_quote.revive_remaining_ticks or nil
   end
   local synced, sync_err = self._account_transactions:sync_context(pending.account_id)
   if not synced then

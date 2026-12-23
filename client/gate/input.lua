@@ -7,7 +7,6 @@ local TICK_EPSILON = 1e-9
 local DEFAULT_DEADZONE = 0.05
 local DIRECTION_CHANGE_EPSILON = 0.001
 local DEFAULT_CLIENT_ID = "local_client"
-local DEFAULT_REQUEST_PREFIX = "client"
 local REQUEST_ID_PATTERN = "^[A-Za-z0-9_%.:@%-]+$"
 local MAX_REQUEST_ID_BYTES = Protocol.LIMITS.MAX_REQUEST_ID_BYTES
 local MIN_COLOR_INDEX = Protocol.LIMITS.MIN_COLOR_INDEX
@@ -31,6 +30,7 @@ local UPGRADE_SET = build_value_set(Protocol.UPGRADES)
 ---@field _tick integer
 ---@field _elapsed_ticks number
 ---@field _seq integer
+---@field _request_prefix string
 ---@field _pending_direction boolean
 ---@field _pending_x number
 ---@field _pending_y number
@@ -40,6 +40,8 @@ local UPGRADE_SET = build_value_set(Protocol.UPGRADES)
 ---@field _direction_blocked_tick integer?
 local Input = {}
 Input.__index = Input
+
+local next_input_instance_id = 0
 
 Input.DIRECTION_DEADZONE = DEFAULT_DEADZONE
 Input.DIRECTION_CHANGE_EPSILON = DIRECTION_CHANGE_EPSILON
@@ -73,12 +75,20 @@ function Input.new(options)
   if send ~= nil and type(send) ~= "function" then
     error("Input.new 的 send 必须是函数", 2)
   end
+  next_input_instance_id = next_input_instance_id + 1
+  -- 持久化 processed_requests 跨会话去重，默认请求前缀须跨 Input 实例与客户端重进均不同。
+  local request_prefix = "c"
+    .. tostring(math.random(100000000, 999999999))
+    .. tostring(math.random(100000000, 999999999))
+    .. "-"
+    .. tostring(next_input_instance_id)
   return setmetatable({
     _send = send,
     _gate = Protocol.CommandGate.new(),
     _tick = 0,
     _elapsed_ticks = 0,
     _seq = 0,
+    _request_prefix = request_prefix,
     _pending_direction = false,
     _pending_x = 0,
     _pending_y = 0,
@@ -163,7 +173,7 @@ function Input:_submit_command(message_type, fields, request_tag, request_id)
       end
       fields.request_id = request_id
     else
-      fields.request_id = DEFAULT_REQUEST_PREFIX .. "-" .. request_tag .. "-" .. tostring(seq)
+      fields.request_id = self._request_prefix .. "-" .. request_tag .. "-" .. tostring(seq)
     end
   end
   local message, message_error = Protocol.new_message(message_type, seq, fields)
