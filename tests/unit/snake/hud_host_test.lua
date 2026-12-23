@@ -1,4 +1,5 @@
 local FakeHost = require("tests.support.fake_host")
+local Protocol = require("common.arena_messages.api").Protocol
 local ClientApp = require("client.gate.api")
 local UiKit = require("client.arena_panels.api")
 
@@ -26,6 +27,7 @@ local function install_fake_ui(fake, resolution)
   local ui = {
     root = root,
     created = {},
+    removed = 0,
     vector2_calls = 0,
   }
   local prev = {
@@ -54,8 +56,21 @@ local function install_fake_ui(fake, resolution)
       node.OnValueChanged = node.OnValueChanged or signal_stub()
       node.Position = node.Position or { x = 0, y = 0 }
       node.Size = node.Size or { x = 0, y = 0 }
-      ui.created[#ui.created + 1] = node
-      return node
+      node.RemoveFromParent = function()
+        node.Parent = nil
+        ui.removed = ui.removed + 1
+      end
+      local adapter = setmetatable({}, {
+        __index = node,
+        __newindex = function(_, key, value)
+          if ui.on_write ~= nil then
+            ui.on_write(node.Name, key, value)
+          end
+          node[key] = value
+        end,
+      })
+      ui.created[#ui.created + 1] = adapter
+      return adapter
     end,
   }
   _G.Vector2 = {
@@ -341,6 +356,98 @@ describe("client.gate Bootstrap HUD 宿主适配入口", function()
     assert.are.same({ x = 140, y = 172 }, status_time.Position)
     assert.are.same({ x = 112, y = 28 }, status_time.Size)
     assert.are.same({ x = 140, y = 12 }, protection_time.Position)
+  end)
+
+  it("工厂释放后拒绝创建节点和订阅，重复释放仍成功", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local factory = assert(ClientApp.Bootstrap.create_ui_factory())
+    local image = assert(factory:create_image("first"))
+    assert.are.equal(ui.root, ui.created[1].Parent)
+    assert.is_true(factory:dispose())
+    assert.is_nil(ui.created[1].Parent)
+    assert.error_matches(function() factory:create_image("second") end, "ui_factory_disposed$", 1, false)
+    assert.error_matches(function() image:on_click(function() end) end, "ui_factory_disposed$", 1, false)
+    assert.are.equal(1, #ui.created)
+    assert.is_true(factory:dispose())
+    assert.are.equal(1, ui.removed)
+  end)
+
+  it("初始 HUD 几何持续拒写时回滚全部节点", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local attempts = 0
+    ui.on_write = function(name, key)
+      if name == "hud_card_bg" and key == "Size" then
+        attempts = attempts + 1
+        error("宿主拒绝 Size")
+      end
+    end
+    local panel, err = ClientApp.Bootstrap.create_hud()
+    assert.is_true(attempts > 0)
+    assert.is_nil(panel)
+    assert.is_string(err)
+    assert.are.equal(35, #ui.created)
+    assert.are.equal(#ui.created, ui.removed)
+    for _, node in ipairs(ui.created) do
+      assert.is_nil(node.Parent)
+    end
+  end)
+
+  it("初始 HUD 几何瞬态拒写在构造返回前重试成功", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local attempts = 0
+    ui.on_write = function(name, key)
+      if name == "hud_card_bg" and key == "Size" then
+        attempts = attempts + 1
+        if attempts == 1 then
+          error("宿主暂时拒绝 Size")
+        end
+      end
+    end
+    local panel, err = ClientApp.Bootstrap.create_hud()
+    assert.is_not_nil(panel)
+    assert.is_nil(err)
+    assert.are.equal(2, attempts)
+    assert.are.equal(176, require_created(ui, "hud_card_bg").Size.x)
+    panel:dispose()
+  end)
+
+  it("HUD 积分 setter 重入显隐时当场隐藏所有节点", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    local hud = assert(ClientApp.Bootstrap.create_hud())
+    local snake = {
+      entity_id = 7, score = 10, held_skill = Protocol.SKILLS.INK_BOMB, buffs = { speed_boots_ticks = 30 },
+    }
+    local source = { local_entity_id = 7, snakes = { snake } }
+    hud:Update(source)
+    local names = {
+      "hud_card_bg", "stat_score_caption", "stat_score_value", "hud_skill_bg", "skill_caption", "skill_slot_bg",
+      "skill_name", "skill_icon", "hud_status_bg", "status_speed_boots_name", "status_speed_boots_time",
+      "status_speed_boots_icon",
+    }
+    for _, name in ipairs(names) do
+      assert.is_true(require_created(ui, name).Visible, name)
+    end
+    local observed = {}
+    ui.on_write = function(name, key, value)
+      if name == "stat_score_value" and key == "Text" and value == "99" then
+        hud:set_visible(false)
+        for index, target in ipairs(names) do
+          observed[index] = require_created(ui, target).Visible
+        end
+      end
+    end
+    snake.score = 99
+    hud:Update(source)
+    for index, name in ipairs(names) do
+      assert.is_false(observed[index], name)
+      assert.is_false(require_created(ui, name).Visible, name)
+    end
+    assert.are.equal("99", require_created(ui, "stat_score_value").Text)
+    hud:dispose()
   end)
 
   it("缺少 World 或 EuiManager 时安全返回 UI 不可用", function()

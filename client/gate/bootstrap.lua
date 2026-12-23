@@ -11,7 +11,7 @@ local Bootstrap = {}
 ---@type ClientBootstrapSession?
 local active_session = nil
 ---@type fun(session: ClientBootstrapSession)
-local flush_control = function(_session) end
+local flush_control
 
 local MODE_SELECT_COLOR = "SelectColor"
 local MODE_REVIVE_WAITING = "ReviveWaiting"
@@ -125,9 +125,8 @@ end
 
 ---@param cleanups ClientCleanup[]
 local function release_all(cleanups)
-  for index = #cleanups, 1, -1 do
-    local cleanup = cleanups[index]
-    cleanups[index] = nil
+  while #cleanups > 0 do
+    local cleanup = table.remove(cleanups)
     pcall(cleanup.release, cleanup.resource)
   end
 end
@@ -726,15 +725,20 @@ end
 ---@field _cleanups ClientCleanup[]
 ---@field _session ClientBootstrapSession?
 ---@field _disposed boolean?
----@field _standalone_tree SpokeTreeInstance?
----@field _flushing_panel boolean?
----@field flush_panel (fun(self: ClientEuiUiFactory))?
 ---@field _failed_writes table<any, table<string, { setter: function, args: table }>>
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
 
 function EuiUiFactory:connect(signal, callback)
-  return retain(self._cleanups, disconnect_local, safe_connect_client(signal, callback))
+  if self._disposed then
+    error("ui_factory_disposed", 2)
+  end
+  local connection = safe_connect_client(signal, callback)
+  if self._disposed then
+    disconnect_local(connection)
+    return nil
+  end
+  return retain(self._cleanups, disconnect_local, connection)
 end
 
 ---@param factory ClientEuiUiFactory
@@ -838,12 +842,19 @@ local function wrap_eui_button(factory, node, parent_adapter, stretch, initial)
 end
 
 function EuiUiFactory:_create_unit(unit_type, values)
+  if self._disposed then
+    error("ui_factory_disposed", 2)
+  end
   local world = self._world
   if world == nil or type(world.CreateUnit) ~= "function" then
     return nil
   end
   local ok, node = pcall(world.CreateUnit, world, unit_type, values)
   if not ok then
+    return nil
+  end
+  if self._disposed and node ~= nil then
+    dispose_node(node)
     return nil
   end
   return retain(self._cleanups, dispose_node, node)
@@ -984,9 +995,6 @@ function EuiUiFactory:set_layout_size(screen_width, screen_height)
 end
 
 function EuiUiFactory:dispose()
-  if self._disposed then
-    return true
-  end
   self._disposed = true
   if self._session ~= nil then
     self._session.ui_retries[self] = nil
@@ -996,29 +1004,9 @@ function EuiUiFactory:dispose()
   return true
 end
 
-local function project_standalone_panel(factory, tree)
-  if tree.fault ~= nil then
-    return
-  end
-  retry_factory_fields(factory)
-  if not factory._disposed and tree:has_pending() then
-    tree:flush()
-  end
-end
-
----@param self ClientEuiUiFactory
-local function flush_standalone_panel(self)
-  local tree = self._standalone_tree
-  if tree == nil or self._disposed or self._flushing_panel then
-    return
-  end
-  self._flushing_panel = true
-  local ok, err = pcall(project_standalone_panel, self, tree)
-  self._flushing_panel = false
-  if not ok or tree.fault ~= nil then
-    self:dispose()
-    error(tostring(tree.fault or err), 0)
-  end
+function EuiUiFactory:_retry_panel_writes()
+  retry_factory_fields(self)
+  return not self._disposed and next(self._failed_writes) == nil
 end
 
 local function set_mesh_with_default_skin(unit, mesh_id)
@@ -2747,7 +2735,9 @@ end
 
 local function layout_and_sync_panel(panel, session, width, height)
   if valid_resolution(width) and valid_resolution(height) then
-    panel:Relayout(width, height)
+    if not panel:Relayout(width, height) then
+      error("panel_layout_failed", 0)
+    end
   end
   if session ~= nil and session.arena_view ~= nil then
     panel:Update(session.arena_view:view())
@@ -2842,34 +2832,25 @@ local function create_panel(parent, create)
   end
   local ok, result = pcall(function()
     local panel = create(session, factory)
-    if panel.attach_spoke ~= nil then
-      local epoch = Spoke.LambdaEpoch.new(function(scope)
-        panel:attach_spoke(scope, true)
-      end)
-      local tree, fault = Spoke.SpokeTree.spawn_manual(epoch, nil, { rollback_on_error = true })
-      if fault ~= nil then
-        error(tostring(fault), 0)
-      end
-      factory._standalone_tree = tree
-      factory.flush_panel = flush_standalone_panel
-      retain(factory._cleanups, function(owner)
-        owner._standalone_tree = nil
-        tree:dispose()
-      end, factory)
+    if panel.dispose ~= nil then
+      retain(factory._cleanups, panel.dispose, panel)
     end
     if session ~= nil and active_session == session then
       retain(session.cleanups, EuiUiFactory.dispose, factory)
     end
     if session == nil or active_session == session then
       layout_and_sync_panel(panel, session, factory._layout.width, factory._layout.height)
-      if factory.flush_panel ~= nil then
-        factory:flush_panel()
+      if next(factory._failed_writes) ~= nil then
+        error("panel_sync_failed", 0)
       end
     end
     return panel
   end)
   if not ok then
     factory:dispose()
+    if session ~= nil and active_session ~= session then
+      return nil, "panel_disposed"
+    end
     return nil, tostring(result)
   end
   if session ~= nil and active_session == session and not factory._disposed then

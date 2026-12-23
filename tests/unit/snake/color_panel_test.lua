@@ -98,6 +98,29 @@ local function mount_panel(panel)
 end
 
 describe("client.arena_panels ColorPanel 进房选色面板", function()
+  it("原生选色构造链同步写入遮罩与提交反馈，释放后停止投影", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.ColorPanel.new(factory):Init()
+    local mask = factory.nodes.color_modal_mask
+    local button = factory.nodes.color_5_button
+    assert.is_true(panel:Relayout(1280, 720))
+    assert.are.same({ width = 1280, height = 720 }, mask.Size)
+    panel:Update(make_view(nil))
+    assert.is_true(mask.Visible)
+    assert.is_false(button.Disabled)
+    assert.is_true(panel:begin_select(5, "color-5"))
+    assert.is_true(button.Disabled)
+    assert.are.equal("已提交配色，等待服务端确认", factory.nodes.color_status.Text)
+    panel:dispose()
+    local layout_writes, visibility_writes = mask.set_size_calls, mask.set_visible_calls
+    panel:Relayout(720, 1280)
+    panel:Update(make_view(5))
+    panel:set_visible(false)
+    assert.is_false(panel:begin_select(6, "color-6"))
+    assert.are.equal(layout_writes, mask.set_size_calls)
+    assert.are.equal(visibility_writes, mask.set_visible_calls)
+  end)
+
   it("手动树冲刷选色提交、确认与画幅，同值跳过 setter", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.ColorPanel.new(factory):Init()

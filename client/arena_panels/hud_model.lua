@@ -258,6 +258,22 @@ local function update_states(model, snake)
   statuses[6]:set(math.max(0, buffs.protection_ticks or 0))
 end
 
+function HudModel:active_status_mask(memo)
+  local mask = 0
+  for index, state in ipairs(self._statuses) do
+    local value
+    if memo ~= nil then
+      value = memo:d(state)
+    else
+      value = state:now()
+    end
+    if value == true or (type(value) == "number" and value > 0) then
+      mask = mask | (1 << (index - 1))
+    end
+  end
+  return mask
+end
+
 function HudModel:attach_spoke(builder, project_stat, project_skill, project_status, project_status_mask)
   for index, state in ipairs(self._stats) do
     local format = assert(STAT_TEXT[index])
@@ -282,14 +298,7 @@ function HudModel:attach_spoke(builder, project_stat, project_skill, project_sta
     end))
   end
   local active_rows = builder:call(Spoke.Memo.new(function(memo)
-    local mask = 0
-    for index, state in ipairs(self._statuses) do
-      local value = memo:d(state)
-      if value == true or (type(value) == "number" and value > 0) then
-        mask = mask | (1 << (index - 1))
-      end
-    end
-    return mask
+    return self:active_status_mask(memo)
   end))
   project_status_mask(active_rows)
 end

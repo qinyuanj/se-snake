@@ -4,6 +4,7 @@ local ColorConfig = require("client.arena_panels.color_config")
 local ColorModel = require("client.arena_panels.color_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Tokens = require("client.arena_panels.ui_tokens")
 local Spoke = require("common.packages.spoke.api")
 
@@ -45,19 +46,18 @@ local PORTRAIT_COLUMNS = 3
 ---@field create_image fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field create_button fun(self: ClientColorUiFactory, name: string, options: table?): ClientColorNodeAdapter?
 ---@field set_layout_size (fun(self: ClientColorUiFactory, screen_width: number, screen_height: number))?
----@field flush_panel (fun(self: ClientColorUiFactory))?
+---@field _retry_panel_writes (fun(self: ClientColorUiFactory): boolean)?
 
 ---@class ClientColorOptionNodes
 ---@field card ClientColorNodeAdapter
 ---@field swatch ClientColorNodeAdapter
 ---@field button ClientColorNodeAdapter
 
----@class ClientColorPanel
+---@class ClientColorPanel: ClientPanelRuntime
 ---@field _factory ClientColorUiFactory
 ---@field _model ClientColorModel
 ---@field _on_select (fun(color_index: integer))?
 ---@field _initialized boolean
----@field _spoke_attached boolean?
 ---@field _visible SpokeState
 ---@field _width SpokeState
 ---@field _height SpokeState
@@ -126,7 +126,7 @@ function ColorPanel.new(factory, options)
     _frame = Layout.new_frame(),
     _modal_rect = Layout.new_rect(),
     _options = {},
-    _visible = Spoke.State.new(true),
+    _visible = Spoke.State.new(),
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
   }, ColorPanel)
@@ -134,7 +134,7 @@ end
 
 ---@return ClientColorPanel
 function ColorPanel:Init()
-  if self._initialized then
+  if self._initialized or self._disposed then
     return self
   end
   local factory = self._factory
@@ -244,7 +244,7 @@ function ColorPanel:Init()
     local function trigger_select()
       ---@type table?
       local entry = self._model:view().colors[color_index]
-      if self._visible:now() and entry ~= nil and entry.enabled and self._on_select ~= nil then
+      if not self._disposed and self._visible:now() and entry ~= nil and entry.enabled and self._on_select ~= nil then
         self._on_select(color_index)
       end
     end
@@ -268,6 +268,9 @@ end
 ---@param source table?
 ---@return table
 function ColorPanel:Update(source)
+  if self._disposed then
+    return self._model:view()
+  end
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
@@ -275,9 +278,7 @@ function ColorPanel:Update(source)
   if self._visible:now() == nil then
     self._visible:set(true)
   end
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
-  end
+  PanelRuntime.flush(self)
   return view
 end
 
@@ -285,6 +286,9 @@ end
 ---@param request_id string
 ---@return boolean
 function ColorPanel:begin_select(color_index, request_id)
+  if self._disposed then
+    return false
+  end
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
@@ -292,19 +296,20 @@ function ColorPanel:begin_select(color_index, request_id)
     return false
   end
   self._visible:set(true)
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
-  end
+  PanelRuntime.flush(self)
   return true
 end
 
 function ColorPanel:set_visible(visible)
+  if self._disposed then
+    return
+  end
   assert(self._initialized, "ColorPanel 需先调用 Init")
   self._visible:set(visible == true)
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
-  end
+  PanelRuntime.flush(self)
 end
+
+ColorPanel.dispose = PanelRuntime.dispose
 
 local function set_resolution(panel, width, height)
   panel._width:set(width)
@@ -315,6 +320,9 @@ end
 ---@param sh number
 ---@return boolean
 function ColorPanel:Relayout(sw, sh)
+  if self._disposed then
+    return valid_resolution(sw) and valid_resolution(sh)
+  end
   if not self._initialized then
     error("ColorPanel 需先调用 Init", 2)
   end
@@ -322,10 +330,7 @@ function ColorPanel:Relayout(sw, sh)
     return false
   end
   Spoke.batch(set_resolution, self, sw, sh)
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
-  end
-  return true
+  return PanelRuntime.flush(self)
 end
 
 local function relayout(self, sw, sh)
@@ -424,21 +429,23 @@ local function relayout(self, sw, sh)
 end
 
 ---@param builder ClientPanelScope
----@param defer_visibility boolean?
-function ColorPanel:attach_spoke(builder, defer_visibility)
-  assert(self._initialized and not self._spoke_attached)
-  self._spoke_attached = true
-  if defer_visibility then
-    self._visible:set(nil)
+function ColorPanel:attach_spoke(builder)
+  if not self._initialized or self._spoke_attached or self._disposed then
+    error("选色面板必须已初始化、未挂接且未释放", 2)
   end
+  self._spoke_attached = true
   ---@type integer?
   local previous
   self._model:attach_spoke(builder, self._visible, function(visible)
-    project_visibility(self, visible)
+    if not self._disposed then
+      project_visibility(self, visible)
+    end
   end, function(text)
-    self._status:set_text(text)
+    if not self._disposed then
+      self._status:set_text(text)
+    end
   end, function(selected)
-    if previous == selected then
+    if self._disposed or previous == selected then
       return
     end
     if previous ~= nil then
@@ -457,6 +464,9 @@ function ColorPanel:attach_spoke(builder, defer_visibility)
       end
     end
   end, function(enabled)
+    if self._disposed then
+      return
+    end
     for _, option in ipairs(self._options) do
       if option.swatch.set_disabled ~= nil then
         option.swatch:set_disabled(not enabled)
@@ -468,7 +478,7 @@ function ColorPanel:attach_spoke(builder, defer_visibility)
   end)
   builder:call(Spoke.Effect.new(function(effect)
     local width, height = effect:d(self._width), effect:d(self._height)
-    if valid_resolution(width) and valid_resolution(height) then
+    if not self._disposed and valid_resolution(width) and valid_resolution(height) then
       relayout(self, width, height)
     end
   end))

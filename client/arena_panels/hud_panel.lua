@@ -6,6 +6,7 @@ local HudConfig = require("client.arena_panels.hud_config")
 local HudModel = require("client.arena_panels.hud_model")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
+local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Tokens = require("client.arena_panels.ui_tokens")
 local Spoke = require("common.packages.spoke.api")
 
@@ -37,7 +38,7 @@ local EMPTY_TEXT = ""
 ---@field create_label fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field create_image fun(self: ClientHudUiFactory, name: string, options: table?): ClientHudNodeAdapter?
 ---@field set_layout_size (fun(self: ClientHudUiFactory, screen_width: number, screen_height: number))?
----@field flush_panel (fun(self: ClientHudUiFactory))?
+---@field _retry_panel_writes (fun(self: ClientHudUiFactory): boolean)?
 
 ---@class ClientHudStatRow
 ---@field caption ClientHudNodeAdapter
@@ -49,11 +50,10 @@ local EMPTY_TEXT = ""
 ---@field name ClientHudNodeAdapter
 ---@field time ClientHudNodeAdapter
 
----@class ClientHudPanel
+---@class ClientHudPanel: ClientPanelRuntime
 ---@field _factory ClientHudUiFactory
 ---@field _model ClientHudModel
 ---@field _initialized boolean
----@field _spoke_attached boolean?
 ---@field _visible SpokeState
 ---@field _width SpokeState
 ---@field _height SpokeState
@@ -107,6 +107,33 @@ local function reflow_status_rows(panel, mask)
   panel._status_bg:set_size(panel._status_box_w, box_h)
 end
 
+local function project_stat_visibility(panel, visible)
+  panel._card_bg:set_visible(visible)
+  for _, row in ipairs(panel._stat_rows) do
+    row.caption:set_visible(visible)
+    row.value:set_visible(visible)
+  end
+end
+
+local function project_skill_visibility(panel, visible, has_skill, icon)
+  local shown = visible and has_skill
+  panel._skill_bg:set_visible(shown)
+  panel._skill_caption:set_visible(shown)
+  panel._skill_slot_bg:set_visible(shown)
+  panel._skill_name:set_visible(shown)
+  panel._skill_icon:set_visible(shown and icon ~= nil and icon ~= EMPTY_TEXT)
+end
+
+local function project_status_visibility(panel, visible, mask)
+  panel._status_bg:set_visible(visible and mask ~= 0)
+  for index, row in ipairs(panel._status_rows) do
+    local shown = visible and mask & (1 << (index - 1)) ~= 0
+    row.name:set_visible(shown)
+    row.time:set_visible(shown)
+    row.icon:set_visible(shown and row.icon_image ~= EMPTY_TEXT)
+  end
+end
+
 ---@param factory ClientHudUiFactory
 ---@return ClientHudPanel
 function HudPanel.new(factory)
@@ -123,7 +150,7 @@ function HudPanel.new(factory)
     _frame = Layout.new_frame(),
     _stat_rows = {},
     _status_rows = {},
-    _visible = Spoke.State.new(true),
+    _visible = Spoke.State.new(),
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
     _status_layout_ready = false,
@@ -132,7 +159,7 @@ end
 
 ---@return ClientHudPanel
 function HudPanel:Init()
-  if self._initialized then
+  if self._initialized or self._disposed then
     return self
   end
   local factory = self._factory
@@ -284,6 +311,9 @@ end
 ---@param source table?
 ---@return table
 function HudPanel:Update(source)
+  if self._disposed then
+    return self._model:view()
+  end
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
@@ -291,24 +321,33 @@ function HudPanel:Update(source)
   if self._visible:now() == nil then
     self._visible:set(true)
   end
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
-  end
+  PanelRuntime.flush(self)
   return view
 end
 
 ---@param visible boolean
 ---@return boolean
 function HudPanel:set_visible(visible)
+  if self._disposed then
+    return true
+  end
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
-  self._visible:set(visible == true)
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
+  visible = visible == true
+  self._visible:set(visible)
+  if self._flushing_spoke then
+    local view = self._model:view()
+    project_stat_visibility(self, visible)
+    project_skill_visibility(self, visible, view.held_skill_name ~= nil, view.held_skill_icon)
+    project_status_visibility(self, visible, self._model:active_status_mask())
+  else
+    PanelRuntime.flush(self)
   end
   return true
 end
+
+HudPanel.dispose = PanelRuntime.dispose
 
 local function set_resolution(panel, width, height)
   panel._width:set(width)
@@ -319,6 +358,9 @@ end
 ---@param sh number
 ---@return boolean
 function HudPanel:Relayout(sw, sh)
+  if self._disposed then
+    return valid_resolution(sw) and valid_resolution(sh)
+  end
   if not self._initialized then
     error("HudPanel 需先调用 Init", 2)
   end
@@ -326,10 +368,7 @@ function HudPanel:Relayout(sw, sh)
     return false
   end
   Spoke.batch(set_resolution, self, sw, sh)
-  if self._factory.flush_panel ~= nil then
-    self._factory:flush_panel()
-  end
-  return true
+  return PanelRuntime.flush(self)
 end
 
 local function relayout(self, sw, sh)
@@ -445,60 +484,51 @@ end
 ---@field call fun(self: ClientPanelScope, epoch: any): any
 
 ---@param builder ClientPanelScope
----@param defer_visibility boolean?
-function HudPanel:attach_spoke(builder, defer_visibility)
-  assert(self._initialized and not self._spoke_attached)
-  self._spoke_attached = true
-  if defer_visibility then
-    self._visible:set(nil)
+function HudPanel:attach_spoke(builder)
+  if not self._initialized or self._spoke_attached or self._disposed then
+    error("HUD 面板必须已初始化、未挂接且未释放", 2)
   end
+  self._spoke_attached = true
   self._model:attach_spoke(builder, function(index, text)
-    self._stat_rows[index].value:set_text(text)
+    if not self._disposed then
+      self._stat_rows[index].value:set_text(text)
+    end
   end, function(effect, name, icon)
-    local visible = effect:d(self._visible) == true and name ~= nil
-    self._skill_bg:set_visible(visible)
-    self._skill_caption:set_visible(visible)
-    self._skill_slot_bg:set_visible(visible)
-    self._skill_name:set_visible(visible)
+    if self._disposed then
+      return
+    end
+    project_skill_visibility(self, effect:d(self._visible) == true, name ~= nil, icon)
     self._skill_name:set_text(name or EMPTY_TEXT)
-    self._skill_icon:set_visible(visible and icon ~= nil and icon ~= EMPTY_TEXT)
     if icon ~= nil then
       self._skill_icon:set_image(icon)
     end
   end, function(index, text)
-    if text ~= nil then
+    if not self._disposed and text ~= nil then
       self._status_rows[index].time:set_text(text)
     end
   end, function(active_rows)
     builder:call(Spoke.Effect.new(function(effect)
-      local mask = effect:d(active_rows) or 0
-      local visible = effect:d(self._visible) == true
-      self._status_bg:set_visible(visible and mask ~= 0)
-      for index, row in ipairs(self._status_rows) do
-        local shown = visible and mask & (1 << (index - 1)) ~= 0
-        row.name:set_visible(shown)
-        row.time:set_visible(shown)
-        row.icon:set_visible(shown and row.icon_image ~= EMPTY_TEXT)
+      if not self._disposed then
+        project_status_visibility(self, effect:d(self._visible) == true, effect:d(active_rows) or 0)
       end
     end))
     local layout_changed = Spoke.Trigger.new()
     builder:call(Spoke.Effect.new(function(effect)
       local width, height = effect:d(self._width), effect:d(self._height)
-      if valid_resolution(width) and valid_resolution(height) then
+      if not self._disposed and valid_resolution(width) and valid_resolution(height) then
         relayout(self, width, height)
         layout_changed:invoke()
       end
     end))
     builder:call(Spoke.Effect.new(function(effect)
-      reflow_status_rows(self, effect:d(active_rows) or 0)
+      if not self._disposed then
+        reflow_status_rows(self, effect:d(active_rows) or 0)
+      end
     end, layout_changed))
   end)
   builder:call(Spoke.Effect.new(function(effect)
-    local visible = effect:d(self._visible) == true
-    self._card_bg:set_visible(visible)
-    for _, row in ipairs(self._stat_rows) do
-      row.caption:set_visible(visible)
-      row.value:set_visible(visible)
+    if not self._disposed then
+      project_stat_visibility(self, effect:d(self._visible) == true)
     end
   end))
 end
