@@ -105,7 +105,9 @@ function Channel:receive_wire(wire, expected_channel)
   if self._disposed then
     return nil, "disposed"
   end
-  local message, decode_err = Protocol.decode_payload(wire)
+  local encoded, unwrap_err = Protocol.unwrap_payload(wire)
+  if encoded == nil then return nil, unwrap_err end
+  local message, decode_err = Protocol.decode(encoded)
   if message == nil then
     return nil, decode_err
   end

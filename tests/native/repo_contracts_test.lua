@@ -1349,6 +1349,9 @@ describe("repo mechanical contracts", function()
     assert.is_nil(ui_kit.GmConfig)
     assert.is_nil(ui_kit.GmPanel.collapse)
     assert.is_nil(ui_kit.GmPanel.set_entry_visible)
+    assert.is_nil(ui_kit.GmPanel._apply_state)
+    assert.is_nil(ui_kit.LeaderboardModel)
+    assert.is_nil(ui_kit.GmModel)
 
     local layout_util_exports = {}
     for key in pairs(ui_kit.LayoutUtil) do

@@ -515,8 +515,8 @@ local function project_full_state(state, sw, sh)
 end
 
 describe("全态 UI 几何与 Token 守卫", function()
-  it("HUD 与选色使用 Memo 投影，宿主冲刷只有统一出口", function()
-    for _, path in ipairs({ PANEL_FILES[1], PANEL_FILES[2] }) do
+  it("HUD、选色、榜单和 DevGM 使用 Memo 投影，宿主冲刷只有统一出口", function()
+    for _, path in ipairs({ PANEL_FILES[1], PANEL_FILES[2], PANEL_FILES[3], PANEL_FILES[5] }) do
       local source = read_text(path)
       assert.is_truthy(source:find("Spoke.Memo.new", 1, true), path)
       assert.is_truthy(source:find("PanelRuntime.effect", 1, true), path)
@@ -658,6 +658,37 @@ local Concatenated = require("common.packages." .. "spoke.api")
           state.name .. " 重叠 " .. sw .. "x" .. sh
         )
       end
+    end
+  end)
+
+  it("八档画幅下四榜选择零越界零重叠且保持节点句柄", function()
+    for _, viewport in ipairs(VIEWPORTS) do
+      local sw, sh = viewport[1], viewport[2]
+      local factory = FakeUiFactory.new()
+      local panel = UiKit.LeaderboardPanel.new(factory):Init()
+      panel:Relayout(sw, sh)
+      panel:apply_message(full_leaderboard_message(Protocol.LEADERBOARD_BOARDS.KILLS, 1))
+      panel:apply_message(full_leaderboard_message(Protocol.LEADERBOARD_BOARDS.REVIVES, 1))
+      local count = factory.create_count
+      local handles = {}
+      for index, node in ipairs(factory.order) do handles[index] = node end
+      for _, board in ipairs({ "kills", "revives", "contribution", "coins" }) do
+        assert.is_true(factory.nodes["leaderboard_tab_" .. board]:simulate_click())
+        local violations, visible = inspect_visible(factory.order, sw, sh)
+        assert.is_true(#visible > 0)
+        assert_no_violations(violations, board)
+        assert_no_violations(inspect_overlaps(visible), board)
+        assert.are.equal(board == "kills", factory.nodes.leaderboard_kills_row_1_value.Visible)
+        assert.are.equal(board == "revives", factory.nodes.leaderboard_revives_row_1_value.Visible)
+        assert.are.equal(board == "contribution", factory.nodes.leaderboard_platform_contribution_card.Visible)
+        assert.are.equal(board == "coins", factory.nodes.leaderboard_platform_coins_card.Visible)
+        assert.are.equal(count, factory.create_count)
+        for index, node in ipairs(handles) do assert.are.equal(node, factory.order[index]) end
+      end
+      panel:dispose()
+      factory:dispose()
+      for _, node in ipairs(handles) do assert.is_true(node.disposed) end
+      assert.are.equal(0, #factory.order)
     end
   end)
 

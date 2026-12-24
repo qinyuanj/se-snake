@@ -23,7 +23,7 @@ local function install_fake_engine(fake, resolution)
       return root
     end,
     GetDeviceResolution = function()
-      return { x = resolution.x, y = resolution.y }
+      return resolution
     end,
   }
   fake.local_player.PlayerGui = { EuiManager = eui_manager }
@@ -182,6 +182,14 @@ local function find_node(state, name)
     end
   end
   return nil
+end
+
+local function find_live_node(state, name)
+  for _, node in ipairs(state.nodes) do
+    if node.Name == name and not node.removed_from_parent and not node.destroyed then
+      return node
+    end
+  end
 end
 
 ---沿父链累加 Position 得到节点在引擎中的绝对矩形（左下原点）。
@@ -707,7 +715,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(final_result.ok)
   end)
 
-  local function push_known_snake_snapshot(fake_host, x_m, y_m, omit_local_player, seq, state, held_skill)
+  local function known_snake_snapshot(x_m, y_m, omit_local_player, seq, state, held_skill, score)
     local snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq or 1, {
       tick = (seq or 1) * Protocol.SNAPSHOT.INTERVAL_TICKS,
       snakes = {
@@ -719,7 +727,7 @@ describe("真实引擎宿主接入与入口启动", function()
           x_m = x_m,
           y_m = y_m,
           heading_rad = 0,
-          score = 5,
+          score = score or 5,
           held_skill = held_skill,
           segments = {},
           attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
@@ -764,6 +772,11 @@ describe("真实引擎宿主接入与入口启动", function()
     elseif omit_local_player then
       snapshot.local_player = nil
     end
+    return snapshot
+  end
+
+  local function push_known_snake_snapshot(fake_host, ...)
+    local snapshot = known_snake_snapshot(...)
     fake_host:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode_envelope(snapshot)))
   end
 
@@ -1560,6 +1573,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_false(find_node(engine, "revive_countdown_caption").Visible)
 
     assert.is_true(ServerApp.Host.refresh_leaderboard(Protocol.LEADERBOARD_BOARDS.REVIVES))
+    assert(find_node(engine, "btn_toggle_leaderboard")).OnClicked:Fire(fake.local_player)
+    assert(find_node(engine, "leaderboard_tab_revives")).OnClicked:Fire(fake.local_player)
     local row_value = find_node(engine, "leaderboard_revives_row_1_value")
     assert.is_not_nil(row_value)
     assert.are.equal("1", row_value.Text)
@@ -1638,6 +1653,151 @@ describe("真实引擎宿主接入与入口启动", function()
     push_known_snake_snapshot(fake, 0, 0, false, 3, nil, Protocol.SKILLS.INK_BOMB)
     assert_mode(3)
     assert.are.equal(nodes, #engine.nodes)
+  end)
+
+  it("榜单与 DevGM 隐藏写失败时阻止目标开启，重试后五态互斥", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local original_flag = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true })
+    Kernel.DevConfig.GM_ENABLED = original_flag
+    assert.is_true(ok, err)
+    push_known_snake_snapshot(fake, 0, 0)
+    local toggle = assert(find_node(engine, "btn_toggle_leaderboard"))
+    local mask = assert(find_node(engine, "leaderboard_modal_mask"))
+    local drawer = assert(find_node(engine, "gm_drawer"))
+    local revive = assert(find_node(engine, "revive_modal_mask"))
+    local function fail_hide(node)
+      local visible, refuse = node.Visible, true
+      node.Visible = nil
+      setmetatable(node, {
+        __index = function(_, key) if key == "Visible" then return visible end end,
+        __newindex = function(self, key, value)
+          if key ~= "Visible" then rawset(self, key, value); return end
+          if refuse and value == false then error("拒绝隐藏") end
+          visible = value
+        end,
+      })
+      return function() refuse = false end
+    end
+    assert(find_node(engine, "gm_toggle")).OnClicked:Fire(fake.local_player)
+    assert.is_true(drawer.Visible)
+    local allow_drawer = fail_hide(drawer)
+    toggle.OnClicked:Fire(fake.local_player)
+    assert.is_true(drawer.Visible)
+    assert.is_false(mask.Visible)
+    allow_drawer()
+    fake:advance_frame(1 / 60)
+    assert.is_false(drawer.Visible)
+    assert.is_true(mask.Visible)
+    local allow_mask = fail_hide(mask)
+    push_known_snake_snapshot(fake, 0, 0, false, 2, "revive")
+    assert.is_true(mask.Visible)
+    assert.is_false(revive.Visible)
+    allow_mask()
+    fake:advance_frame(1 / 60)
+    assert.is_false(mask.Visible)
+    assert.is_true(revive.Visible)
+  end)
+
+  it("手动榜单接收榜单脉冲但显隐独立于自动槽位与会话快照", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local auto_mask = assert(find_node(engine, "leaderboard_modal_mask"))
+    local count = #engine.nodes
+    local manual = assert(ClientApp.Bootstrap.create_leaderboard_panel(engine.root))
+    local manual_mask = engine.nodes[count + 1]
+    assert.are.equal("leaderboard_modal_mask", manual_mask.Name)
+    assert.is_false(manual_mask.Visible)
+    push_known_snake_snapshot(fake, 0, 0)
+    local toggle = assert(find_node(engine, "btn_toggle_leaderboard"))
+    toggle.OnClicked:Fire(fake.local_player)
+    assert.is_true(auto_mask.Visible)
+    local wire = assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, {
+      board = "kills", data_version = 2, entries = { { rank = 1, account_id = "acc-1", value = 17 } },
+    })))
+    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Fire(wire)
+    assert.are.equal("17", assert(find_node(engine, "leaderboard_kills_row_1_value")).Text)
+    assert.are.equal(17, manual:view().boards_by_id.kills.entries[1].value)
+    assert.is_false(manual_mask.Visible)
+    toggle.OnClicked:Fire(fake.local_player)
+    manual:set_visible(true)
+    assert.is_false(auto_mask.Visible)
+    assert.is_true(manual_mask.Visible)
+    push_known_snake_snapshot(fake, 0, 0, false, 2)
+    assert.is_true(manual_mask.Visible)
+    assert.is_false(auto_mask.Visible)
+    assert.is_true(ClientApp.Bootstrap.dispose())
+    for _, node in ipairs(engine.nodes) do assert.is_true(node.removed_from_parent) end
+    manual:set_visible(false)
+    assert.is_true(manual:view().visible)
+  end)
+
+  it("五面板自动挂载后 600 个 60 Hz 零脏帧累计堆增长不超过半 KB", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local original_flag = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true })
+    Kernel.DevConfig.GM_ENABLED = original_flag
+    assert.is_true(ok, err)
+    local function node(name) return assert(find_node(engine, name)) end
+    local count = #engine.nodes
+    assert.is_true(node("color_modal_mask").Visible)
+    local accepted = 0
+    assert(ClientApp.Bootstrap.on_message(function(message)
+      if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then accepted = accepted + 1 end
+    end))
+    for index = 1, 30 do
+      push_known_snake_snapshot(fake, 7, 9, false, index, nil, nil, index)
+      for _ = 1, 6 do fake:advance_frame(1 / 60) end
+    end
+    assert.are.equal(30, accepted)
+    assert.are.equal("30", node("stat_score_value").Text)
+    node("gm_toggle").OnClicked:Fire(fake.local_player)
+    node("gm_tab_body").OnClicked:Fire(fake.local_player)
+    assert.is_true(node("gm_page_body").Visible)
+    assert.are.equal("30", node("gm_body_score_value").Text)
+    node("btn_toggle_leaderboard").OnClicked:Fire(fake.local_player)
+    local board_wire = assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, {
+      board = "kills", data_version = 1, entries = { { rank = 1, account_id = "acc-1", value = 11 } },
+    })))
+    fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent:Fire(board_wire)
+    assert.is_true(node("leaderboard_kills_row_1_value").Visible)
+    assert.are.equal("11", node("leaderboard_kills_row_1_value").Text)
+    push_known_snake_snapshot(fake, 7, 9, false, 31, "revive")
+    assert.is_true(node("revive_modal_mask").Visible)
+    push_known_snake_snapshot(fake, 7, 9, false, 32, nil, nil, 42)
+    assert.is_true(node("stat_score_value").Visible)
+    assert.are.equal("42", node("stat_score_value").Text)
+    assert.are.equal(32, accepted)
+    assert.are.equal(count, #engine.nodes)
+    local camera_writes = 0
+    engine.camera.Pitch = nil
+    setmetatable(engine.camera, { __newindex = function(self, key, value)
+      if key == "Pitch" then camera_writes = camera_writes + 1 else rawset(self, key, value) end
+    end })
+    local function frames()
+      for _ = 1, 600 do fake:advance_frame(1 / 60) end
+    end
+    frames()
+    local before_frames = camera_writes
+    collectgarbage("collect")
+    collectgarbage("collect")
+    collectgarbage("stop")
+    local before_kb = collectgarbage("count")
+    local ran, failure = pcall(frames)
+    local growth_kb = collectgarbage("count") - before_kb
+    collectgarbage("restart")
+    assert.is_true(ran, tostring(failure))
+    assert.are.equal(before_frames + 600, camera_writes)
+    assert.are.equal(32, accepted)
+    assert.are.equal(count, #engine.nodes)
+    assert.are.equal("42", node("stat_score_value").Text)
+    assert.is_true(#engine.render_units > 0)
+    assert.is_true(growth_kb <= 0.5, string.format("600 个零脏帧累计新增堆 %.3f KB", growth_kb))
   end)
 
   it("公开创建的 HUD 与选色立即投影并随会话释放", function()
@@ -1916,11 +2076,18 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal(before, attempts)
   end)
 
-  local function observe_manual_flushes()
+  local function observe_manual_flushes(on_check)
     local spawn = Spoke.SpokeTree.spawn_manual
     local flushes, depth = 0, 0
     Spoke.SpokeTree.spawn_manual = function(...)
       local tree, fault = spawn(...)
+      if on_check ~= nil then
+        local has_pending = tree.has_pending
+        tree.has_pending = function(self)
+          on_check()
+          return has_pending(self)
+        end
+      end
       local flush = tree.flush
       tree.flush = function(self)
         flushes = flushes + 1
@@ -1933,6 +2100,137 @@ describe("真实引擎宿主接入与入口启动", function()
     end
     return function() return flushes, depth end, function() Spoke.SpokeTree.spawn_manual = spawn end
   end
+
+  it("真实 10 Hz 快照在帧出口被接受并按需冲刷且面板零冗余写入", function()
+    local accepted, checked_accepted, checked_exits = 0, 0, 0
+    local read_flush, stop_observing_spawn = observe_manual_flushes(function()
+      if accepted > checked_accepted then
+        checked_accepted = accepted
+        checked_exits = checked_exits + 1
+      end
+    end)
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local original_flag = Kernel.DevConfig.GM_ENABLED
+    Kernel.DevConfig.GM_ENABLED = true
+    local ok, err = ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true })
+    Kernel.DevConfig.GM_ENABLED = original_flag
+    stop_observing_spawn()
+    assert.is_true(ok, err)
+    local frame, wire_index, accepting_in_frame = 0, 0, 0
+    local in_camera_read = false
+    assert(ClientApp.Bootstrap.on_message(function(message)
+      if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
+        accepted = accepted + 1
+        if in_camera_read then accepting_in_frame = accepting_in_frame + 1 end
+      end
+    end))
+
+    local snapshot_count, warmup_count = 100, 10
+    local remote = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    local wires = {}
+    local ui_writes, color_calls = 0, 0
+    _G.World.CurrentCamera = nil
+    local get_service = _G.game.GetService
+    -- 在 FrameUpdate 的相机服务读取内重入公开下行端口，模拟同帧到达的快照。
+    _G.game.GetService = function(self, name)
+      if name == "World" and #wires > 0 then
+        frame = frame + 1
+        if frame % 6 == 0 then
+          wire_index = wire_index + 1
+          in_camera_read = true
+          remote:Fire(wires[wire_index])
+          in_camera_read = false
+        end
+      end
+      return get_service(self, name)
+    end
+    local function frames(count)
+      for _ = 1, count do fake:advance_frame(1 / 60) end
+    end
+    local new_color = _G.Color.New
+    _G.Color.New = function(...)
+      color_calls = color_calls + 1
+      return new_color(...)
+    end
+    for _, ui_node in ipairs(engine.nodes) do
+      local fields = {}
+      for key, value in pairs(ui_node) do fields[key] = value end
+      for key in pairs(fields) do ui_node[key] = nil end
+      setmetatable(ui_node, {
+        __index = fields,
+        __newindex = function(_, key, value)
+          ui_writes = ui_writes + 1
+          fields[key] = value
+        end,
+      })
+    end
+
+    local decode = Protocol.decode
+    local function measure(revive, seq_start)
+      frame, wire_index = 0, 0
+      for index = 1, snapshot_count + warmup_count do
+        local snapshot = known_snake_snapshot(7, 9, false, seq_start + index, revive and "revive" or nil, nil, 42)
+        if revive then snapshot.local_player.revive.remaining_ticks = 89 - index % 2 end
+        wires[index] = assert(Protocol.encode_envelope(snapshot))
+      end
+      frames(warmup_count * 6)
+      local before_accepted, before_exits, before_flush = accepted, checked_exits, read_flush()
+      local before_ui, before_colors, before_nodes = ui_writes, color_calls, #engine.nodes
+      local before_render_nodes = #engine.render_units
+      local decoded_kb = 0
+      Protocol.decode = function(wire)
+        local before = collectgarbage("count")
+        local message, decode_err = decode(wire)
+        decoded_kb = decoded_kb + (collectgarbage("count") - before)
+        return message, decode_err
+      end
+      collectgarbage("collect")
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before_kb = collectgarbage("count")
+      local ran, failure = pcall(frames, snapshot_count * 6)
+      local total_kb = collectgarbage("count") - before_kb
+      collectgarbage("restart")
+      Protocol.decode = decode
+      assert.is_true(ran, tostring(failure))
+      assert.are.equal(snapshot_count, accepted - before_accepted)
+      assert.are.equal(snapshot_count, checked_exits - before_exits)
+      assert.are.equal(revive and snapshot_count or 0, read_flush() - before_flush)
+      local last_tick = (seq_start + snapshot_count + warmup_count) * Protocol.SNAPSHOT.INTERVAL_TICKS
+      assert.are.equal(last_tick, assert(ClientApp.Bootstrap.view()).latest_tick)
+      assert.are.equal(0, accepting_in_frame)
+      assert.are.equal(before_ui, ui_writes)
+      assert.are.equal(before_colors, color_calls)
+      assert.are.equal(before_nodes, #engine.nodes)
+      assert.are.equal(before_render_nodes, #engine.render_units)
+      local residual_kb = total_kb - decoded_kb
+      assert.is_true(residual_kb <= 0.5, string.format("%s：总堆 %.3f KB，解码 %.3f KB，剩余 %.3f KB",
+        revive and "倒计时同文案冲刷" or "标量不变", total_kb, decoded_kb, residual_kb))
+      return string.format("%.3f / %.3f / %.3f", total_kb, decoded_kb, residual_kb)
+    end
+
+    remote:Fire(assert(Protocol.encode_envelope(known_snake_snapshot(7, 9, false, 1, nil, nil, 42))))
+    local stable = measure(false, 1)
+    assert.are.equal("42", assert(find_node(engine, "stat_score_value")).Text)
+    assert.are.equal("42", assert(find_node(engine, "gm_body_score_value")).Text)
+
+    local revive_start = 2 + snapshot_count + warmup_count
+    remote:Fire(assert(Protocol.encode_envelope(known_snake_snapshot(7, 9, false, revive_start, "revive"))))
+    local flushed = measure(true, revive_start)
+    local countdown = assert(find_node(engine, "revive_countdown_value"))
+    assert.is_true(countdown.Visible)
+    assert.are.equal("3.0s", countdown.Text)
+    _G.game.GetService = get_service
+
+    local summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary_path ~= nil then
+      local summary = assert(io.open(summary_path, "a"))
+      summary:write("\n10 Hz 堆增长 KB（总量 / 协议解码 / 其余）\n\n- 标量不变：", stable,
+        "\n- 同文案冲刷：", flushed, "\n")
+      summary:close()
+    end
+  end)
 
   it("同批阵亡与复活只在树内投影摇杆状态并停止旧方向", function()
     local read_flush, stop_observing_spawn = observe_manual_flushes()
@@ -2107,6 +2405,10 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
     assert.is_nil(find_node(engine, "gm_toggle"), "生产构建不得创建 GM 入口")
     assert.is_nil(find_node(engine, "gm_drawer"), "生产构建不得创建 GM 抽屉")
+    assert.is_nil(fake.remote_events[Kernel.DevConfig.GM_CHANNEL])
+    local sent, err = ClientApp.Bootstrap.send_gm({ action = "quick.max" })
+    assert.is_false(sent)
+    assert.are.equal("gm_disabled", err)
     for i = 1, #engine.nodes do
       local name = engine.nodes[i].Name
       assert.is_nil(
@@ -2121,6 +2423,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
     assert.is_not_nil(find_node(engine, "gm_toggle"), "开发构建应创建 GM 入口")
     assert.is_not_nil(find_node(engine, "gm_drawer"), "开发构建应创建 GM 抽屉")
+    assert.is_not_nil(fake.remote_events[Kernel.DevConfig.GM_CHANNEL])
     Kernel.DevConfig.GM_ENABLED = original_flag
   end)
 
@@ -2135,8 +2438,13 @@ describe("真实引擎宿主接入与入口启动", function()
       color_1_card = true,
       gm_tab_attr = true,
       gm_tab_attr_text = true,
+      gm_body_score_value = true,
+      gm_status = true,
+      leaderboard_tab_kills = true,
+      leaderboard_kills_row_1_value = true,
     }
-    local tracked_order = { "stat_score_value", "color_1_card", "gm_tab_attr", "gm_tab_attr_text" }
+    local tracked_order = { "stat_score_value", "color_1_card", "gm_tab_attr", "gm_tab_attr_text",
+      "gm_body_score_value", "gm_status", "leaderboard_tab_kills", "leaderboard_kills_row_1_value" }
     local write_counts = {}
     local raw_create_unit = _G.World.CreateUnit
     _G.World.CreateUnit = function(world, unit_type, values)
@@ -2243,18 +2551,32 @@ describe("真实引擎宿主接入与入口启动", function()
 
       send_score_snapshot(1, 10, 10)
       send_score_snapshot(2, 20, 10)
+      local toggle = assert(find_node(engine, "btn_toggle_leaderboard"))
+      toggle.OnClicked:Fire(fake.local_player)
+      local board_wire = assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, {
+        board = "kills", data_version = 1, entries = { { rank = 1, account_id = "acc-1", value = 8 } },
+      })))
+      local board_remote = fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent
+      board_remote:Fire(board_wire)
+      assert.are.equal("8", assert(find_node(engine, "leaderboard_kills_row_1_value")).Text)
+      local tab = assert(find_node(engine, "leaderboard_tab_kills"))
       totals.before_same = sum_tracked_writes()
       totals.color_new_before_same = color_new_calls
 
       send_score_snapshot(3, 30, 10)
       send_score_snapshot(4, 40, 10)
+      board_remote:Fire(board_wire)
+      tab.OnClicked:Fire(fake.local_player)
+      tab.OnTouchEnded:Fire()
       totals.after_same = sum_tracked_writes()
       totals.color_new_after_same = color_new_calls
 
+      toggle.OnClicked:Fire(fake.local_player)
       totals.score_text_before_change = write_counts.stat_score_value.Text or 0
       send_score_snapshot(5, 50, 42)
       totals.score_text_after_change = write_counts.stat_score_value.Text or 0
       totals.score_value_text = assert(find_node(engine, "stat_score_value")).Text
+      assert.are.equal("42", assert(find_node(engine, "gm_body_score_value")).Text)
     end)
 
     Kernel.DevConfig.GM_ENABLED = original_flag
@@ -3229,6 +3551,119 @@ describe("真实引擎宿主接入与入口启动", function()
       end
     end
     assert.are.equal("关闭榜单", assert(active_label).Text)
+  end)
+
+  it("复活榜签连接失败回滚自动榜槽并在补挂后恢复四榜切换", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local raw_create = _G.World.CreateUnit
+    local refuse = true
+    _G.World.CreateUnit = function(world, unit_type, values)
+      local node = raw_create(world, unit_type, values)
+      if node ~= nil and values.Name == "leaderboard_tab_revives" and refuse then
+        node.OnClicked.Connect = function() error("拒绝连接复活榜签") end
+      end
+      return node
+    end
+
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    local failed_mask = assert(find_node(engine, "leaderboard_modal_mask"))
+    local failed_tab = assert(find_node(engine, "leaderboard_tab_kills"))
+    assert.is_true(failed_mask.removed_from_parent)
+    assert.is_true(failed_tab.removed_from_parent)
+    assert.are.equal(0, failed_tab.OnClicked:listener_count())
+    assert.is_nil(find_live_node(engine, "leaderboard_modal_mask"))
+
+    refuse = false
+    fake:advance_frame(1.2)
+    local mask = assert(find_live_node(engine, "leaderboard_modal_mask"))
+    assert.is_false(mask.Visible)
+    push_known_snake_snapshot(fake, 0, 0)
+    local toggle = assert(find_live_node(engine, "btn_toggle_leaderboard"))
+    toggle.OnClicked:Fire(fake.local_player)
+    assert.is_true(mask.Visible)
+    local boards = {
+      { id = "kills", content = "leaderboard_kills_row_1_value", value = 17 },
+      { id = "revives", content = "leaderboard_revives_row_1_value", value = 23 },
+      { id = "contribution", content = "leaderboard_platform_contribution_source", text = "平台默认" },
+      { id = "coins", content = "leaderboard_platform_coins_source", text = "不自建" },
+    }
+    local remote = fake:remote(Protocol.CHANNELS.LEADERBOARD).OnClientEvent
+    for seq, board in ipairs(boards) do
+      if board.value ~= nil then
+        remote:Fire(assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, seq, {
+          board = board.id, data_version = 1, entries = { { rank = 1, account_id = "acc-1", value = board.value } },
+        }))))
+      end
+    end
+    -- 人屠榜先作为默认态，最后再从投币榜点击返回。
+    for index = 1, #boards do
+      local selected = boards[index % #boards + 1]
+      assert(find_live_node(engine, "leaderboard_tab_" .. selected.id)).OnClicked:Fire(fake.local_player)
+      for _, board in ipairs(boards) do
+        local active = board.id == selected.id
+        local tab = assert(find_live_node(engine, "leaderboard_tab_" .. board.id))
+        local content = assert(find_live_node(engine, board.content))
+        local tint = active and UiTokens.COLOR.CARD_SELECTED or UiTokens.COLOR.CARD_WHITE
+        assert.are.same({ r = tint[1], g = tint[2], b = tint[3], a = tint[4] or 255 }, tab.Color)
+        assert.are.equal(active, content.Visible, board.id)
+        if active and board.value ~= nil then
+          assert.are.equal(tostring(board.value), content.Text)
+        elseif active then
+          assert.is_not_nil(content.Text:find(board.text, 1, true))
+        end
+      end
+    end
+  end)
+
+  it("自动榜槽冷启动失败时手动榜单默认隐藏且补挂后仍由调用方控制", function()
+    local engine
+    engine, restore_engine = install_fake_engine(fake)
+    local raw_create = _G.World.CreateUnit
+    local failed_masks = 0
+    _G.World.CreateUnit = function(world, unit_type, values)
+      if values.Name == "leaderboard_modal_mask" and failed_masks == 0 then
+        failed_masks = failed_masks + 1
+        error("拒绝首次自动榜单遮罩")
+      end
+      return raw_create(world, unit_type, values)
+    end
+
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+    assert.are.equal(1, failed_masks)
+    assert.is_nil(find_live_node(engine, "leaderboard_modal_mask"))
+    local color_mask = assert(find_live_node(engine, "color_modal_mask"))
+    assert.is_true(color_mask.Visible)
+    local manual = assert(ClientApp.Bootstrap.create_leaderboard_panel())
+    local manual_mask = assert(find_live_node(engine, "leaderboard_modal_mask"))
+    assert.is_false(manual_mask.Visible)
+    assert.is_true(color_mask.Visible)
+
+    local node_count = #engine.nodes
+    fake:advance_frame(1.2)
+    local auto_mask
+    for index = node_count + 1, #engine.nodes do
+      local node = engine.nodes[index]
+      if node.Name == "leaderboard_modal_mask" then auto_mask = node end
+    end
+    auto_mask = assert(auto_mask)
+    assert.is_true(color_mask.Visible)
+    assert.is_false(auto_mask.Visible)
+    assert.is_false(manual_mask.Visible)
+    push_known_snake_snapshot(fake, 0, 0)
+    local toggle = assert(find_live_node(engine, "btn_toggle_leaderboard"))
+    toggle.OnClicked:Fire(fake.local_player)
+    assert.is_true(auto_mask.Visible)
+    assert.is_false(color_mask.Visible)
+    assert.is_false(manual_mask.Visible)
+    toggle.OnClicked:Fire(fake.local_player)
+    manual:set_visible(true)
+    assert.is_true(manual_mask.Visible)
+    push_known_snake_snapshot(fake, 0, 0, false, 2)
+    assert.is_true(manual_mask.Visible)
+    manual:set_visible(false)
+    assert.is_false(manual_mask.Visible)
+    assert.is_false(auto_mask.Visible)
   end)
 
   it("FrameUpdate 收到 nil/NaN/inf delta_seconds 不抛错且不破坏入场重试计时", function()
