@@ -14,6 +14,31 @@ local CMD_LINE_LIMIT = 8191
 -- Windows 上编辑器或杀软会短暂持有文件句柄，写入与删除遇锁时按此退避重试。
 local RETRY_TIMES = 5
 local RETRY_MS = 50
+-- 短于等于 20ms 的临界区保留自旋精度；更长的等待必须让出 CPU。
+local SHORT_SLEEP_MS = 20
+local POLL_SLICE_MS = 50
+
+local native_sleep_cache = nil
+local function native_sleep_fn()
+  if native_sleep_cache == nil then
+    local ok, sys = pcall(require, "system")
+    if ok and type(sys) == "table" and type(sys.sleep) == "function" then
+      native_sleep_cache = sys.sleep
+    else
+      native_sleep_cache = false
+    end
+  end
+  return native_sleep_cache or nil
+end
+
+local ps_exe_cache = nil
+local function powershell_exe()
+  if ps_exe_cache == nil then
+    local found = M.find_on_path({ "powershell.exe", "pwsh.exe" })
+    ps_exe_cache = found[1] or false
+  end
+  return ps_exe_cache or nil
+end
 
 function M.normalize(path)
   if path == nil then return nil end
@@ -485,11 +510,84 @@ function M.bg_close(handle)
   return false
 end
 
--- Windows 无内置亚秒级 sleep（timeout/ping 最小粒度 1s）且拉起子进程更贵；
--- 此处占单核忙等，仅限毫秒级子进程轮询与短锁退避。
+-- 分级睡眠：<=20ms 短临界区保留低延迟自旋；更长等待优先用 luasystem 原生 system.sleep，
+-- 无 luasystem 时用 PowerShell [Thread]::Sleep 真睡眠兜底（严禁 timeout.exe / ping 回退与长自旋）。
 function M.sleep(ms)
-  local deadline = os.clock() + (tonumber(ms) or 0) / 1000
+  local duration = tonumber(ms) or 0
+  if duration <= 0 then return end
+  if duration <= SHORT_SLEEP_MS then
+    local deadline = os.clock() + duration / 1000
+    while os.clock() < deadline do end
+    return
+  end
+  local n_sleep = native_sleep_fn()
+  if n_sleep and pcall(n_sleep, duration / 1000) then return end
+  local exe = powershell_exe()
+  if exe then
+    local code = M.spawn({
+      argv = { exe, "-NoProfile", "-NonInteractive", "-Command",
+        "[System.Threading.Thread]::Sleep(" .. math.floor(duration) .. ")" },
+    })
+    if code == 0 then return end
+  end
+  local deadline = os.clock() + duration / 1000
   while os.clock() < deadline do end
+end
+
+-- 阻塞等待任一后台分片句柄的 done 标记出现，最多等 max_ms 毫秒；有标记立即返回，等待期间不烧 CPU。
+function M.wait_any_bg(handles, max_ms)
+  assert(type(handles) == "table", "wait_any_bg 需要句柄数组")
+  local limit = tonumber(max_ms) or 0
+  if limit <= 0 then return end
+  local paths = {}
+  for _, h in ipairs(handles) do
+    local p = (type(h) == "table") and h.done or h
+    if type(p) == "string" and p ~= "" then paths[#paths + 1] = p end
+  end
+  local function any_done()
+    for _, p in ipairs(paths) do
+      if M.exists(p) then return true end
+    end
+    return false
+  end
+
+  if any_done() then return end
+
+  local n_sleep = native_sleep_fn()
+  if n_sleep or #paths == 0 then
+    local deadline = os.clock() + limit / 1000
+    while not any_done() do
+      local remain = (deadline - os.clock()) * 1000
+      if remain <= 0 then break end
+      if n_sleep then
+        n_sleep(math.min(POLL_SLICE_MS, remain) / 1000)
+      else
+        M.sleep(math.min(POLL_SLICE_MS, remain))
+      end
+    end
+    return
+  end
+
+  -- 无 luasystem 时用单个 PowerShell 进程内部循环睡眠并轮询标记集合，只在有分片完成或超时时返回。
+  local exe = powershell_exe()
+  if exe then
+    local quoted = {}
+    for i, p in ipairs(paths) do
+      quoted[i] = "'" .. M.normalize(p):gsub("'", "''") .. "'"
+    end
+    local ms = math.max(1, math.floor(limit))
+    local script = "try { $end = [DateTime]::UtcNow.AddMilliseconds(" .. ms .. "); "
+      .. "$paths = @(" .. table.concat(quoted, ",") .. "); "
+      .. "while ([DateTime]::UtcNow -lt $end) { foreach ($p in $paths) { "
+      .. "if ([System.IO.File]::Exists($p)) { exit 0 } }; "
+      .. "[System.Threading.Thread]::Sleep(25) } } catch { }"
+    local code = M.spawn({ argv = { exe, "-NoProfile", "-NonInteractive", "-Command", script } })
+    if code == 0 then return end
+  end
+  local deadline = os.clock() + limit / 1000
+  while not any_done() and os.clock() < deadline do
+    M.sleep(math.min(POLL_SLICE_MS, (deadline - os.clock()) * 1000))
+  end
 end
 
 function M.windows_env(name)
