@@ -5,11 +5,11 @@ local FakeServices = require("tests.support.fake_services")
 
 local Config = Kernel.Config
 local DEFAULT_GOODS_IDS = {
-  [Protocol.UPGRADES.SNAKE_BODY] = "snake_body",
-  [Protocol.UPGRADES.SPEED] = "speed",
-  [Protocol.UPGRADES.SIZE] = "size",
-  [Protocol.UPGRADES.MAGNET] = "magnet",
-  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "revive_time_card",
+  [Protocol.UPGRADES.SNAKE_BODY] = "ayx0SFBQdmOAyYV8",
+  [Protocol.UPGRADES.SPEED] = "ayx0SVBQdmOAyYV9",
+  [Protocol.UPGRADES.SIZE] = "ayx0SlBQdmOAyYV+",
+  [Protocol.UPGRADES.MAGNET] = "ayx0S1BQdmOAyYV/",
+  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "ayx0TFBQdmOAyYWA",
 }
 
 local Connection = {}
@@ -99,12 +99,12 @@ function FakeHost.new()
       Price = { [self.enums.CurrencyType.GOLD] = spec.PRICE_GOLD_BEANS },
     })
   end
-  self.commodity_service:register_goods("keep_revive", {
-    RawId = "keep_revive", IsForSale = true,
+  self.commodity_service:register_goods("ayx0WlBQdmOAyYWG", {
+    RawId = "ayx0WlBQdmOAyYWG", IsForSale = true,
     Price = { [self.enums.CurrencyType.GOLD] = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS },
   })
-  self.commodity_service:register_goods("paradise_coin_revive", {
-    RawId = "paradise_coin_revive", IsForSale = true,
+  self.commodity_service:register_goods("ayx0W1BQdmOAyYWH", {
+    RawId = "ayx0W1BQdmOAyYWH", IsForSale = true,
     Price = { [self.enums.CurrencyType.GALLERY] = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE },
   })
   self.services.RunService = self.run_service

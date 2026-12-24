@@ -23,15 +23,15 @@ local function dev_gm_enabled()
   return Kernel.DevConfig.GM_ENABLED == true
 end
 
--- 待实机编辑器商品 RawId 配置确认后替换；此处仅作为宿主映射占位键。
+-- 已在平台商店上架并通过实机 GetGoodsInfo 核对的正式商品 RawId。
 local GOODS_ID_BY_PRODUCT = {
-  [Protocol.UPGRADES.SNAKE_BODY] = "snake_body",
-  [Protocol.UPGRADES.SPEED] = "speed",
-  [Protocol.UPGRADES.SIZE] = "size",
-  [Protocol.UPGRADES.MAGNET] = "magnet",
-  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "revive_time_card",
-  [Protocol.REVIVE_MODES.KEEP_REVIVE] = "keep_revive",
-  [Protocol.REVIVE_MODES.PARADISE_COIN] = "paradise_coin_revive",
+  [Protocol.UPGRADES.SNAKE_BODY] = "ayx0SFBQdmOAyYV8",
+  [Protocol.UPGRADES.SPEED] = "ayx0SVBQdmOAyYV9",
+  [Protocol.UPGRADES.SIZE] = "ayx0SlBQdmOAyYV+",
+  [Protocol.UPGRADES.MAGNET] = "ayx0S1BQdmOAyYV/",
+  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "ayx0TFBQdmOAyYWA",
+  [Protocol.REVIVE_MODES.KEEP_REVIVE] = "ayx0WlBQdmOAyYWG",
+  [Protocol.REVIVE_MODES.PARADISE_COIN] = "ayx0W1BQdmOAyYWH",
 }
 
 local GM_ALLOWED_FIELDS = {
