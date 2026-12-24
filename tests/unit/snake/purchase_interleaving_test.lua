@@ -170,13 +170,13 @@ describe("购买交错时序", function()
 
   it("已发停售回执的 ID 换商品也不重开或重发回执", function()
     local player = join()
-    commodity.goods.speed.IsForSale = false
+    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = false
     buy(player, "catalog", Upgrade.SPEED)
     local unavailable = receipt_at(Channel.SHOP, 1)
     assert.are.equal("catalog", unavailable.request_id)
     assert.are.equal(Reason.NOT_FOR_SALE, unavailable.reason)
     assert.is_false(unavailable.ok)
-    commodity.goods.speed.IsForSale = true
+    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = true
     buy(player, "catalog", Upgrade.SPEED)
     buy(player, "catalog", Upgrade.MAGNET)
     assert.are.equal(0, #commodity.prompt_calls)
@@ -221,12 +221,12 @@ describe("购买交错时序", function()
     assert.are.equal(other, assert(commodity.prompt_calls[5]).player)
     pay(other, "ayx0SlBQdmOAyYV+")
 
-    commodity.goods.speed.IsForSale = false
+    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = false
     local limit = Protocol.LIMITS.MAX_TRACKED_REQUESTS
     for index = 1, limit do
       buy(player, "unlisted-" .. index, Upgrade.SPEED)
     end
-    commodity.goods.speed.IsForSale = true
+    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = true
     assert.are.equal(5, #commodity.prompt_calls)
     local receipts = limit + 5
     assert.are.equal(receipts, #fake:outbound(Channel.SHOP))
@@ -515,7 +515,7 @@ describe("购买交错时序", function()
     local command = fake:remote(Channel.COMMAND).OnServerEvent
     local shop = fake:remote(Channel.SHOP)
     local transmit = shop.FireClient
-    commodity.goods.size.IsForSale = false
+    commodity.goods["ayx0SlBQdmOAyYV+"].IsForSale = false
     shop.FireClient = function(self, recipient, payload)
       if recipient == old then
         coroutine.yield()
@@ -531,7 +531,7 @@ describe("购买交错时序", function()
     assert.are.equal(0, #fake:outbound(Channel.SHOP))
 
     fake:remove_player(old)
-    commodity.goods.size.IsForSale = true
+    commodity.goods["ayx0SlBQdmOAyYV+"].IsForSale = true
     local current = join()
     local panel = panel_for(current)
     assert.is_true(panel:begin_purchase(Upgrade.SIZE, "unsent"))
@@ -600,7 +600,7 @@ describe("购买交错时序", function()
     send(player, Message.CHOOSE_REVIVE, "unlisted", { mode = Mode.KEEP_REVIVE })
     fake:advance_time(TIMEOUT_S)
     assert.are.equal("复活失败: 付款已超时", nodes.revive_feedback_text.Text)
-    commodity.goods.keep_revive.IsForSale = false
+    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
     pay(player, "ayx0WlBQdmOAyYWG")
     review("post_charge_invalid", "unlisted", Reason.NOT_FOR_SALE)
     assert.are.same({ true, true }, applied)
@@ -615,10 +615,10 @@ describe("购买交错时序", function()
     assert.is_true(panel:begin_purchase(Upgrade.SIZE, "old-size"))
     buy(player, "old-size", Upgrade.SIZE)
     fake:advance_time(TIMEOUT_S)
-    commodity.goods.speed.IsForSale = false
+    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = false
     assert.is_true(panel:begin_purchase(Upgrade.SPEED, "new-speed"))
     buy(player, "new-speed", Upgrade.SPEED)
-    commodity.goods.size = nil
+    commodity.goods["ayx0SlBQdmOAyYV+"] = nil
     pay(player, "ayx0SlBQdmOAyYV+")
     local receipt = receipt_at(Channel.SHOP, 3)
     assert.are.equal(Reason.NOT_FOUND, receipt.reason)

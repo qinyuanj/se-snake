@@ -2312,8 +2312,8 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
 
   it("平台商品缺失停售错价拒绝且记录原因", function()
     local commodity = fake.commodity_service
-    commodity.goods.snake_body = nil
-    commodity.goods.keep_revive.IsForSale = false
+    commodity.goods["ayx0SFBQdmOAyYV8"] = nil
+    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
     local account_store, player = spawn_waiting_player(0, 0)
     local snap = latest_snapshot_for(fake, player).local_player
     assert.is_true(snap.shop.SNAKE_BODY.unavailable)
@@ -2330,7 +2330,7 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
       request_id = "off-sale", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
     }))
-    commodity.goods.paradise_coin_revive.Price = { [fake.enums.CurrencyType.GOLD] = 100 }
+    commodity.goods["ayx0W1BQdmOAyYWH"].Price = { [fake.enums.CurrencyType.GOLD] = 100 }
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 5, {
       request_id = "wrong-currency", mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
@@ -2360,7 +2360,7 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
       request_id = "platform-delisted", product = Protocol.UPGRADES.SNAKE_BODY,
     }))
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
-    fake.commodity_service.goods.snake_body.IsForSale = false
+    fake.commodity_service.goods["ayx0SFBQdmOAyYV8"].IsForSale = false
     fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(has_purchase_error("post_charge_invalid", "platform-delisted"))
@@ -2769,7 +2769,7 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
       request_id = request_id, mode = keep,
     }))
     assert.are.equal(1, #commodity.prompt_calls)
-    commodity.goods.keep_revive.IsForSale = false
+    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
     local attempts = 0
     remote.FireClient = function()
       attempts = attempts + 1
@@ -2902,7 +2902,7 @@ describe("R2付费复活持久化：平台支付与复活榜幂等落盘", funct
       request_id = "delisted-paid-revive", mode = keep,
     }))
     assert.are.equal("ayx0WlBQdmOAyYWG", commodity.prompt_calls[1].raw_goods_id)
-    commodity.goods.keep_revive.IsForSale = false
+    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
     commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
     commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
     assert.is_true(has_purchase_error("post_charge_invalid", "delisted-paid-revive"))
