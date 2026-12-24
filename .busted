@@ -13,4 +13,6 @@ return {
   fast = { ROOT = { "tests/native", "tests/unit/snake" } },
   mutate = { ROOT = { "tests/native", "tests/unit/snake" } },
   full = { ROOT = { "tests/native", "tests/native/slow", "tests/unit/snake" } },
+  native = { ROOT = { "tests/native", "tests/native/slow" } },
+  unit = { ROOT = { "tests/unit/snake" } },
 }

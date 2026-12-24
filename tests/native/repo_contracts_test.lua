@@ -1069,6 +1069,159 @@ describe("repo mechanical contracts", function()
     end
   end)
 
+  it("测试车道契约：native 与 unit 专用车道在 .busted 与 tools.test 注册且不重不漏拼成 full", function()
+    local bustedCfg = dofile(".busted")
+    local function root_set(lane)
+      assert.is_table(bustedCfg[lane], "缺少 .busted 车道 " .. lane)
+      local set = {}
+      for _, dir in ipairs(bustedCfg[lane].ROOT) do set[dir] = true end
+      return set
+    end
+    assert.are.same({ ["tests/native"] = true, ["tests/native/slow"] = true }, root_set("native"))
+    assert.are.same({ ["tests/unit/snake"] = true }, root_set("unit"))
+    local nativeRoots, unitRoots = root_set("native"), root_set("unit")
+    for dir in pairs(nativeRoots) do
+      assert.is_nil(unitRoots[dir], "native 与 unit 车道 ROOT 重叠: " .. dir)
+    end
+    local union = {}
+    for dir in pairs(nativeRoots) do union[dir] = true end
+    for dir in pairs(unitRoots) do union[dir] = true end
+    assert.are.same(root_set("full"), union, "native + unit 的 ROOT 并集必须等于 full")
+
+    local test_mod = require("tools.test")
+    local lanes = {}
+    for _, l in ipairs(test_mod.LANES) do lanes[l.name] = true end
+    assert.is_true(lanes.native == true, "tools.test.LANES 缺少 native 车道")
+    assert.is_true(lanes.unit == true, "tools.test.LANES 缺少 unit 车道")
+    local usage = test_mod.usage()
+    assert.is_not_nil(usage:find("fast|full|native|unit", 1, true), "usage 用法行需列出全部车道: " .. usage)
+    assert.is_not_nil(usage:find("native", 1, true))
+    assert.is_not_nil(usage:find("unit", 1, true))
+  end)
+  it("CI 工作流契约：test.yml 拆为 static-and-native、4 路 unit 矩阵与 gate 汇聚且工具链装配单一真源", function()
+    local wf = read_text(".github/workflows/test.yml")
+    local action_path = ".github/actions/setup-ci-toolchain/action.yml"
+    local act_f = io.open(action_path, "rb")
+    assert.is_not_nil(act_f, "缺少工具链复合 Action: " .. action_path)
+    local act = act_f:read("*a")
+    act_f:close()
+
+    local function count_sub(hay, needle)
+      local n, pos = 0, 1
+      while true do
+        local s, e = hay:find(needle, pos, true)
+        if not s then break end
+        n = n + 1
+        pos = e + 1
+      end
+      return n
+    end
+
+    for _, raw in ipairs({ wf, act }) do
+      assert.is_true(raw:sub(1, 3) ~= UTF8_BOM, "YAML 文件不得含 UTF-8 BOM")
+      assert.is_nil(raw:find("\r", 1, true), "YAML 文件必须使用 LF 换行")
+      assert.are.equal("\n", raw:sub(-1), "YAML 文件末尾必须有换行")
+      assert.is_nil(raw:find("[ \t]\n"), "YAML 文件不得有行尾空白")
+    end
+
+    assert.is_true(wf:sub(1, #"name: test\n") == "name: test\n")
+    assert.are.equal(2, count_sub(wf, "paths-ignore:"))
+    assert.are.equal(2, count_sub(wf, '"docs/**"'))
+    assert.are.equal(2, count_sub(wf, "**/*.md"))
+    assert.is_not_nil(wf:find("permissions:\n  contents: read\n", 1, true))
+    assert.is_not_nil(wf:find("group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}", 1, true))
+    assert.is_not_nil(wf:find("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", 1, true))
+
+    assert.are.equal(3, count_sub(wf, "runs-on:"), "只应有 3 类 Job")
+    assert.is_not_nil(wf:find("\n  static-and-native:\n", 1, true))
+    assert.is_not_nil(wf:find("name: static-and-native\n    runs-on: windows-latest", 1, true))
+    assert.is_not_nil(wf:find("\n  unit:\n", 1, true))
+    assert.is_not_nil(wf:find("name: unit (${{ matrix.shard }}/4)", 1, true))
+    assert.is_not_nil(wf:find("fail-fast: false", 1, true))
+    assert.is_not_nil(wf:find("shard: [1, 2, 3, 4]", 1, true))
+    assert.is_not_nil(wf:find("\n  gate:\n", 1, true))
+    assert.is_not_nil(wf:find("name: gate\n    runs-on: ubuntu-latest", 1, true))
+    assert.is_not_nil(wf:find("needs: [static-and-native, unit]", 1, true))
+    assert.is_not_nil(wf:find("if: always()", 1, true))
+    assert.is_nil(wf:find("test-full", 1, true))
+    assert.is_nil(wf:lower():find("mutat", 1, true), "工作流严禁接入 mutation 或 mutate 车道")
+
+    assert.are.equal(2, count_sub(wf, "actions/checkout@v7"))
+    assert.are.equal(2, count_sub(wf, "persist-credentials: false"))
+    assert.are.equal(2, count_sub(wf, "uses: ./.github/actions/setup-ci-toolchain"))
+    assert.are.equal(2, count_sub(wf, "token: ${{ github.token }}"))
+    local sha = "38565382384631F419BCC2C55CB97A43D0780F6658D1EFC7EEDAD3039BBCC792"
+    assert.is_nil(wf:find(sha, 1, true), "test.yml 不得重复粘贴工具链 SHA-256")
+    assert.is_nil(wf:find("gh release download", 1, true), "下载工具链逻辑必须收敛到复合 Action")
+    assert.are.equal(1, count_sub(act, sha))
+    assert.are.equal(1, count_sub(act, "gh release download ci-toolchain-v1"))
+    assert.is_nil(act:find("\njobs:", 1, true), "必须是复合 Action 而非工作流")
+    assert.is_not_nil(act:find("using: composite", 1, true))
+    assert.is_not_nil(act:find("token:", 1, true))
+    assert.is_not_nil(act:find("required: true", 1, true))
+    assert.is_not_nil(act:find("shell: pwsh", 1, true))
+    for _, token in ipairs({ "GH_TOKEN", "GITHUB_PATH", "GITHUB_ENV", "LUA_HOME", "LUA_PATH", "LUA_CPATH", "Get-FileHash", "Expand-Archive", "emmylua_check" }) do
+      assert.is_not_nil(act:find(token, 1, true), "复合 Action 缺少 " .. token)
+    end
+
+    assert.is_not_nil(wf:find("lua tools/cli.lua emmylua", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 2 --no-cache --compact", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test unit --shard ${{ matrix.shard }}/4 --jobs 2 --no-cache --compact", 1, true))
+
+    assert.is_not_nil(wf:find("uses: actions/cache@v4", 1, true))
+    assert.are.equal(1, count_sub(wf, "actions/cache@"), "只缓存 Luacheck 静态文件哈希缓存")
+    assert.is_not_nil(wf:find("path: .toolcache/luacheck-lint-cache.lua", 1, true))
+    assert.is_not_nil(wf:find("key: ${{ runner.os }}-luacheck-1.2.0-1-${{ hashFiles('.luacheckrc') }}-${{ github.sha }}", 1, true))
+    assert.is_not_nil(wf:find("restore-keys:", 1, true))
+    assert.is_nil(wf:find("test-cache", 1, true), "行为测试跳过缓存绝不入 CI 缓存")
+
+    local gate_start = assert(wf:find("\n  gate:\n", 1, true))
+    local gate_block = wf:sub(gate_start + 1)
+    assert.is_not_nil(gate_block:find("needs.static-and-native.result", 1, true))
+    assert.is_not_nil(gate_block:find("needs.unit.result", 1, true))
+  end)
+
+  it("CI gate 脚本行为：全 success 退出 0，任一 failure/cancelled/skipped 打印状态并退出 1", function()
+    local fs = require("tests.support.fs_fixture")
+    local seam = require("tools.seam")
+    local wf = read_text(".github/workflows/test.yml")
+    local gate_start = assert(wf:find("\n  gate:\n", 1, true))
+    local gate_block = wf:sub(gate_start + 1)
+    local _, run_end = assert(gate_block:find("run: |\n", 1, true))
+    local lines = {}
+    for line in gate_block:sub(run_end + 1):gmatch("([^\n]*)\n") do
+      if line:sub(1, 8) == "        " then
+        lines[#lines + 1] = line:sub(9)
+      else
+        break
+      end
+    end
+    assert.is_true(#lines > 3, "gate run 脚本提取失败")
+
+    local dir = fs.repo_root() .. "/tmp/ci-gate-contract"
+    fs.rmrf(dir)
+    fs.mkdirp(dir)
+    local cases = {
+      { r1 = "success", r2 = "success", expected = 0 },
+      { r1 = "failure", r2 = "success", expected = 1 },
+      { r1 = "cancelled", r2 = "success", expected = 1 },
+      { r1 = "skipped", r2 = "success", expected = 1 },
+      { r1 = "success", r2 = "failure", expected = 1 },
+      { r1 = "success", r2 = "cancelled", expected = 1 },
+    }
+    for i, c in ipairs(cases) do
+      local body = string.format("$env:STATIC_AND_NATIVE_RESULT = %q\n$env:UNIT_RESULT = %q\n", c.r1, c.r2)
+        .. table.concat(lines, "\n") .. "\n"
+      local path = string.format("%s/gate-case-%d.ps1", dir, i)
+      fs.write_file(path, body)
+      local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", path }, cwd = dir, tmp_dir = dir })
+      assert.are.equal(c.expected, code, string.format("r1=%s r2=%s 期望退出 %d:\n%s", c.r1, c.r2, c.expected, out))
+      assert.is_not_nil(out:find(c.r1, 1, true), out)
+      assert.is_not_nil(out:find(c.r2, 1, true), out)
+    end
+    fs.rmrf(dir)
+  end)
+
   it("spoke 供应链契约：0538aeb 的 35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
     local manifest = assert(json.decode(read_text("docs/spoke_vendor_manifest.json")))
     assert.is_string(manifest.upstream_commit)

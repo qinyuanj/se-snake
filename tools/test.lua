@@ -7,6 +7,8 @@ local M = {}
 M.LANES = {
   { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/snake" },
   { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 测试" },
+  { name = "native", summary = "原生门禁车道：tests/native 与 tests/native/slow，不含玩法单元测试" },
+  { name = "unit", summary = "玩法单元车道：仅 tests/unit/snake，供跨 VM 分片矩阵使用" },
 }
 M.DEFAULT_LANE = "fast"
 M.DEFAULT_JOBS = 1
@@ -51,7 +53,7 @@ end
 
 function M.usage()
   local lines = {
-    "用法: lua tools/cli.lua test [fast|full] [--jobs N] [--shard k/N] [--engine auto|fast|busted] [--no-cache|--fresh] [--shard-timeout SEC] [--compact] [-- <参数>...]",
+    "用法: lua tools/cli.lua test [fast|full|native|unit] [--jobs N] [--shard k/N] [--engine auto|fast|busted] [--no-cache|--fresh] [--shard-timeout SEC] [--compact] [-- <参数>...]",
     "",
     "在仓库根按测试车道运行测试，通过退出码 0、有失败或错误 1。缺省车道 " .. M.DEFAULT_LANE .. "。",
     "",
