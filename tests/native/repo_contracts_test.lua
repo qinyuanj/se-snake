@@ -1397,6 +1397,31 @@ describe("repo mechanical contracts", function()
     local purchase_module = require("server.gate.purchase")
     assert.is_nil(purchase_module.PHASE)
     assert.is_nil(purchase_module.get_pending)
+    local noop = function() end
+    local disposed_purchase = purchase_module.new({
+      persistence = {},
+      commerce = {},
+      arena = {
+        validate_purchase = noop,
+        apply_purchase = noop,
+        sync_account_context = noop,
+      },
+    })
+    local pre_created_binding = disposed_purchase:player_epoch("disposed-account")
+    disposed_purchase:dispose()
+    local mount_ok, mount_err = pcall(disposed_purchase.mount, disposed_purchase, {})
+    assert.is_false(mount_ok)
+    assert.is_truthy(tostring(mount_err):find("已释放", 1, true))
+    local epoch_ok, epoch_err = pcall(disposed_purchase.player_epoch, disposed_purchase, "disposed-account")
+    assert.is_false(epoch_ok)
+    assert.is_truthy(tostring(epoch_err):find("已释放", 1, true))
+    local spoke = require("common.packages.spoke.api")
+    local tree, fault = spoke.SpokeTree.spawn_manual(pre_created_binding, nil, { rollback_on_error = true })
+    if tree ~= nil then
+      tree:dispose()
+    end
+    assert.is_truthy(fault)
+    assert.is_truthy(tostring(fault):find("已释放", 1, true))
     assert.is_nil(require("server.gate.runtime").encode_message)
   end)
 
