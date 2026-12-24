@@ -31,6 +31,25 @@ local function native_sleep_fn()
   return native_sleep_cache or nil
 end
 
+-- 单调墙钟（秒）：优先 luasystem system.monotime()，缺失时回退 os.time() 墙钟秒；用于超时预算。
+local monotime_fn_cache = nil
+local function wall_time()
+  if monotime_fn_cache == nil then
+    local ok, sys = pcall(require, "system")
+    if ok and type(sys) == "table" and type(sys.monotime) == "function" then
+      monotime_fn_cache = sys.monotime
+    else
+      monotime_fn_cache = false
+    end
+  end
+  if monotime_fn_cache then
+    local ok, now = pcall(monotime_fn_cache)
+    if ok and type(now) == "number" then return now end
+  end
+  return os.time()
+end
+M.wall_time = wall_time
+
 local ps_exe_cache = nil
 local function powershell_exe()
   if ps_exe_cache == nil then
@@ -438,6 +457,7 @@ function M.spawn_bg(spec)
     out = dir .. "/out.log",
     code = dir .. "/code.txt",
     done = dir .. "/done.txt",
+    pid_file = dir .. "/pid.txt",
   }
 
   local command = render_argv(argv)
@@ -465,15 +485,41 @@ function M.spawn_bg(spec)
   file:write(table.concat(lines, "\r\n") .. "\r\n")
   file:close()
 
-  -- start 跑 .cmd 默认用 cmd /K 会残留子壳并占住父进程管道句柄，显式 cmd /c + 末尾 exit 彻底退出。
-  local _, _, code = os.execute("@start /B " .. quote("") .. " cmd /c " .. quote(handle.cmd) .. " > nul 2>&1")
-  if code ~= 0 then
+  -- 隐藏窗口启动器记录 cmd 子进程 PID，供超时整树终止；无 Start-Process 与可见窗口。
+  local exe = powershell_exe()
+  local started_ok
+  if exe then
+    local ps_path = dir .. "/launch.ps1"
+    local ps_body = table.concat({
+      "param([string]$CmdFile, [string]$PidFile)",
+      "$psi = New-Object System.Diagnostics.ProcessStartInfo",
+      "$psi.FileName = $env:ComSpec",
+      "if (-not $psi.FileName) { $psi.FileName = 'cmd.exe' }",
+      "$psi.Arguments = '/d /c \"' + $CmdFile + '\"'",
+      "$psi.UseShellExecute = $false",
+      "$psi.CreateNoWindow = $true",
+      "$p = [System.Diagnostics.Process]::Start($psi)",
+      "[System.IO.File]::WriteAllText($PidFile, [string]$p.Id)",
+      "$p.WaitForExit()",
+      "",
+    }, "\n")
+    local ok_w, err_w = M.write_file(ps_path, ps_body)
+    assert(ok_w, "写 spawn_bg 启动脚本失败: " .. tostring(err_w))
+    local _, _, lcode = os.execute("@start /B " .. quote("") .. " " .. quote(exe)
+      .. " -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "
+      .. quote(ps_path) .. " " .. quote(handle.cmd) .. " " .. quote(handle.pid_file) .. " > nul 2>&1")
+    started_ok = (lcode == 0)
+  else
+    local _, _, code = os.execute("@start /B " .. quote("") .. " cmd /c " .. quote(handle.cmd) .. " > nul 2>&1")
+    started_ok = (code == 0)
+  end
+  if not started_ok then
     local output = M.read_file(handle.out) or ""
-    error(string.format("seam.spawn_bg: start 起不来（退出码 %s）：%s\n%s",
-      tostring(code), handle.cmd, output), 0)
+    rmrf(dir)
+    error(string.format("seam.spawn_bg: 子进程启动失败: %s\n%s", handle.cmd, output), 0)
   end
   local BG_LAUNCH_POLL_MAX_ATTEMPTS = 2000
-  local BG_LAUNCH_POLL_INTERVAL_MS = 5
+  local BG_LAUNCH_POLL_INTERVAL_MS = 25
   local BG_LAUNCH_TIMEOUT_MS = BG_LAUNCH_POLL_MAX_ATTEMPTS * BG_LAUNCH_POLL_INTERVAL_MS
   -- start 找不到目标时退出码仍是 0（静默什么都不做），所以还要求证据：子进程一启动就建 out.log
   -- （重定向在命令跑之前就建好）。窗口给到 10 秒：8 路同起、叠上杀软扫描时，
@@ -495,6 +541,26 @@ end
 function M.bg_output(handle)
   assert(type(handle) == "table" and handle.out, "bg_output 需要一个 spawn_bg 返回的句柄")
   return M.read_file(handle.out) or ""
+end
+
+-- 终止后台分片的整棵子进程树（保留日志目录与 out.log 供超时诊断）。
+function M.kill_bg(handle)
+  if type(handle) ~= "table" or type(handle.dir) ~= "string" then return false end
+  local pid_path = handle.pid_file or (handle.dir .. "/pid.txt")
+  local pid = nil
+  for _ = 1, 10 do
+    pid = tonumber((M.read_file(pid_path) or ""):match("%d+"))
+    if pid or not M.exists(handle.out) then break end
+    M.sleep(20)
+  end
+  if pid and pid > 0 then
+    local log_path = handle.dir .. "/kill.log"
+    M.spawn({
+      argv = { "taskkill", "/PID", tostring(math.floor(pid)), "/T", "/F" },
+      stdout = log_path, stderr = log_path,
+    })
+  end
+  return true
 end
 
 -- 不能只删一次：完成标记由子进程最后一行写，我们读到时它往往还没退出，句柄没关，
@@ -530,8 +596,9 @@ function M.sleep(ms)
     })
     if code == 0 then return end
   end
-  local deadline = os.clock() + duration / 1000
-  while os.clock() < deadline do end
+  -- 极端无原生 sleep 且无 PowerShell 环境：短分片轮转到单调墙钟截止时间，避免 CPU 时钟冻结导致死循环。
+  local deadline = wall_time() + duration / 1000
+  while wall_time() < deadline do end
 end
 
 -- 阻塞等待任一后台分片句柄的 done 标记出现，最多等 max_ms 毫秒；有标记立即返回，等待期间不烧 CPU。
@@ -555,9 +622,9 @@ function M.wait_any_bg(handles, max_ms)
 
   local n_sleep = native_sleep_fn()
   if n_sleep or #paths == 0 then
-    local deadline = os.clock() + limit / 1000
+    local deadline = wall_time() + limit / 1000
     while not any_done() do
-      local remain = (deadline - os.clock()) * 1000
+      local remain = (deadline - wall_time()) * 1000
       if remain <= 0 then break end
       if n_sleep then
         n_sleep(math.min(POLL_SLICE_MS, remain) / 1000)
@@ -584,9 +651,9 @@ function M.wait_any_bg(handles, max_ms)
     local code = M.spawn({ argv = { exe, "-NoProfile", "-NonInteractive", "-Command", script } })
     if code == 0 then return end
   end
-  local deadline = os.clock() + limit / 1000
-  while not any_done() and os.clock() < deadline do
-    M.sleep(math.min(POLL_SLICE_MS, (deadline - os.clock()) * 1000))
+  local deadline = wall_time() + limit / 1000
+  while not any_done() and wall_time() < deadline do
+    M.sleep(math.min(POLL_SLICE_MS, (deadline - wall_time()) * 1000))
   end
 end
 
@@ -602,7 +669,7 @@ local function measure_powershell_exe()
 end
 
 local MEASURE_CHILD_PS = [=[
-param([string]$SpecFile, [int]$SampleMs, [string]$WorkDir)
+param([string]$SpecFile, [int]$SampleMs, [string]$WorkDir, [string]$ReadyFile = "")
 
 function ConvertTo-CrtArg([string]$s) {
   if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { return $s }
@@ -625,9 +692,21 @@ if ($argList.Count -gt 0) {
 } else {
   $p = Start-Process -FilePath $exe -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
 }
+$baseCpuMs = 0.0
+if (-not [string]::IsNullOrEmpty($ReadyFile)) {
+  $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+  while (-not [System.IO.File]::Exists($ReadyFile) -and -not $p.HasExited -and $waitSw.ElapsedMilliseconds -lt 10000) {
+    Start-Sleep -Milliseconds 10
+  }
+  try { $baseCpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0 } catch { $baseCpuMs = 0.0 }
+  $sw.Restart()
+}
 Start-Sleep -Milliseconds $SampleMs
 $cpuMs = -1.0
-try { $cpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0 } catch {}
+try {
+  $curCpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0
+  $cpuMs = [Math]::Max(0.0, $curCpuMs - $baseCpuMs)
+} catch {}
 $p.WaitForExit()
 $sw.Stop()
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -671,10 +750,14 @@ function M.measure_child(spec)
     return nil, err_write
   end
 
+  local ready_file = ""
+  if type(spec.ready_file) == "string" and spec.ready_file ~= "" then
+    ready_file = assert(M.absolute(spec.ready_file))
+  end
   local ok, code, out = pcall(M.capture, {
     argv = {
       ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-      "-File", ps_path, spec_path, tostring(math.floor(sample_ms)), work_dir,
+      "-File", ps_path, spec_path, tostring(math.floor(sample_ms)), work_dir, ready_file,
     },
     cwd = work_dir,
     tmp_dir = dir,

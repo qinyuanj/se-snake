@@ -26,6 +26,15 @@ describe("ci_scope 四级 Fail-Closed 改动范围分类", function()
     expect_tier("pull_request", { "docs/a.md", "README.md.bak" }, "T3", "full", true, "native-with-slow", { 1, 2, 3, 4 })
   end)
 
+  it("保留目录优先于文档白名单，文档和同端源码混合仍走 T3", function()
+    for _, path in ipairs({ ".github/a.md", "common/a.md", "data/a.md", "types/a.md",
+      "tests/support/a.md", "tests/native/slow/a.md" }) do
+      expect_tier("pull_request", { path }, "T3", "full", true, "native-with-slow", { 1, 2, 3, 4 })
+    end
+    expect_tier("pull_request", { "client/a.md", "client/b.lua" },
+      "T3", "full", true, "native-with-slow", { 1, 2, 3, 4 })
+  end)
+
   it("T1 仅含非执行器核心 tools 与非 slow tests/native，核心执行器与 slow 触发 T3", function()
     expect_tier("pull_request", { "tools/deploy.lua", "tests/native/foo_test.lua" },
       "T1", "tools", false, "native-with-slow", {})
@@ -54,6 +63,20 @@ describe("ci_scope 四级 Fail-Closed 改动范围分类", function()
       "T2c", "arena", true, "native-only", { 1, 2, 3 })
     expect_tier("pull_request", { "tests/unit/snake/npc_test.lua" },
       "T2c", "arena", true, "native-only", { 1, 2, 3 })
+  end)
+
+  it("未入显式白名单的单测及沙箱内新增跨端引用的白名单单测均兜底 T3", function()
+    local sb = REPO .. "/tmp/ci-scope-allowlist-" .. PROC_TAG
+    fs.rmrf(sb)
+    fs.write_file(sb .. "/client/v.lua", "return {}\n")
+    fs.write_file(sb .. "/server/gate/g.lua", "return {}\n")
+    fs.write_file(sb .. "/tests/unit/snake/unlisted_pure_client_test.lua", 'require("client.v")\n')
+    fs.write_file(sb .. "/tests/unit/snake/hud_panel_test.lua", 'require("client.v")\nrequire("server.gate.g")\n')
+    local r_unlisted = ci_scope.classify("pull_request", { "tests/unit/snake/unlisted_pure_client_test.lua" }, { root = sb })
+    local r_drift = ci_scope.classify("pull_request", { "tests/unit/snake/hud_panel_test.lua" }, { root = sb })
+    fs.rmrf(sb)
+    assert.are.equal("T3", r_unlisted.tier, "未入静态白名单的纯端单测不得降级 T2: " .. tostring(r_unlisted.reason))
+    assert.are.equal("T3", r_drift.tier, "白名单单测新增跨端引用必须升级 T3: " .. tostring(r_drift.reason))
   end)
 
   it("跨端归属单测与混合改动、共享目录、配置与白名单外路径统一兜底 T3", function()
@@ -147,6 +170,7 @@ describe("ci_scope 静态依赖闭包与 matches_scope", function()
     local aset = to_set(assert(ci_scope.filter_files(unit_files, "arena", { root = REPO })))
 
     assert.is_true(cset["real_engine_adapter_test.lua"] == true, "client 漏选 real_engine_adapter_test")
+    assert.is_true(cset["host_purchase_receipt_test.lua"] == true, "client 漏选 host_purchase_receipt_test")
     assert.is_true(cset["client_adapter_test.lua"] == true)
     assert.is_true(cset["hud_panel_test.lua"] == true)
     assert.is_nil(cset["collision_test.lua"], "client 混入纯 arena collision_test")
@@ -154,6 +178,7 @@ describe("ci_scope 静态依赖闭包与 matches_scope", function()
     assert.is_nil(cset["gm_authority_test.lua"], "client 混入纯 gate gm_authority_test")
 
     assert.is_true(gset["real_engine_adapter_test.lua"] == true, "gate 漏选跨端联调")
+    assert.is_true(gset["host_purchase_receipt_test.lua"] == true, "gate 漏选 host_purchase_receipt_test")
     assert.is_true(gset["gm_authority_test.lua"] == true)
     assert.is_true(gset["purchase_test.lua"] == true)
     assert.is_nil(gset["hud_panel_test.lua"], "gate 混入纯 client hud_panel_test")
@@ -211,6 +236,63 @@ describe("ci_scope 静态依赖闭包与 matches_scope", function()
     assert.are.equal("T3", t3.tier)
   end)
 
+  it("公开选测保留间接加载与函数值传参，精确解析字面量别名且不损害外部模块与良性用法", function()
+    fs.write_file(SANDBOX .. "/client/view.lua", "return {}\n")
+    local indirect = {
+      "local r = require; r(mod_name)",
+      "pcall(require, mod_name)",
+      "xpcall(require, mod_name, debug.traceback)",
+      "local f = loadfile; f(path)",
+      "local function run(f) return f('client/view.lua') end; run(dofile)",
+      "_ENV.require('client.view')",
+      "_G . require ('client.view')",
+      "_G['re\\113uire']('client.view')",
+      "local k = 'require'; _ENV[k]('client.view')",
+      "local ls = loadstring; ls(code_str)",
+      "load(code_str)()",
+      "require('tests.support.dyn_helper')('client.view')",
+    }
+    local files = {}
+    for i, body in ipairs(indirect) do
+      files[i] = "tests/unit/snake/indirect_" .. i .. "_test.lua"
+      fs.write_file(SANDBOX .. "/" .. files[i], body)
+    end
+    local expected = { table.unpack(files) }
+    files[#files + 1] = "tests/unit/snake/literal_alias_test.lua"
+    fs.write_file(SANDBOX .. "/" .. files[#files],
+      "local r = require; local v = r('client.view')\nreturn v\n")
+    files[#files + 1] = "tests/unit/snake/literal_load_test.lua"
+    fs.write_file(SANDBOX .. "/" .. files[#files],
+      "return load([[return require('client.view')]])()\n")
+    files[#files + 1] = "tests/unit/snake/client_only_test.lua"
+    fs.write_file(SANDBOX .. "/" .. files[#files], [[
+      -- _G['require']('server.arena.api')
+      local text = "local r = require"
+      local pure = function() end
+      pure("require")
+      require('client.view')
+      require('lfs'); require('dkjson'); require('luacheck'); require('luacheck.config')
+      require('luassert'); require('luassert.util'); require('system')
+      local dbg = _ENV["debug"]
+      local m = _G["math"].floor(1.2)
+      return text, dbg, m
+    ]])
+    assert.are.same({ table.unpack(expected) }, assert(ci_scope.filter_files(
+      { table.unpack(expected) }, "gate", { root = SANDBOX })))
+    for _, scope in ipairs({ "client", "gate", "arena" }) do
+      local sel = assert(ci_scope.filter_files(files, scope, { root = SANDBOX }))
+      for _, rel in ipairs(expected) do
+        local found = false
+        for _, s in ipairs(sel) do if s == rel then found = true break end end
+        assert.is_true(found, scope .. " 漏选间接加载文件 " .. rel)
+      end
+    end
+    local arena_sel = assert(ci_scope.filter_files(files, "arena", { root = SANDBOX }))
+    assert.are.same(expected, arena_sel, "arena 不应混入仅依赖 client.view 的字面量别名/静态测试")
+    local client_sel = assert(ci_scope.filter_files(files, "client", { root = SANDBOX }))
+    assert.are.same(files, client_sel, "client 应选入所有 client 相关与不确定测试")
+  end)
+
   it("--scope 与 --shard 正交：先缩全集再分桶不重不漏", function()
     local files = {}
     for _, entry in ipairs(seam.list_entries(REPO .. "/tests/unit/snake")) do
@@ -236,13 +318,18 @@ describe("ci_scope 静态依赖闭包与 matches_scope", function()
   end)
 end)
 
-describe("test CLI --scope 参数与执行器端到端筛选", function()
+local function run_driver_json(dir, tag, body)
+  local driver = dir .. "/driver_" .. tag .. ".lua"
+  local src = "package.path = " .. string.format("%q", REPO .. "/?.lua;" .. REPO .. "/?/init.lua;") .. " .. package.path\n"
+    .. "local json = require('dkjson')\n" .. body
+  fs.write_file(driver, src)
+  local code, out = seam.capture({ argv = { interpreter.path(), driver }, cwd = REPO, tmp_dir = dir })
+  assert.are.equal(0, code, "子驱动执行失败: " .. tostring(out))
+  return assert(json.decode(out))
+end
+
+describe("test CLI --scope 与 --shard 参数边界及沙箱筛选", function()
   local SANDBOX = REPO .. "/tmp/ci-scope-runner-test-" .. PROC_TAG
-  local function run_cli(args)
-    local argv = { interpreter.path(), REPO .. "/tools/cli.lua", "test" }
-    for _, a in ipairs(args) do argv[#argv + 1] = a end
-    return seam.capture({ argv = argv, cwd = REPO, tmp_dir = REPO .. "/tmp" })
-  end
 
   before_each(function()
     fs.rmrf(SANDBOX)
@@ -253,126 +340,185 @@ describe("test CLI --scope 参数与执行器端到端筛选", function()
     fs.rmrf(SANDBOX)
   end)
 
-  it("非法 --scope（未知值、缺失值、空值、重复指定）返回退出码 2 与中文错误，help 列出 --scope", function()
-    local bad_cases = {
-      { "--scope", "bogus" },
-      { "--scope=bogus" },
-      { "--scope" },
-      { "--scope=" },
-      { "--scope", "--compact" },
-      { "--scope", "client", "--scope", "gate" },
-      { "--scope=client", "--scope=client" },
-      { "--scope", "client", "--scope=gate" },
-    }
-    for _, extra in ipairs(bad_cases) do
-      local args = { "unit", "--no-cache", "--compact" }
-      for _, a in ipairs(extra) do args[#args + 1] = a end
-      local code, out = run_cli(args)
-      assert.are.equal(2, code, "应退 2: " .. table.concat(args, " ") .. "\n" .. out)
-      assert.is_not_nil(out:find("--scope", 1, true), out)
-      assert.is_not_nil(out:find("[\228-\233][\128-\191][\128-\191]"), "错误信息应含中文: " .. out)
+  it("非法 --scope 与越界/超限 --shard 进程内解析均返回 2 和中文错误，保留真实 CLI 冒烟", function()
+    local rt_dir = SANDBOX .. "/rt-arg"
+    local cases_src = [[
+local test = require("tools.test")
+local root = ]] .. string.format("%q", rt_dir) .. [[
+local bad_cases = {
+  { args = { "--scope", "bogus" }, needle = "--scope" },
+  { args = { "--scope=bogus" }, needle = "--scope" },
+  { args = { "--scope" }, needle = "--scope" },
+  { args = { "--scope=" }, needle = "--scope" },
+  { args = { "--scope", "--compact" }, needle = "--scope" },
+  { args = { "--scope", "client", "--scope", "gate" }, needle = "--scope" },
+  { args = { "--scope=client", "--scope=client" }, needle = "--scope" },
+  { args = { "--shard", "0/4" }, needle = "越界" },
+  { args = { "--shard", "5/4" }, needle = "越界" },
+  { args = { "--shard", "a/4" }, needle = "格式" },
+  { args = { "--shard", "1" }, needle = "格式" },
+  { args = { "--shard", "1/4/2" }, needle = "格式" },
+  { args = { "--shard", "1/10001" }, needle = "越界" },
+  { args = { "--shard", "10000/10001" }, needle = "越界" },
+  { args = { "--shard", "99999999999999999999999/2" }, needle = "越界" },
+  { args = { "--shard", "1/99999999999999999999999" }, needle = "越界" },
+  { args = { "--shard", "1.5/4" }, needle = "格式" },
+  { args = { "--shard", "1/2", "--", "tests/unit/snake/no_such_explicit_xyz_test.lua" }, needle = "混用" },
+  { args = { "--shard", "1/2", "--", "does-not-exist-dir" }, needle = "混用" },
+}
+local chunks = {}
+local fake_err = { write = function(_, s) chunks[#chunks + 1] = tostring(s) return fake_err end }
+local real_err = io.stderr
+local out = {}
+for _, c in ipairs(bad_cases) do
+  local args = { "unit" }
+  for _, a in ipairs(c.args) do args[#args + 1] = a end
+  chunks = {}
+  io.stderr = fake_err
+  local code = test.main(args, { repo_root = root })
+  io.stderr = real_err
+  out[#out + 1] = { code = code, err = table.concat(chunks), needle = c.needle }
+end
+chunks = {}
+io.stderr = fake_err
+local mix = test.main({ "unit", "--scope", "client", "--", "tests/unit/snake/x.lua" }, { repo_root = root })
+io.stderr = real_err
+io.stdout:write(json.encode({ cases = out, mix_code = mix }))
+]]
+    local res = run_driver_json(SANDBOX, "args", cases_src)
+    for idx, item in ipairs(res.cases) do
+      assert.are.equal(2, item.code, "用例 " .. idx .. " 应退 2: " .. item.err)
+      assert.is_not_nil(item.err:find(item.needle, 1, true), "用例 " .. idx .. " 错误信息: " .. item.err)
+      assert.is_not_nil(item.err:find("[\228-\233][\128-\191][\128-\191]"), "错误信息应含中文: " .. item.err)
     end
-    local code_mix = run_cli({ "unit", "--scope", "client", "--", "tests/unit/snake/hud_panel_test.lua" })
-    assert.are.equal(2, code_mix)
+    assert.are.equal(2, res.mix_code)
 
-    local hcode, hout = run_cli({ "--help" })
-    assert.are.equal(0, hcode)
+    local argv_bad = { interpreter.path(), REPO .. "/tools/cli.lua", "test", "unit", "--shard", "10001/10001" }
+    local cli_code, cli_out = seam.capture({ argv = argv_bad, cwd = REPO, tmp_dir = SANDBOX })
+    assert.are.equal(2, cli_code, cli_out)
+    assert.is_not_nil(cli_out:find("越界", 1, true), cli_out)
+    local argv_help = { interpreter.path(), REPO .. "/tools/cli.lua", "test", "--help" }
+    local hcode, hout = seam.capture({ argv = argv_help, cwd = REPO, tmp_dir = SANDBOX })
+    assert.are.equal(0, hcode, hout)
     assert.is_not_nil(hout:find("--scope", 1, true))
-    for _, sc in ipairs({ "full", "client", "gate", "arena", "native" }) do
+    for _, sc in ipairs(ci_scope.SCOPES) do
       assert.is_not_nil(hout:find(sc, 1, true), "usage 缺少作用域 " .. sc)
     end
   end)
 
-  it("非 full --scope 在 lane ROOT 发现后过滤、与 --shard 组合且空子集优雅退 0 不写缓存", function()
-    local cache_file = REPO .. "/.toolcache/test-cache.lua"
-    local before_cache = seam.read_file(cache_file)
+  local function write_probe_file(root, rel, req_line, marker_name)
+    local marker = root .. "/ran-" .. marker_name .. ".txt"
+    fs.write_file(root .. "/" .. rel, table.concat({
+      req_line,
+      "local f = io.open(" .. string.format("%q", marker) .. ", 'wb')",
+      "if f then f:write('1'); f:close() end",
+      "describe('" .. marker_name .. "', function()",
+      "  it('ok', function() assert.is_true(true) end)",
+      "end)",
+    }, "\n") .. "\n")
+  end
 
-    -- unit 车道文件均不在 tests/native 下，native 作用域过滤后为空，应优雅退 0 且为 0 successes。
-    for _, extra in ipairs({
-      { "unit", "--scope", "native" },
-      { "unit", "--scope=native", "--shard", "1/2" },
-    }) do
-      local args = { extra[1], "--engine", "fast", "--jobs", "2", "--compact" }
-      for i = 2, #extra do args[#args + 1] = extra[i] end
-      local code, out = run_cli(args)
-      assert.are.equal(0, code, out)
-      assert.is_not_nil(out:find("0 successes / 0 failures / 0 errors / 0 pending", 1, true), out)
-    end
-
-    -- 非空作用域 + 匹配不到的过滤名 + 不带 --no-cache：实际走执行器，但绝不能写部分结果进缓存。
-    local code2, out2 = run_cli({
-      "unit", "--scope", "client", "--jobs", "2", "--compact", "--", "--filter=缓存不写坏探针名xyz",
-    })
-    assert.are.equal(0, code2, out2)
-    assert.are.equal(before_cache, seam.read_file(cache_file), "非 full --scope 不得覆盖写测试缓存")
-  end)
-
-  it("沙箱车道经 test.main 按 --scope 只执行命中闭包的测试文件，动态 require 文件在各 scope 均执行", function()
+  it("沙箱内空 scope 非零 Fail-Closed、单空桶优雅退 0、scope 与 shard 按标记不重不漏且不写缓存", function()
     local rt = SANDBOX .. "/rt"
-    fs.write_file(rt .. "/.busted", table.concat({
-      "return {",
-      "  _all = { pattern = '_test', recursive = false, output = 'plainTerminal' },",
-      "  unit = { ROOT = { 'tests/unit/snake' } },",
-      "  other = { ROOT = { 'tests/native/slow' } },",
-      "}",
-    }, "\n") .. "\n")
-    local function write_mod(path, body)
-      fs.write_file(rt .. "/" .. path, body)
-    end
-    write_mod("client/view.lua", "return { side = 'client' }\n")
-    write_mod("server/gate/mod.lua", "return { side = 'gate' }\n")
-    write_mod("server/arena/mod.lua", "return { side = 'arena' }\n")
-
+    fs.write_file(rt .. "/.busted", [[
+return {
+  _all = { pattern = "_test", recursive = false, output = "plainTerminal" },
+  unit = { ROOT = { "tests/unit/snake" } },
+  other = { ROOT = { "tests/native/slow" } },
+}
+]])
+    fs.mkdirp(rt .. "/tools")
+    fs.write_file(rt .. "/tools/fast_runner.lua", assert(seam.read_file(REPO .. "/tools/fast_runner.lua")))
+    fs.write_file(rt .. "/client/view.lua", "return { side = 'client' }\n")
+    fs.write_file(rt .. "/server/gate/mod.lua", "return { side = 'gate' }\n")
+    fs.write_file(rt .. "/server/arena/mod.lua", "return { side = 'arena' }\n")
     local names = { "pure_client", "pure_gate", "pure_arena", "dyn_uncertain" }
-    local function write_probe(name, req_line)
-      local marker = rt .. "/ran-" .. name .. ".txt"
-      write_mod("tests/unit/snake/" .. name .. "_test.lua", table.concat({
-        req_line,
-        "local f = io.open(" .. string.format("%q", marker) .. ", 'wb')",
-        "if f then f:write('1'); f:close() end",
-        "describe('" .. name .. "', function()",
-        "  it('ok', function() assert.is_true(true) end)",
-        "end)",
-      }, "\n") .. "\n")
+    write_probe_file(rt, "tests/unit/snake/pure_client_test.lua", 'require("client.view")', "pure_client")
+    write_probe_file(rt, "tests/unit/snake/pure_gate_test.lua", 'require("server.gate.mod")', "pure_gate")
+    write_probe_file(rt, "tests/unit/snake/pure_arena_test.lua", 'require("server.arena.mod")', "pure_arena")
+    write_probe_file(rt, "tests/unit/snake/dyn_uncertain_test.lua", 'local x = "client.view"; require(x .. "")', "dyn_uncertain")
+
+    local rt_empty = SANDBOX .. "/rt-empty"
+    fs.write_file(rt_empty .. "/.busted", [[
+return {
+  _all = { pattern = "_test", recursive = false, output = "plainTerminal" },
+  native = { ROOT = { "tests/gate_only" } },
+  other = { ROOT = { "tests/native/slow" } },
+}
+]])
+    fs.mkdirp(rt_empty .. "/tools")
+    fs.write_file(rt_empty .. "/tools/fast_runner.lua", assert(seam.read_file(REPO .. "/tools/fast_runner.lua")))
+    fs.write_file(rt_empty .. "/server/gate/mod.lua", "return { side = 'gate' }\n")
+    write_probe_file(rt_empty, "tests/gate_only/only_gate_test.lua", 'require("server.gate.mod")', "only_gate")
+
+    local body = [[
+local test = require("tools.test")
+local rt = ]] .. string.format("%q", rt) .. [[
+local rt_empty = ]] .. string.format("%q", rt_empty) .. [[
+local function run_in(rt_dir, lane, extra, no_cache)
+  local args = { lane, "--engine", "fast", "--jobs", "1", "--compact" }
+  if no_cache ~= false then args[#args + 1] = "--no-cache" end
+  for _, a in ipairs(extra or {}) do args[#args + 1] = a end
+  local out_chunks = {}
+  local fake_out = { write = function(_, s) out_chunks[#out_chunks + 1] = tostring(s) return fake_out end }
+  local real_out, real_err = io.stdout, io.stderr
+  io.stdout, io.stderr = fake_out, fake_out
+  local ok, code = pcall(test.main, args, { repo_root = rt_dir })
+  io.stdout, io.stderr = real_out, real_err
+  if not ok then error(tostring(code)) end
+  return { code = code, out = table.concat(out_chunks) }
+end
+local r = {}
+r.empty_scope = run_in(rt_empty, "native", { "--scope", "client" }, true)
+r.empty_scope_shard = run_in(rt_empty, "native", { "--scope", "arena" }, true)
+r.empty_bucket = run_in(rt, "unit", { "--scope", "client", "--shard", "200/200" }, true)
+r.filter_miss = run_in(rt, "unit", { "--scope", "client", "--", "--filter", "no-such-test-name-xyz" }, false)
+local scopes = { "client", "gate", "arena", "full" }
+local names = { "pure_client", "pure_gate", "pure_arena", "dyn_uncertain" }
+r.matrix = {}
+for _, sc in ipairs(scopes) do
+  r.matrix[sc] = {}
+  for k = 1, 2 do
+    for _, n in ipairs(names) do os.remove(rt .. "/ran-" .. n .. ".txt") end
+    local rr = run_in(rt, "unit", { "--scope", sc, "--shard", k .. "/2" }, true)
+    local m = {}
+    for _, n in ipairs(names) do
+      local f = io.open(rt .. "/ran-" .. n .. ".txt", "rb")
+      if f then m[#m + 1] = n; f:close() end
     end
-    write_probe("pure_client", "require('client.view')")
-    write_probe("pure_gate", "require('server.gate.mod')")
-    write_probe("pure_arena", "require('server.arena.mod')")
-    write_probe("dyn_uncertain", "local x = 'client.view'; require(x .. '')")
+    table.sort(m)
+    r.matrix[sc][k] = { code = rr.code, markers = m, out = rr.out }
+  end
+end
+io.stdout:write(json.encode(r))
+]]
+    local res = run_driver_json(SANDBOX, "scope_rt", body)
 
-    local driver = SANDBOX .. "/drive_scope.lua"
-    fs.write_file(driver, table.concat({
-      "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
-      "local test = require('tools.test')",
-      "local args = { 'unit', '--engine', 'busted', '--jobs', '1', '--no-cache', '--compact' }",
-      "for i = 1, #arg do args[#args + 1] = arg[i] end",
-      "local code = test.main(args, { repo_root = " .. string.format("%q", rt) .. " })",
-      "os.exit(code)",
-    }, "\n") .. "\n")
+    assert.are_not.equal(0, res.empty_scope.code, "空 scope 不得退 0: " .. res.empty_scope.out)
+    assert.is_not_nil(res.empty_scope.out:find("--scope", 1, true), res.empty_scope.out)
+    assert.are_not.equal(0, res.empty_scope_shard.code, "空 scope + shard 也必须 Fail-Closed: " .. res.empty_scope_shard.out)
+    assert.are.equal(0, res.empty_bucket.code, res.empty_bucket.out)
+    assert.is_not_nil(res.empty_bucket.out:find("0 successes / 0 failures / 0 errors / 0 pending", 1, true), res.empty_bucket.out)
+    assert.are.equal(0, res.filter_miss.code, res.filter_miss.out)
+    assert.is_false(fs.exists(rt .. "/.toolcache/test-cache.lua"), "部分过滤跑不得写沙箱缓存")
 
-    -- 先按 scope 缩全集再分桶：入选文件跨两个分桶恰好执行一次，未入选文件零次。
     local expect_map = {
-      client = { pure_client = 1, pure_gate = 0, pure_arena = 0, dyn_uncertain = 1 },
-      gate = { pure_client = 0, pure_gate = 1, pure_arena = 0, dyn_uncertain = 1 },
-      arena = { pure_client = 0, pure_gate = 0, pure_arena = 1, dyn_uncertain = 1 },
-      full = { pure_client = 1, pure_gate = 1, pure_arena = 1, dyn_uncertain = 1 },
+      client = { "dyn_uncertain", "pure_client" },
+      gate = { "dyn_uncertain", "pure_gate" },
+      arena = { "dyn_uncertain", "pure_arena" },
+      full = { "dyn_uncertain", "pure_arena", "pure_client", "pure_gate" },
     }
     for _, sc in ipairs({ "client", "gate", "arena", "full" }) do
-      local counts = { pure_client = 0, pure_gate = 0, pure_arena = 0, dyn_uncertain = 0 }
+      local counts = {}
       for k = 1, 2 do
-        for _, name in ipairs(names) do os.remove(rt .. "/ran-" .. name .. ".txt") end
-        local code, out = seam.capture({
-          argv = { interpreter.path(), driver, "--scope", sc, "--shard", k .. "/2" },
-          cwd = rt, tmp_dir = rt,
-        })
-        assert.are.equal(0, code, "driver 失败 scope=" .. sc .. " k=" .. k .. ":\n" .. out)
-        for _, name in ipairs(names) do
-          if fs.exists(rt .. "/ran-" .. name .. ".txt") then counts[name] = counts[name] + 1 end
-        end
+        local bucket = res.matrix[sc][k]
+        assert.are.equal(0, bucket.code, "scope=" .. sc .. " 桶退出码不符: " .. bucket.out)
+        for _, n in ipairs(bucket.markers) do counts[n] = (counts[n] or 0) + 1 end
       end
-      local e = expect_map[sc]
-      for name, want in pairs(e) do
-        assert.are.equal(want, counts[name], string.format("scope=%s 文件 %s 执行桶次数不符", sc, name))
+      for _, n in ipairs(names) do
+        local want = 0
+        for _, en in ipairs(expect_map[sc]) do if en == n then want = 1 end end
+        assert.are.equal(want, counts[n] or 0, string.format("scope=%s 标记 %s 累计执行次数不符", sc, n))
       end
     end
   end)
@@ -428,6 +574,40 @@ describe("tools/ci_scope.lua 命令行入口", function()
     assert.is_true(#kv.reason > 0)
   end)
 
+  it("NUL 文件清单保留首尾空格与中文，含换行控制字符或空段时兜底 T3，不可写 github-output 退 1", function()
+    local nul_path = SANDBOX .. "/files.bin"
+    local out_path = SANDBOX .. "/gh-out-nul.txt"
+    local f = assert(io.open(nul_path, "wb"))
+    f:write("docs/ 带空格.md\0docs/中文.md")
+    f:close()
+    local code, out = run_scope_cli({
+      "--event", "pull_request", "--files-nul", nul_path, "--github-output", out_path,
+    })
+    assert.are.equal(0, code, out)
+    assert.are.equal("T0", assert(json.decode(out)).tier)
+
+    for _, bad_body in ipairs({ "docs/a.md\0\0README.md", "docs/a.md\0docs/换\n行.md" }) do
+      f = assert(io.open(nul_path, "wb"))
+      f:write(bad_body)
+      f:close()
+      code, out = run_scope_cli({ "--event", "pull_request", "--files-nul", nul_path })
+      assert.are.equal(0, code, out)
+      assert.are.equal("T3", assert(json.decode(out)).tier)
+    end
+
+    code, out = run_scope_cli({
+      "--event", "pull_request", "--files-nul", nul_path,
+      "--github-output", SANDBOX .. "/missing-dir/out.txt",
+    })
+    assert.are.equal(1, code, out)
+  end)
+
+  it("client 与 gate 闭包均选中拆分后的客户端购买回执测试", function()
+    local files = { "tests/unit/snake/host_purchase_receipt_test.lua" }
+    assert.are.same(files, assert(ci_scope.filter_files(files, "client", { root = REPO })))
+    assert.are.same(files, assert(ci_scope.filter_files(files, "gate", { root = REPO })))
+  end)
+
   it("空文件列表、非 PR 事件和缺失文件列表均 Fail-Closed 输出 T3 且退出 0；非法参数退 2", function()
     local empty_path = SANDBOX .. "/empty.txt"
     fs.write_file(empty_path, "")
@@ -455,3 +635,233 @@ describe("tools/ci_scope.lua 命令行入口", function()
   end)
 end)
 
+
+describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
+  local SANDBOX = REPO .. "/tmp/ci-scope-ps1-test-" .. PROC_TAG
+  local PS1 = REPO .. "/.github/scripts/ci-scope.ps1"
+
+  before_each(function()
+    fs.rmrf(SANDBOX)
+    fs.mkdirp(SANDBOX)
+  end)
+
+  after_each(function()
+    fs.rmrf(SANDBOX)
+  end)
+
+  local T0 = { tier = "T0", scope = "docs", run_unit = "false", native_mode = "docs-contract", unit_shards = "[]", unit_shard_count = "0" }
+  local T3 = { tier = "T3", scope = "full", run_unit = "true", native_mode = "native-with-slow", unit_shards = "[1,2,3,4]", unit_shard_count = "4" }
+
+  local function prepare_case(spec)
+    local base = SANDBOX .. "/" .. spec.id
+    fs.mkdirp(base .. "/bin")
+    fs.write_file(base .. "/bin/gh.cmd", table.concat({
+      "@echo off",
+      'if "%*"=="api repos/test/repo/pulls/42" goto meta',
+      'if "%*"=="api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100" goto files',
+      "exit /b 97",
+      ":meta",
+      'if not "%STUB_META_EXIT%"=="0" exit /b %STUB_META_EXIT%',
+      'type "%STUB_META_FILE%"',
+      "if errorlevel 1 exit /b 96",
+      "exit /b 0",
+      ":files",
+      'if not "%STUB_FILES_EXIT%"=="0" exit /b %STUB_FILES_EXIT%',
+      'type "%STUB_FILES_FILE%"',
+      "if errorlevel 1 exit /b 96",
+      "exit /b 0",
+    }, "\r\n") .. "\r\n")
+    if spec.lua_mode then
+      local body
+      if spec.lua_mode == "fail" then
+        body = '@echo off\r\nif "%~1"=="-e" exit /b 0\r\nexit /b 7\r\n'
+      elseif spec.lua_mode == "empty" then
+        body = '@echo off\r\nif "%~1"=="-e" exit /b 0\r\nexit /b 0\r\n'
+      else
+        body = '@echo off\r\nif "%~1"=="-e" exit /b 0\r\necho tier=T0 > "%~9"\r\nexit /b 0\r\n'
+      end
+      fs.write_file(base .. "/bin/lua5.4.cmd", body)
+    end
+    local meta_path = base .. "/meta.json"
+    local files_path = base .. "/files.json"
+    fs.write_file(meta_path, json.encode({ changed_files = spec.changed_files or 1 }))
+    fs.write_file(files_path, spec.pages)
+
+    local out_path = base .. "/github-output"
+    if spec.gh_out_mode == "dir" then
+      fs.mkdirp(out_path)
+    elseif spec.gh_out_mode == "missing" then
+      out_path = ""
+    end
+    local runner_temp = base .. "/rtmp"
+    if spec.bad_temp then
+      fs.write_file(runner_temp, "file-not-dir\n")
+    else
+      fs.mkdirp(runner_temp)
+    end
+    return {
+      id = spec.id,
+      out_path = out_path,
+      env = {
+        PATH = base .. "/bin;" .. tostring(os.getenv("PATH") or ""),
+        GH_TOKEN = "dummy",
+        EVENT_NAME = spec.event or "pull_request",
+        REPOSITORY = "test/repo",
+        PR_NUMBER = "42",
+        RUNNER_TEMP = runner_temp,
+        GITHUB_OUTPUT = out_path,
+        STUB_META_FILE = meta_path:gsub("/", "\\"),
+        STUB_FILES_FILE = files_path:gsub("/", "\\"),
+        STUB_META_EXIT = tostring(spec.meta_exit or 0),
+        STUB_FILES_EXIT = tostring(spec.files_exit or 0),
+      },
+    }
+  end
+
+  -- 单个 pwsh 协调进程按最多 4 路并发拉起独立 ci-scope.ps1 进程（隐藏窗口、无 Start-Process），
+  -- 保留完整退出码与独立环境变量隔离，同时压缩进程冷启动总耗时。
+  local function run_batch(specs)
+    local prepared = {}
+    for i, spec in ipairs(specs) do prepared[i] = prepare_case(spec) end
+    local manifest_path = SANDBOX .. "/batch-manifest.json"
+    local result_path = SANDBOX .. "/batch-result.json"
+    fs.write_file(manifest_path, json.encode({ ps1 = PS1, cwd = REPO, cases = prepared }))
+    local runner_path = SANDBOX .. "/run-batch.ps1"
+    fs.write_file(runner_path, table.concat({
+      "param([string]$ManifestPath, [string]$ResultPath)",
+      "$ErrorActionPreference = 'Stop'",
+      "$cfg = Get-Content -LiteralPath $ManifestPath -Raw -Encoding utf8 | ConvertFrom-Json",
+      "$pwshExe = (Get-Process -Id $PID).Path",
+      "$queue = [System.Collections.Generic.Queue[object]]::new()",
+      "foreach ($c in $cfg.cases) { $queue.Enqueue($c) }",
+      "$running = [System.Collections.Generic.List[object]]::new()",
+      "$results = @{}",
+      "$maxPar = 4",
+      "while ($queue.Count -gt 0 -or $running.Count -gt 0) {",
+      "  while ($queue.Count -gt 0 -and $running.Count -lt $maxPar) {",
+      "    $c = $queue.Dequeue()",
+      "    $psi = [System.Diagnostics.ProcessStartInfo]::new()",
+      "    $psi.FileName = $pwshExe",
+      "    $psi.WorkingDirectory = $cfg.cwd",
+      "    $psi.UseShellExecute = $false",
+      "    $psi.CreateNoWindow = $true",
+      "    $psi.RedirectStandardOutput = $true",
+      "    $psi.RedirectStandardError = $true",
+      "    $psi.ArgumentList.Add('-NoProfile')",
+      "    $psi.ArgumentList.Add('-NonInteractive')",
+      "    $psi.ArgumentList.Add('-File')",
+      "    $psi.ArgumentList.Add([string]$cfg.ps1)",
+      "    foreach ($prop in $c.env.PSObject.Properties) {",
+      "      $psi.Environment[$prop.Name] = [string]$prop.Value",
+      "    }",
+      "    $p = [System.Diagnostics.Process]::Start($psi)",
+      "    $outTask = $p.StandardOutput.ReadToEndAsync()",
+      "    $errTask = $p.StandardError.ReadToEndAsync()",
+      "    $running.Add([pscustomobject]@{ id = $c.id; proc = $p; outTask = $outTask; errTask = $errTask })",
+      "  }",
+      "  $progressed = $false",
+      "  for ($i = $running.Count - 1; $i -ge 0; $i--) {",
+      "    $item = $running[$i]",
+      "    if ($item.proc.HasExited) {",
+      "      $item.proc.WaitForExit()",
+      "      $results[$item.id] = @{ code = $item.proc.ExitCode; out = ($item.outTask.GetAwaiter().GetResult() + $item.errTask.GetAwaiter().GetResult()) }",
+      "      $item.proc.Dispose()",
+      "      $running.RemoveAt($i)",
+      "      $progressed = $true",
+      "    }",
+      "  }",
+      "  if (-not $progressed -and $running.Count -gt 0) { Start-Sleep -Milliseconds 25 }",
+      "}",
+      "$results | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -NoNewline",
+    }, "\n") .. "\n")
+    local code, out = seam.capture({
+      argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", runner_path, manifest_path, result_path },
+      cwd = REPO, tmp_dir = SANDBOX,
+    })
+    assert.are.equal(0, code, "batch 驱动失败: " .. tostring(out))
+    local decoded = assert(json.decode(assert(fs.slurp(result_path))))
+    local by_id = {}
+    for _, item in ipairs(prepared) do
+      local r = assert(decoded[item.id], "缺少 batch 结果: " .. item.id)
+      by_id[item.id] = {
+        code = r.code,
+        out = r.out or "",
+        gh = (item.out_path ~= "" and fs.slurp(item.out_path)) or nil,
+      }
+    end
+    return by_id
+  end
+
+  local function check_valid_tuple(gh_text, expected)
+    assert.is_string(gh_text, "GITHUB_OUTPUT 必须存在且非空")
+    local kv, count = {}, 0
+    for line in gh_text:gmatch("([^\r\n]+)") do
+      local k, v = line:match("^([^=]+)=(.*)$")
+      assert.is_not_nil(k, "非法输出行: " .. line)
+      assert.is_nil(kv[k], "重复输出键: " .. k)
+      kv[k] = v
+      count = count + 1
+    end
+    assert.are.equal(#ci_scope.OUTPUT_KEYS, count, "输出键总数不符: " .. gh_text)
+    for _, k in ipairs(ci_scope.OUTPUT_KEYS) do
+      assert.is_string(kv[k], "缺少键 " .. k)
+      assert.is_true(#kv[k] > 0, "空值键 " .. k)
+    end
+    for k, want in pairs(expected) do
+      assert.are.equal(want, kv[k], "键 " .. k .. " 不符，完整输出: " .. gh_text)
+    end
+  end
+
+  it("纯文档多页 T0、双向跨目录重命名升 T3、非 PR 退 0 写 T3，输出恰好 7 键", function()
+    local res = run_batch({
+      { id = "docs", pages = '[[{"filename":"docs/a.md","status":"modified"},{"filename":"docs/ 新 文档.md","status":"added"}]]', changed_files = 2 },
+      { id = "multipage", pages = '[[{"filename":"docs/a.md","status":"modified"}],[{"filename":"evidence/b.txt","status":"modified"}]]', changed_files = 2 },
+      -- 新路径是文档但旧路径在 client：必须纳入旧路径，否则漏旧路径会误判 T0。
+      { id = "rename_from_client", pages = '[[{"filename":"docs/new.md","previous_filename":"client/old.lua","status":"renamed"}]]', changed_files = 1 },
+      -- 旧路径在文档而新路径在 client：必须纳入新路径升级，否则只按旧路径误判 T0。
+      { id = "rename_to_client", pages = '[[{"filename":"client/new.lua","previous_filename":"docs/old.md","status":"renamed"}]]', changed_files = 1 },
+      { id = "push", event = "push", pages = "[]", changed_files = 0, meta_exit = 1 },
+    })
+    for _, pair in ipairs({ { "docs", T0 }, { "multipage", T0 }, { "rename_from_client", T3 }, { "rename_to_client", T3 }, { "push", T3 } }) do
+      local r = res[pair[1]]
+      assert.are.equal(0, r.code, pair[1] .. ": " .. r.out)
+      check_valid_tuple(r.gh, pair[2])
+    end
+  end)
+
+  it("API/分页/重命名/路径奇异损坏与 Lua 异常一律写 T3 退 0，而内部文件写入失败非零退出", function()
+    local doc = '[[{"filename":"docs/a.md","status":"modified"}]]'
+    local t3_cases = {
+      { id = "meta_fail", pages = doc, meta_exit = 1 },
+      { id = "files_fail", pages = doc, files_exit = 1 },
+      { id = "broken_json", pages = "not json", changed_files = 1 },
+      { id = "count_mismatch", pages = doc, changed_files = 2 },
+      { id = "over_3000", pages = "[]", changed_files = 3001 },
+      { id = "dup_filename", pages = '[[{"filename":"docs/a.md"},{"filename":"docs/a.md"}]]', changed_files = 2 },
+      { id = "rename_missing_old", pages = '[[{"filename":"docs/a.md","status":"renamed"}]]', changed_files = 1 },
+      { id = "newline_name", pages = '[[{"filename":"docs/a\\nb.md","status":"modified"}]]', changed_files = 1 },
+      { id = "escape_path", pages = '[[{"filename":"../docs/a.md","status":"modified"}]]', changed_files = 1 },
+      { id = "lua_fail", pages = doc, lua_mode = "fail" },
+      { id = "lua_empty", pages = doc, lua_mode = "empty" },
+      { id = "lua_partial", pages = doc, lua_mode = "partial" },
+    }
+    local io_cases = {
+      { id = "io_missing_gh_out", pages = doc, gh_out_mode = "missing" },
+      { id = "io_dir_gh_out", pages = doc, gh_out_mode = "dir" },
+      { id = "io_bad_runner_temp", pages = doc, bad_temp = true },
+    }
+    local all = {}
+    for _, s in ipairs(t3_cases) do all[#all + 1] = s end
+    for _, s in ipairs(io_cases) do all[#all + 1] = s end
+    local res = run_batch(all)
+    for _, spec in ipairs(t3_cases) do
+      local r = res[spec.id]
+      assert.are.equal(0, r.code, spec.id .. " 应兜底 T3 退 0: " .. r.out)
+      check_valid_tuple(r.gh, T3)
+    end
+    for _, spec in ipairs(io_cases) do
+      local r = res[spec.id]
+      assert.are_not.equal(0, r.code, spec.id .. " 内部写入失败必须非零退出: " .. r.out)
+    end
+  end)
+end)

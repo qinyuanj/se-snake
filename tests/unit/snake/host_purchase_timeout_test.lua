@@ -12,21 +12,19 @@ local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
 local make_account_record = HostTestHelpers.make_account_record
 local send_command = PersistenceHelpers.send_command
-local send_command_as = PersistenceHelpers.send_command_as
+local send_command_as = HostTestHelpers.send_command_as
 local spawn_board_player = PersistenceHelpers.spawn_board_player
 local latest_snapshot_for = PersistenceHelpers.latest_snapshot_for
 local has_purchase_error = PersistenceHelpers.has_purchase_error
 local wait_until_revive_waiting = PersistenceHelpers.wait_until_revive_waiting
+local mount_with_gm = PersistenceHelpers.mount_with_gm
 
 describe("server.gate Host 购买超时补发与持久化异常恢复", function()
   local fake
-  local close_tasks
   local original_gm_enabled
 
   before_each(function()
-    close_tasks = nil
     original_gm_enabled = DevConfig.GM_ENABLED
-    DevConfig.GM_ENABLED = true
     fake = FakeHost.new()
     fake:install()
   end)
@@ -34,31 +32,8 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
   after_each(function()
     ServerApp.Host.dispose()
     DevConfig.GM_ENABLED = original_gm_enabled
-    if close_tasks ~= nil then
-      close_tasks()
-    end
     fake:uninstall()
   end)
-
-  local function spawn_waiting_player(gold_beans, paradise_coins)
-    local account_store = fake:account_store()
-    account_store.data["acc-1"] = make_account_record(gold_beans, paradise_coins, nil, 2, 0)
-    assert.is_true(ServerApp.Host.mount())
-    local player = fake:make_player("acc-1")
-    fake:set_player(player)
-    fake:add_player(player)
-    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
-
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-      request_id = "paid-rev-enter",
-    }))
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-      request_id = "paid-rev-color",
-      color_index = 3,
-    }))
-    wait_until_revive_waiting(fake, player)
-    return account_store, player
-  end
 
   local function run_paid_revive_reload_retry_case(mode, field, tag)
     local init_beans = field == "gold_beans" and Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS or 0
@@ -75,7 +50,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       end
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -153,7 +128,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       receipts[#receipts + 1] = assert(Protocol.decode(wire))
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = { UserId = "acc-1" }
     fake:set_player(player)
 
@@ -223,7 +198,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       receipts[#receipts + 1] = assert(Protocol.decode(wire))
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -301,7 +276,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
   end)
 
   it("101个账号超时首发全部失败后完整补发一次", function()
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local players, requests = {}, {}
     local account_store = fake:account_store()
     for index = 1, 101 do
@@ -359,7 +334,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
   end)
 
   it("持久化无结果的复核错误留在账本并补发合法失败回执", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local commodity = fake.commodity_service
     local shop = fake:remote(Protocol.CHANNELS.SHOP)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
@@ -400,7 +375,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
   end)
 
   it("回执发送抛错后释放购买槽且完成重放可补发一次", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local commodity = fake.commodity_service
     local shop = fake:remote(Protocol.CHANNELS.SHOP)
     local fire_client = shop.FireClient
@@ -471,7 +446,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       receipts[#receipts + 1] = assert(Protocol.decode(wire))
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -543,7 +518,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       end
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -603,7 +578,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       end
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -656,7 +631,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       receipts[#receipts + 1] = assert(Protocol.decode(wire))
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -699,5 +674,4 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     assert.are.equal(snap_loaded.local_player.revive.remaining_ticks, receipts[1].revive_remaining_ticks,
       "already_in_core 补发回执的剩余秒数必须取自核心当前剩余，不能拿旧 quote 硬减 150 拍")
   end)
-
 end)

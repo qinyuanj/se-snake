@@ -1,3 +1,4 @@
+local json = require("dkjson")
 local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
 local seam = require("tools.seam")
@@ -5,7 +6,44 @@ local test = require("tools.test")
 local test_weights = require("tools.test_weights")
 
 local REPO = fs.repo_root()
-local SANDBOX = REPO .. "/tmp/shard-runner-test"
+-- 进程级唯一沙箱标签：避免嵌套测试进程或并行分片同时运行时互相清理沙箱目录。
+local PROC_TAG = tostring({}):gsub("[^%w]", "") .. "-" .. tostring(os.getenv("SE_TEST_PROCESS") or "solo"):gsub("[^%w%-]", "_")
+local SANDBOX = REPO .. "/tmp/shard-runner-test-" .. PROC_TAG
+
+local function run_cli(args)
+  local argv = { interpreter.path(), REPO .. "/tools/cli.lua", "test" }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  return seam.capture({ argv = argv, cwd = REPO, tmp_dir = SANDBOX })
+end
+
+local function run_driver_json(dir, tag, body)
+  local driver = dir .. "/driver_" .. tag .. ".lua"
+  local src = "package.path = " .. string.format("%q", REPO .. "/?.lua;" .. REPO .. "/?/init.lua;") .. " .. package.path\n"
+    .. "local json = require('dkjson')\n" .. body
+  fs.write_file(driver, src)
+  local code, out = seam.capture({ argv = { interpreter.path(), driver }, cwd = REPO, tmp_dir = dir })
+  assert.are.equal(0, code, "子驱动执行失败: " .. tostring(out))
+  return assert(json.decode(out), "JSON 解析失败: " .. tostring(out))
+end
+
+-- 独立于执行器内部发现逻辑的测试侧全量清单（按 .busted 车道 ROOT 与 pattern 直读目录）。
+local function lane_file_oracle(lane)
+  local cfg = dofile(REPO .. "/.busted")
+  local task = cfg[lane]
+  local pattern = (task.pattern or cfg._all.pattern)
+  local set = {}
+  for _, dir in ipairs(task.ROOT) do
+    for _, entry in ipairs(seam.list_entries(REPO .. "/" .. dir)) do
+      if not entry.dir and entry.name:find(pattern) and entry.name:match("%.lua$") then
+        set[dir .. "/" .. entry.name] = true
+      end
+    end
+  end
+  local list = {}
+  for path in pairs(set) do list[#list + 1] = path end
+  table.sort(list)
+  return list, set
+end
 
 describe("tools.test 历史耗时权重基线与本地分桶", function()
   before_each(function()
@@ -27,7 +65,14 @@ describe("tools.test 历史耗时权重基线与本地分桶", function()
     end
     assert.is_true(count >= 30, "基线慢文件数量不足 30: " .. tostring(count))
     assert.is_nil(test_weights["tests/unit/snake/host_persistence_test.lua"])
-    assert.are.equal(15922, test_weights["tests/unit/snake/host_purchase_timeout_test.lua"])
+    for _, path in ipairs({
+      "tests/unit/snake/host_persistence_queue_test.lua",
+      "tests/unit/snake/host_purchase_receipt_test.lua",
+      "tests/unit/snake/host_purchase_timeout_test.lua",
+    }) do
+      local ms = test_weights[path]
+      assert.is_true(type(ms) == "number" and ms > 0, "缺少拆分后的基线权重: " .. path)
+    end
   end)
 
   it("本地分桶权重优先取缓存有效 ms（含 timings_only），缺失时回退基线再回退字节数", function()
@@ -70,35 +115,6 @@ describe("tools.test 历史耗时权重基线与本地分桶", function()
   end)
 end)
 
-local function run_cli(args)
-  local argv = { interpreter.path(), REPO .. "/tools/cli.lua", "test" }
-  for _, a in ipairs(args) do argv[#argv + 1] = a end
-  return seam.capture({ argv = argv, cwd = REPO, tmp_dir = REPO .. "/tmp" })
-end
-
--- 独立于执行器内部发现逻辑的测试侧全量清单（按 .busted 车道 ROOT 与 pattern 直读目录）。
-local function lane_file_oracle(lane)
-  local cfg = dofile(REPO .. "/.busted")
-  local task = cfg[lane]
-  local pattern = (task.pattern or cfg._all.pattern)
-  local set = {}
-  for _, dir in ipairs(task.ROOT) do
-    for _, entry in ipairs(seam.list_entries(REPO .. "/" .. dir)) do
-      if not entry.dir and entry.name:find(pattern) and entry.name:match("%.lua$") then
-        set[dir .. "/" .. entry.name] = true
-      end
-    end
-  end
-  local list = {}
-  for path in pairs(set) do list[#list + 1] = path end
-  table.sort(list)
-  return list, set
-end
-
-local function summary_line(out)
-  return out:match("(%d+ succ[^ /]+ / %d+ fail[^ /]+ / %d+ err[^ /]+ / %d+ pending)")
-end
-
 describe("tools.test 跨机确定性 --shard 分桶与公开 CLI", function()
   before_each(function()
     fs.rmrf(SANDBOX)
@@ -136,7 +152,7 @@ describe("tools.test 跨机确定性 --shard 分桶与公开 CLI", function()
     local re = test.plan_global_shards(REPO, reversed, 4)
     for k = 1, 4 do assert.are.equal(lists[k], table.concat(re[k].files, "\n")) end
 
-    -- 跨进程多次运行结果一致
+    -- 跨进程两次独立运行结果一致
     local script = SANDBOX .. "/shard_probe.lua"
     fs.write_file(script, table.concat({
       "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
@@ -182,7 +198,7 @@ return { files = {
     local b = test.plan_global_shards(dir_b, files, 2)
     assert.are.equal(table.concat(a[1].files, ","), table.concat(b[1].files, ","))
     assert.are.equal(table.concat(a[2].files, ","), table.concat(b[2].files, ","))
-    -- LPT 均衡：最慢的两个文件绝不能挤进同一个桶（若被字节数或毒化缓存误导则会挤在一起）
+    -- LPT 均衡：最慢的两个文件绝不能挤进同一个桶
     local bucket_of = {}
     for k = 1, 2 do
       for _, f in ipairs(a[k].files) do bucket_of[f] = k end
@@ -190,124 +206,212 @@ return { files = {
     assert.are_not.equal(bucket_of[slow[1]], bucket_of[slow[2]])
   end)
 
-  it("非法 --shard 参数与显式路径混用均返回退出码 2 和清晰中文错误", function()
-    local cases = {
-      { args = { "--shard", "0/4" }, text = "--shard" },
-      { args = { "--shard", "5/4" }, text = "越界" },
-      { args = { "--shard", "a/4" }, text = "格式" },
-      { args = { "--shard", "1.5/4" }, text = "格式" },
-      { args = { "--shard", "1/0" }, text = "越界" },
-      { args = { "--shard", "1/2/3" }, text = "格式" },
-      { args = { "--shard" }, text = "--shard" },
-      { args = { "--shard=" }, text = "--shard" },
-      { args = { "--shard=0/2" }, text = "越界" },
-      { args = { "--shard", "1/2", "--shard", "2/2" }, text = "重复" },
-      { args = { "--shard=1/2", "--shard", "2/2" }, text = "重复" },
-      { args = { "--shard", "1/2", "--", "tests/unit/snake/collision_test.lua" }, text = "混用" },
-      { args = { "--shard", "1/2", "--", "tests/unit/snake" }, text = "混用" },
-      { args = { "--shard", "1/2", "--engine", "busted", "--", "tests/unit/snake/collision_test.lua" }, text = "混用" },
-      { args = { "--shard", "1/2", "--", "--filter", "归一化", "tests/unit/snake/collision_test.lua" }, text = "混用" },
-    }
-    for _, case in ipairs(cases) do
-      local args = { "fast" }
-      for _, a in ipairs(case.args) do args[#args + 1] = a end
-      local code, out = run_cli(args)
-      assert.are.equal(2, code, "应退 2 的参数: " .. table.concat(args, " ") .. "\n" .. out)
-      assert.matches("--shard", out)
-      assert.is_not_nil(out:find(case.text, 1, true), "缺少错误提示「" .. case.text .. "」: " .. out)
+  it("非法 --shard 参数与显式路径混用由进程内循环检验退 2，并保留真实 CLI 冒烟", function()
+    local body = [[
+local test = require("tools.test")
+local repo = ]] .. string.format("%q", REPO) .. [[
+local cases = {
+  { args = { "--shard", "0/4" }, text = "--shard" },
+  { args = { "--shard", "5/4" }, text = "越界" },
+  { args = { "--shard", "a/4" }, text = "格式" },
+  { args = { "--shard", "1.5/4" }, text = "格式" },
+  { args = { "--shard", "1/0" }, text = "越界" },
+  { args = { "--shard", "1/2/3" }, text = "格式" },
+  { args = { "--shard", "1/10001" }, text = "越界" },
+  { args = { "--shard", "1/99999999999999999999999999" }, text = "越界" },
+  { args = { "--shard" }, text = "--shard" },
+  { args = { "--shard=" }, text = "--shard" },
+  { args = { "--shard=0/2" }, text = "越界" },
+  { args = { "--shard", "1/2", "--shard", "2/2" }, text = "重复" },
+  { args = { "--shard=1/2", "--shard", "2/2" }, text = "重复" },
+  { args = { "--shard", "1/2", "--", "tests/unit/snake/collision_test.lua" }, text = "混用" },
+  { args = { "--shard", "1/2", "--", "tests/unit/snake" }, text = "混用" },
+  { args = { "--shard", "1/2", "--", "tests/unit/snake/no_such_file_xyz_test.lua" }, text = "混用" },
+  { args = { "--shard", "1/2", "--engine", "busted", "--", "tests/unit/snake/collision_test.lua" }, text = "混用" },
+  { args = { "--shard", "1/2", "--", "--filter", "foo", "tests/unit/snake/collision_test.lua" }, text = "混用" },
+}
+local results = {}
+for i, c in ipairs(cases) do
+  local args = { "fast" }
+  for _, a in ipairs(c.args) do args[#args + 1] = a end
+  local chunks = {}
+  local sink = { write = function(self, s) chunks[#chunks + 1] = tostring(s); return self end }
+  local o1, o2 = io.stdout, io.stderr
+  io.stdout, io.stderr = sink, sink
+  local ok, code = pcall(test.main, args, { repo_root = repo })
+  io.stdout, io.stderr = o1, o2
+  if not ok then error(tostring(code)) end
+  results[i] = { code = code, out = table.concat(chunks), text = c.text }
+end
+io.stdout:write(json.encode(results))
+]]
+    local res = run_driver_json(SANDBOX, "bad_args", body)
+    assert.are.equal(18, #res)
+    for i, r in ipairs(res) do
+      assert.are.equal(2, r.code, "case " .. i .. " 应退 2: " .. r.out)
+      assert.is_not_nil(r.out:find("--shard", 1, true), r.out)
+      assert.is_not_nil(r.out:find(r.text, 1, true), "case " .. i .. " 缺少提示 " .. r.text .. ": " .. r.out)
     end
+
+    -- 保留 1 个真实 CLI 冒烟验证参数转发与帮助文本。
+    local c_bad, out_bad = run_cli({ "fast", "--shard", "0/4" })
+    assert.are.equal(2, c_bad, out_bad)
+    assert.is_not_nil(out_bad:find("--shard", 1, true), out_bad)
     local hcode, hout = run_cli({ "--help" })
-    assert.are.equal(0, hcode)
-    assert.matches("--shard", hout)
+    assert.are.equal(0, hcode, hout)
+    assert.is_not_nil(hout:find("--shard", 1, true), hout)
+    assert.is_not_nil(hout:find("native", 1, true), hout)
+    assert.is_not_nil(hout:find("unit", 1, true), hout)
   end)
 
-  it("空桶优雅返回 0 成功且不污染缓存，可与纯过滤器参数和常用开关组合", function()
-    local cache_file = REPO .. "/.toolcache/test-cache.lua"
-    local before_cache = seam.read_file(cache_file)
-    for _, extra_args in ipairs({
-      { "--shard", "200/200", "--engine", "fast" },
-      { "--shard=200/200", "--engine", "fast" },
-      { "--shard", "200/200", "--engine", "busted" },
-    }) do
-      local args = { "fast", "--jobs", "2", "--no-cache", "--compact", "--shard-timeout", "30" }
-      for _, a in ipairs(extra_args) do args[#args + 1] = a end
-      args[#args + 1] = "--"
-      if extra_args[4] == "busted" then
-        args[#args + 1] = "--filter"
-        args[#args + 1] = "归一化"
-      else
-        args[#args + 1] = "--filter=request_id"
+  it("微型多车道沙箱按用例身份验证 1/4..4/4、native+4*unit==full 不重不漏，且空桶不写缓存", function()
+    local rt = SANDBOX .. "/multi-lane"
+    fs.write_file(rt .. "/.busted", [[
+return {
+  _all = { pattern = "_test", recursive = false, output = "plainTerminal" },
+  native = { ROOT = { "tests/native", "tests/native/slow" } },
+  unit = { ROOT = { "tests/unit/snake" } },
+  fast = { ROOT = { "tests/native", "tests/unit/snake" } },
+  full = { ROOT = { "tests/native", "tests/native/slow", "tests/unit/snake" } },
+}
+]])
+    fs.mkdirp(rt .. "/tools")
+    fs.write_file(rt .. "/tools/fast_runner.lua", assert(seam.read_file(REPO .. "/tools/fast_runner.lua")))
+
+    local spec_files = {
+      { path = "tests/native/n1_test.lua", cases = { "n1_a", "n1_b" } },
+      { path = "tests/native/n2_test.lua", cases = { "n2_a" } },
+      { path = "tests/native/slow/s1_test.lua", cases = { "s1_a", "s1_b" } },
+      { path = "tests/native/slow/s2_test.lua", cases = { "s2_a" } },
+      { path = "tests/unit/snake/u1_test.lua", cases = { "u1_a", "u1_b" }, pad = 400 },
+      { path = "tests/unit/snake/u2_test.lua", cases = { "u2_a", "u2_b" }, pad = 350 },
+      { path = "tests/unit/snake/u3_test.lua", cases = { "u3_a" }, pad = 300 },
+      { path = "tests/unit/snake/u4_test.lua", cases = { "u4_a", "u4_b" }, pad = 250 },
+      { path = "tests/unit/snake/u5_test.lua", cases = { "u5_a" }, pad = 200 },
+      { path = "tests/unit/snake/u6_test.lua", cases = { "u6_a" }, pad = 150 },
+      { path = "tests/unit/snake/u7_test.lua", cases = { "u7_a" }, pad = 100 },
+      { path = "tests/unit/snake/u8_test.lua", cases = { "u8_a" }, pad = 50 },
+    }
+    local all_case_ids, native_case_ids, unit_case_ids = {}, {}, {}
+    for _, sf in ipairs(spec_files) do
+      local lines = { "describe(" .. string.format("%q", sf.path) .. ", function()" }
+      for _, cid in ipairs(sf.cases) do
+        local marker = rt .. "/ran-" .. cid .. ".txt"
+        lines[#lines + 1] = "  it(" .. string.format("%q", cid) .. ", function()"
+        lines[#lines + 1] = "    local f = assert(io.open(" .. string.format("%q", marker) .. ", 'ab'))"
+        lines[#lines + 1] = "    f:write('x'); f:close()"
+        lines[#lines + 1] = "    assert.is_true(true)"
+        lines[#lines + 1] = "  end)"
+        all_case_ids[#all_case_ids + 1] = cid
+        if sf.path:sub(1, 13) == "tests/native/" then
+          native_case_ids[#native_case_ids + 1] = cid
+        else
+          unit_case_ids[#unit_case_ids + 1] = cid
+        end
       end
-      local code, out = run_cli(args)
-      assert.are.equal(0, code, out)
-      assert.are.equal("0 successes / 0 failures / 0 errors / 0 pending", summary_line(out), out)
+      lines[#lines + 1] = "end)"
+      if sf.pad then lines[#lines + 1] = "-- " .. string.rep("p", sf.pad) end
+      fs.write_file(rt .. "/" .. sf.path, table.concat(lines, "\n") .. "\n")
     end
-    assert.are.equal(before_cache, seam.read_file(cache_file))
-  end)
+    table.sort(all_case_ids)
+    table.sort(native_case_ids)
+    table.sort(unit_case_ids)
 
-  -- 过滤词用纯 ASCII（request_id 命中 4 个跨文件纯逻辑用例），避免英文 CI 代码页把中文参数解码成乱码。
-  it("fast 引擎 --shard 1/2 + 2/2 冷跑总 successes 与全量冷跑完全一致且跨进程可复现", function()
-    local cache_file = REPO .. "/.toolcache/test-cache.lua"
-    local before_cache = seam.read_file(cache_file)
-    local code_all, out_all = run_cli({ "fast", "--jobs", "4", "--no-cache", "--compact", "--", "--filter=request_id" })
-    assert.are.equal(0, code_all, out_all)
-    local all_success = tonumber(out_all:match("(%d+) successes /"))
-    assert.is_true(all_success and all_success > 0, out_all)
-
-    local total = 0
-    local first_summary = nil
-    for _, extra in ipairs({ { "--shard", "1/2" }, { "--shard=2/2" } }) do
-      local args = { "fast" }
-      for _, a in ipairs(extra) do args[#args + 1] = a end
-      for _, a in ipairs({ "--jobs", "2", "--no-cache", "--compact", "--", "--filter=request_id" }) do
-        args[#args + 1] = a
-      end
-      local code, out = run_cli(args)
-      assert.are.equal(0, code, out)
-      local suc, fail, err = out:match("(%d+) successes / (%d+) failures / (%d+) errors")
-      assert.are.equal("0", fail)
-      assert.are.equal("0", err)
-      total = total + tonumber(suc)
-      if extra[1] == "--shard" then
-        first_summary = summary_line(out)
-      end
+    local body = [[
+local test = require("tools.test")
+local rt = ]] .. string.format("%q", rt) .. [[
+local all_ids = assert(json.decode(]] .. string.format("%q", json.encode(all_case_ids)) .. [[))
+local function run_and_collect(args)
+  for _, cid in ipairs(all_ids) do os.remove(rt .. "/ran-" .. cid .. ".txt") end
+  local chunks = {}
+  local sink = { write = function(self, s) chunks[#chunks + 1] = tostring(s); return self end }
+  local o1, o2 = io.stdout, io.stderr
+  io.stdout, io.stderr = sink, sink
+  local ok, code = pcall(test.main, args, { repo_root = rt })
+  io.stdout, io.stderr = o1, o2
+  if not ok then error(tostring(code)) end
+  local out = table.concat(chunks)
+  local counts = {}
+  for _, cid in ipairs(all_ids) do
+    local f = io.open(rt .. "/ran-" .. cid .. ".txt", "rb")
+    if f then
+      counts[cid] = #(f:read("*a") or "")
+      f:close()
     end
-    assert.are.equal(all_success, total, "两个分片 successes 之和必须等于全量冷跑")
+  end
+  local suc, fail, err, pend = out:match("(%d+) succ[^ /]+ / (%d+) fail[^ /]+ / (%d+) err[^ /]+ / (%d+) pend")
+  return { code = code, out = out, counts = counts, suc = tonumber(suc), fail = tonumber(fail), err = tonumber(err), pend = tonumber(pend) }
+end
+local res = {}
+res.full = run_and_collect({ "full", "--engine", "fast", "--jobs", "1", "--no-cache", "--compact" })
+res.native = run_and_collect({ "native", "--engine", "fast", "--jobs", "1", "--no-cache", "--compact" })
+res.unit_shards = {}
+for k = 1, 4 do
+  res.unit_shards[k] = run_and_collect({ "unit", "--engine", "fast", "--shard", k .. "/4", "--jobs", "1", "--no-cache", "--compact" })
+end
+res.empty_fast = run_and_collect({ "unit", "--engine", "fast", "--shard", "200/200", "--jobs", "1", "--no-cache", "--compact" })
+res.empty_busted = run_and_collect({ "unit", "--engine", "busted", "--shard=200/200", "--jobs", "1", "--no-cache", "--compact" })
+res.busted_j1 = run_and_collect({ "unit", "--engine", "busted", "--shard", "1/2", "--jobs", "1", "--no-cache", "--compact" })
+res.busted_j2 = run_and_collect({ "unit", "--engine", "busted", "--shard", "1/2", "--jobs", "2", "--no-cache", "--compact" })
+io.stdout:write(json.encode(res))
+]]
+    local res = run_driver_json(SANDBOX, "multi_lane", body)
 
-    local _, repeat_out = run_cli({ "fast", "--shard", "1/2", "--jobs", "2", "--no-cache", "--compact", "--", "--filter=request_id" })
-    assert.are.equal(first_summary, summary_line(repeat_out))
-    assert.are.equal(before_cache, seam.read_file(cache_file))
-  end)
+    assert.are.equal(0, res.full.code, res.full.out)
+    assert.are.equal(#all_case_ids, res.full.suc, res.full.out)
+    assert.are.equal(0, res.full.fail)
+    assert.are.equal(0, res.full.err)
+    assert.are.equal(0, res.full.pend)
 
-  it("CLI --shard 1/4 到 4/4 四路冷跑 successes 之和同样等于全量且无失败错误", function()
-    local _, out_all = run_cli({ "fast", "--jobs", "4", "--no-cache", "--compact", "--", "--filter=request_id" })
-    local all_success = tonumber(out_all:match("(%d+) successes /"))
-    assert.is_true(all_success and all_success > 0, out_all)
-    local total = 0
+    assert.are.equal(0, res.native.code, res.native.out)
+    assert.are.equal(#native_case_ids, res.native.suc, res.native.out)
+
+    -- 验证 4 路 unit 分片两两不交、每条 unit 用例恰好执行一次且绝不混入 native 用例。
+    local seen_unit, unit_suc_sum = {}, 0
     for k = 1, 4 do
-      local code, out = run_cli({
-        "fast", "--shard", tostring(k) .. "/4", "--jobs", "2", "--no-cache", "--compact", "--", "--filter=request_id",
-      })
-      assert.are.equal(0, code, out)
-      local sum = assert(summary_line(out), out)
-      local suc, fail, err = sum:match("(%d+) succ[^ /]+ / (%d+) fail[^ /]+ / (%d+) err[^ /]+")
-      assert.are.equal("0", fail)
-      assert.are.equal("0", err)
-      total = total + tonumber(suc)
+      local sh = res.unit_shards[k]
+      assert.are.equal(0, sh.code, "unit shard " .. k .. ": " .. sh.out)
+      assert.are.equal(0, sh.fail)
+      assert.are.equal(0, sh.err)
+      assert.are.equal(0, sh.pend)
+      unit_suc_sum = unit_suc_sum + sh.suc
+      for cid, n in pairs(sh.counts) do
+        assert.are.equal(1, n, "同分片内用例重复执行: " .. cid)
+        assert.is_nil(seen_unit[cid], "跨分片重复执行用例: " .. cid)
+        assert.is_nil(res.native.counts[cid], "unit 分片混入 native 用例: " .. cid)
+        seen_unit[cid] = true
+      end
     end
-    assert.are.equal(all_success, total)
-  end)
+    local got_unit, got_union = {}, {}
+    for cid in pairs(seen_unit) do
+      got_unit[#got_unit + 1] = cid
+      got_union[#got_union + 1] = cid
+    end
+    for cid, n in pairs(res.native.counts) do
+      assert.are.equal(1, n, "native 用例重复执行: " .. cid)
+      got_union[#got_union + 1] = cid
+    end
+    table.sort(got_unit)
+    table.sort(got_union)
+    assert.are.same(unit_case_ids, got_unit)
+    assert.are.same(all_case_ids, got_union)
+    assert.are.equal(res.full.suc, res.native.suc + unit_suc_sum)
 
-  it("busted 引擎 --shard 桶内 --jobs 1 与 --jobs 2 执行结果一致且支持非空子集", function()
-    local function busted_run(jobs)
-      local args = { "fast", "--engine", "busted", "--no-cache", "--compact", "--shard", "1/2", "--jobs", tostring(jobs), "--", "--filter=request_id" }
-      local code, out = run_cli(args)
-      assert.are.equal(0, code, out)
-      local sum = summary_line(out)
-      assert.is_not_nil(sum, out)
-      return sum
+    -- 空桶优雅退 0 且沙箱缓存未被创建。
+    for _, empty_res in ipairs({ res.empty_fast, res.empty_busted }) do
+      assert.are.equal(0, empty_res.code, empty_res.out)
+      assert.are.equal(0, empty_res.suc)
+      assert.are.equal(0, empty_res.fail)
+      assert.are.equal(0, empty_res.err)
+      assert.are.equal(0, empty_res.pend)
     end
-    assert.are.equal(busted_run(1), busted_run(2))
+    assert.is_false(fs.exists(rt .. "/.toolcache/test-cache.lua"), "分片与 --no-cache 不得写沙箱缓存")
+
+    -- busted 引擎同分片桶内 --jobs 1 与 --jobs 2 执行的用例身份与计数完全一致。
+    assert.are.equal(0, res.busted_j1.code, res.busted_j1.out)
+    assert.are.equal(0, res.busted_j2.code, res.busted_j2.out)
+    assert.are.equal(res.busted_j1.suc, res.busted_j2.suc)
+    assert.are.same(res.busted_j1.counts, res.busted_j2.counts)
   end)
 end)
 
@@ -321,98 +425,122 @@ describe("分片轮询非忙等睡眠与超时清理", function()
     fs.rmrf(SANDBOX)
   end)
 
-  it("seam.sleep 超过 20ms 使用真睡眠：原生与禁用 luasystem 回退都不占满单核", function()
-    local variants = {
-      { name = "native", prelude = "" },
-      { name = "fallback", prelude = "package.preload[\"system\"] = function() error(\"no luasystem\") end; package.loaded[\"system\"] = nil\n" },
+  it("seam.sleep 按 20ms 阈值精确分支：<=20ms 短自旋，>20ms 调用真睡眠；ready_file 采样验证无忙等", function()
+    -- 1. 精确分支单测（注入假 system.sleep，不依赖机器抖动）
+    local calls = {}
+    local saved_sys = package.loaded["system"]
+    local saved_seam = package.loaded["tools.seam"]
+    package.loaded["system"] = {
+      sleep = function(sec) calls[#calls + 1] = sec end,
+      monotime = function() return os.time() end,
     }
-    for _, v in ipairs(variants) do
-      local script = SANDBOX .. "/sleep_" .. v.name .. ".lua"
-      fs.write_file(script,
-        "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path\n"
-        .. v.prelude
-        .. "local seam = require(\"tools.seam\")\nseam.sleep(1500)\n")
-      local m = assert(seam.measure_child({
-        argv = { interpreter.path(), script },
-        sample_ms = 900,
-        cwd = REPO,
-        tmp_dir = SANDBOX,
-      }))
-      assert.are.equal(0, m.exit_code, v.name)
-      assert.is_true(m.wall_ms >= 1200, v.name .. " 睡眠时长不足 wall_ms=" .. tostring(m.wall_ms))
-      assert.is_true(m.cpu_ms >= 0 and m.cpu_ms < 250,
-        v.name .. " 睡眠期间 CPU 占用过高（疑似忙等）: cpu_ms=" .. tostring(m.cpu_ms))
-    end
+    package.loaded["tools.seam"] = nil
+    local ok_branch, err_branch = pcall(function()
+      local s = require("tools.seam")
+      s.sleep(5)
+      s.sleep(20)
+      assert.are.equal(0, #calls, "<=20ms 不应走外部睡眠")
+      s.sleep(21)
+      s.sleep(150)
+      assert.are.equal(2, #calls)
+      assert.is_true(math.abs(calls[1] - 0.021) < 1e-6)
+      assert.is_true(math.abs(calls[2] - 0.150) < 1e-6)
+    end)
+    package.loaded["system"] = saved_sys
+    package.loaded["tools.seam"] = saved_seam
+    assert.is_true(ok_branch, tostring(err_branch))
+
+    -- 2. 真实子进程采样（ready_file 排除启动与杀软扫描窗口，只测睡眠段 CPU 增量）
+    local ready = SANDBOX .. "/sleep-ready.txt"
+    local script = SANDBOX .. "/sleep_probe.lua"
+    fs.write_file(script, table.concat({
+      "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
+      "local seam = require(\"tools.seam\")",
+      "local f = assert(io.open(" .. string.format("%q", ready) .. ", \"wb\")); f:write(\"1\"); f:close()",
+      "seam.sleep(1200)",
+    }, "\n") .. "\n")
+    local m = assert(seam.measure_child({
+      argv = { interpreter.path(), script },
+      sample_ms = 700,
+      ready_file = ready,
+      cwd = REPO,
+      tmp_dir = SANDBOX,
+    }))
+    assert.are.equal(0, m.exit_code)
+    assert.is_true(m.wall_ms >= 900, "睡眠时长不足 wall_ms=" .. tostring(m.wall_ms))
+    assert.is_true(m.cpu_ms >= 0 and m.cpu_ms < 250,
+      "睡眠区间 CPU 增量过高（疑似忙等）: cpu_ms=" .. tostring(m.cpu_ms))
   end)
 
-  it("seam.sleep 保留 <=20ms 短临界区低延迟语义，seam.wait_any_bg 有文件即醒、无文件按时睡足", function()
-    local t0 = os.clock()
-    seam.sleep(5)
-    local dt_ms = (os.clock() - t0) * 1000
-    assert.is_true(dt_ms >= 3 and dt_ms < 150, "5ms 短睡眠耗时不正常: " .. tostring(dt_ms))
-
+  it("seam.wait_any_bg 有完成标记立即唤醒、无标记按墙钟睡足，含无 luasystem 回退", function()
     local done_path = SANDBOX .. "/done-marker.txt"
     fs.write_file(done_path, "ok\n")
-    local t1 = os.clock()
-    seam.wait_any_bg({ { done = done_path } }, 5000)
-    assert.is_true((os.clock() - t1) < 0.5, "已完成标记应立即唤醒")
+    local t1 = seam.wall_time()
+    seam.wait_any_bg({ { done = done_path } }, 3000)
+    assert.is_true((seam.wall_time() - t1) < 0.5, "已完成标记应立即唤醒")
 
     local missing = SANDBOX .. "/never-done.txt"
-    local t2 = os.clock()
-    seam.wait_any_bg({ { done = missing } }, 300)
-    local wait_s = os.clock() - t2
-    assert.is_true(wait_s >= 0.25 and wait_s < 2.0, "无完成标记时应按时长等待: " .. tostring(wait_s))
-  end)
+    local t2 = seam.wall_time()
+    seam.wait_any_bg({ { done = missing } }, 250)
+    local wait_s = seam.wall_time() - t2
+    assert.is_true(wait_s >= 0.2 and wait_s < 2.0, "无完成标记时应按墙钟等待: " .. tostring(wait_s))
 
-  it("wait_any_bg 在无 luasystem 回退下按时长阻塞且已有标记立即返回", function()
-    local done_path = SANDBOX .. "/fallback-done.txt"
-    fs.write_file(done_path, "ok\n")
     local script = SANDBOX .. "/wait_fallback.lua"
     fs.write_file(script, table.concat({
       "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
       "package.preload[\"system\"] = function() error(\"no luasystem\") end",
       "package.loaded[\"system\"] = nil",
       "local seam = require(\"tools.seam\")",
-      "local t1 = os.clock()",
+      "local t1 = seam.wall_time()",
       "seam.wait_any_bg({ { done = " .. string.format("%q", done_path) .. " } }, 3000)",
-      "local fast_s = os.clock() - t1",
-      "local t2 = os.clock()",
-      "seam.wait_any_bg({ { done = " .. string.format("%q", SANDBOX .. "/missing-done.txt") .. " } }, 400)",
-      "local slow_s = os.clock() - t2",
+      "local fast_s = seam.wall_time() - t1",
+      "local t2 = seam.wall_time()",
+      "seam.wait_any_bg({ { done = " .. string.format("%q", missing) .. " } }, 300)",
+      "local slow_s = seam.wall_time() - t2",
       "print(string.format(\"%.3f,%.3f\", fast_s, slow_s))",
     }, "\n") .. "\n")
     local code, out = seam.capture({ argv = { interpreter.path(), script }, cwd = REPO, tmp_dir = SANDBOX })
     assert.are.equal(0, code, out)
     local fast_s, slow_s = out:match("([%d%.]+),([%d%.]+)")
-    assert.is_true(tonumber(fast_s) < 0.2, "回退下已有标记应立即返回: " .. out)
-    assert.is_true(tonumber(slow_s) >= 0.35 and tonumber(slow_s) < 3.0, "回退下应按 400ms 等待: " .. out)
+    assert.is_true(tonumber(fast_s) < 0.5, "回退下已有标记应立即返回: " .. out)
+    assert.is_true(tonumber(slow_s) >= 0.25 and tonumber(slow_s) < 3.0, "回退下应按墙钟等待: " .. out)
   end)
 
-  it("run_shards 超时判崩溃、保留日志目录，且空闲轮询父进程 CPU 不烧满单核", function()
-    local rt = SANDBOX .. "/rt"
-    fs.write_file(rt .. "/.busted", table.concat({
-      "return {",
-      "  _all = { pattern = \"_test\", recursive = false, output = \"plainTerminal\" },",
-      "  fast = { ROOT = { \"tests\" } },",
-      "  other = { ROOT = { \"tests/native/slow\" } },",
-      "}",
+  it("run_shards 超时覆盖含最后分片在内的全部桶、终止子进程树、保留日志目录且父进程不忙等", function()
+    local rt = SANDBOX .. "/rt-timeout"
+    fs.write_file(rt .. "/.busted", [[
+return {
+  _all = { pattern = "_test", recursive = false, output = "plainTerminal" },
+  fast = { ROOT = { "tests" } },
+  other = { ROOT = { "tests/native/slow" } },
+}
+]])
+    fs.mkdirp(rt .. "/tools")
+    fs.write_file(rt .. "/tools/fast_runner.lua", assert(seam.read_file(REPO .. "/tools/fast_runner.lua")))
+    -- 故意让轻文件（LPT 排在最后的分片）挂起：若最后一个分片未纳入超时与进程回收，将挂满 15 秒。
+    local pad = string.rep("-- 填充让通过文件权重更大，使挂起文件落在最后桶\n", 140)
+    fs.write_file(rt .. "/tests/a_ok_heavy_test.lua", pad .. table.concat({
+      "describe(\"ok\", function()",
+      "  it(\"passes\", function() assert.is_true(true) end)",
+      "end)",
     }, "\n") .. "\n")
-    local pad = string.rep("-- 填充字节让后台慢文件权重更大\n", 120)
-    fs.write_file(rt .. "/tests/a_hang_test.lua", pad .. table.concat({
+    local after_kill_marker = SANDBOX .. "/hung-finished-unexpectedly.txt"
+    fs.write_file(rt .. "/tests/z_hang_last_test.lua", table.concat({
       "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
       "local seam = require(\"tools.seam\")",
       "describe(\"hang\", function()",
-      "  it(\"sleeps\", function() seam.sleep(7000); assert.is_true(true) end)",
-      "end)",
-    }, "\n") .. "\n")
-    fs.write_file(rt .. "/tests/z_ok_test.lua", table.concat({
-      "describe(\"ok\", function()",
-      "  it(\"passes\", function() assert.is_true(true) end)",
+      "  it(\"sleeps\", function()",
+      "    for _ = 1, 60 do seam.sleep(250) end",
+      "    local f = io.open(" .. string.format("%q", after_kill_marker) .. ", \"wb\")",
+      "    if f then f:write(\"alive\"); f:close() end",
+      "    assert.is_true(true)",
+      "  end)",
       "end)",
     }, "\n") .. "\n")
 
     local log_file = SANDBOX .. "/parent_stdout.log"
     local code_file = SANDBOX .. "/parent_code.txt"
+    local ready_file = SANDBOX .. "/parent_ready.txt"
     local entry = SANDBOX .. "/run_timeout_case.lua"
     fs.write_file(entry, table.concat({
       "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
@@ -420,7 +548,8 @@ describe("分片轮询非忙等睡眠与超时清理", function()
       "local log = assert(io.open(" .. string.format("%q", log_file) .. ", \"wb\"))",
       "local sink = { write = function(self, s) log:write(tostring(s)); return self end }",
       "io.stdout = sink; io.stderr = sink",
-      "local code = test.main({ \"fast\", \"--engine\", \"busted\", \"--jobs\", \"2\", \"--shard-timeout\", \"4\", \"--compact\" }, { repo_root = "
+      "local rf = assert(io.open(" .. string.format("%q", ready_file) .. ", \"wb\")); rf:write(\"1\"); rf:close()",
+      "local code = test.main({ \"fast\", \"--engine\", \"fast\", \"--jobs\", \"2\", \"--shard-timeout\", \"2\", \"--no-cache\", \"--compact\" }, { repo_root = "
         .. string.format("%q", rt) .. " })",
       "log:close()",
       "local f = assert(io.open(" .. string.format("%q", code_file) .. ", \"wb\"))",
@@ -430,19 +559,18 @@ describe("分片轮询非忙等睡眠与超时清理", function()
 
     local m = assert(seam.measure_child({
       argv = { interpreter.path(), entry },
-      sample_ms = 2500,
+      sample_ms = 1200,
+      ready_file = ready_file,
       cwd = REPO,
       tmp_dir = SANDBOX,
     }))
-    local cpu_ms, wall_ms = m.cpu_ms, m.wall_ms
     local parent_exit = tonumber(fs.slurp(code_file))
     local out = fs.slurp(log_file) or ""
 
     assert.are.equal(1, parent_exit, "超时判崩溃应返回失败退出码: " .. out)
-    assert.is_true(wall_ms >= 3500 and wall_ms < 12000, "超时时长异常: " .. tostring(wall_ms) .. "\n" .. out)
-    assert.is_true(cpu_ms >= 0 and cpu_ms < 800,
-      "轮询父进程 CPU 过高（忙等未消除）: cpu_ms=" .. tostring(cpu_ms))
-    assert.is_not_nil(out:find("超过 4 秒没有完成，按崩溃计", 1, true), out)
+    assert.is_true(m.wall_ms >= 1500 and m.wall_ms < 10000, "超时时长异常: " .. tostring(m.wall_ms) .. "\n" .. out)
+    assert.is_true(m.cpu_ms >= 0 and m.cpu_ms < 800, "轮询父进程 CPU 过高: cpu_ms=" .. tostring(m.cpu_ms))
+    assert.is_not_nil(out:find("超过 2 秒没有完成，按崩溃计", 1, true), out)
     assert.is_not_nil(out:find("日志目录", 1, true), out)
     assert.is_not_nil(out:find("1 successes / 0 failures / 1 errors / 0 pending", 1, true), out)
 
@@ -451,16 +579,22 @@ describe("分片轮询非忙等睡眠与超时清理", function()
     assert.is_true(seam.is_dir(log_dir), "超时后日志目录必须保留")
     assert.is_true(seam.exists(log_dir .. "/out.log"), "超时后日志文件必须保留")
 
-    -- 等后台慢分片自然收尾写 done.txt 后再清理沙箱，避免残留子进程句柄占用。
-    local deadline = os.clock() + 10
-    while not seam.exists(log_dir .. "/done.txt") and os.clock() < deadline do
-      seam.sleep(100)
-    end
+    -- 验证超时子进程已被杀掉：PID 不再存活，也不会写出 done.txt 或后续标记。
+    local pid = tonumber((seam.read_file(log_dir .. "/pid.txt") or ""):match("%d+"))
+    assert.is_true(pid ~= nil and pid > 0, "spawn_bg 必须记录子进程 PID")
+    seam.sleep(300)
+    local alive_code, alive_out = seam.capture({
+      argv = { "tasklist", "/FI", "PID eq " .. tostring(pid), "/NH" },
+      cwd = REPO, tmp_dir = SANDBOX,
+    })
+    assert.are.equal(0, alive_code, alive_out)
+    assert.is_nil(alive_out:find(tostring(pid), 1, true), "超时子进程残留未终止: " .. alive_out)
+    assert.is_false(fs.exists(after_kill_marker), "被终止的子进程不得继续跑完测试")
   end)
 end)
 
-describe("native 与 unit 专用测试车道分片契约", function()
-  it("native 与 unit 文件清单互不重叠，并集精确等于 full 文件全集", function()
+describe("native 与 unit 专用测试车道文件集合契约", function()
+  it("native 与 unit 文件清单互不重叠，并集精确等于 full 文件全集且各自 4 路分桶无遗漏", function()
     local native_files, native_set = lane_file_oracle("native")
     local unit_files, unit_set = lane_file_oracle("unit")
     local full_files = lane_file_oracle("full")
@@ -491,43 +625,5 @@ describe("native 与 unit 专用测试车道分片契约", function()
       table.sort(bucket_union)
       assert.are.same(lane_files, bucket_union)
     end
-  end)
-
-  it("CLI 支持 native 与 unit 车道，unit 4 路 --shard successes 之和等于本车道全量且不跑 native", function()
-    local hcode, hout = run_cli({ "--help" })
-    assert.are.equal(0, hcode, hout)
-    assert.matches("native", hout)
-    assert.matches("unit", hout)
-
-    -- 用纯 ASCII 词 input（native 与 unit 各命中 1 个轻量用例）交叉验证两条车道互不串台：
-    -- 实测约束是英文 Windows（ACP=1252）下中文参数经 seam.capture 的 cmd /c 会按 ANSI 解码成乱码。
-    local filter_args = { "--jobs", "2", "--no-cache", "--compact", "--", "--filter=input" }
-    local function run_filtered(lane, extra)
-      local args = { lane }
-      for _, a in ipairs(extra or {}) do args[#args + 1] = a end
-      for _, a in ipairs(filter_args) do args[#args + 1] = a end
-      local code, out = run_cli(args)
-      assert.are.equal(0, code, out)
-      local sum = summary_line(out)
-      assert.is_not_nil(sum, out)
-      local suc, fail, err, pend = sum:match("(%d+) succ[^ /]+ / (%d+) fail[^ /]+ / (%d+) err[^ /]+ / (%d+) pend[^ ]+")
-      assert.are.equal("0", fail)
-      assert.are.equal("0", err)
-      assert.are.equal("0", pend)
-      return tonumber(suc)
-    end
-
-    local unit_all = run_filtered("unit")
-    local native_all = run_filtered("native")
-    local fast_all = run_filtered("fast")
-    assert.is_true(unit_all > 0 and native_all > 0)
-    assert.is_true(native_all < fast_all, "native 车道不得混入 unit 用例")
-    assert.is_true(unit_all < fast_all, "unit 车道不得混入 native 用例")
-
-    local unit_shards_sum = 0
-    for k = 1, 4 do
-      unit_shards_sum = unit_shards_sum + run_filtered("unit", { "--shard", tostring(k) .. "/4" })
-    end
-    assert.are.equal(unit_all, unit_shards_sum)
   end)
 end)

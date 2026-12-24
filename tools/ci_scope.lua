@@ -8,35 +8,7 @@ end
 if script_root then
   package.path = script_root .. "/?.lua;" .. script_root .. "/?/init.lua;" .. package.path
 end
-local lua_literal = require("tools.lua_literal")
-
-local M = {}
-local VALID_SCOPES = { full = true, client = true, gate = true, arena = true, native = true }
-
--- 测试执行、分桶与路由核心文件：改动它们必须走 T3 全量，不能走 T1 裁剪门禁。
-local CORE_TOOLS = {
-  ["tools/test.lua"] = true,
-  ["tools/fast_runner.lua"] = true,
-  ["tools/seam.lua"] = true,
-  ["tools/test_cache.lua"] = true,
-  ["tools/test_weights.lua"] = true,
-  ["tools/ci_scope.lua"] = true,
-  ["tools/cli.lua"] = true,
-  ["tools/exit_code.lua"] = true,
-}
-
-local T2_PLAN = {
-  client = { tier = "T2a", scope = "client", shards = { 1, 2 } },
-  gate = { tier = "T2b", scope = "gate", shards = { 1, 2 } },
-  arena = { tier = "T2c", scope = "arena", shards = { 1, 2, 3 } },
-}
-local T3_PLAN = { tier = "T3", scope = "full", shards = { 1, 2, 3, 4 } }
-
-local BYTE_DASH = string.byte("-")
-local BYTE_DQUOTE = string.byte('"')
-local BYTE_SQUOTE = string.byte("'")
-local BYTE_BACKSLASH = string.byte("\\")
-local BYTE_LBRACKET = string.byte("[")
+local lua_scan = require("tools.lua_scan")
 
 local function read_text(path)
   local f = io.open(path, "rb")
@@ -54,122 +26,49 @@ local function file_exists(path)
   return true
 end
 
--- 词法扫描：把注释和字符串内容用空格掩码（保留换行与字节偏移），供精确查找加载调用点。
-local function scan_lua(src)
-  local both = {}
-  local no_comments = {}
-  local i, n = 1, #src
-  local plain = 1
-  local unclosed = false
+local M = {}
+M.SCOPES = { "full", "client", "gate", "arena", "native" }
+M.OUTPUT_KEYS = { "tier", "scope", "run_unit", "native_mode", "unit_shards", "unit_shard_count", "reason" }
 
-  local function flush(upto)
-    if upto >= plain then
-      local text = src:sub(plain, upto)
-      both[#both + 1] = text
-      no_comments[#no_comments + 1] = text
-    end
-  end
+local VALID_SCOPES = {}
+for _, sc in ipairs(M.SCOPES) do VALID_SCOPES[sc] = true end
 
-  while i <= n do
-    local b = src:byte(i)
-    if b == BYTE_DASH and i < n and src:byte(i + 1) == BYTE_DASH then
-      flush(i - 1)
-      local eq = src:match("^%-%-%[(=*)%[", i)
-      local e
-      if eq ~= nil then
-        local close = "]" .. eq .. "]"
-        local _, found = src:find(close, i + 4 + #eq, true)
-        if not found then unclosed = true end
-        e = found or n
-      else
-        local nl = src:find("\n", i, true)
-        e = nl and (nl - 1) or n
-      end
-      local raw = src:sub(i, e)
-      local masked = raw:gsub("[^\n]", " ")
-      both[#both + 1] = masked
-      no_comments[#no_comments + 1] = masked
-      i = e + 1
-      plain = i
-    elseif b == BYTE_DQUOTE or b == BYTE_SQUOTE then
-      flush(i - 1)
-      local j = i + 1
-      local closed = false
-      while j <= n do
-        local sb = src:byte(j)
-        if sb == BYTE_BACKSLASH then
-          j = j + 2
-        elseif sb == b then
-          closed = true
-          break
-        else
-          j = j + 1
-        end
-      end
-      if not closed then unclosed = true end
-      local stop = closed and j or n
-      both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
-      no_comments[#no_comments + 1] = src:sub(i, stop)
-      i = stop + 1
-      plain = i
-    elseif b == BYTE_LBRACKET then
-      local eq = src:match("^%[(=*)%[", i)
-      if eq ~= nil then
-        flush(i - 1)
-        local close = "]" .. eq .. "]"
-        local _, e = src:find(close, i + 2 + #eq, true)
-        if not e then unclosed = true end
-        local stop = e or n
-        both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
-        no_comments[#no_comments + 1] = src:sub(i, stop)
-        i = stop + 1
-        plain = i
-      else
-        i = i + 1
-      end
-    else
-      i = i + 1
-    end
-  end
-  flush(n)
-  return { code = table.concat(both), noComments = table.concat(no_comments), unclosed = unclosed }
+local function scope_list_pattern()
+  return table.concat(M.SCOPES, "|")
+end
+M.scope_list_pattern = scope_list_pattern
+M.scope_list_csv = function()
+  return table.concat(M.SCOPES, ", ")
 end
 
-local function skip_lua_space(src, position)
-  local _, last = src:find("^[ \t\r\n]*", position)
-  return last + 1
-end
+-- 测试执行、分桶与路由核心文件：改动它们必须走 T3 全量，不能走 T1 裁剪门禁。
+local CORE_TOOLS = {
+  ["tools/test.lua"] = true,
+  ["tools/fast_runner.lua"] = true,
+  ["tools/seam.lua"] = true,
+  ["tools/test_cache.lua"] = true,
+  ["tools/test_weights.lua"] = true,
+  ["tools/ci_scope.lua"] = true,
+  ["tools/lua_scan.lua"] = true,
+  ["tools/cli.lua"] = true,
+  ["tools/exit_code.lua"] = true,
+}
 
-local function read_static_string_literal(src, position)
-  local first = src:byte(position)
-  if first == BYTE_DQUOTE or first == BYTE_SQUOTE then
-    local cursor = position + 1
-    while cursor <= #src do
-      local current = src:byte(cursor)
-      if current == BYTE_BACKSLASH then
-        cursor = cursor + 2
-      elseif current == first then
-        local decoded = lua_literal.decode_short_string(src:sub(position + 1, cursor - 1))
-        if decoded == nil then return nil, position end
-        return decoded, cursor + 1
-      else
-        cursor = cursor + 1
-      end
-    end
-    return nil, position
-  end
-  local equals = src:match("^%[(=*)%[", position)
-  if equals ~= nil then
-    local close = "]" .. equals .. "]"
-    local close_start, close_end = src:find(close, position + 2 + #equals, true)
-    if close_start ~= nil then
-      local value = src:sub(position + 2 + #equals, close_start - 1)
-      if value:sub(1, 1) == "\n" then value = value:sub(2) end
-      return value, close_end + 1
-    end
-  end
-  return nil, position
-end
+-- 合法路由元组唯一真源：tier ↔ scope / run_unit / native_mode / unit_shards。
+M.ROUTES = {
+  T0 = { tier = "T0", scope = "docs", run_unit = false, native_mode = "docs-contract", unit_shards = {} },
+  T1 = { tier = "T1", scope = "tools", run_unit = false, native_mode = "native-with-slow", unit_shards = {} },
+  T2a = { tier = "T2a", scope = "client", run_unit = true, native_mode = "native-only", unit_shards = { 1, 2 } },
+  T2b = { tier = "T2b", scope = "gate", run_unit = true, native_mode = "native-only", unit_shards = { 1, 2 } },
+  T2c = { tier = "T2c", scope = "arena", run_unit = true, native_mode = "native-only", unit_shards = { 1, 2, 3 } },
+  T3 = { tier = "T3", scope = "full", run_unit = true, native_mode = "native-with-slow", unit_shards = { 1, 2, 3, 4 } },
+}
+local T2_PLAN = { client = M.ROUTES.T2a, gate = M.ROUTES.T2b, arena = M.ROUTES.T2c }
+local T3_PLAN = M.ROUTES.T3
+
+local scan_lua = lua_scan.scan
+local skip_lua_space = lua_scan.skip_space
+local read_static_string_literal = lua_scan.read_string_literal
 
 -- 归一化相对路径并解析点段；越出根目录或含绝对盘符时返回 nil（调用方按 Fail-Closed 处理）。
 local function normalize_rel(path)
@@ -210,29 +109,37 @@ local function resolve_script_path(root, name)
   return nil
 end
 
-local function is_global_name_at(code, first, last, name)
-  local before = first > 1 and code:sub(first - 1, first - 1) or ""
-  local after = code:sub(last + 1, last + 1)
-  local owner_ok = before == "" or before:match("[%w_%.:]") == nil
-  if before == "." and name == "require" then
-    local prefix = code:sub(1, first - 1)
-    local owner_start, owner = prefix:match("()([%a_][%w_]*)%s*%.$")
-    owner_ok = owner == "_G" and (owner_start == 1 or prefix:sub(owner_start - 1, owner_start - 1):match("[%w_%.]") == nil)
-  end
-  return owner_ok and after:match("[%w_]") == nil
+local LOADERS = { require = true, dofile = true, loadfile = true }
+local CODE_LOADERS = { load = true, loadstring = true }
+-- 这些工具链依赖由 CI 工具链安装，不是仓库内模块；同名仓库文件仍优先解析。
+local EXTERNAL_MODULES = {
+  lfs = true, dkjson = true, luacheck = true, ["luacheck.config"] = true,
+  luassert = true, ["luassert.util"] = true, system = true,
+}
+
+-- 紧邻非空白字符为 . 或 : 且其前是表达式结尾（字母数字下划线、]、)、引号）才算成员访问；
+-- 前一行以 ... 结尾不会误判为成员点号。
+local function is_member_access(code, first)
+  local pos = first - 1
+  while pos >= 1 and code:sub(pos, pos):match("%s") do pos = pos - 1 end
+  if pos < 1 then return false end
+  local ch = code:sub(pos, pos)
+  if ch ~= "." and ch ~= ":" then return false end
+  local p2 = pos - 1
+  while p2 >= 1 and code:sub(p2, p2):match("%s") do p2 = p2 - 1 end
+  local prev = p2 >= 1 and code:sub(p2, p2) or ""
+  return prev:match("%w") ~= nil or prev == "_" or prev == "]" or prev == ")" or prev == '"' or prev == "'"
 end
 
 -- 提取单个文件的直接静态依赖：动态参数、拼接实参、无法定位模块或词法异常一律标 uncertain。
-local function scan_direct_deps(root, _rel_file, src)
+local function scan_direct_deps(root, rel_file, src, depth)
   local scanned = scan_lua(src)
   if scanned.unclosed then
     return { deps = {}, uncertain = true, reason = "字符串或块注释未闭合" }
   end
   local code, no_comments = scanned.code, scanned.noComments
-  local deps = {}
-  local seen = {}
-  local uncertain = false
-  local reason = nil
+  local deps, seen = {}, {}
+  local uncertain, reason = false, nil
   local function mark_uncertain(msg)
     uncertain = true
     reason = reason or msg
@@ -244,50 +151,115 @@ local function scan_direct_deps(root, _rel_file, src)
     end
   end
 
+  local shadowed = {}
+  for name in code:gmatch("local%s+([%a_][%w_]*)%s*[,=]") do shadowed[name] = true end
+  local aliases, alias_name_pos, alias_rhs_pos = {}, {}, {}
+  for _, lname in ipairs({ "require", "loadfile", "dofile" }) do
+    local init = 1
+    while true do
+      local a, b, name = code:find("local%s+([%a_][%w_]*)%s*=%s*" .. lname .. "%f[^%w_]", init)
+      if not a then break end
+      local rest = no_comments:sub(b + 1)
+      local first_tok = rest:match("^[ \t]*(%S)")
+      if first_tok ~= "(" and first_tok ~= "'" and first_tok ~= '"' and rest:sub(1, 2):match("^%s*%[") == nil then
+        aliases[name] = lname
+        shadowed[name] = true
+        local _, name_last = code:find("local%s+" .. name, a)
+        alias_name_pos[name_last - #name + 1] = true
+        alias_rhs_pos[b - #lname + 1] = true
+      end
+      init = b + 1
+    end
+  end
+
+  local function classify_call(loader_name, call_word, last_pos)
+    local p = skip_lua_space(no_comments, last_pos + 1)
+    local parenthesized = code:sub(p, p) == "("
+    local literal_pos = parenthesized and skip_lua_space(no_comments, p + 1) or p
+    local first_arg_char = no_comments:sub(literal_pos, literal_pos)
+    local looks_call = parenthesized or first_arg_char == '"' or first_arg_char == "'"
+      or no_comments:sub(literal_pos, literal_pos + 1):match("^%[=*%[") ~= nil
+    if loader_name == "load" or loader_name == "loadstring" then
+      local code_arg = looks_call and read_static_string_literal(src, literal_pos) or nil
+      if code_arg ~= nil and (depth or 0) < 4 then
+        local ok_inner, inner = pcall(scan_direct_deps, root, rel_file, code_arg, (depth or 0) + 1)
+        if ok_inner and type(inner) == "table" then
+          for _, dep in ipairs(inner.deps or {}) do add_dep(dep) end
+          if inner.uncertain then mark_uncertain("load 代码块内存在动态加载: " .. call_word) end
+        else
+          mark_uncertain("load 代码块扫描异常: " .. call_word)
+        end
+      else
+        mark_uncertain("load 代码字符串非静态字面量: " .. call_word)
+      end
+      return
+    end
+    if not looks_call then
+      mark_uncertain("加载器被用作函数值传递或赋别名: " .. call_word)
+      return
+    end
+    local arg, next_position = read_static_string_literal(src, literal_pos)
+    local static_call = false
+    if arg ~= nil and next_position ~= nil then
+      if parenthesized then
+        local trailing = skip_lua_space(no_comments, next_position)
+        local delim = no_comments:sub(trailing, trailing)
+        static_call = delim == ")" or delim == ","
+        if delim == ")" then
+          local after_close = skip_lua_space(no_comments, trailing + 1)
+          if no_comments:sub(after_close, after_close) == "(" then static_call = false end
+        end
+      else
+        local _, h_last = no_comments:find("^[ \t]*", next_position)
+        local after_ch = no_comments:sub(h_last + 1, h_last + 1)
+        static_call = after_ch ~= "." and after_ch ~= ":" and after_ch ~= "("
+      end
+    end
+    if not static_call or arg == nil then
+      mark_uncertain("存在无法静态确定模块名的 " .. call_word .. " 调用")
+      return
+    end
+    if loader_name == "require" then
+      local target = resolve_module(root, arg)
+      if target then
+        add_dep(target)
+      elseif not EXTERNAL_MODULES[arg] then
+        mark_uncertain("静态模块无法定位: " .. arg)
+      end
+    else
+      local target = resolve_script_path(root, arg)
+      if target then
+        add_dep(target)
+      else
+        mark_uncertain("加载脚本路径不存在或越界: " .. arg)
+      end
+    end
+  end
+
   local pos = 1
   while pos <= #code do
-    local first, last, word = code:find("(%a+)", pos)
+    local first, last, word = code:find("([%a_][%w_]*)", pos)
     if not first then break end
     pos = last + 1
-    if (word == "require" or word == "loadfile" or word == "dofile") and is_global_name_at(code, first, last, word) then
+    local is_member = is_member_access(code, first)
+    if not is_member and aliases[word] and not alias_name_pos[first] then
+      classify_call(aliases[word], word, last)
+    elseif not is_member and (word == "_G" or word == "_ENV") then
       local p = skip_lua_space(no_comments, last + 1)
-      local parenthesized = code:sub(p, p) == "("
-      local literal_pos = parenthesized and skip_lua_space(no_comments, p + 1) or p
-      local first_arg_char = no_comments:sub(literal_pos, literal_pos)
-      local looks_call = parenthesized or first_arg_char == '"' or first_arg_char == "'"
-        or no_comments:sub(literal_pos, literal_pos + 1):match("^%[=*%[") ~= nil
-      if looks_call then
-        local arg, next_position = read_static_string_literal(src, literal_pos)
-        local static_call = false
-        if arg ~= nil and next_position ~= nil then
-          if parenthesized then
-            local trailing = skip_lua_space(no_comments, next_position)
-            local delim = no_comments:sub(trailing, trailing)
-            static_call = delim == ")" or delim == ","
-          else
-            local _, h_last = no_comments:find("^[ \t]*", next_position)
-            local after_ch = no_comments:sub(h_last + 1, h_last + 1)
-            static_call = after_ch ~= "." and after_ch ~= ":"
-          end
-        end
-        if not static_call or arg == nil then
-          mark_uncertain("存在无法静态确定模块名的 " .. word .. " 调用")
-        elseif word == "require" then
-          local target = resolve_module(root, arg)
-          if target then
-            add_dep(target)
-          else
-            mark_uncertain("静态模块无法定位: " .. arg)
-          end
-        else
-          local target = resolve_script_path(root, arg)
-          if target then
-            add_dep(target)
-          else
-            mark_uncertain("加载脚本路径不存在或越界: " .. arg)
-          end
-        end
+      local ch = no_comments:sub(p, p)
+      if ch == "." then
+        local member = code:match("^%.%s*([%a_][%w_]*)", p)
+        if LOADERS[member] then mark_uncertain("间接访问加载器: " .. word .. "." .. member) end
+      elseif ch == "[" then
+        local key = read_static_string_literal(src, skip_lua_space(no_comments, p + 1))
+        if key == nil or LOADERS[key] then mark_uncertain("动态索引 _G/_ENV 加载器") end
+      else
+        mark_uncertain("环境表作为值传递: " .. word)
       end
+    elseif not is_member and LOADERS[word] and not shadowed[word] and not alias_rhs_pos[first] then
+      classify_call(word, word, last)
+    elseif not is_member and CODE_LOADERS[word] and not shadowed[word] then
+      classify_call(word, word, last)
     end
   end
   return { deps = deps, uncertain = uncertain, reason = reason }
@@ -394,6 +366,15 @@ function M.filter_files(files, scope, opts)
   return out
 end
 
+local T3_PREFIXES = { ".github/", "common/", "data/", "types/", "tests/support/", "tests/native/slow/" }
+local function is_forced_full(rel)
+  if rel == ".busted" or rel == ".luacheckrc" or rel == ".emmyrc.json" or CORE_TOOLS[rel] then return true end
+  for _, prefix in ipairs(T3_PREFIXES) do
+    if rel:sub(1, #prefix) == prefix or rel == prefix:sub(1, -2) then return true end
+  end
+  return false
+end
+
 local function is_docs_file(rel)
   return rel:sub(1, 5) == "docs/" or rel:match("%.md$") ~= nil or rel:sub(1, 9) == "evidence/"
 end
@@ -408,14 +389,63 @@ local function is_t1_file(rel)
   return false
 end
 
+-- 显式可审查的 T2 纯单端单测白名单：修改未列入白名单或跨端单测一律走 T3，
+-- 避免改动测试自身时因改动后的 require 闭包漂移而降级到被裁剪车道。
+M.T2_UNIT_TEST_ALLOWLIST = {
+  ["tests/unit/snake/arena_view_projection_test.lua"] = "client",
+  ["tests/unit/snake/arena_view_session_test.lua"] = "client",
+  ["tests/unit/snake/client_input_test.lua"] = "client",
+  ["tests/unit/snake/color_host_test.lua"] = "client",
+  ["tests/unit/snake/color_panel_test.lua"] = "client",
+  ["tests/unit/snake/gm_panel_test.lua"] = "client",
+  ["tests/unit/snake/hud_host_test.lua"] = "client",
+  ["tests/unit/snake/hud_panel_test.lua"] = "client",
+  ["tests/unit/snake/layout_util_test.lua"] = "client",
+  ["tests/unit/snake/leaderboard_host_test.lua"] = "client",
+  ["tests/unit/snake/leaderboard_panel_test.lua"] = "client",
+  ["tests/unit/snake/revive_host_test.lua"] = "client",
+  ["tests/unit/snake/revive_panel_test.lua"] = "client",
+  ["tests/unit/snake/ui_contract_guard_test.lua"] = "client",
+  ["tests/unit/snake/visual_feedback_test.lua"] = "client",
+  ["tests/unit/snake/gm_authority_test.lua"] = "gate",
+  ["tests/unit/snake/host_persistence_queue_test.lua"] = "gate",
+  ["tests/unit/snake/host_purchase_timeout_test.lua"] = "gate",
+  ["tests/unit/snake/host_session_test.lua"] = "gate",
+  ["tests/unit/snake/persistence_test.lua"] = "gate",
+  ["tests/unit/snake/purchase_test.lua"] = "gate",
+  ["tests/unit/snake/absorption_test.lua"] = "arena",
+  ["tests/unit/snake/area_skills_test.lua"] = "arena",
+  ["tests/unit/snake/attributes_test.lua"] = "arena",
+  ["tests/unit/snake/auto_turret_test.lua"] = "arena",
+  ["tests/unit/snake/collision_test.lua"] = "arena",
+  ["tests/unit/snake/disguise_mine_test.lua"] = "arena",
+  ["tests/unit/snake/drop_pool_test.lua"] = "arena",
+  ["tests/unit/snake/mud_swamp_test.lua"] = "arena",
+  ["tests/unit/snake/natural_spawn_test.lua"] = "arena",
+  ["tests/unit/snake/npc_ai_test.lua"] = "arena",
+  ["tests/unit/snake/npc_test.lua"] = "arena",
+  ["tests/unit/snake/r5_phase_boundary_test.lua"] = "arena",
+  ["tests/unit/snake/r6_phase_boundary_test.lua"] = "arena",
+  ["tests/unit/snake/r7_phase_boundary_test.lua"] = "arena",
+  ["tests/unit/snake/revive_shop_test.lua"] = "arena",
+  ["tests/unit/snake/revive_test.lua"] = "arena",
+  ["tests/unit/snake/scalpel_test.lua"] = "arena",
+  ["tests/unit/snake/server_core_test.lua"] = "arena",
+  ["tests/unit/snake/skills_test.lua"] = "arena",
+  ["tests/unit/snake/tick_timers_test.lua"] = "arena",
+}
+
 local function unit_test_owner(graph, rel)
-  if not rel:match("^tests/unit/snake/[^/]+_test%.lua$") then return nil end
+  local static_owner = M.T2_UNIT_TEST_ALLOWLIST[rel]
+  if not static_owner then return nil end
   local c = graph.closure(rel)
   if c.uncertain then return nil end
-  if c.client and not c.server then return "client" end
-  if c.gate and not c.client then return "gate" end
-  if c.arena and not c.gate and not c.client then return "arena" end
-  return nil
+  local closure_owner = nil
+  if c.client and not c.server then closure_owner = "client"
+  elseif c.gate and not c.client then closure_owner = "gate"
+  elseif c.arena and not c.gate and not c.client then closure_owner = "arena" end
+  if closure_owner ~= static_owner then return nil end
+  return static_owner
 end
 
 local function t2_file_target(graph, rel)
@@ -426,19 +456,34 @@ local function t2_file_target(graph, rel)
   return unit_test_owner(graph, rel)
 end
 
-local function make_result(plan, run_unit, native_mode, reason)
+local function make_result(plan, reason)
+  local shards = {}
+  for i, v in ipairs(plan.unit_shards) do shards[i] = v end
   return {
     tier = plan.tier,
     scope = plan.scope,
-    run_unit = run_unit,
-    native_mode = native_mode,
-    unit_shards = plan.shards,
+    run_unit = plan.run_unit,
+    native_mode = plan.native_mode,
+    unit_shards = shards,
     reason = reason,
   }
 end
 
+function M.is_valid_route(r)
+  if type(r) ~= "table" then return false end
+  local expected = M.ROUTES[r.tier]
+  if not expected or r.scope ~= expected.scope or r.native_mode ~= expected.native_mode
+    or r.run_unit ~= expected.run_unit then
+    return false
+  end
+  local shards = type(r.unit_shards) == "table" and r.unit_shards or nil
+  if not shards or #shards ~= #expected.unit_shards then return false end
+  for i, v in ipairs(expected.unit_shards) do if shards[i] ~= v then return false end end
+  return type(r.reason) == "string" and r.reason ~= "" and r.reason:find("[\r\n]") == nil
+end
+
 local function t3_result(reason)
-  return make_result(T3_PLAN, true, "native-with-slow", reason)
+  return make_result(T3_PLAN, reason)
 end
 
 -- 四级 Fail-Closed 分类纯函数：仅 PR 非空变更且全部命中同一白名单等级才裁剪，其余一律 T3。
@@ -450,30 +495,31 @@ function M.classify(event_name, changed_files, opts)
     return t3_result("变更文件列表为空或非法，Fail-Closed 走 T3 全量")
   end
 
-  local rels = {}
-  for i, raw in ipairs(changed_files) do
+  local rels, docs = {}, 0
+  for i = 1, #changed_files do
+    local raw = changed_files[i]
     local rel = normalize_rel(raw)
-    if not rel then
-      return t3_result("变更路径无法安全归一化或越界: " .. tostring(raw))
+    if not rel or raw:find("%c") then
+      return t3_result("变更路径无法安全归一化或越界")
     end
+    if is_forced_full(rel) then return t3_result("变更触及强制全量路径，走 T3 全量") end
+    if is_docs_file(rel) then docs = docs + 1 end
     rels[i] = rel
   end
 
-  local all_docs = true
-  for _, rel in ipairs(rels) do
-    if not is_docs_file(rel) then all_docs = false break end
-  end
-  if all_docs then
-    return make_result({ tier = "T0", scope = "docs", shards = {} }, false, "docs-contract",
+  if docs == #rels then
+    return make_result(M.ROUTES.T0,
       "全部 " .. #rels .. " 个变更文件均命中纯文档白名单，走 T0 文档契约车道")
   end
+
+  if docs > 0 then return t3_result("文档与其他等级混改，走 T3 全量") end
 
   local all_t1 = true
   for _, rel in ipairs(rels) do
     if not is_t1_file(rel) then all_t1 = false break end
   end
   if all_t1 then
-    return make_result({ tier = "T1", scope = "tools", shards = {} }, false, "native-with-slow",
+    return make_result(M.ROUTES.T1,
       "全部 " .. #rels .. " 个变更文件均落在非核心 tools 或 tests/native（不含 slow），走 T1 工具门禁")
   end
 
@@ -488,7 +534,7 @@ function M.classify(event_name, changed_files, opts)
     end
     if all_match then
       local plan = T2_PLAN[target]
-      return make_result(plan, true, "native-only",
+      return make_result(plan,
         "全部 " .. #rels .. " 个变更文件均归属 " .. target .. " 单端闭包，走 " .. plan.tier)
     end
   end
@@ -527,7 +573,7 @@ end
 
 function M.usage()
   return table.concat({
-    "用法: lua tools/ci_scope.lua --event <事件名> [--files-file <路径>] [--github-output <路径>]",
+    "用法: lua tools/ci_scope.lua --event <事件名> [--files-file <路径> | --files-nul <路径>] [--root <目录>] [--github-output <路径>]",
     "",
     "按四级 Fail-Closed 规则计算 CI 路由：stdout 输出 JSON，可选向 GITHUB_OUTPUT 追加键值对。",
     "非 PR、空文件列表或读取失败均安全降级为 T3 full。参数错误退出码 2。",
@@ -548,6 +594,27 @@ local function read_changed_files(path)
   return files
 end
 
+-- NUL 分隔二进制清单：不按换行拆分、不裁剪首尾空格，保留文件名原貌供 classify 校验。
+local function read_nul_files(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local ok, body = pcall(function() return f:read("*a") end)
+  f:close()
+  if not ok or type(body) ~= "string" then return nil end
+  if body == "" then return {} end
+  local files, start_pos = {}, 1
+  while true do
+    local z = body:find("\0", start_pos, true)
+    if not z then
+      files[#files + 1] = body:sub(start_pos)
+      break
+    end
+    files[#files + 1] = body:sub(start_pos, z - 1)
+    start_pos = z + 1
+  end
+  return files
+end
+
 function M.main(args)
   local opts = {}
   local i = 1
@@ -556,7 +623,7 @@ function M.main(args)
     if a == "--help" or a == "-h" then
       io.stdout:write(M.usage())
       return 0
-    elseif a == "--event" or a == "--files-file" or a == "--github-output" then
+    elseif a == "--event" or a == "--files-file" or a == "--files-nul" or a == "--root" or a == "--github-output" then
       local value = args[i + 1]
       if value == nil or value:sub(1, 2) == "--" then
         io.stderr:write("ci_scope: " .. a .. " 后面缺少参数值\n")
@@ -567,7 +634,8 @@ function M.main(args)
     elseif a:match("^%-%-[%w%-]+=") then
       local key, value = a:match("^%-%-([%w%-]+)=(.*)$")
       key = key:gsub("-", "_")
-      if (key ~= "event" and key ~= "files_file" and key ~= "github_output") or value == "" then
+      if (key ~= "event" and key ~= "files_file" and key ~= "files_nul" and key ~= "root" and key ~= "github_output")
+        or value == "" then
         io.stderr:write("ci_scope: 未知或空值参数 " .. a .. "\n")
         return 2
       end
@@ -584,7 +652,7 @@ function M.main(args)
     return 2
   end
 
-  local files = read_changed_files(opts.files_file)
+  local files = opts.files_nul and read_nul_files(opts.files_nul) or read_changed_files(opts.files_file)
   local root = opts.root or script_root or "."
   local r = M.classify(opts.event, files, { root = root })
   local run_unit_str = r.run_unit and "true" or "false"
@@ -596,7 +664,7 @@ function M.main(args)
       io.stderr:write("ci_scope: 无法写入 --github-output 文件 " .. opts.github_output .. "\n")
       return 1
     end
-    out:write(table.concat({
+    local text = table.concat({
       "tier=" .. r.tier,
       "scope=" .. r.scope,
       "run_unit=" .. run_unit_str,
@@ -605,8 +673,13 @@ function M.main(args)
       "unit_shard_count=" .. tostring(#r.unit_shards),
       "reason=" .. r.reason:gsub("[\r\n]", " "),
       "",
-    }, "\n"))
-    out:close()
+    }, "\n")
+    local ok_write = out:write(text)
+    local ok_close = out:close()
+    if not ok_write or not ok_close then
+      io.stderr:write("ci_scope: 写入 --github-output 文件失败 " .. opts.github_output .. "\n")
+      return 1
+    end
   end
 
   io.stdout:write(M.encode_json_result(r) .. "\n")
@@ -622,4 +695,3 @@ if invoked_as_script then
 end
 
 return M
-

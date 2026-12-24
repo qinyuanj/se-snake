@@ -24,16 +24,30 @@ function M.send_command(fake, message)
   fake:remote(Protocol.CHANNELS.COMMAND):FireServer(wire)
 end
 
-function M.send_command_as(fake, player, message)
-  HostTestHelpers.send_command_as(fake, player, message)
+function M.with_gm_enabled(fn)
+  local previous = DevConfig.GM_ENABLED
+  DevConfig.GM_ENABLED = true
+  local results = { xpcall(fn, debug.traceback) }
+  DevConfig.GM_ENABLED = previous
+  if not results[1] then error(results[2], 0) end
+  return table.unpack(results, 2)
+end
+
+-- 夹具专用：临时开启 GM 完成挂载（注册 GM 通道）后立即恢复原 GM_ENABLED。
+function M.mount_with_gm()
+  local ok, err
+  M.with_gm_enabled(function()
+    ok, err = ServerApp.Host.mount()
+  end)
+  assert.is_true(ok, err)
 end
 
 function M.spawn_board_player(fake, player)
   fake:add_player(player)
-  M.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+  HostTestHelpers.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
     request_id = "board-enter",
   }))
-  M.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+  HostTestHelpers.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
     request_id = "board-color",
     color_index = 1,
   }))
@@ -82,47 +96,69 @@ local function is_revive_waiting(snap)
   return snap ~= nil and snap.local_player ~= nil and snap.local_player.revive ~= nil
 end
 
--- 经公开开发 GM 通道 quick.kill 进入复活等待，避免从出生点长距离漫游撞墙。调用前需已开启 GM_ENABLED 并完成挂载。
+-- 经公开开发 GM 通道 quick.kill 进入复活等待：仅在夹具调用期间临时开启 GM_ENABLED，退出或异常均恢复原值。
 function M.wait_until_revive_waiting(fake, players)
-  local targets = type(players) == "table" and players[1] ~= nil and players or { players }
-  fake:advance_time(SNAPSHOT_STEP_S)
-  local pending = {}
-  for player_index = 1, #targets do
-    if not is_revive_waiting(M.latest_snapshot_for(fake, targets[player_index])) then
-      pending[#pending + 1] = targets[player_index]
-    end
-  end
-  if #pending > 0 then
-    local gm = fake:remote(DevConfig.GM_CHANNEL)
-    for index, player in ipairs(pending) do
-      local message = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, index, {
-        request_id = "persistence-quick-kill-" .. tostring(index),
-        action = "quick.kill",
-      })
-      gm.OnServerEvent:Fire(player, assert(Protocol.encode(message)))
-    end
+  M.with_gm_enabled(function()
+    local targets = type(players) == "table" and players[1] ~= nil and players or { players }
     fake:advance_time(SNAPSHOT_STEP_S)
-  end
-  for _ = 1, 10 do
-    local all_waiting = true
+    local pending = {}
     for player_index = 1, #targets do
       if not is_revive_waiting(M.latest_snapshot_for(fake, targets[player_index])) then
-        all_waiting = false
-        break
+        pending[#pending + 1] = targets[player_index]
       end
     end
-    if all_waiting then
-      break
+    if #pending > 0 then
+      local gm = fake:remote(DevConfig.GM_CHANNEL)
+      for index, player in ipairs(pending) do
+        local message = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, index, {
+          request_id = "persistence-quick-kill-" .. tostring(index),
+          action = "quick.kill",
+        })
+        gm.OnServerEvent:Fire(player, assert(Protocol.encode(message)))
+      end
+      fake:advance_time(SNAPSHOT_STEP_S)
     end
-    fake:advance_time(SNAPSHOT_STEP_S)
-  end
-  for player_index = 1, #targets do
-    local snap = M.latest_snapshot_for(fake, targets[player_index])
-    assert.is_not_nil(snap)
-    assert.is_not_nil(snap.local_player)
-    assert.is_not_nil(snap.local_player.revive)
-    assert.are.equal(#targets, #snap.revive_waiting)
-  end
+    for _ = 1, 10 do
+      local all_waiting = true
+      for player_index = 1, #targets do
+        if not is_revive_waiting(M.latest_snapshot_for(fake, targets[player_index])) then
+          all_waiting = false
+          break
+        end
+      end
+      if all_waiting then
+        break
+      end
+      fake:advance_time(SNAPSHOT_STEP_S)
+    end
+    for player_index = 1, #targets do
+      local snap = M.latest_snapshot_for(fake, targets[player_index])
+      assert.is_not_nil(snap)
+      assert.is_not_nil(snap.local_player)
+      assert.is_not_nil(snap.local_player.revive)
+      assert.are.equal(#targets, #snap.revive_waiting)
+    end
+  end)
+end
+
+-- 共用付费复活等待夹具：默认 GM_ENABLED=false 下临时开启 GM 挂载并快速进入复活等待。
+function M.spawn_waiting_player(fake, gold_beans, paradise_coins)
+  local account_store = fake:account_store()
+  account_store.data["acc-1"] = HostTestHelpers.make_account_record(gold_beans, paradise_coins, nil, 2, 0)
+  M.mount_with_gm()
+  local player = fake:make_player("acc-1")
+  fake:set_player(player)
+  fake:add_player(player)
+  assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
+  HostTestHelpers.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+    request_id = "paid-rev-enter",
+  }))
+  HostTestHelpers.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+    request_id = "paid-rev-color",
+    color_index = 3,
+  }))
+  M.wait_until_revive_waiting(fake, player)
+  return account_store, player
 end
 
 function M.install_deferred_task_queue(fake)

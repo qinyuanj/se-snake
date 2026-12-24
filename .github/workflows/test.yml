@@ -33,84 +33,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 计算四级变更范围（任何异常兜底 T3 全量）
+      - name: 计算四级变更范围（Fail-Closed 分类兜底 T3，内部写入失败显式失败）
         id: route
-        shell: bash
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          set +e
-          tmp_dir="${RUNNER_TEMP:-/tmp}"
-          files_file="$tmp_dir/ci-pr-files.txt"
-          cand_out="$tmp_dir/ci-scope-candidate.out"
-          final_out="$tmp_dir/ci-scope-final.out"
-          rm -f "$files_file" "$cand_out" "$final_out"
-          : > "$files_file"
-
-          write_fallback() {
-            {
-              echo "tier=T3"
-              echo "scope=full"
-              echo "run_unit=true"
-              echo "native_mode=native-with-slow"
-              echo "unit_shards=[1,2,3,4]"
-              echo "unit_shard_count=4"
-              echo "reason=$1"
-            } > "$final_out"
-          }
-
-          has_all_keys() {
-            local f="$1"
-            [ -s "$f" ] || return 1
-            for k in tier scope run_unit native_mode unit_shards unit_shard_count reason; do
-              grep -q "^$k=" "$f" || return 1
-            done
-            grep -q '^run_unit=true' "$f" || grep -q '^run_unit=false' "$f" || return 1
-            return 0
-          }
-
-          write_fallback "默认兜底 T3 全量（仅当 PR 分类完整成功时覆盖）"
-
-          lua_bin=""
-          for cand in lua5.4 lua; do
-            if command -v "$cand" >/dev/null 2>&1 && "$cand" -e 'os.exit(_VERSION == "Lua 5.4" and 0 or 1)' >/dev/null 2>&1; then
-              lua_bin="$cand"
-              break
-            fi
-          done
-          if [ -z "$lua_bin" ] && [ "$EVENT_NAME" = "pull_request" ]; then
-            sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq lua5.4 >/dev/null 2>&1
-            if command -v lua5.4 >/dev/null 2>&1 && lua5.4 -e 'os.exit(_VERSION == "Lua 5.4" and 0 or 1)' >/dev/null 2>&1; then
-              lua_bin="lua5.4"
-            fi
-          fi
-
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            write_fallback "非 PR 事件（$EVENT_NAME），执行 T3 全量矩阵"
-          elif [ -z "$lua_bin" ]; then
-            write_fallback "Lua 5.4 不可用且自动安装失败，Fail-Closed 兜底 T3 全量"
-          else
-            gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename' > "$files_file" 2>"$tmp_dir/ci-gh-err.txt"
-            gh_code=$?
-            if [ $gh_code -ne 0 ] || [ ! -s "$files_file" ]; then
-              write_fallback "PR 文件列表 API 失败或为空（exit=$gh_code），Fail-Closed 兜底 T3 全量"
-            else
-              "$lua_bin" tools/ci_scope.lua --event "$EVENT_NAME" --files-file "$files_file" --github-output "$cand_out"
-              if [ $? -eq 0 ] && has_all_keys "$cand_out"; then
-                cp "$cand_out" "$final_out"
-              else
-                write_fallback "范围分类脚本异常或输出不完整，Fail-Closed 兜底 T3 全量"
-              fi
-            fi
-          fi
-
-          if ! has_all_keys "$final_out"; then
-            write_fallback "输出自检失败，最终兜底 T3 全量"
-          fi
-          cat "$final_out" >> "$GITHUB_OUTPUT"
-          cat "$final_out"
-          exit 0
+          $ErrorActionPreference = 'Stop'
+          & ./.github/scripts/ci-scope.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   static-and-native:
     name: static-and-native
@@ -142,9 +76,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          lua tools/cli.lua test fast --no-cache --compact -- tests/native/repo_contracts_test.lua
+          lua tools/cli.lua test fast --no-cache --compact -- tests/native/repo_contracts_test.lua --filter=工程配置契约
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          lua tools/cli.lua test fast --no-cache --compact -- tests/native/lint_test.lua --filter 语法契约
+          lua tools/cli.lua test fast --no-cache --compact -- tests/native/lint_test.lua --filter=配置文件语法契约
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 运行 EmmyLua 门禁（T1/T2/T3）
@@ -166,7 +100,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          lua tools/cli.lua test native --jobs 1 --no-cache --compact
+          lua tools/cli.lua test native --jobs 2 --shard-timeout 120 --no-cache --compact
 
   unit:
     name: unit (${{ needs.scope.outputs.scope }} ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }})
@@ -212,33 +146,45 @@ jobs:
           NATIVE_MODE: ${{ needs.scope.outputs.native_mode }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "tier: $env:TIER, scope: $env:ROUTE_SCOPE, native_mode: $env:NATIVE_MODE"
-          Write-Host "run_unit: $env:RUN_UNIT"
-          Write-Host "scope result: $env:SCOPE_RESULT"
-          Write-Host "static-and-native result: $env:STATIC_AND_NATIVE_RESULT"
-          Write-Host "unit result: $env:UNIT_RESULT"
+          Write-Host "tier: $env:TIER, scope: $env:ROUTE_SCOPE, native_mode: $env:NATIVE_MODE, run_unit: $env:RUN_UNIT, unit: $env:UNIT_RESULT"
+          $expected = switch -CaseSensitive ($env:TIER) {
+            'T0'  { @{ scope = 'docs';   runUnit = 'false'; nativeMode = 'docs-contract';    unitResult = 'skipped' } }
+            'T1'  { @{ scope = 'tools';  runUnit = 'false'; nativeMode = 'native-with-slow'; unitResult = 'skipped' } }
+            'T2a' { @{ scope = 'client'; runUnit = 'true';  nativeMode = 'native-only';      unitResult = 'success' } }
+            'T2b' { @{ scope = 'gate';   runUnit = 'true';  nativeMode = 'native-only';      unitResult = 'success' } }
+            'T2c' { @{ scope = 'arena';  runUnit = 'true';  nativeMode = 'native-only';      unitResult = 'success' } }
+            'T3'  { @{ scope = 'full';   runUnit = 'true';  nativeMode = 'native-with-slow'; unitResult = 'success' } }
+            default { $null }
+          }
           $ok = $true
-          if ($env:SCOPE_RESULT -ne 'success') {
+          if ($env:SCOPE_RESULT -cne 'success') {
             Write-Host "scope Job 未成功（$env:SCOPE_RESULT）"
             $ok = $false
           }
-          if ($env:STATIC_AND_NATIVE_RESULT -ne 'success') {
+          if ($env:STATIC_AND_NATIVE_RESULT -cne 'success') {
             Write-Host "static-and-native Job 未成功（$env:STATIC_AND_NATIVE_RESULT）"
             $ok = $false
           }
-          if ($env:RUN_UNIT -ceq 'true') {
-            if ($env:UNIT_RESULT -ne 'success') {
-              Write-Host "声明执行 unit 但 unit 结果不是 success（$env:UNIT_RESULT）"
-              $ok = $false
-            }
-          } elseif ($env:RUN_UNIT -ceq 'false') {
-            if ($env:UNIT_RESULT -ne 'skipped') {
-              Write-Host "声明跳过 unit 但 unit 结果不是 skipped（$env:UNIT_RESULT）"
-              $ok = $false
-            }
-          } else {
-            Write-Host "run_unit 输出缺失或非法（Fail-Closed）"
+          if ($null -eq $expected) {
+            Write-Host "tier 输出缺失或非法（Fail-Closed）: $env:TIER"
             $ok = $false
+          } else {
+            if ($env:ROUTE_SCOPE -cne $expected.scope) {
+              Write-Host "scope 与 tier 不匹配：tier=$env:TIER scope=$env:ROUTE_SCOPE（期望 $($expected.scope)）"
+              $ok = $false
+            }
+            if ($env:RUN_UNIT -cne $expected.runUnit) {
+              Write-Host "run_unit 与 tier 不匹配：tier=$env:TIER run_unit=$env:RUN_UNIT"
+              $ok = $false
+            }
+            if ($env:NATIVE_MODE -cne $expected.nativeMode) {
+              Write-Host "native_mode 与 tier 不匹配：tier=$env:TIER native_mode=$env:NATIVE_MODE"
+              $ok = $false
+            }
+            if ($env:UNIT_RESULT -cne $expected.unitResult) {
+              Write-Host "unit 结果与 tier 不匹配：tier=$env:TIER unit_result=$env:UNIT_RESULT（期望 $($expected.unitResult)）"
+              $ok = $false
+            }
           }
           if (-not $ok) {
             Write-Host "gate 判定失败"

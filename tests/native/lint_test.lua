@@ -140,6 +140,17 @@ local function save_lint_cache(metaKey, clean)
 end
 
 describe("repo Lua syntax & Luacheck static lint", function()
+  it("配置文件语法契约：.busted / .luacheckrc / .emmyrc.json 可解析", function()
+    for _, path in ipairs({ ".busted", ".luacheckrc" }) do
+      local src = read_text(path)
+      local fn, err = load(src, "@" .. path, "t")
+      assert.is_not_nil(fn, path .. " 语法错误: " .. tostring(err))
+    end
+    local emmy = require("dkjson").decode(read_text(".emmyrc.json"))
+    assert.is_table(emmy)
+    assert.are.equal("Lua5.4", emmy.runtime.version)
+  end)
+
   it("Lua 语法契约：全仓 Lua 源码与配置文件均通过编译加载检查", function()
     local files = { ".busted", ".luacheckrc" }
     for _, root in ipairs(SYNTAX_ROOTS) do

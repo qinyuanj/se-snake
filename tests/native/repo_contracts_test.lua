@@ -3,14 +3,13 @@ local lfs = require("lfs")
 local json = require("dkjson")
 local sha256 = require("tools.sha256")
 local lua_literal = require("tools.lua_literal")
+local lua_scan = require("tools.lua_scan")
 
 local textCache = {}
-local luaScanCache = {}
-local BYTE_DASH = string.byte("-")
-local BYTE_DQUOTE = string.byte('"')
-local BYTE_SQUOTE = string.byte("'")
-local BYTE_BACKSLASH = string.byte("\\")
-local BYTE_LBRACKET = string.byte("[")
+local scan_lua = lua_scan.scan
+local skip_lua_space = lua_scan.skip_space
+local read_static_string_literal = lua_scan.read_string_literal
+local decode_short_string = lua_literal.decode_short_string
 
 local function read_text(path)
   local cached = textCache[path]
@@ -23,165 +22,6 @@ local function read_text(path)
   f:close()
   textCache[path] = content
   return content
-end
-
-local function count_newlines(src, a, b)
-  if b < a then
-    return 0
-  end
-  local _, count = src:sub(a, b):gsub("\n", "")
-  return count
-end
-
--- 轻量 Lua 词法扫描：分别产出剔除注释与字符串后的代码、仅剔除注释的代码、字符串字面量与注释块。
-local function scan_lua(src)
-  local cached = luaScanCache[src]
-  if cached ~= nil then
-    return cached
-  end
-  local both = {}
-  local noComments = {}
-  local literals = {}
-  local comments = {}
-  local i, n = 1, #src
-  local plain = 1
-  local line = 1
-
-  local function flush(upto)
-    if upto >= plain then
-      local text = src:sub(plain, upto)
-      both[#both + 1] = text
-      noComments[#noComments + 1] = text
-      line = line + count_newlines(src, plain, upto)
-    end
-  end
-
-  while i <= n do
-    local b = src:byte(i)
-    if b == BYTE_DASH and i < n and src:byte(i + 1) == BYTE_DASH then
-      flush(i - 1)
-      local eq = src:match("^%-%-%[(=*)%[", i)
-      local e
-      local isBlock = eq ~= nil
-      if isBlock then
-        local close = "]" .. eq .. "]"
-        local _, found = src:find(close, i + 4 + #eq, true)
-        e = found or n
-      else
-        local nl = src:find("\n", i, true)
-        e = nl and (nl - 1) or n
-      end
-      local raw = src:sub(i, e)
-      local startLine = line
-      local endLine = line + count_newlines(src, i, e)
-      local body = isBlock and raw:gsub("^%-%-%[=*%[", ""):gsub("%]=*%]$", "") or raw
-      comments[#comments + 1] = {
-        line = startLine,
-        endLine = endLine,
-        block = isBlock,
-        raw = raw,
-        text = body,
-      }
-      line = endLine
-      local masked = raw:gsub("[^\n]", " ")
-      both[#both + 1] = masked
-      noComments[#noComments + 1] = masked
-      i = e + 1
-      plain = i
-    elseif b == BYTE_DQUOTE or b == BYTE_SQUOTE then
-      flush(i - 1)
-      local j = i + 1
-      local closed = false
-      while j <= n do
-        local sb = src:byte(j)
-        if sb == BYTE_BACKSLASH then
-          j = j + 2
-        elseif sb == b then
-          closed = true
-          break
-        else
-          j = j + 1
-        end
-      end
-      if closed then
-        literals[#literals + 1] = src:sub(i + 1, j - 1)
-      end
-      local stop = closed and j or n
-      line = line + count_newlines(src, i, stop)
-      both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
-      noComments[#noComments + 1] = src:sub(i, stop)
-      i = stop + 1
-      plain = i
-    elseif b == BYTE_LBRACKET then
-      local eq = src:match("^%[(=*)%[", i)
-      if eq ~= nil then
-        flush(i - 1)
-        local close = "]" .. eq .. "]"
-        local s, e = src:find(close, i + 2 + #eq, true)
-        if e ~= nil then
-          literals[#literals + 1] = src:sub(i + 2 + #eq, s - 1)
-        end
-        local stop = e or n
-        line = line + count_newlines(src, i, stop)
-        both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
-        noComments[#noComments + 1] = src:sub(i, stop)
-        i = stop + 1
-        plain = i
-      else
-        i = i + 1
-      end
-    else
-      i = i + 1
-    end
-  end
-  flush(n)
-
-  local res = {
-    code = table.concat(both),
-    noComments = table.concat(noComments),
-    literals = literals,
-    comments = comments,
-  }
-  luaScanCache[src] = res
-  return res
-end
-
-local function skip_lua_space(src, position)
-  local _, last = src:find("^[ \t\r\n]*", position)
-  return last + 1
-end
-
-local decode_short_string = lua_literal.decode_short_string
-
-local function read_static_string_literal(src, position)
-  local first = src:byte(position)
-  if first == BYTE_DQUOTE or first == BYTE_SQUOTE then
-    local cursor = position + 1
-    while cursor <= #src do
-      local current = src:byte(cursor)
-      if current == BYTE_BACKSLASH then
-        cursor = cursor + 2
-      elseif current == first then
-        return decode_short_string(src:sub(position + 1, cursor - 1)), cursor + 1
-      else
-        cursor = cursor + 1
-      end
-    end
-    return nil, position
-  end
-  local equals = src:match("^%[(=*)%[", position)
-  if equals ~= nil then
-    local close = "]" .. equals .. "]"
-    local close_start, close_end = src:find(close, position + 2 + #equals, true)
-    if close_start ~= nil then
-      local value = src:sub(position + 2 + #equals, close_start - 1)
-      if value:sub(1, 1) == "\n" then
-        value = value:sub(2)
-      end
-      return value, close_end + 1
-    end
-  end
-  return nil, position
 end
 
 local function find_static_requires(src)
@@ -1258,12 +1098,12 @@ describe("repo mechanical contracts", function()
     assert.is_not_nil(usage:find("unit", 1, true))
   end)
   it("CI 工作流契约：test.yml 四级 scope 路由、三档原生门禁、弹性 unit 矩阵与 gate 汇聚且工具链单一真源", function()
+    local ci_scope = require("tools.ci_scope")
     local wf = read_text(".github/workflows/test.yml")
     local action_path = ".github/actions/setup-ci-toolchain/action.yml"
-    local act_f = io.open(action_path, "rb")
-    assert.is_not_nil(act_f, "缺少工具链复合 Action: " .. action_path)
-    local act = act_f:read("*a")
-    act_f:close()
+    local act = read_text(action_path)
+    local scope_script_path = ".github/scripts/ci-scope.ps1"
+    local scope_ps1 = read_text(scope_script_path)
 
     local function count_sub(hay, needle)
       local n, pos = 0, 1
@@ -1276,12 +1116,18 @@ describe("repo mechanical contracts", function()
       return n
     end
 
-    for _, raw in ipairs({ wf, act }) do
-      assert.is_true(raw:sub(1, 3) ~= UTF8_BOM, "YAML 文件不得含 UTF-8 BOM")
-      assert.is_nil(raw:find("\r", 1, true), "YAML 文件必须使用 LF 换行")
-      assert.are.equal("\n", raw:sub(-1), "YAML 文件末尾必须有换行")
-      assert.is_nil(raw:find("[ \t]\n"), "YAML 文件不得有行尾空白")
+    for _, raw in ipairs({ wf, act, scope_ps1 }) do
+      assert.is_true(raw:sub(1, 3) ~= UTF8_BOM, "CI 配置文件不得含 UTF-8 BOM")
+      assert.is_nil(raw:find("\r", 1, true), "CI 配置文件必须使用 LF 换行")
+      assert.are.equal("\n", raw:sub(-1), "CI 配置文件末尾必须有换行")
+      assert.is_nil(raw:find("[ \t]\n"), "CI 配置文件不得有行尾空白")
     end
+
+    -- 防回流守卫：严禁 $${ 双美元误展开和 set +e 静默吞错。
+    assert.is_nil(wf:find("$${", 1, true), "test.yml 严禁出现 $${（bash 会展开 $$ 为 PID）")
+    assert.is_nil(wf:find("set +e", 1, true), "test.yml 严禁使用 set +e 静默吞掉写入错误")
+    assert.is_nil(scope_ps1:find("$${", 1, true), "ci-scope.ps1 严禁出现 $${")
+    assert.is_nil(scope_ps1:find("set +e", 1, true), "ci-scope.ps1 严禁使用 set +e")
 
     assert.is_true(wf:sub(1, #"name: test\n") == "name: test\n")
     assert.are.equal(0, count_sub(wf, "paths-ignore"), "严禁保留 paths-ignore 跳过必需检查")
@@ -1300,12 +1146,19 @@ describe("repo mechanical contracts", function()
     assert.is_not_nil(wf:find("name: unit (${{ needs.scope.outputs.scope }} ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }})", 1, true))
     assert.is_not_nil(wf:find("fail-fast: false", 1, true))
     assert.is_not_nil(wf:find("shard: ${{ fromJSON(needs.scope.outputs.unit_shards) }}", 1, true))
-    assert.is_not_nil(wf:find("\n  gate:\n", 1, true))
-    assert.is_not_nil(wf:find("name: gate\n    runs-on: ubuntu-latest", 1, true))
-    assert.is_not_nil(wf:find("needs: [scope, static-and-native, unit]", 1, true))
+    assert.is_not_nil(wf:find("\n  gate:\n    name: gate\n    runs-on: ubuntu-latest\n    needs: [scope, static-and-native, unit]", 1, true))
     assert.is_not_nil(wf:find("if: always()", 1, true))
     assert.is_nil(wf:find("test-full", 1, true))
     assert.is_nil(wf:lower():find("mutat", 1, true), "工作流严禁接入变异测试或对应车道")
+
+    -- 路由 7 键单一真源核对：ci_scope.OUTPUT_KEYS 全部在 scope.outputs 与 ci-scope.ps1 中声明。
+    local scope_start = assert(wf:find("\n  scope:\n", 1, true))
+    local static_start = assert(wf:find("\n  static-and-native:\n", 1, true))
+    local scope_block = wf:sub(scope_start, static_start)
+    for _, key in ipairs(ci_scope.OUTPUT_KEYS) do
+      assert.is_not_nil(scope_block:find(key .. ": ${{ steps.route.outputs." .. key .. " }}", 1, true), "scope.outputs 缺少键 " .. key)
+      assert.is_not_nil(scope_ps1:find('"' .. key .. '"', 1, true), "ci-scope.ps1 缺少键 " .. key)
+    end
 
     assert.are.equal(3, count_sub(wf, "actions/checkout@v7"))
     assert.are.equal(3, count_sub(wf, "persist-credentials: false"))
@@ -1325,18 +1178,19 @@ describe("repo mechanical contracts", function()
       assert.is_not_nil(act:find(token, 1, true), "复合 Action 缺少 " .. token)
     end
 
-    assert.is_not_nil(wf:find('gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq \'.[].filename\'', 1, true))
-    assert.is_not_nil(wf:find("tools/ci_scope.lua --event", 1, true))
-    assert.is_not_nil(wf:find('tmp_dir="${RUNNER_TEMP:-/tmp}"', 1, true), "scope 脚本 tmp_dir 必须正确展开 RUNNER_TEMP")
-    assert.is_nil(wf:find("$${", 1, true), "bash 脚本严禁写 $${VAR}（$$ 会被 bash 展开为进程 PID）")
+    assert.is_not_nil(wf:find("& ./.github/scripts/ci-scope.ps1", 1, true), "scope Job 必须调用 .github/scripts/ci-scope.ps1")
+    for _, token in ipairs({ "--paginate", "--slurp", "previous_filename", "changed_files", "--files-nul", "GITHUB_OUTPUT", "tools/ci_scope.lua" }) do
+      assert.is_not_nil(scope_ps1:find(token, 1, true), "ci-scope.ps1 缺少 " .. token)
+    end
+    assert.is_nil(wf:find("$${", 1, true), "工作流脚本严禁写 $${VAR}")
     assert.is_not_nil(wf:find("docs-contract", 1, true))
     assert.is_not_nil(wf:find("native-only", 1, true))
     assert.is_not_nil(wf:find("native-with-slow", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua emmylua", 1, true))
-    assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 1 --no-cache --compact", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 2 --shard-timeout 120 --no-cache --compact", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test fast --no-cache --compact -- tests/native\n", 1, true))
-    assert.is_not_nil(wf:find("--filter 语法契约", 1, true))
-    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua", 1, true))
+    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua --filter=工程配置契约", 1, true))
+    assert.is_not_nil(wf:find("tests/native/lint_test.lua --filter=配置文件语法契约", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test unit --scope ${{ needs.scope.outputs.scope }} --shard ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} --jobs 2 --no-cache --compact", 1, true))
 
     assert.is_not_nil(wf:find("uses: actions/cache@v4", 1, true))
@@ -1348,15 +1202,17 @@ describe("repo mechanical contracts", function()
 
     local gate_start = assert(wf:find("\n  gate:\n", 1, true))
     local gate_block = wf:sub(gate_start + 1)
-    assert.is_not_nil(gate_block:find("needs.scope.result", 1, true))
-    assert.is_not_nil(gate_block:find("needs.static-and-native.result", 1, true))
-    assert.is_not_nil(gate_block:find("needs.unit.result", 1, true))
-    assert.is_not_nil(gate_block:find("needs.scope.outputs.run_unit", 1, true))
-    assert.is_not_nil(gate_block:find("needs.scope.outputs.tier", 1, true))
-    assert.is_not_nil(gate_block:find("needs.scope.outputs.native_mode", 1, true))
+    for _, token in ipairs({
+      "needs.scope.result", "needs.static-and-native.result", "needs.unit.result",
+      "needs.scope.outputs.run_unit", "needs.scope.outputs.tier",
+      "needs.scope.outputs.scope", "needs.scope.outputs.native_mode",
+      "'T0'", "'T1'", "'T2a'", "'T2b'", "'T2c'", "'T3'",
+    }) do
+      assert.is_not_nil(gate_block:find(token, 1, true), "gate 缺少 " .. token)
+    end
   end)
 
-  it("CI gate 脚本行为：按 run_unit 与四级声明严格核对上游结果，任何意外跳过、缺失或失败均退出 1", function()
+  it("CI gate 脚本行为：单次 pwsh 循环校验 6 档完整矩阵与所有错配/意外跳过/上游失败组合", function()
     local fs = require("tests.support.fs_fixture")
     local seam = require("tools.seam")
     local wf = read_text(".github/workflows/test.yml")
@@ -1371,53 +1227,121 @@ describe("repo mechanical contracts", function()
         break
       end
     end
-    assert.is_true(#lines > 10, "gate run 脚本提取失败")
+    assert.is_true(#lines > 20, "gate run 脚本提取失败")
 
-    local dir = fs.repo_root() .. "/tmp/ci-gate-contract"
+    local proc_tag = tostring({}):gsub("[^%w]", "") .. "-" .. tostring(os.getenv("SE_TEST_PROCESS") or "solo"):gsub("[^%w%-]", "_")
+    local dir = fs.repo_root() .. "/tmp/ci-gate-contract-" .. proc_tag
     fs.rmrf(dir)
     fs.mkdirp(dir)
-    local cases = {
-      { tier = "T0", sr = "success", r1 = "success", ru = "false", r2 = "skipped", expected = 0 },
-      { tier = "T1", sr = "success", r1 = "success", ru = "false", r2 = "skipped", expected = 0 },
-      { tier = "T2a", sr = "success", r1 = "success", ru = "true", r2 = "success", expected = 0 },
-      { tier = "T2c", sr = "success", r1 = "success", ru = "true", r2 = "success", expected = 0 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "true", r2 = "success", expected = 0 },
-      { tier = "T3", sr = "failure", r1 = "skipped", ru = "true", r2 = "skipped", expected = 1 },
-      { tier = "T3", sr = "cancelled", r1 = "success", ru = "true", r2 = "success", expected = 1 },
-      { tier = "T3", sr = "skipped", r1 = "skipped", ru = "false", r2 = "skipped", expected = 1 },
-      { tier = "T0", sr = "success", r1 = "failure", ru = "false", r2 = "skipped", expected = 1 },
-      { tier = "T1", sr = "success", r1 = "cancelled", ru = "false", r2 = "skipped", expected = 1 },
-      { tier = "T2b", sr = "success", r1 = "failure", ru = "true", r2 = "success", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "cancelled", ru = "true", r2 = "success", expected = 1 },
-      { tier = "T0", sr = "success", r1 = "success", ru = "false", r2 = "success", expected = 1 },
-      { tier = "T1", sr = "success", r1 = "success", ru = "false", r2 = "failure", expected = 1 },
-      { tier = "T0", sr = "success", r1 = "success", ru = "false", r2 = "cancelled", expected = 1 },
-      { tier = "T1", sr = "success", r1 = "success", ru = "false", r2 = "", expected = 1 },
-      { tier = "T2a", sr = "success", r1 = "success", ru = "true", r2 = "skipped", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "true", r2 = "skipped", expected = 1 },
-      { tier = "T2b", sr = "success", r1 = "success", ru = "true", r2 = "failure", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "true", r2 = "cancelled", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "", r2 = "skipped", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "", r2 = "success", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "yes", r2 = "success", expected = 1 },
-      { tier = "T3", sr = "success", r1 = "success", ru = "True", r2 = "success", expected = 1 },
+    local gate_ps1 = dir .. "/gate.ps1"
+    fs.write_file(gate_ps1, table.concat(lines, "\n") .. "\n")
+
+    local valid = {
+      T0  = { tier = "T0",  scope = "docs",   nm = "docs-contract",    ru = "false", r2 = "skipped" },
+      T1  = { tier = "T1",  scope = "tools",  nm = "native-with-slow", ru = "false", r2 = "skipped" },
+      T2a = { tier = "T2a", scope = "client", nm = "native-only",      ru = "true",  r2 = "success" },
+      T2b = { tier = "T2b", scope = "gate",   nm = "native-only",      ru = "true",  r2 = "success" },
+      T2c = { tier = "T2c", scope = "arena",  nm = "native-only",      ru = "true",  r2 = "success" },
+      T3  = { tier = "T3",  scope = "full",   nm = "native-with-slow", ru = "true",  r2 = "success" },
     }
+    local function mk(base_tier, overrides, expected, label)
+      local b = valid[base_tier] or valid.T3
+      local c = { label = label, sr = "success", r1 = "success", tier = b.tier, scope = b.scope, nm = b.nm, ru = b.ru, r2 = b.r2, expected = expected }
+      for k, v in pairs(overrides or {}) do c[k] = v end
+      return c
+    end
+    local cases = {
+      -- 全部 6 档合法元组必须退出 0
+      mk("T0",  nil, 0, "valid_T0"),
+      mk("T1",  nil, 0, "valid_T1"),
+      mk("T2a", nil, 0, "valid_T2a"),
+      mk("T2b", nil, 0, "valid_T2b"),
+      mk("T2c", nil, 0, "valid_T2c"),
+      mk("T3",  nil, 0, "valid_T3"),
+      -- 上游 scope / static-and-native 异常必须退出 1
+      mk("T3",  { sr = "failure", r1 = "skipped", r2 = "skipped" }, 1, "scope_fail"),
+      mk("T3",  { sr = "cancelled" }, 1, "scope_cancel"),
+      mk("T0",  { sr = "skipped" }, 1, "scope_skip"),
+      mk("T0",  { r1 = "failure" }, 1, "native_fail_T0"),
+      mk("T1",  { r1 = "cancelled" }, 1, "native_cancel_T1"),
+      mk("T2b", { r1 = "failure" }, 1, "native_fail_T2b"),
+      mk("T3",  { r1 = "skipped" }, 1, "native_skip_T3"),
+      -- 独立变换 TIER 非法/空/大小写错
+      mk("T3",  { tier = "" }, 1, "tier_empty"),
+      mk("T3",  { tier = "T4" }, 1, "tier_unknown"),
+      mk("T0",  { tier = "t0" }, 1, "tier_case"),
+      -- 独立变换 ROUTE_SCOPE 错配（防止硬编码 test 蒙混）
+      mk("T0",  { scope = "test" }, 1, "scope_bogus_T0"),
+      mk("T1",  { scope = "docs" }, 1, "scope_mismatch_T1"),
+      mk("T2a", { scope = "gate" }, 1, "scope_mismatch_T2a"),
+      mk("T3",  { scope = "" }, 1, "scope_empty_T3"),
+      -- 独立变换 NATIVE_MODE 错配（防止越权使用 docs-contract 或空值跳过原生测试）
+      mk("T0",  { nm = "native-only" }, 1, "nm_mismatch_T0"),
+      mk("T1",  { nm = "docs-contract" }, 1, "nm_downgrade_T1"),
+      mk("T2b", { nm = "docs-contract" }, 1, "nm_downgrade_T2b"),
+      mk("T3",  { nm = "native-only" }, 1, "nm_downgrade_T3"),
+      mk("T3",  { nm = "" }, 1, "nm_empty_T3"),
+      mk("T2c", { nm = "test" }, 1, "nm_bogus_T2c"),
+      -- 独立变换 RUN_UNIT 错配与大小写
+      mk("T0",  { ru = "true", r2 = "success" }, 1, "ru_mismatch_T0"),
+      mk("T3",  { ru = "false", r2 = "skipped" }, 1, "ru_mismatch_T3"),
+      mk("T3",  { ru = "True" }, 1, "ru_case_T3"),
+      mk("T3",  { ru = "" }, 1, "ru_empty_T3"),
+      -- 独立变换 UNIT_RESULT 意外跳过/意外运行/失败/取消/空
+      mk("T0",  { r2 = "success" }, 1, "unit_ran_T0"),
+      mk("T1",  { r2 = "failure" }, 1, "unit_fail_T1"),
+      mk("T0",  { r2 = "cancelled" }, 1, "unit_cancel_T0"),
+      mk("T1",  { r2 = "" }, 1, "unit_empty_T1"),
+      mk("T2a", { r2 = "skipped" }, 1, "unit_skip_T2a"),
+      mk("T3",  { r2 = "skipped" }, 1, "unit_skip_T3"),
+      mk("T2b", { r2 = "failure" }, 1, "unit_fail_T2b"),
+      mk("T3",  { r2 = "cancelled" }, 1, "unit_cancel_T3"),
+      mk("T2c", { r2 = "" }, 1, "unit_empty_T2c"),
+    }
+
+    -- 在单个 pwsh 进程内直接循环调用 & $gate_ps1（捕获 Information 流与真实 $LASTEXITCODE），将 39 次进程启动缩为 1 次。
+    local manifest_path = dir .. "/gate-cases.json"
+    local result_path = dir .. "/gate-results.json"
+    fs.write_file(manifest_path, json.encode({ script = gate_ps1, cases = cases }))
+    local driver_ps1 = dir .. "/gate-driver.ps1"
+    fs.write_file(driver_ps1, table.concat({
+      "param([string]$ManifestPath, [string]$ResultPath)",
+      "$ErrorActionPreference = 'Stop'",
+      "$cfg = Get-Content -LiteralPath $ManifestPath -Raw -Encoding utf8 | ConvertFrom-Json",
+      "$outList = @()",
+      "foreach ($c in $cfg.cases) {",
+      "  $env:SCOPE_RESULT = [string]$c.sr",
+      "  $env:STATIC_AND_NATIVE_RESULT = [string]$c.r1",
+      "  $env:UNIT_RESULT = [string]$c.r2",
+      "  $env:RUN_UNIT = [string]$c.ru",
+      "  $env:TIER = [string]$c.tier",
+      "  $env:ROUTE_SCOPE = [string]$c.scope",
+      "  $env:NATIVE_MODE = [string]$c.nm",
+      "  $global:LASTEXITCODE = 0",
+      "  $captured = & $cfg.script 6>&1 2>&1 | Out-String",
+      "  $code = [int]$LASTEXITCODE",
+      "  $outList += [pscustomobject]@{ label = $c.label; code = $code; out = $captured }",
+      "}",
+      "$outList | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -NoNewline",
+    }, "\n") .. "\n")
+
+    local dcode, dout = seam.capture({
+      argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", driver_ps1, manifest_path, result_path },
+      cwd = dir, tmp_dir = dir,
+    })
+    assert.are.equal(0, dcode, "gate driver 执行失败: " .. tostring(dout))
+    local results = assert(json.decode(assert(fs.slurp(result_path))))
+    assert.are.equal(#cases, #results)
     for i, c in ipairs(cases) do
-      local body = string.format(
-        "$env:SCOPE_RESULT = %q\n$env:STATIC_AND_NATIVE_RESULT = %q\n$env:UNIT_RESULT = %q\n$env:RUN_UNIT = %q\n$env:TIER = %q\n$env:ROUTE_SCOPE = 'test'\n$env:NATIVE_MODE = 'test'\n",
-        c.sr, c.r1, c.r2, c.ru, c.tier) .. table.concat(lines, "\n") .. "\n"
-      local path = string.format("%s/gate-case-%d.ps1", dir, i)
-      fs.write_file(path, body)
-      local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", path }, cwd = dir, tmp_dir = dir })
-      assert.are.equal(c.expected, code, string.format(
-        "case=%d tier=%s sr=%s r1=%s ru=%s r2=%s 期望退出 %d:\n%s",
-        i, c.tier, c.sr, c.r1, c.ru, c.r2, c.expected, out))
-      assert.is_not_nil(out:find(c.r1, 1, true), out)
-      assert.is_not_nil(out:find(c.r2, 1, true), out)
+      local r = results[i]
+      assert.are.equal(c.expected, r.code, string.format(
+        "case=%s tier=%s scope=%s nm=%s sr=%s r1=%s ru=%s r2=%s 期望退出 %d，实际 %s:\n%s",
+        c.label, c.tier, c.scope, c.nm, c.sr, c.r1, c.ru, c.r2, c.expected, tostring(r.code), tostring(r.out)))
+      assert.is_not_nil(r.out:find(c.tier, 1, true), c.label .. ": " .. r.out)
+      assert.is_not_nil(r.out:find(c.r2, 1, true), c.label .. ": " .. r.out)
     end
     fs.rmrf(dir)
   end)
-
   it("spoke 供应链契约：0538aeb 的 35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
     local manifest = assert(json.decode(read_text("docs/spoke_vendor_manifest.json")))
     assert.is_string(manifest.upstream_commit)

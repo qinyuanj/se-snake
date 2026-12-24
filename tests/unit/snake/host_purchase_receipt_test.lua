@@ -12,21 +12,20 @@ local DevConfig = Kernel.DevConfig
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
 local make_account_record = HostTestHelpers.make_account_record
-local send_command_as = PersistenceHelpers.send_command_as
+local send_command_as = HostTestHelpers.send_command_as
+local count_store_calls = PersistenceHelpers.count_store_calls
 local latest_snapshot_for = PersistenceHelpers.latest_snapshot_for
 local has_purchase_error = PersistenceHelpers.has_purchase_error
 local wait_until_revive_waiting = PersistenceHelpers.wait_until_revive_waiting
+local mount_with_gm = PersistenceHelpers.mount_with_gm
 local install_deferred_task_queue = PersistenceHelpers.install_deferred_task_queue
 
 describe("server.gate Host 购买回执面板恢复与迟到入账幂等", function()
   local fake
-  local close_tasks
   local original_gm_enabled
 
   before_each(function()
-    close_tasks = nil
     original_gm_enabled = DevConfig.GM_ENABLED
-    DevConfig.GM_ENABLED = true
     fake = FakeHost.new()
     fake:install()
   end)
@@ -34,31 +33,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   after_each(function()
     ServerApp.Host.dispose()
     DevConfig.GM_ENABLED = original_gm_enabled
-    if close_tasks ~= nil then
-      close_tasks()
-    end
     fake:uninstall()
   end)
-
-  local function spawn_waiting_player(gold_beans, paradise_coins)
-    local account_store = fake:account_store()
-    account_store.data["acc-1"] = make_account_record(gold_beans, paradise_coins, nil, 2, 0)
-    assert.is_true(ServerApp.Host.mount())
-    local player = fake:make_player("acc-1")
-    fake:set_player(player)
-    fake:add_player(player)
-    assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
-
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-      request_id = "paid-rev-enter",
-    }))
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-      request_id = "paid-rev-color",
-      color_index = 3,
-    }))
-    wait_until_revive_waiting(fake, player)
-    return account_store, player
-  end
 
   local function track_purchase_panel(player, channel)
     local factory = FakeUiFactory.new()
@@ -91,7 +67,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       receipts[#receipts + 1] = assert(Protocol.decode(wire))
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player = fake:make_player("acc-1")
     fake:set_player(player)
     fake:add_player(player)
@@ -179,7 +155,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     local commodity = fake.commodity_service
     commodity.goods["ayx0SFBQdmOAyYV8"] = nil
     commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local snap = latest_snapshot_for(fake, player).local_player
     assert.is_true(snap.shop.SNAKE_BODY.unavailable)
     assert.are.same({ Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN }, snap.revive.available_modes)
@@ -220,7 +196,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("平台付款后商品停售信息阻止永久强化发货", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
       request_id = "platform-delisted", product = Protocol.UPGRADES.SNAKE_BODY,
     }))
@@ -236,7 +212,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("预检异常释放购买槽并恢复商城按钮", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.SHOP)
     local commodity = fake.commodity_service
     local get_goods_info = commodity.GetGoodsInfo
@@ -282,7 +258,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("面板让出后抛错只恢复旧商品历史并保留新待支付槽", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local commodity = fake.commodity_service
     local function buy(seq, id, product)
       send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
@@ -320,7 +296,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("待支付超时释放槽位并保留正常宽限期", function()
-    local _, player = spawn_waiting_player(0, 0)
+    local _, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local function buy(seq, id, product)
       send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
         request_id = id, product = product,
@@ -341,7 +317,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("付款超时回执恢复商城和付费复活按钮并允许原地再买", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)
     panel:Init()
@@ -419,7 +395,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("超时回执首次发送抛错后补发一次并恢复商城按钮", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.SHOP)
     local commodity = fake.commodity_service
     local shop = fake:remote(Protocol.CHANNELS.SHOP)
@@ -464,7 +440,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("人工复核回执单次平台通知首发失败后心跳恢复复活按钮", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.REVIVE)
     local commodity = fake.commodity_service
     local remote = fake:remote(Protocol.CHANNELS.REVIVE)
@@ -515,7 +491,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("玩家离场清理超时和终态待发回执且保留迟到入账", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local commodity = fake.commodity_service
     local shop = fake:remote(Protocol.CHANNELS.SHOP)
     local fire_client = shop.FireClient
@@ -555,7 +531,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("同商品超时待发只保留最新通知而终态按请求补发", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local commodity = fake.commodity_service
     local shop = fake:remote(Protocol.CHANNELS.SHOP)
     local fire_client = shop.FireClient
@@ -598,7 +574,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("付费复活付款后停售发失败终态回执并恢复复活按钮", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local panel, nodes, receipts = track_purchase_panel(player, Protocol.CHANNELS.REVIVE)
     local commodity = fake.commodity_service
     local keep = Protocol.REVIVE_MODES.KEEP_REVIVE
@@ -636,7 +612,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
   end)
 
   it("同商品重新下单优先完成当前请求且回调交错不丢单", function()
-    local account_store, player = spawn_waiting_player(0, 0)
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local commodity = fake.commodity_service
     local function buy(seq, id, product)
       send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
@@ -686,7 +662,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       end
     end)
 
-    assert.is_true(ServerApp.Host.mount())
+    mount_with_gm()
     local player_1 = fake:make_player("acc-1")
     local player_2 = fake:make_player("acc-2")
     fake:add_player(player_1)
@@ -740,4 +716,62 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_nil(revives_store.data["acc-1"])
   end)
 
+  it("平台零余额购买永久强化且跨重进保留", function()
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "platform-upgrade", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    local calls = fake.commodity_service.prompt_calls
+    assert.are.equal(1, #calls)
+    assert.are.equal("ayx0SFBQdmOAyYV8", calls[1].raw_goods_id)
+    local info = fake.commodity_service:GetGoodsInfo(calls[1].raw_goods_id)
+    assert.are.equal(5, info.Price[fake.enums.CurrencyType.GOLD])
+    assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    local update_async = account_store.UpdateAsync
+    local update_calls = 0
+    account_store.UpdateAsync = function(store, key, transform)
+      update_calls = update_calls + 1
+      if update_calls == 1 then
+        fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+      end
+      return update_async(store, key, transform)
+    end
+    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    assert.are.equal(1, update_calls)
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.equal(0, account_store.data["acc-1"].gold_beans)
+    fake:remove_player(player)
+    local rejoined = fake:make_player("acc-1")
+    fake:add_player(rejoined)
+    send_command_as(fake, rejoined, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+      request_id = "platform-reenter",
+    }))
+    send_command_as(fake, rejoined, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+      request_id = "platform-recolor", color_index = 3,
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal(1, latest_snapshot_for(fake, rejoined).local_player.upgrades.SNAKE_BODY)
+  end)
+  it("迟到完成幂等去重同一请求只入账一次", function()
+    local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
+    local commodity = fake.commodity_service
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+      request_id = "late-duplicate", product = Protocol.UPGRADES.SNAKE_BODY,
+    }))
+    fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    local results = fake:outbound(Protocol.CHANNELS.SHOP)
+    assert.are.equal(2, #results)
+    local receipt = assert(Protocol.decode_payload(results[2].payload))
+    assert.are.equal("late-duplicate", receipt.request_id)
+    assert.is_true(receipt.ok)
+    local writes = count_store_calls(account_store, "UpdateAsync", "acc-1")
+    assert.is_true(writes > 0)
+    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    assert.are.equal(2, #fake:outbound(Protocol.CHANNELS.SHOP))
+    assert.are.equal(writes, count_store_calls(account_store, "UpdateAsync", "acc-1"))
+    assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
+    assert.are.same({ "late-duplicate" }, account_store.data["acc-1"].processed_request_order)
+  end)
 end)
