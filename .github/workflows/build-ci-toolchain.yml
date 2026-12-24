@@ -86,10 +86,11 @@ jobs:
           Write-RelocatableRockBat -rockName 'busted' -scriptName 'busted' -batName 'busted.bat'
           Write-RelocatableRockBat -rockName 'luacheck' -scriptName 'luacheck' -batName 'luacheck.bat'
 
-          # 清理携带构建机绝对路径的 hererocks 激活与管理包装脚本，仅保留可重定位运行时入口
+          # 清理携带构建机绝对路径的 hererocks 激活/停用与管理包装脚本，仅保留可重定位运行时入口
           Get-ChildItem -Path $binDir -File | Where-Object {
-            $_.Name -match '^(activate.*|get_deactivated_path\.lua|luarocks.*\.bat)$'
+            $_.Name -match '^(activate.*|deactivate.*|get_deactivated_path\.lua|luarocks.*)$'
           } | Remove-Item -Force
+          Get-ChildItem -Path $binDir -File | Select-Object Name, Length | Format-Table -AutoSize
 
           # 确认剩余所有 .bat 包装脚本均使用 %~dp0 且无任何盘符或 .hererocks 硬编码路径
           $remainingBats = Get-ChildItem -Path $binDir -Filter "*.bat" -File
