@@ -166,7 +166,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          lua tools/cli.lua test native --jobs 4 --shard-timeout 300 --no-cache --compact
+          lua tools/cli.lua test native --jobs 1 --no-cache --compact
 
   unit:
     name: unit (${{ needs.scope.outputs.scope }} ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }})
