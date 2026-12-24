@@ -1,5 +1,6 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local Spoke = require("common.packages.spoke.api")
 local Persistence = require("server.gate.persistence")
 local Transactions = require("server.gate.transactions")
 
@@ -22,6 +23,7 @@ local DEFAULT_MAX_ERRORS = 100
 local DEFAULT_MAX_TRACKED_RECEIPTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
 
 local PHASE = {
+  IDLE = "idle",
   VALIDATING = "validating",
   AWAITING_CHARGE = "awaiting_charge",
   PERSISTING = "persisting",
@@ -58,6 +60,21 @@ end
 
 local function valid_string(value)
   return type(value) == "string" and #value > 0
+end
+
+local function outbox_key(account_id, request_id)
+  return account_id .. "\0" .. request_id
+end
+
+local function has_request(items, request_id)
+  if items ~= nil then
+    for _, item in ipairs(items) do
+      if item.request_id == request_id then
+        return true
+      end
+    end
+  end
+  return false
 end
 
 local function build_failure_receipt(account_id, request_id, quote, reason)
@@ -125,11 +142,108 @@ end
 ---@field ids table<string, boolean>
 ---@field order string[]
 
+---@param queue any
+---@param item any
+local function queue_push(queue, item)
+  local tail = queue.tail + 1
+  queue.tail = tail
+  queue.items[tail] = item
+end
+
+---@param queue any
+---@return any
+local function queue_pop(queue)
+  local head = queue.head
+  if head > queue.tail then
+    return nil
+  end
+  local items = queue.items
+  local item = items[head]
+  items[head] = nil
+  if head == queue.tail then
+    queue.head, queue.tail = 1, 0
+  else
+    queue.head = head + 1
+  end
+  return item
+end
+
+---@return any
+local function new_queue()
+  return { items = {}, head = 1, tail = 0 }
+end
+
+local AccountPurchase = Spoke.Epoch.extend("AccountPurchase", {
+  auto_arm_tick_after_init = false,
+  init = function(node, builder)
+    local purchase = node.purchase
+    node.closed = false
+    node.phase = Spoke.State.new("AccountPurchasePhase", PHASE.IDLE)
+    node.session_active = Spoke.State.new(
+      "AccountPurchaseSessionActive", purchase._player_epochs[node.account_id] ~= nil
+    )
+    node.request_pulse = Spoke.Trigger.new("PurchaseRequestPulse")
+    node.complete_pulse = Spoke.Trigger.new("PurchaseCompletePulse")
+    node.retry_pulse = Spoke.Trigger.new("PurchaseRetryPulse")
+    node.req_inbox = new_queue()
+    node.work_inbox = new_queue()
+    node.work_ready = new_queue()
+    node.draining = false
+    builder:call(Spoke.Reaction.new("AccountPurchaseRequest", function(s)
+      local ok, err = pcall(purchase._reconcile_request, purchase, s, node)
+      if not ok then
+        purchase:_record_error("purchase_reaction", node.account_id, nil, err, nil)
+      end
+    end, { node.request_pulse }))
+    builder:call(Spoke.Reaction.new("AccountPurchaseComplete", function(s)
+      local ok, err = pcall(purchase._reconcile_work, purchase, s, node)
+      if not ok then
+        purchase:_record_error("purchase_reaction", node.account_id, nil, err, nil)
+      end
+    end, { node.complete_pulse }))
+    builder:call(Spoke.Reaction.new("AccountPurchaseRetry", function(s)
+      local ok, err = pcall(purchase._reconcile_work, purchase, s, node)
+      if not ok then
+        purchase:_record_error("purchase_reaction", node.account_id, nil, err, nil)
+      end
+    end, { node.retry_pulse }))
+    builder:on_cleanup(function()
+      node.closed = true
+      if purchase._accounts ~= nil and purchase._accounts[node.account_id] == node then
+        purchase._accounts[node.account_id] = nil
+      end
+    end)
+  end,
+})
+
+local PurchaseRoot = Spoke.Epoch.extend("PurchaseRoot", {
+  auto_arm_tick_after_init = false,
+  init = function(root, builder)
+    root.account_dock = builder:call(Spoke.Dock.new("PurchaseAccounts"))
+  end,
+})
+
+local PlayerPurchaseBinding = Spoke.Epoch.extend("PurchasePlayerSession", {
+  auto_arm_tick_after_init = false,
+  init = function(binding, builder)
+    local purchase = binding.purchase
+    local account_id = binding.account_id
+    local token = purchase:_bind_session(account_id)
+    builder:on_cleanup(function()
+      purchase:_unbind_session(account_id, token)
+    end)
+  end,
+})
+
 ---@class SnakePurchaseOrchestrator
 ---@field _persistence SnakePersistence
 ---@field _commerce table
 ---@field _arena SnakePurchaseArena
 ---@field _account_transactions table
+---@field _accounts table<string, any>
+---@field _root_epoch any
+---@field _flush (fun())?
+---@field _disposed boolean
 ---@field _is_session_alive (fun(): boolean)?
 ---@field _send_receipt (fun(fields: table): boolean, string?)?
 ---@field _show_time_s number
@@ -168,6 +282,10 @@ function Purchase.new(options)
   assert(type(options.arena.apply_purchase) == "function", "Purchase.new 缺少 arena.apply_purchase")
   assert(type(options.arena.sync_account_context) == "function", "Purchase.new 缺少 arena.sync_account_context")
 
+  local flush = options.flush
+  if type(flush) ~= "function" then
+    flush = nil
+  end
   local show_time_s = options.show_time_s
   if type(show_time_s) ~= "number" or show_time_s <= 0 then
     show_time_s = DEFAULT_SHOW_TIME_S
@@ -185,6 +303,10 @@ function Purchase.new(options)
     _persistence = options.persistence,
     _commerce = options.commerce,
     _arena = options.arena,
+    _accounts = {},
+    _root_epoch = nil,
+    _flush = flush,
+    _disposed = false,
     _account_transactions = Transactions.Account.new({
       persistence = options.persistence,
       arena = options.arena,
@@ -209,6 +331,183 @@ function Purchase.new(options)
   }, Purchase)
 end
 
+---@param builder any
+---@return any
+function Purchase:mount(builder)
+  if self._root_epoch ~= nil then
+    return self._root_epoch
+  end
+  local root = PurchaseRoot.new()
+  self._root_epoch = builder:call(root)
+  return self._root_epoch
+end
+
+---@param account_id string
+---@return any
+function Purchase:player_epoch(account_id)
+  local binding = PlayerPurchaseBinding.new()
+  binding.purchase = self
+  binding.account_id = account_id
+  return binding
+end
+
+---@param account_id string
+---@return any
+function Purchase:_account_node(account_id)
+  local node = self._accounts[account_id]
+  if node ~= nil and not node.closed then
+    return node
+  end
+  assert(self._root_epoch ~= nil and not self._disposed, "Purchase 尚未挂载")
+  node = AccountPurchase.new()
+  node.purchase = self
+  node.account_id = account_id
+  self._accounts[account_id] = node
+  self._root_epoch.account_dock:call(account_id, node)
+  return node
+end
+
+function Purchase:_sync_node_phase(account_id)
+  local node = self._accounts[account_id]
+  if node == nil or node.phase == nil then
+    return
+  end
+  local pending = self._pending[account_id]
+  node.phase:set(pending ~= nil and pending.phase or PHASE.IDLE)
+end
+
+function Purchase:_bind_session(account_id)
+  local token = {}
+  self._player_epochs[account_id] = token
+  local node = self._accounts[account_id]
+  if node ~= nil and node.session_active ~= nil then
+    node.session_active:set(true)
+  end
+  return token
+end
+
+function Purchase:_unbind_session(account_id, token)
+  if self._player_epochs[account_id] ~= token then
+    return
+  end
+  self:cancel_pending(account_id)
+end
+
+---@param s any
+---@param node any
+function Purchase:_reconcile_request(s, node)
+  if s ~= nil then
+    s:d(node.phase)
+    s:d(node.session_active)
+  end
+  while true do
+    local item = queue_pop(node.req_inbox)
+    if item == nil then
+      break
+    end
+    local ok, err = pcall(self._stage_request, self, item)
+    if not ok then
+      if item.pending ~= nil and self._pending[node.account_id] == item.pending then
+        self:_release(item.pending)
+      end
+      item.action = "return"
+      item.ok, item.err = false, REJECTION_REASONS.INVALID_STATE
+      item.staged = true
+      self:_record_error("precheck_purchase", node.account_id, item.message and item.message.request_id, err, item.pending)
+    end
+  end
+  self:_sync_node_phase(node.account_id)
+end
+
+---@param s any
+---@param node any
+function Purchase:_reconcile_work(s, node)
+  if s ~= nil then
+    s:d(node.phase)
+  end
+  self._stage_work(node)
+end
+
+---@param item any
+function Purchase:_stage_request(item)
+  if item.staged then
+    return
+  end
+  local account_id = item.account_id
+  local message = item.message
+  item.staged = true
+  if not valid_string(account_id) or type(message) ~= "table" then
+    item.action = "return"
+    item.ok, item.err = false, REJECTION_REASONS.INVALID_PAYLOAD
+    return
+  end
+  local request_id = message.request_id
+  local product = message.product or message.mode
+  if not valid_string(request_id) then
+    item.action = "return"
+    item.ok, item.err = false, REJECTION_REASONS.INVALID_PAYLOAD
+    return
+  end
+
+  local seen = self._seen_purchase_requests[account_id]
+  if (seen ~= nil and seen.ids[request_id])
+    or self:_has_sent_receipt(account_id, request_id)
+    or self._outbox[outbox_key(account_id, request_id)] ~= nil
+    or self._persistence:get_receipt(account_id, request_id) ~= nil
+    or has_request(self._retry[account_id], request_id)
+    or has_request(self._processing[account_id], request_id)
+  then
+    item.action = "return"
+    item.ok, item.err = true, REJECTION_REASONS.DUPLICATE
+    return
+  end
+
+  local players = self._history[account_id]
+  if players ~= nil then
+    for _, history in pairs(players) do
+      for _, candidates in pairs(history) do
+        if has_request(candidates, request_id) then
+          item.action = "return"
+          item.ok, item.err = true, REJECTION_REASONS.DUPLICATE
+          return
+        end
+      end
+    end
+  end
+
+  local existing_pending = self._pending[account_id]
+  if existing_pending ~= nil then
+    item.action = "return"
+    item.ok, item.err = true, REJECTION_REASONS.DUPLICATE
+    if existing_pending.request_id ~= request_id then
+      item.action = "conflict"
+      item.err = REJECTION_REASONS.CONFLICT
+    end
+    return
+  end
+
+  local player_epoch = self._player_epochs[account_id]
+  if player_epoch == nil then
+    player_epoch = {}
+    self._player_epochs[account_id] = player_epoch
+    local node = self._accounts[account_id]
+    if node ~= nil and node.session_active ~= nil then
+      node.session_active:set(true)
+    end
+  end
+  local pending = {
+    account_id = account_id,
+    request_id = request_id,
+    product = product,
+    phase = PHASE.VALIDATING,
+    player_epoch = player_epoch,
+  }
+  item.pending = pending
+  item.action = "start"
+  self._pending[account_id] = pending
+  self:_sync_node_phase(account_id)
+end
+
 function Purchase:_record_error(stage, account_id, request_id, err, pending)
   local printable, description = pcall(tostring, err)
   self._errors[#self._errors + 1] = {
@@ -228,6 +527,7 @@ function Purchase:_release(pending)
   if self._pending[pending.account_id] == pending then
     self._pending[pending.account_id] = nil
   end
+  self:_sync_node_phase(pending.account_id)
 end
 
 local function forget_failed_prompt(pending)
@@ -341,10 +641,6 @@ function Purchase:_mark_receipt_sent(account_id, request_id)
       sent[oldest] = nil
     end
   end
-end
-
-local function outbox_key(account_id, request_id)
-  return account_id .. "\0" .. request_id
 end
 
 function Purchase:_remove_outbox_item(key)
@@ -587,17 +883,6 @@ function Purchase:_prepare_prompt(pending, player)
   return self._commerce.prompt_purchase(player, raw_goods_id, self._show_time_s)
 end
 
-local function has_request(items, request_id)
-  if items ~= nil then
-    for _, item in ipairs(items) do
-      if item.request_id == request_id then
-        return true
-      end
-    end
-  end
-  return false
-end
-
 ---@param player any
 ---@param account_id string
 ---@param message table
@@ -611,56 +896,42 @@ function Purchase:request_purchase(player, account_id, message)
   if not valid_string(request_id) then
     return false, REJECTION_REASONS.INVALID_PAYLOAD
   end
-
-  local seen = self._seen_purchase_requests[account_id]
-  if (seen ~= nil and seen.ids[request_id])
-    or self:_has_sent_receipt(account_id, request_id)
-    or self._outbox[outbox_key(account_id, request_id)] ~= nil
-    or self._persistence:get_receipt(account_id, request_id) ~= nil
-    or has_request(self._retry[account_id], request_id)
-    or has_request(self._processing[account_id], request_id)
-  then
-    return true, REJECTION_REASONS.DUPLICATE
+  if self._disposed then
+    return false, "not_mounted"
   end
 
-  local players = self._history[account_id]
-  if players ~= nil then
-    for _, history in pairs(players) do
-      for _, candidates in pairs(history) do
-        if has_request(candidates, request_id) then
-          return true, REJECTION_REASONS.DUPLICATE
-        end
-      end
-    end
+  local node = self:_account_node(account_id)
+  ---@type any
+  local item = { account_id = account_id, player = player, message = message }
+  queue_push(node.req_inbox, item)
+  node.request_pulse:invoke()
+  if self._flush ~= nil then
+    self._flush()
   end
-
-  local existing_pending = self._pending[account_id]
-  if existing_pending ~= nil then
-    if existing_pending.request_id == request_id then
-      return true, REJECTION_REASONS.DUPLICATE
-    end
-    local conflict_quote = self:_quote(account_id, product)
-    self:_emit_receipt(build_failure_receipt(account_id, request_id, conflict_quote, REJECTION_REASONS.CONFLICT))
+  if not item.staged then
+    self:_reconcile_request(nil, node)
+  end
+  if item.action == "return" then
+    return item.ok == true, item.err
+  end
+  if item.action == "conflict" then
+    local quoted, conflict_quote = pcall(self._quote, self, account_id, product)
+    self:_emit_receipt(build_failure_receipt(
+      account_id, request_id, quoted and conflict_quote or nil, REJECTION_REASONS.CONFLICT
+    ))
     return false, REJECTION_REASONS.CONFLICT
   end
 
-  local player_epoch = self._player_epochs[account_id]
-  if player_epoch == nil then
-    player_epoch = {}
-    self._player_epochs[account_id] = player_epoch
+  local pending = item.pending
+  if pending == nil then
+    return false, REJECTION_REASONS.INVALID_STATE
   end
-  local pending = {
-    account_id = account_id,
-    request_id = request_id,
-    product = product,
-    phase = PHASE.VALIDATING,
-    player_epoch = player_epoch,
-  }
-  self._pending[account_id] = pending
+  local player_epoch = pending.player_epoch
   local called, prepared, reason, detail = pcall(self._prepare_prompt, self, pending, player)
   -- 同世代超时仍须处理开窗结果和迟到付款。离场才撤销开窗协程的归属。
   if self._player_epochs[account_id] ~= player_epoch
     or (not pending.prompt_started and self._pending[account_id] ~= pending) then
+    self:_sync_node_phase(account_id)
     return false
   end
   if not called or not prepared then
@@ -676,10 +947,12 @@ function Purchase:request_purchase(player, account_id, message)
         self:_emit_receipt(build_failure_receipt(account_id, request_id, quote, reason))
       end
     end
+    self:_sync_node_phase(account_id)
     return false, reason
   end
 
   self:_confirm_prompt(pending, false)
+  self:_sync_node_phase(account_id)
 
   if pending.phase == PHASE.COMPLETED then
     return true, "completed"
@@ -834,6 +1107,7 @@ function Purchase:_process(pending, retry)
   local account_id = pending.account_id
   local queue = self._processing[account_id]
   pending.phase = PHASE.PERSISTING
+  self:_sync_node_phase(account_id)
   if queue ~= nil then
     queue[#queue + 1] = pending
     return true, "pending"
@@ -877,7 +1151,59 @@ function Purchase:_process(pending, retry)
     process = self._complete
   until pending == nil
   self._processing[account_id] = nil
+  self:_sync_node_phase(account_id)
   return first_ok == true, first_err
+end
+
+---@param node any
+function Purchase._stage_work(node)
+  while true do
+    local item = queue_pop(node.work_inbox)
+    if item == nil then
+      break
+    end
+    item.staged = true
+    queue_push(node.work_ready, item)
+  end
+end
+
+---@param node any
+function Purchase:_drain_account_work(node)
+  if node.draining then
+    return
+  end
+  node.draining = true
+  local account_id = node.account_id
+  local ok, err = pcall(function()
+    while true do
+      local item = queue_pop(node.work_ready)
+      if item == nil then
+        break
+      end
+      if item.retry then
+        local retries = self._retry[account_id]
+        local pending = retries ~= nil and table.remove(retries, 1) or nil
+        if retries ~= nil and #retries == 0 then
+          self._retry[account_id] = nil
+        end
+        if pending == nil then
+          item.ok, item.err = false, "no_pending_purchase"
+        else
+          item.ok, item.err = self:_process(pending, true)
+        end
+      else
+        item.ok, item.err = self:_process(item.pending, false)
+      end
+      item.done = true
+      self:_sync_node_phase(account_id)
+    end
+  end)
+  node.draining = false
+  self._processing[account_id] = nil
+  self:_sync_node_phase(account_id)
+  if not ok then
+    self:_record_error("process_purchase", account_id, nil, err, nil)
+  end
 end
 
 -- SE GoodsPurchaseCompleted(goodsId, goodsNum, player) 无订单号。
@@ -908,7 +1234,22 @@ function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num, pla
     return true, REJECTION_REASONS.DUPLICATE
   end
   self:_confirm_prompt(pending, true)
-  return self:_process(pending, false)
+  local node = self:_account_node(account_id)
+  ---@type any
+  local item = { account_id = account_id, pending = pending, retry = false }
+  queue_push(node.work_inbox, item)
+  node.complete_pulse:invoke()
+  if self._flush ~= nil then
+    self._flush()
+  end
+  if not item.staged then
+    self._stage_work(node)
+  end
+  self:_drain_account_work(node)
+  if item.done then
+    return item.ok == true, item.err
+  end
+  return true, "pending"
 end
 
 ---@param account_id string
@@ -918,18 +1259,33 @@ function Purchase:retry_pending(account_id)
   if retries == nil or #retries == 0 then
     return false, "no_pending_purchase"
   end
-  if self._processing[account_id] ~= nil then
+  local node = self:_account_node(account_id)
+  if self._processing[account_id] ~= nil or node.draining then
     return false, "pending_not_retryable"
   end
-  local pending = table.remove(retries, 1)
-  if #retries == 0 then
-    self._retry[account_id] = nil
+  ---@type any
+  local item = { account_id = account_id, retry = true }
+  queue_push(node.work_inbox, item)
+  node.retry_pulse:invoke()
+  if self._flush ~= nil then
+    self._flush()
   end
-  return self:_process(pending, true)
+  if not item.staged then
+    self._stage_work(node)
+  end
+  self:_drain_account_work(node)
+  if item.done then
+    return item.ok == true, item.err
+  end
+  return false, "pending_not_retryable"
 end
 
 function Purchase:cancel_pending(account_id)
   self._player_epochs[account_id] = nil
+  local node = self._accounts[account_id]
+  if node ~= nil and node.session_active ~= nil then
+    node.session_active:set(false)
+  end
   for key, item in pairs(self._outbox) do
     if item.account_id == account_id then
       self:_remove_outbox_item(key)
@@ -941,10 +1297,14 @@ function Purchase:cancel_pending(account_id)
     self:_release(pending)
     return true
   end
+  self:_sync_node_phase(account_id)
   return false
 end
 
 function Purchase:dispose()
+  self._disposed = true
+  self._accounts = {}
+  self._root_epoch = nil
   self._pending = {}
   self._player_epochs = {}
   self._history = {}

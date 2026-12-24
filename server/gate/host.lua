@@ -949,6 +949,7 @@ local PlayerEpoch = Spoke.Epoch.extend("OnlinePlayer", {
     epoch.account = epoch.session.account_transactions:bind(
       builder, epoch.account_id, epoch.is_current, epoch.session.transaction_ports
     )
+    builder:call(epoch.session.purchase:player_epoch(epoch.account_id))
     builder:on_cleanup(function()
       revoke_player(epoch.session, epoch, true)
     end)
@@ -1437,6 +1438,9 @@ local function init_session(session, builder)
     show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
     arena = runtime,
     is_session_alive = alive,
+    flush = function()
+      flush_control(session)
+    end,
     send_receipt = function(fields)
       local receipt, err = Protocol.new_message(
         fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
@@ -1448,6 +1452,7 @@ local function init_session(session, builder)
       return send_to_session_player(session, current_player(session, fields.account_id), receipt)
     end,
   }))
+  purchase:mount(builder)
   session.purchase = purchase
   runtime:set_unavailable_products(purchase:check_catalog())
   for _, board in ipairs(LEADERBOARD_BOARDS) do
