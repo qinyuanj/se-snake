@@ -73,3 +73,75 @@ describe("tools.seam M.spawn 重定向路径解析", function()
     end))
   end)
 end)
+
+describe("tools.seam M.measure_child 隐藏窗口子进程采样", function()
+  local measure_sandbox = REPO .. "/tmp/seam-measure-unit"
+  local orig_cwd
+
+  before_each(function()
+    orig_cwd = lfs.currentdir()
+    assert(lfs.chdir(REPO))
+    fs.rmrf(measure_sandbox)
+    fs.mkdirp(measure_sandbox)
+  end)
+
+  after_each(function()
+    if orig_cwd then lfs.chdir(orig_cwd) end
+    fs.rmrf(measure_sandbox)
+  end)
+
+  it("隐藏窗口运行子进程返回退出码与墙钟时间，含空格引号尾反斜杠参数不丢转义", function()
+    local out_path = measure_sandbox .. "/arg_out.txt"
+    local script_path = measure_sandbox .. "/arg_probe.lua"
+    fs.write_file(script_path, table.concat({
+      "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
+      "local f = assert(io.open(" .. string.format("%q", out_path) .. ", 'wb'))",
+      "f:write(tostring(arg[1]) .. '|' .. tostring(arg[2]) .. '|' .. tostring(arg[3]))",
+      "f:close()",
+      "require('tools.seam').sleep(600)",
+      "os.exit(7)",
+    }, "\n") .. "\n")
+
+    local m = assert(seam.measure_child({
+      argv = { interpreter.path(), script_path, "hello world", 'quo"te', "trail\\" },
+      sample_ms = 100,
+      cwd = REPO,
+      tmp_dir = measure_sandbox,
+    }))
+
+    assert.are.equal(7, m.exit_code)
+    assert.is_true(m.wall_ms >= 500, "wall_ms 异常偏小: " .. tostring(m.wall_ms))
+    assert.is_true(type(m.cpu_ms) == "number")
+    assert.are.equal('hello world|quo"te|trail\\', fs.slurp(out_path))
+
+    for _, entry in ipairs(seam.list_entries(measure_sandbox)) do
+      assert.is_nil(entry.name:match("^seam%-measure%-"), "采样临时目录未清理: " .. entry.name)
+      assert.is_nil(entry.name:match("^seam%-capture%-"), "capture 临时目录未清理: " .. entry.name)
+    end
+  end)
+
+  it("无额外参数分支同样正确返回退出码与存活期 CPU 采样", function()
+    local script_path = measure_sandbox .. "/noarg_probe.lua"
+    fs.write_file(script_path, table.concat({
+      "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
+      "require('tools.seam').sleep(400)",
+      "os.exit(0)",
+    }, "\n") .. "\n")
+
+    local m = assert(seam.measure_child({
+      argv = { interpreter.path(), script_path },
+      sample_ms = 80,
+      cwd = REPO,
+      tmp_dir = measure_sandbox,
+    }))
+    assert.are.equal(0, m.exit_code)
+    assert.is_true(m.wall_ms >= 300, "wall_ms 异常偏小: " .. tostring(m.wall_ms))
+    assert.is_true(type(m.cpu_ms) == "number")
+  end)
+
+  it("空 argv、非正 sample_ms 或参数含换行符立即断言失败", function()
+    assert.is_false(pcall(seam.measure_child, { argv = {}, sample_ms = 10 }))
+    assert.is_false(pcall(seam.measure_child, { argv = { "lua" }, sample_ms = 0 }))
+    assert.is_false(pcall(seam.measure_child, { argv = { "lua\nbad" }, sample_ms = 10 }))
+  end)
+end)

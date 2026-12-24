@@ -590,6 +590,113 @@ function M.wait_any_bg(handles, max_ms)
   end
 end
 
+-- 子进程采样优先用 PowerShell 7（pwsh.exe）避免 Windows PowerShell 5.1 的环境键大小写兼容问题；
+-- 参数经换行文件传入并由脚本内 CRT 引号规则拼接，规避 -ArgumentList 空格/引号拆坏。
+local measure_ps_cache = nil
+local function measure_powershell_exe()
+  if measure_ps_cache == nil then
+    local pwsh = M.find_on_path({ "pwsh.exe" })[1]
+    measure_ps_cache = pwsh or powershell_exe() or false
+  end
+  return measure_ps_cache or nil
+end
+
+local MEASURE_CHILD_PS = [=[
+param([string]$SpecFile, [int]$SampleMs, [string]$WorkDir)
+
+function ConvertTo-CrtArg([string]$s) {
+  if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { return $s }
+  $e = [System.Text.RegularExpressions.Regex]::Replace($s, '(\\*)"', '$1$1\"')
+  $e = [System.Text.RegularExpressions.Regex]::Replace($e, '(\\+)$', '$1$1')
+  return '"' + $e + '"'
+}
+
+$lines = [System.IO.File]::ReadAllLines($SpecFile)
+$exe = $lines[0]
+$argList = @()
+for ($i = 1; $i -lt $lines.Length; $i++) {
+  $argList += (ConvertTo-CrtArg $lines[$i])
+}
+$argString = $argList -join ' '
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+if ($argList.Count -gt 0) {
+  $p = Start-Process -FilePath $exe -ArgumentList $argString -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
+} else {
+  $p = Start-Process -FilePath $exe -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
+}
+Start-Sleep -Milliseconds $SampleMs
+$cpuMs = -1.0
+try { $cpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0 } catch {}
+$p.WaitForExit()
+$sw.Stop()
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+$out = "cpu_ms=" + [string]::Format($inv, "{0:F1}", $cpuMs) + ";wall_ms=" + [string]::Format($inv, "{0}", $sw.ElapsedMilliseconds) + ";exit=" + [string]::Format($inv, "{0}", $p.ExitCode)
+Write-Output $out
+]=]
+
+-- 以隐藏窗口启动子进程并在 sample_ms 时采样累计 CPU 毫秒数，随后等待子进程退出。
+-- 实测约束（Issue #136）：Start-Process 不带 -WindowStyle Hidden 会经 ShellExecute 触发 Windows Terminal
+-- 可见窗口委派；不用 -RedirectStandardOutput 是因为 NO_PROXY/no_proxy 并存时 ShellExecute 重定向抛异常，
+-- 且 stdout/stderr 继承句柄不跨 ShellExecute 可靠传递。子进程输出由调用方自行落盘或外层 seam.capture 处理。
+function M.measure_child(spec)
+  assert(type(spec) == "table", "measure_child 需要一个 table 参数")
+  local argv = spec.argv
+  assert(type(argv) == "table" and #argv > 0, "measure_child.argv 必须是非空字符串数组")
+  for _, arg in ipairs(argv) do
+    assert(type(arg) == "string", "measure_child.argv 元素必须是字符串")
+    assert(arg:find("[\r\n]") == nil, "measure_child.argv 元素不得包含换行符")
+  end
+  local sample_ms = tonumber(spec.sample_ms)
+  assert(sample_ms ~= nil and sample_ms > 0, "measure_child.sample_ms 必须是正数毫秒")
+
+  local ps_exe = measure_powershell_exe()
+  assert(ps_exe, "measure_child: 找不到 PowerShell（pwsh.exe 或 powershell.exe）")
+
+  local work_dir = assert(M.absolute(spec.cwd or "."))
+  local base = assert(M.absolute(spec.tmp_dir or "tmp"))
+  M.ensure_dir(base)
+  local dir = unique_dir(base, "seam-measure", "seam.measure_child")
+
+  local spec_path = dir .. "/args.txt"
+  local ps_path = dir .. "/measure.ps1"
+  local ok_write, err_write = M.write_file(spec_path, table.concat(argv, "\n") .. "\n")
+  if not ok_write then
+    rmrf(dir)
+    return nil, err_write
+  end
+  ok_write, err_write = M.write_file(ps_path, MEASURE_CHILD_PS .. "\n")
+  if not ok_write then
+    rmrf(dir)
+    return nil, err_write
+  end
+
+  local ok, code, out = pcall(M.capture, {
+    argv = {
+      ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", ps_path, spec_path, tostring(math.floor(sample_ms)), work_dir,
+    },
+    cwd = work_dir,
+    tmp_dir = dir,
+  })
+  rmrf(dir)
+
+  if not ok then return nil, tostring(code) end
+  if code ~= 0 then
+    return nil, string.format("seam.measure_child PowerShell 采样失败（退出码 %s）: %s",
+      tostring(code), tostring(out))
+  end
+
+  out = tostring(out or "")
+  local cpu_ms = tonumber(out:match("cpu_ms=([%-%d%.]+)"))
+  local wall_ms = tonumber(out:match("wall_ms=(%d+)"))
+  local exit_code = tonumber(out:match("exit=(%-?%d+)"))
+  if not cpu_ms or not wall_ms or not exit_code then
+    return nil, "seam.measure_child 输出解析失败: " .. out
+  end
+  return { cpu_ms = cpu_ms, wall_ms = wall_ms, exit_code = exit_code }
+end
+
 function M.windows_env(name)
   local value = os.getenv(name)
   if value == nil then return nil end
