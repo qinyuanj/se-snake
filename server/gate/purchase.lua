@@ -425,7 +425,7 @@ function Purchase:_reconcile_work(s, node)
   if s ~= nil then
     s:d(node.phase)
   end
-  self:_stage_work(node)
+  self._stage_work(node)
 end
 
 ---@param item any
@@ -1156,7 +1156,7 @@ function Purchase:_process(pending, retry)
 end
 
 ---@param node any
-function Purchase:_stage_work(node)
+function Purchase._stage_work(node)
   while true do
     local item = queue_pop(node.work_inbox)
     if item == nil then
@@ -1243,7 +1243,7 @@ function Purchase:on_purchase_completed(account_id, raw_goods_id, goods_num, pla
     self._flush()
   end
   if not item.staged then
-    self:_stage_work(node)
+    self._stage_work(node)
   end
   self:_drain_account_work(node)
   if item.done then
@@ -1271,7 +1271,7 @@ function Purchase:retry_pending(account_id)
     self._flush()
   end
   if not item.staged then
-    self:_stage_work(node)
+    self._stage_work(node)
   end
   self:_drain_account_work(node)
   if item.done then
