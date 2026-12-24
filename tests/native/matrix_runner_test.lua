@@ -22,19 +22,26 @@ local function file_injections(calls)
   return out
 end
 
-local function end_pages(count, suffix)
+local SCENE_SUITES = {
+  color = "color_panel", hud = "hud_panel", gm = "gm_panel",
+  leaderboard = "leaderboard_panel", revive = "revive_panel",
+}
+
+local function end_pages(count, suffix, scenes)
+  scenes = scenes or { "color", "hud", "gm", "leaderboard", "revive" }
   local pages = {}
   for i = 1, count do
+    local suite = SCENE_SUITES[scenes[((i - 1) % #scenes) + 1]] or "color_panel"
     pages[#pages + 1] = {
       matches = {
-        "[TEST:BEGIN] suite_" .. i,
+        "[TEST:BEGIN] " .. suite,
         "[TEST:GEOM] geom_" .. i .. " w=1920",
         "[TEST:SCREENSHOT_REQUEST] shot_" .. i,
       },
       cursor = { fileIdentity = "win:matrix", offset = i * 200 },
     }
     pages[#pages + 1] = {
-      matches = { "[TEST:END] suite_" .. i .. " | passed=" .. tostring(suffix or 12) .. " failed=0" },
+      matches = { "[TEST:END] " .. suite .. " | passed=" .. tostring(suffix or 12) .. " failed=0" },
       cursor = { fileIdentity = "win:matrix", offset = i * 200 + 100 },
     }
   end
@@ -89,6 +96,15 @@ describe("smoke --tier matrix 参数契约", function()
       { "--clean-evidence", "../outside" },
       { "--clean-evidence" },
       { "--clean-evidence", "20261224-160000", "--tier", "matrix" },
+      { "--clean-evidence", "20261224-160000", "--pointer-check" },
+      { "--clean-evidence", "20261224-160000-2", "--pointer-check" },
+      { "--pointer-check", "--pointer-check" },
+      { "--clean-evidence", "20261224-160000-abc" },
+      { "--tier", "matrix", "--expect-mode", "prod" },
+      { "--tier", "matrix", "--scenes", "gm", "--expect-mode", "prod" },
+      { "--tier", "matrix", "--scenes", "revive", "--expect-mode", "prod" },
+      { "--tier", "matrix", "--release-check" },
+      { "--tier", "matrix", "--screenshot" },
     }
     for _, argv in ipairs(bad) do
       local opts, err = smoke.parse_args(argv)
@@ -224,7 +240,7 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
   end)
 
   it("指定场景与画幅子集严格按给定顺序执行", function()
-    local deps, calls = fake.make({ grep_pages = end_pages(4) })
+    local deps, calls = fake.make({ grep_pages = end_pages(2, nil, { "revive", "color" }) })
     local opts = assert(smoke.parse_args({
       "--tier", "matrix", "--scenes", "revive,color", "--viewports", "1920x1080", "--timeout", "5",
     }))
@@ -240,7 +256,7 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
   it("画幅切换失败记当前轮失败但仍跑完其余轮次并落盘返回 1", function()
     local failed_once = false
     local deps, calls = fake.make({
-      log_pages_by_call = end_pages(4),
+      log_pages_by_call = end_pages(4, nil, { "color", "hud" }),
       exec_hook = function(code, platform)
         if platform == "editor" and code:find("Ratio4X3", 1, true) and not failed_once then
           failed_once = true
@@ -293,12 +309,12 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
   end)
 
   it("截图非零退出或空文件均判失败，仍在停止试玩前完成截图尝试并保留完整报告", function()
-    local deps1, calls1 = fake.make({ shot_fail_times = 10, grep_pages = end_pages(1) })
+    local deps1, calls1 = fake.make({ shot_fail_times = 10, grep_pages = end_pages(1, nil, { "color" }) })
     assert.are.equal(1, smoke.run(deps1, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
     local r1 = report_of(calls1)
     assert.are.equal(1, #r1.rounds)
     assert.is_false(r1.rounds[1].ok)
-    local deps2, calls2 = fake.make({ shot_no_file = true, grep_pages = end_pages(1) })
+    local deps2, calls2 = fake.make({ shot_no_file = true, grep_pages = end_pages(1, nil, { "color" }) })
     assert.are.equal(1, smoke.run(deps2, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
     assert.is_false(report_of(calls2).rounds[1].ok)
   end)
@@ -317,9 +333,9 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
     assert.are.equal(0, #file_injections(c2), "启动日志不洁不得注入脚本")
     assert.is_true(#report_of(c2).rounds[1].screenshots == 0)
 
-    local warn_deps = fake.make({ warning_count = 2, grep_pages = end_pages(1) })
+    local warn_deps = fake.make({ warning_count = 2, grep_pages = end_pages(1, nil, { "color" }) })
     assert.are.equal(1, smoke.run(warn_deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
-    local allow_deps, ac = fake.make({ warning_count = 2, grep_pages = end_pages(1) })
+    local allow_deps, ac = fake.make({ warning_count = 2, grep_pages = end_pages(1, nil, { "color" }) })
     assert.are.equal(0, smoke.run(allow_deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5, allow_warnings = true }))
     assert.are.equal(2, report_of(ac).rounds[1].summary.warningCount)
   end)
@@ -335,5 +351,119 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
     assert.is_string(calls.files["D:/fake/repo/evidence/playtest-20261224-160001/report.json"])
     assert.are.equal(2, smoke.run(deps, { clean_evidence = "../escape" }))
     assert.is_false(contains(calls.removed, "D:/fake/repo/evidence/escape"))
+  end)
+
+  it("H2/C11：matrix 严格 expected_suite、passed=0 判失败、中文截图标签与 END 后隔离", function()
+    local zero_pass, zc = fake.make({
+      log_pages_by_call = { {
+        matches = { "[TEST:BEGIN] color_panel", "[TEST:END] color_panel | passed=0 failed=0" },
+        cursor = { fileIdentity = "f", offset = 10 },
+      } },
+    })
+    assert.are.equal(1, smoke.run(zero_pass, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
+    assert.is_false(report_of(zc).rounds[1].ok)
+
+    local wrong_suite = fake.make({
+      grep_pages = { {
+        matches = { "[TEST:BEGIN] hud_panel", "[TEST:END] hud_panel | passed=30 failed=0" },
+        cursor = { fileIdentity = "f", offset = 10 },
+      } },
+    })
+    assert.are.equal(1, smoke.run(wrong_suite, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 2 }))
+
+    local cn_deps, cn_calls = fake.make({
+      log_pages_by_call = { {
+        matches = {
+          "[TEST:BEGIN] color_panel",
+          "[TEST:SCREENSHOT_REQUEST] 中文面板甲",
+          "[TEST:SCREENSHOT_REQUEST] 中文面板乙",
+          "[TEST:END] color_panel | passed=4 failed=0",
+          "[TEST:FAIL] same_page_after_end_noise",
+          "[TEST:SCREENSHOT_REQUEST] ignored_after_end_shot",
+        },
+        cursor = { fileIdentity = "f", offset = 10 },
+      } },
+    })
+    assert.are.equal(0, smoke.run(cn_deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
+    local r = report_of(cn_calls).rounds[1]
+    assert.is_true(r.ok)
+    assert.are.equal(4, r.suite_passed)
+    assert.are.equal(2, #r.screenshots)
+    assert.are_not.equal(r.screenshots[1], r.screenshots[2])
+  end)
+
+  it("A3：camera_viewport_size 与截图 PNG 尺寸偏离请求画幅时该轮判失败", function()
+    local deps, calls = fake.make({
+      log_pages_by_call = { {
+        matches = { "[TEST:BEGIN] color_panel", "[TEST:END] color_panel | passed=3 failed=0" },
+        cursor = { fileIdentity = "f", offset = 10 },
+      } },
+      exec_hook = function(code)
+        if type(code) == "string" and code:find("GetDeviceResolution", 1, true) then
+          return { device_width = 1280, device_height = 720, camera_width = 640, camera_height = 360, dpi = 1 }
+        end
+        return nil
+      end,
+    })
+    assert.are.equal(1, smoke.run(deps, { tier = "matrix", scenes = { "color" }, viewports = "1280x720", timeout = 5 }))
+    local round = report_of(calls).rounds[1]
+    assert.is_false(round.ok)
+    assert.is_string(round.error)
+  end)
+
+  it("A4：轮次 errors/warnings 标注 viewport/scene 合并到总报告顶层", function()
+    local deps, calls = fake.make({
+      trace_sequence = { { error_count = 2, warning_count = 0 } },
+      errors = { { message = "boom1" }, { message = "boom2" } },
+    })
+    assert.are.equal(1, smoke.run(deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
+    local report = report_of(calls)
+    assert.is_true(#report.errors >= 2, "顶层 errors 应汇总轮次启动错误")
+    assert.are.equal("4x3", report.errors[1].viewport)
+    assert.are.equal("color", report.errors[1].scene)
+
+    local warn_deps, wc = fake.make({ warning_count = 2, grep_pages = end_pages(1, nil, { "color" }) })
+    assert.are.equal(0, smoke.run(warn_deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5, allow_warnings = true }))
+    local wreport = report_of(wc)
+    assert.is_true(#wreport.warnings >= 1)
+    assert.are.equal("4x3", wreport.warnings[1].viewport)
+    assert.are.equal("color", wreport.warnings[1].scene)
+  end)
+
+  it("C10：gm/revive 在生产构建未指定 expect-mode 时显式报开发构建要求；UI 未就绪不注入", function()
+    local prod_deps, prod_calls = fake.make({ server_gm = false, client_gm = false })
+    assert.are.equal(1, smoke.run(prod_deps, { tier = "matrix", scenes = { "gm" }, viewports = "4x3", timeout = 5 }))
+    local round = report_of(prod_calls).rounds[1]
+    assert.is_false(round.ok)
+    assert.is_truthy(round.error and round.error:find("开发构建", 1, true), tostring(round.error))
+    assert.are.equal(0, #file_injections(prod_calls))
+
+    local cold_deps, cold_calls = fake.make({ empty_ui_root = true })
+    assert.are.equal(1, smoke.run(cold_deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 2 }))
+    assert.is_false(report_of(cold_calls).rounds[1].ok)
+    assert.are.equal(0, #file_injections(cold_calls))
+
+    local allowed_prod_scenes = smoke.parse_args({ "--tier", "matrix", "--scenes", "color,hud", "--expect-mode", "prod" })
+    assert.is_table(allowed_prod_scenes, "仅含 color,hud 的矩阵与 expect-mode prod 不冲突")
+  end)
+
+  it("J4/B2：同名秒级证据目录自动追加序号，--clean-evidence 缺 report.json 或带序号规则核验", function()
+    local deps, calls = fake.make({
+      existing_dirs = { ["D:/fake/repo/evidence/playtest-20261224-160000"] = true },
+      log_pages_by_call = { {
+        matches = { "[TEST:BEGIN] color_panel", "[TEST:END] color_panel | passed=2 failed=0" },
+        cursor = { fileIdentity = "f", offset = 1 },
+      } },
+    })
+    assert.are.equal(0, smoke.run(deps, { tier = "matrix", scenes = { "color" }, viewports = "4x3", timeout = 5 }))
+    assert.is_string(calls.files["D:/fake/repo/evidence/playtest-20261224-160000-2/report.json"])
+    assert.is_nil(calls.files["D:/fake/repo/evidence/playtest-20261224-160000/report.json"])
+
+    local clean_deps, cc = fake.make({})
+    assert.are.equal(1, smoke.run(clean_deps, { clean_evidence = "20261224-160000-2" }))
+    assert.are.equal(0, #cc.removed, "目录内无 report.json 时拒绝删除")
+    cc.files["D:/fake/repo/evidence/playtest-20261224-160000-2/report.json"] = "{}"
+    assert.are.equal(0, smoke.run(clean_deps, { clean_evidence = "20261224-160000-2" }))
+    assert.are.equal(1, #cc.removed)
   end)
 end)

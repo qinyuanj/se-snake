@@ -12,8 +12,10 @@ M.RELEASE_CONFIRM_MS = 250
 
 local SKIP_CODES = {
   "CROSS_DESKTOP_UNREACHABLE", "VIRTUAL_DISPLAY_NO_SURFACE", "NO_CLIENT_WINDOW",
-  "WINDOW_MINIMIZED", "NO_VIEWPORT",
+  "WINDOW_MINIMIZED", "ZERO_VIEWPORT",
 }
+local SKIP_CODE_SET = {}
+for _, code in ipairs(SKIP_CODES) do SKIP_CODE_SET[code] = true end
 
 local function is_finite(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -50,8 +52,8 @@ function M.viewport_to_screen(vx, vy, viewport_screen, dpi_scale)
   if type(dpi_scale) == "number" then
     scale_x, scale_y = dpi_scale, dpi_scale
   elseif type(dpi_scale) == "table" then
-    scale_x = tonumber(dpi_scale.x or dpi_scale.x_scale or dpi_scale.scale_x) or 1
-    scale_y = tonumber(dpi_scale.y or dpi_scale.y_scale or dpi_scale.scale_y) or 1
+    scale_x = tonumber(dpi_scale.x) or 1
+    scale_y = tonumber(dpi_scale.y) or 1
   end
   return (viewport_screen.left or 0) + vx * scale_x, (viewport_screen.top or 0) + vy * scale_y
 end
@@ -62,6 +64,18 @@ function M.ui_to_screen(ui_x, ui_y, geom)
   local scale_x = tonumber(geom.dpi_scale_x) or ((rect.width and geom.vp_w) and (rect.width / geom.vp_w)) or 1
   local scale_y = tonumber(geom.dpi_scale_y) or ((rect.height and geom.vp_h) and (rect.height / geom.vp_h)) or 1
   return M.viewport_to_screen(vx, vy, rect, { x = scale_x, y = scale_y })
+end
+
+-- 官方 ConvertUIToScreenPosition 分数坐标优先；缺失时回退 UI 左下原点像素坐标 + 显式 DPI 比例。
+function M.ui_to_screen_point(ui_x, ui_y, geom, node)
+  local fx = type(node) == "table" and tonumber(node.ui_fx) or nil
+  local fy = type(node) == "table" and tonumber(node.ui_fy) or nil
+  if fx and fy then
+    local rect = geom.viewport_screen or {}
+    return (tonumber(rect.left) or 0) + fx * (tonumber(rect.width) or 0),
+      (tonumber(rect.top) or 0) + fy * (tonumber(rect.height) or 0)
+  end
+  return M.ui_to_screen(ui_x, ui_y, geom)
 end
 
 function M.screen_to_sendinput(screen_x, screen_y, virtual_screen)
@@ -139,21 +153,20 @@ function M.evaluate_drag_turn(before_heading, after_heading, drag_dx, drag_dy, b
   end
   opts = opts or {}
   local min_turn = tonumber(opts.min_turn_rad) or 0.2
-  local target_tolerance = tonumber(opts.target_tolerance_rad) or 0.65
+  -- C4：最终朝向与目标相机投影方向的角差必须有硬上限，禁止“只朝对的方向偏一点”蒙混过关。
+  local max_final_error = tonumber(opts.max_final_error_rad) or 0.75
   local expected_heading = M.expected_drag_heading(drag_dx, drag_dy, basis)
   local delta = M.signed_angle_diff(before_heading, after_heading)
   local expected_delta = M.signed_angle_diff(before_heading, expected_heading)
   local error_before = math.abs(expected_delta)
   local error_after = math.abs(M.signed_angle_diff(after_heading, expected_heading))
-  local direction_ok = true
-  if math.abs(expected_delta) > 0.15 then
-    direction_ok = (delta * expected_delta > 0) or (error_after <= target_tolerance)
-  end
-  local progress_ok = error_after <= target_tolerance or (error_before - error_after) >= min_turn * 0.5
-  local ok = math.abs(delta) >= min_turn and direction_ok and progress_ok
+  local final_ok = error_after <= max_final_error
+  local moved_ok = math.abs(delta) >= min_turn
+    or (error_before <= max_final_error and error_after <= error_before + 0.03)
+  local ok = final_ok and moved_ok
   return ok, {
     signed_diff = delta, expected_heading = expected_heading, expected_delta = expected_delta,
-    error_before = error_before, error_after = error_after,
+    error_before = error_before, error_after = error_after, max_final_error_rad = max_final_error,
   }
 end
 
@@ -217,16 +230,30 @@ local function code_from_text(text)
   return nil
 end
 
+local function fail_decision(diag, reason)
+  return { status = "failed", diagnostic = tostring(diag), reason = tostring(reason or diag) }
+end
+
 function M.evaluate_probe(probe, exit_code, stderr)
+  local non_zero = type(exit_code) == "number" and exit_code ~= 0
   if type(probe) == "string" then
     local diag = code_from_text(probe .. " " .. tostring(stderr or ""))
     if diag then return skip_decision(diag, probe) end
-    return skip_decision("PROBE_FAILED", "probe 未返回合法 JSON（退出码 " .. tostring(exit_code) .. "）")
+    return fail_decision("PROBE_INVALID_JSON", "probe 未返回合法 JSON 或脚本异常（退出码 " .. tostring(exit_code) .. "）")
   end
-  if type(probe) ~= "table" then return skip_decision("PROBE_FAILED", "probe 返回为空") end
-  if probe.ok == false or (type(exit_code) == "number" and exit_code ~= 0) then
-    local diag = (type(probe.code) == "string" and probe.code) or (type(probe.diagnostic) == "string" and probe.diagnostic) or code_from_text(stderr)
-    return skip_decision(diag or "PROBE_FAILED", probe.reason or probe.error or stderr or diag)
+  if type(probe) ~= "table" then
+    return fail_decision("PROBE_INVALID_JSON", "probe 返回为空或非表")
+  end
+  local code = (type(probe.code) == "string" and probe.code) or (type(probe.diagnostic) == "string" and probe.diagnostic)
+  -- J6/C16：只有白名单环境不可达码允许 skipped（退出码 0）；POINTER_SCRIPT_ERROR/崩溃/非零退出必须失败。
+  if code and SKIP_CODE_SET[code] then
+    return skip_decision(code, probe.reason or probe.error or stderr or code)
+  end
+  if non_zero then
+    return fail_decision(code or "PROBE_NONZERO_EXIT", "probe 非零退出（退出码 " .. tostring(exit_code) .. "）：" .. tostring(stderr or probe.reason or ""))
+  end
+  if probe.ok ~= true then
+    return fail_decision(code or "POINTER_SCRIPT_ERROR", probe.reason or probe.error or stderr or "probe 返回 ok~=true")
   end
   if probe.minimized == true or probe.is_iconic == true then
     return skip_decision("WINDOW_MINIMIZED", probe.reason or "桌面编辑器主窗口已最小化")
@@ -236,7 +263,7 @@ function M.evaluate_probe(probe, exit_code, stderr)
   end
   local vp = probe.viewport_screen
   if type(vp) ~= "table" or (tonumber(vp.width) or 0) <= 0 or (tonumber(vp.height) or 0) <= 0 then
-    return skip_decision("NO_VIEWPORT", probe.reason or "未找到非零尺寸的可见游戏视口矩形")
+    return skip_decision("ZERO_VIEWPORT", probe.reason or "未找到非零尺寸的可见游戏视口矩形")
   end
   vp.left = tonumber(vp.left) or 0
   vp.top = tonumber(vp.top) or 0
@@ -246,7 +273,7 @@ function M.evaluate_probe(probe, exit_code, stderr)
 end
 
 local function node_ok_for_click(node)
-  return type(node) == "table" and node.exists == true and node.visible == true and is_finite(tonumber(node.cx)) and is_finite(tonumber(node.cy))
+  return type(node) == "table" and node.exists ~= false and node.visible == true and is_finite(tonumber(node.cx)) and is_finite(tonumber(node.cy))
 end
 
 local function knob_distance(sample)
@@ -285,6 +312,14 @@ function M.run(deps, opts, host, ctx)
   local probe_body = type(probe_out) == "string" and host.decode_json(probe_out) or nil
   local decision = M.evaluate_probe(probe_body or probe_out, probe_code, probe_err)
   if decision.status == "skipped" then return mark_skipped(decision.diagnostic, decision.reason) end
+  if decision.status == "failed" then
+    pointer_report.status = "failed"
+    pointer_report.diagnostic = decision.diagnostic
+    pointer_report.reason = decision.reason
+    report.failed = math.max(report.failed, 1)
+    deps.log("桌面真实指针抽检探针失败（非环境白名单）：" .. tostring(decision.reason))
+    return 1
+  end
 
   pointer_report.viewport_screen = decision.viewport
   pointer_report.virtual_screen = decision.virtual_screen
@@ -316,7 +351,8 @@ function M.run(deps, opts, host, ctx)
     if no_release then argv[#argv + 1] = "-NoRelease" end
     local code, out = deps.capture_split({ argv = argv })
     local decoded = type(out) == "string" and host.decode_json(out) or nil
-    local ok = code == 0 and (type(decoded) ~= "table" or decoded.ok ~= false)
+    -- J7/C1：外部动作必须返回合法 JSON table 且 decoded.ok == true，非 JSON 输出绝不视为成功。
+    local ok = code == 0 and type(decoded) == "table" and decoded.ok == true
     pointer_report.actions[#pointer_report.actions + 1] = {
       action = action, ok = ok, point_count = screen_points and #screen_points or 0,
     }
@@ -368,11 +404,13 @@ function M.run(deps, opts, host, ctx)
     return {
       root_w = state.root_w, root_h = state.root_h, vp_w = state.vp_w, vp_h = state.vp_h,
       viewport_screen = decision.viewport,
+      dpi_scale_x = state.dpi_scale_x or decision.probe.dpi_scale_x,
+      dpi_scale_y = state.dpi_scale_y or decision.probe.dpi_scale_y,
     }
   end
 
-  local function ui_to_screen_point(ui_x, ui_y, state)
-    local sx, sy = M.ui_to_screen(ui_x, ui_y, map_geom(state))
+  local function ui_to_screen_point(ui_x, ui_y, state, node)
+    local sx, sy = M.ui_to_screen_point(ui_x, ui_y, map_geom(state), node)
     return { x = sx, y = sy }
   end
 
@@ -397,11 +435,10 @@ function M.run(deps, opts, host, ctx)
       local action = in_runtime and "restart" or "start"
       local play_timeout = tostring(math.max(30, math.ceil(timeout_seconds)))
       local code, out, err = host.call_cli(deps, exe, { "play", action, "--json", "--timeout", play_timeout })
-      if code ~= 0 then
-        local decoded = host.decode_json(out)
-        local unknown = type(decoded) == "table" and (decoded.outcome_certainty == "indeterminate"
-          or (type(decoded.error) == "table" and decoded.error.code == "OUTCOME_UNKNOWN"))
-        if not unknown then pointer_report.reason = "play 启动失败：" .. tostring(err or out); return 1 end
+      if code ~= 0 and not host.is_outcome_unknown(out) then
+        pointer_report.reason = "play 启动失败：" .. tostring(err or out)
+        report.failed = math.max(report.failed, 1)
+        return 1
       end
       started_by_run = true
       session_id = host.wait_until_playing(deps, exe, timeout_seconds, initial.play_session)
@@ -425,13 +462,20 @@ function M.run(deps, opts, host, ctx)
     if not s0 or not node_ok_for_click(s0.color_button) then
       mark_step("color_click", false, "选色按钮不可见或无几何"); return 1
     end
-    local color_point = ui_to_screen_point(s0.color_button.cx, s0.color_button.cy, s0)
+    local color_point = ui_to_screen_point(s0.color_button.cx, s0.color_button.cy, s0, s0.color_button)
     local clicked = call_external("click", { color_point }, false)
     local entered = clicked and wait_state(function(s) return s.mode == "HUD" and s.has_snake == true end)
     if not entered then mark_step("color_click", false, "真实指针点击选色后未进入 HUD"); return 1 end
     mark_step("color_click", true, { mode = entered.mode, has_snake = entered.has_snake })
     local immortal = host.exec_client(deps, exe, probes.POINTER_IMMORTAL_CODE)
     pointer_report.immortal_sent = type(immortal) == "table" and immortal.sent == true
+    if not pointer_report.immortal_sent then
+      mark_step("immortal_preset", false, "无敌预置 GM 发送失败（POINTER_IMMORTAL_CODE sent~=true）")
+      return 1
+    end
+    mark_step("immortal_preset", true, { sent = true })
+    -- 桌面单鼠标边界声明：仅验证单指针换落点重拖，不声称覆盖多指 TouchID 硬件隔离。
+    pointer_report.input_boundary = "Win32 单一系统鼠标指针（非多 TouchID 硬件触点测试）"
 
     local joy_state = sample_state() or entered
     local joy_geo = joy_state.joystick
@@ -477,9 +521,9 @@ function M.run(deps, opts, host, ctx)
       return s.revive_available_free == true and node_ok_for_click(s.revive_free) and s.revive_free.touch_enabled == true
     end)
     if not free_sample then mark_step("revive_return", false, "免费复活等待超时"); return 1 end
-    local free_point = ui_to_screen_point(free_sample.revive_free.cx, free_sample.revive_free.cy, free_sample)
-    call_external("click", { free_point }, false)
-    local revived = wait_state(function(s) return s.mode == "HUD" and s.has_snake == true end)
+    local free_point = ui_to_screen_point(free_sample.revive_free.cx, free_sample.revive_free.cy, free_sample, free_sample.revive_free)
+    local free_clicked = call_external("click", { free_point }, false)
+    local revived = free_clicked and wait_state(function(s) return s.mode == "HUD" and s.has_snake == true end) or nil
     mark_step("revive_return", revived ~= nil, { mode = revived and revived.mode or nil })
     if not revived then return 1 end
 
@@ -499,14 +543,15 @@ function M.run(deps, opts, host, ctx)
     mark_step("alternate_drag", alt_ok, alt_info)
     if not alt_ok then return 1 end
 
-    release_pointer()
+    local last_release_ok = release_pointer()
     deps.sleep(M.RELEASE_SETTLE_MS)
     local rr1 = sample_state()
     deps.sleep(M.RELEASE_CONFIRM_MS)
     local rr2 = sample_state()
     local rr_ok, rr_reason = M.check_release_centering(rr1 or {}, rr2 or {})
-    mark_step("revive_release", rr_ok, rr_reason)
-    return rr_ok and 0 or 1
+    if not last_release_ok then rr_reason = "最后一次外部 release_pointer 命令失败" end
+    mark_step("revive_release", rr_ok and last_release_ok, rr_reason)
+    return (rr_ok and last_release_ok) and 0 or 1
   end
 
   local code = execute_flow()

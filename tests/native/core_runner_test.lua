@@ -116,7 +116,6 @@ describe('smoke --tier core 深检编排与日志游标', function()
   it('会话隔离：忽略 BEGIN 前旧 END 与其他套件 END，仅按新 play_session 拉取结束标记', function()
     local deps, calls = fake.make({
       initial_status = { in_game_runtime = true, editor_state = 'playing', play_session = 'old-session' },
-      ready_status = { in_game_runtime = true, editor_state = 'playing', play_session = 'new-session' },
       grep_pages = {
         {
           matches = { '[TEST:END] core_live_playtest | passed=999 failed=0', '[TEST:BEGIN] core_live_playtest' },
@@ -134,7 +133,9 @@ describe('smoke --tier core 深检编排与日志游标', function()
     })
     assert.are.equal(0, smoke.run(deps, { tier = 'core', timeout = 5 }))
     assert.are.equal(3, #calls.greps)
-    assert.are.equal('new-session', arg_value(calls.greps[1], '--play-session'))
+    assert.is_string(arg_value(calls.greps[1], '--play-session'))
+    assert.are_not.equal('old-session', arg_value(calls.greps[1], '--play-session'))
+    assert.are.equal(report_of(calls).play_session, arg_value(calls.greps[1], '--play-session'))
     assert.are.equal('win:b@200', arg_value(calls.greps[2], '--cursor'))
     assert.are.equal('win:b@300', arg_value(calls.greps[3], '--cursor'))
     assert.is_false(has_arg(calls.greps[2], '--play-session'))
@@ -210,6 +211,94 @@ describe('smoke --tier core 深检编排与日志游标', function()
       } },
     })
     assert.are.equal(1, smoke.run(deps_end, { tier = 'core', timeout = 5 }))
+  end)
+  it('H2：END passed=0 即使 failed=0 也判失败返回 1，不能空断言假绿', function()
+    local deps, calls = fake.make({
+      grep_pages = { {
+        matches = { '[TEST:BEGIN] core_live_playtest', '[TEST:END] core_live_playtest | passed=0 failed=0' },
+        cursor = { fileIdentity = 'f', offset = 10 },
+      } },
+    })
+    assert.are.equal(1, smoke.run(deps, { tier = 'core', timeout = 5 }))
+    local report = report_of(calls)
+    assert.are.equal(0, report.suite_passed or report.passed)
+    assert.is_true(report.failed >= 1)
+  end)
+
+  it('H2：严格匹配 expected_suite=core_live_playtest，忽略其他套件 BEGIN/END 后仍能锁定正确套件', function()
+    local wrong_only, wrong_calls = fake.make({
+      grep_pages = { {
+        matches = { '[TEST:BEGIN] other_suite', '[TEST:END] other_suite | passed=99 failed=0' },
+        cursor = { fileIdentity = 'f', offset = 10 },
+      } },
+    })
+    assert.are.equal(1, smoke.run(wrong_only, { tier = 'core', timeout = 2 }))
+    assert.is_false(report_of(wrong_calls).ok)
+
+    local mixed, mixed_calls = fake.make({
+      grep_pages = {
+        { matches = { '[TEST:BEGIN] hud_panel', '[TEST:END] hud_panel | passed=88 failed=0', '[TEST:BEGIN] core_live_playtest' }, cursor = { fileIdentity = 'f', offset = 10 } },
+        { matches = { '[TEST:END] other_suite | passed=77 failed=0', '[TEST:END] core_live_playtest | passed=6 failed=0' }, cursor = { fileIdentity = 'f', offset = 20 } },
+      },
+    })
+    assert.are.equal(0, smoke.run(mixed, { tier = 'core', timeout = 5 }))
+    assert.are.equal(6, report_of(mixed_calls).suite_passed)
+  end)
+
+  it('C11：中文截图标签带 FNV-32 哈希不碰撞，同名已存在 PNG 追加 -2 避让', function()
+    local deps, calls = fake.make({
+      grep_pages = { {
+        matches = {
+          '[TEST:BEGIN] core_live_playtest',
+          '[TEST:SCREENSHOT_REQUEST] 检查点甲',
+          '[TEST:SCREENSHOT_REQUEST] 检查点乙',
+          '[TEST:END] core_live_playtest | passed=3 failed=0',
+        },
+        cursor = { fileIdentity = 'f', offset = 10 },
+      } },
+    })
+    assert.are.equal(0, smoke.run(deps, { tier = 'core', timeout = 5 }))
+    local report = report_of(calls)
+    assert.are.equal(2, #report.screenshots)
+    assert.are_not.equal(report.screenshots[1], report.screenshots[2])
+    for _, path in ipairs(report.screenshots) do
+      assert.is_truthy(path:match('%-%x%x%x%x%x%x%x%x%.png$'), '截图文件名应含 8 位 hex 哈希: ' .. path)
+    end
+
+    local core_end_path = 'D:/fake/repo/evidence/playtest-20261224-160000/core_end.png'
+    local avoid_deps, avoid_calls = fake.make({
+      existing_sizes = { [core_end_path] = 4096 },
+      grep_pages = { {
+        matches = { '[TEST:BEGIN] core_live_playtest', '[TEST:END] core_live_playtest | passed=2 failed=0' },
+        cursor = { fileIdentity = 'f', offset = 10 },
+      } },
+    })
+    assert.are.equal(0, smoke.run(avoid_deps, { tier = 'core', timeout = 5 }))
+    local avoid_report = report_of(avoid_calls)
+    assert.is_truthy(avoid_report.screenshots[1]:find('core_end%-2%.png$'), avoid_report.screenshots[1])
+  end)
+
+  it('C11：同一页匹配 END 后立即 break，后续 FAIL/GEOM/截图标签不污染本轮', function()
+    local deps, calls = fake.make({
+      grep_pages = { {
+        matches = {
+          '[TEST:BEGIN] core_live_playtest',
+          '[TEST:END] core_live_playtest | passed=5 failed=0',
+          '[TEST:FAIL] after_end_garbage',
+          '[TEST:GEOM] after_end_geom_garbage',
+          '[TEST:SCREENSHOT_REQUEST] late_label_should_ignore',
+        },
+        cursor = { fileIdentity = 'f', offset = 10 },
+      } },
+    })
+    assert.are.equal(0, smoke.run(deps, { tier = 'core', timeout = 5 }))
+    local report = report_of(calls)
+    assert.are.equal(5, report.suite_passed)
+    assert.are.equal(0, report.failed)
+    assert.are.equal(1, #calls.screenshots)
+    for _, line in ipairs(report.geom) do
+      assert.is_nil(line:find('after_end_geom_garbage', 1, true))
+    end
   end)
 end)
 

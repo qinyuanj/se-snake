@@ -94,6 +94,13 @@ describe("真实桌面指针抽检参数与纯函数映射", function()
     near(pointer.expected_drag_heading(1, 0, rotated_basis), -math.pi / 2)
     assert.is_true(pointer.evaluate_drag_turn(0, -math.pi / 2 + 0.05, 1, 0, rotated_basis))
 
+    assert.is_false(pointer.evaluate_drag_turn(0, 0.2, 1, 0, basis), "目标在 pi 仅转到 0.2 rad（离目标仍超 150 度）绝不可通过")
+    assert.is_true(pointer.evaluate_drag_turn(0, math.pi - 0.6, 1, 0, basis))
+    assert.is_false(pointer.evaluate_drag_turn(0, math.pi - 0.6, 1, 0, basis, { max_final_error_rad = 0.5 }))
+    assert.is_true(pointer.evaluate_drag_turn(math.pi - 0.1, math.pi - 0.08, 1, 0, basis))
+    local missing_basis_ok = pointer.expected_drag_heading(1, 0, nil)
+    near(missing_basis_ok, math.pi)
+
     local rv = { mode = "ReviveWaiting", joystick = { visible = false } }
     local held = { mode = "HUD", joystick = { visible = true, w = 180 }, knob_dx = 40, knob_dy = 0, heading_rad = math.pi - 0.05 }
     assert.is_true(pointer.is_revive_joystick_hidden(rv))
@@ -118,7 +125,14 @@ describe("真实桌面指针抽检参数与纯函数映射", function()
     end
     assert.are.equal("skipped", pointer.evaluate_probe({ ok = true, minimized = true, visible = true }, 0, "").status)
     assert.are.equal("skipped", pointer.evaluate_probe({ ok = true, visible = true, viewport_screen = { width = 0, height = 0 } }, 0, "").status)
+    assert.are.equal("skipped", pointer.evaluate_probe({ ok = false, code = "WINDOW_MINIMIZED" }, 1, "").status)
+    assert.are.equal("skipped", pointer.evaluate_probe({ ok = false, code = "ZERO_VIEWPORT" }, 1, "").status)
     assert.are.equal("CROSS_DESKTOP_UNREACHABLE", pointer.evaluate_probe("INFO 诊断 CROSS_DESKTOP_UNREACHABLE", 1, "").diagnostic)
+    assert.are.equal("failed", pointer.evaluate_probe({ ok = false, code = "POINTER_SCRIPT_ERROR" }, 0, "").status)
+    assert.are.equal("failed", pointer.evaluate_probe("broken json not code", 1, "").status)
+    assert.are.equal("failed", pointer.evaluate_probe(nil, 1, "crash").status)
+    assert.are.equal("skipped", pointer.evaluate_probe({ ok = false, code = "NO_CLIENT_WINDOW" }, 1, "").status)
+    assert.are.equal("failed", pointer.evaluate_probe({ ok = true, viewport_screen = { width = 100, height = 100 } }, 2, "exit 2").status)
     local ok_probe = {
       ok = true, visible = true, minimized = false,
       viewport_screen = { left = 10, top = 20, width = 1280, height = 720 },
@@ -231,6 +245,75 @@ describe("真实桌面指针抽检编排", function()
     end)
   end
 
+  it("J6/C3/J7/J8：脚本错误/非零退出/非法 JSON 返回 1，环境白名单跳过 0；immortal 与外部动作严格核验", function()
+    local script_err, script_err_calls = make_pointer_fake({ pointer_probe = { ok = false, code = "POINTER_SCRIPT_ERROR", reason = "ps1 exception" } })
+    assert.are.equal(1, smoke.run(script_err, { tier = "pointer", timeout = 3 }))
+    local sr = report_of(script_err_calls)
+    assert.are.equal("failed", sr.pointer.status)
+    assert.is_false(sr.ok)
+
+    local crash_deps, crash_calls = make_pointer_fake({ pwsh_exit = 1, pointer_probe = { ok = false, code = "POINTER_SCRIPT_ERROR" } })
+    assert.are.equal(1, smoke.run(crash_deps, { tier = "pointer", timeout = 3 }))
+    assert.is_false(report_of(crash_calls).ok)
+
+    local json_deps, json_calls = make_pointer_fake({ pointer_probe = "not-a-json-and-no-skip-code" })
+    assert.are.equal(1, smoke.run(json_deps, { tier = "pointer", timeout = 3 }))
+    assert.are.equal("failed", report_of(json_calls).pointer.status)
+
+    local immortal_deps, immortal_calls = make_pointer_fake({ immortal_gm_fail = true })
+    assert.are.equal(1, smoke.run(immortal_deps, { tier = "pointer", timeout = 3 }))
+    local ir = report_of(immortal_calls).pointer
+    assert.is_false(ir.immortal_sent)
+
+    local free_deps, free_calls = make_pointer_fake({ pointer_free_click_fail = true })
+    assert.are.equal(1, smoke.run(free_deps, { tier = "pointer", timeout = 3 }))
+    local fr = report_of(free_calls)
+    assert.is_false(fr.pointer.steps.revive_return.ok)
+
+    local click_json_deps = make_pointer_fake({ pointer_click_bad_json = true })
+    assert.are.equal(1, smoke.run(click_json_deps, { tier = "pointer", timeout = 3 }))
+
+    local rel_deps, rel_calls = make_pointer_fake({ pointer_release_fail = true })
+    assert.are.equal(1, smoke.run(rel_deps, { tier = "pointer", timeout = 3 }))
+    assert.are.equal("failed", report_of(rel_calls).pointer.status)
+  end)
+
+  it("C2/S3：map_geom 透传 probe 的 dpi_scale 且官方分数坐标优先映射节点落点", function()
+    local geom = {
+      root_w = 1166, root_h = 874, vp_w = 1166, vp_h = 874,
+      dpi_scale_x = 1.5, dpi_scale_y = 1.5,
+      viewport_screen = { left = 100, top = 60, width = 1749, height = 1311 },
+    }
+    local sx, sy = pointer.ui_to_screen(200, 300, geom)
+    near(sx, 100 + 200 * 1.5)
+    near(sy, 60 + (874 - 300) * 1.5)
+    local node_sx, node_sy = pointer.ui_to_screen_point(200, 300, geom, { ui_fx = 0.5, ui_fy = 0.25 })
+    near(node_sx, 100 + 1749 * 0.5)
+    near(node_sy, 60 + 1311 * 0.25)
+
+    local deps, calls = make_pointer_fake({
+      pointer_probe = {
+        ok = true, visible = true, minimized = false, hwnd = 123456, pid = 4242,
+        viewport_screen = { left = 100, top = 60, width = 1920, height = 1080 },
+        virtual_screen = { left = 0, top = 0, width = 2560, height = 1440 },
+        dpi_scale_x = 1.25, dpi_scale_y = 1.25, viewport_source = "child_client",
+      },
+    })
+    assert.are.equal(0, smoke.run(deps, { tier = "pointer", timeout = 5 }))
+    assert.is_true(#calls.pointer_events >= 4)
+    local first_click = calls.pointer_events[1]
+    assert.is_true(first_click.points[1].x > 100 and first_click.points[1].y > 60)
+  end)
+
+  it("C1：POINTER_STATE_CODE 免费复活可用条件要求剩余次数耗尽且按钮 TouchEnabled 为真", function()
+    local path = lfs.currentdir() .. "/tools/playtest_probes.lua"
+    local f = assert(io.open(path, "rb"))
+    local body = f:read("a")
+    f:close()
+    assert.is_nil(body:find("has_free_mode or", 1, true), "服务端 available_modes 恒含 free，不得用 has_free_mode or 洗白")
+    assert.is_truthy(body:find("touch_enabled == true", 1, true))
+  end)
+
   it("pointer_input.ps1 具备 Win32 SendInput 真实指针与窗口/视口枚举实现且无 CRLF/BOM", function()
     local path = lfs.currentdir() .. "/tools/pointer_input.ps1"
     local f = io.open(path, "rb")
@@ -242,6 +325,10 @@ describe("真实桌面指针抽检编排", function()
     for _, token in ipairs({ "SendInput", "SetForegroundWindow", "EnumChildWindows", "GetWindowRect", "GetClientRect", "ClientToScreen", "IsIconic", "MOUSEEVENTF_ABSOLUTE", "MOUSEEVENTF_VIRTUALDESK" }) do
       assert.is_truthy(body:find(token, 1, true), "脚本缺少 " .. token)
     end
+    for _, token in ipairs({ "SetProcessDPIAware", "SetProcessDpiAwarenessContext", "VpWidth", "VpHeight" }) do
+      assert.is_truthy(body:find(token, 1, true), "脚本缺少 " .. token)
+    end
+    assert.is_nil(body:match("MoveNorm%b() | Out%-Null"), "MoveNorm 返回值不得丢弃")
     assert.is_nil(body:find("OnClicked", 1, true))
     assert.is_nil(body:find("Bootstrap.input", 1, true))
   end)

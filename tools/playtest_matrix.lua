@@ -1,4 +1,6 @@
--- 多画幅界面矩阵编排：复用运行器注入的会话、日志游标、日志洁净与截图接缝。
+-- 多画幅界面矩阵编排：复用运行器注入的会话、脚本轮询、日志游标、日志洁净与截图接缝。
+local probes = require("tools.playtest_probes")
+
 local M = {}
 
 M.SCENES = { "color", "hud", "gm", "leaderboard", "revive" }
@@ -7,6 +9,15 @@ M.DEFAULT_VIEWPORTS_CSV = "4x3,1280x720"
 
 local SCENE_SET = {}
 for _, name in ipairs(M.SCENES) do SCENE_SET[name] = true end
+
+-- 场景脚本与精确 [TEST:END] 套件名一一对应，禁止错套件或 passed=0 蒙混过关。
+local SCENE_SUITE = {
+  color = "color_panel", hud = "hud_panel", gm = "gm_panel",
+  leaderboard = "leaderboard_panel", revive = "revive_panel",
+}
+
+-- 强依赖 DevGM 面板控件的场景：生产构建下无 gm_* 节点，必须显式报开发构建要求。
+local DEV_ONLY_SCENE = { gm = true, revive = true }
 
 local function trim(text)
   return (tostring(text):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -132,39 +143,22 @@ local function positive_pair(pair)
   return pair.width ~= nil and pair.height ~= nil and pair.width > 0 and pair.height > 0
 end
 
+-- 停止试玩并确认回到编辑态空闲（host.stop_play 内部已做 wait_until_idle 闭环核实）。
 local function ensure_idle(deps, exe, timeout_seconds, host, status)
   if not host.stop_play(deps, exe, timeout_seconds) then
     return nil, "play stop 失败，无法回到编辑态空闲"
   end
-  local interval_ms = 500
-  local max_attempts = math.max(1, math.ceil(timeout_seconds * 1000 / interval_ms))
-  local last_label = "尚未查询状态"
-  local current = status
-  for attempt = 1, max_attempts do
-    if attempt > 1 then current = host.query_status(deps, exe) end
-    if current then
-      local edit_ok = current.edit_mode == nil or current.edit_mode == true
-      if current.in_game_runtime == false and current.editor_state == "idle" and edit_ok then
-        return current
-      end
-      last_label = string.format("in_game_runtime=%s editor_state=%s edit_mode=%s",
-        tostring(current.in_game_runtime), tostring(current.editor_state), tostring(current.edit_mode))
-    end
-    if attempt < max_attempts then deps.sleep(interval_ms) end
+  local current = host.query_status(deps, exe) or status
+  if current and (current.in_game_runtime == false) then
+    return current
   end
-  return nil, "停止试玩后未回到编辑态空闲（" .. last_label .. "）"
-end
-
-local function is_outcome_unknown(host, stdout)
-  local decoded = host.decode_json(stdout)
-  return type(decoded) == "table" and (decoded.outcome_certainty == "indeterminate"
-    or (type(decoded.error) == "table" and decoded.error.code == "OUTCOME_UNKNOWN"))
+  return nil, "停止试玩后未回到编辑态空闲"
 end
 
 local function start_fresh_play(deps, exe, timeout_seconds, host, previous_session)
   local play_timeout = tostring(math.max(30, math.ceil(timeout_seconds)))
   local code, stdout, stderr = host.call_cli(deps, exe, { "play", "start", "--json", "--timeout", play_timeout })
-  if code ~= 0 and not is_outcome_unknown(host, stdout) then
+  if code ~= 0 and not host.is_outcome_unknown(stdout) then
     return nil, "play start 命令失败（退出码 " .. tostring(code) .. "）：" .. tostring(stderr ~= "" and stderr or stdout):sub(1, 200)
   end
   local session_id = host.wait_until_playing(deps, exe, timeout_seconds, previous_session)
@@ -172,106 +166,38 @@ local function start_fresh_play(deps, exe, timeout_seconds, host, previous_sessi
   return session_id
 end
 
-local function poll_scene_script(deps, exe, timeout_seconds, host, round, script_path, evidence_dir)
-  local _, inject_err = host.exec_platform(deps, exe, "client", nil, script_path)
-  if inject_err ~= nil then
-    round.error = "注入场景脚本失败：" .. tostring(inject_err)
-    return false
-  end
-  round.script_path = script_path
-
-  local label_prefix = round.viewport .. "-" .. round.scene
-  local cursor = nil
-  local begun = false
-  local begin_suite = nil
-  local end_seen = false
-  local end_passed, end_failed = 0, 0
-  local fail_markers = 0
-  local captured_labels = {}
-  local shot_error = nil
-  local abort_reason = nil
-  local interval_ms = host.log_poll_interval_ms or 1000
-  local max_attempts = math.max(1, math.ceil(timeout_seconds * 1000 / interval_ms))
-
-  local function take_shot(label)
-    local ok, meta = host.capture_screenshot(deps, exe, evidence_dir, label, round)
-    if ok and meta and meta.path then
-      local dims = png_dimensions(deps, meta.path)
-        or ((meta.width and meta.height) and { width = meta.width, height = meta.height } or nil)
-      round.screenshot_details = round.screenshot_details or {}
-      if dims then
-        round.screenshot_size = dims
-        round.screenshot_details[#round.screenshot_details + 1] = { path = meta.path, width = dims.width, height = dims.height }
-      else
-        round.screenshot_details[#round.screenshot_details + 1] = { path = meta.path }
-      end
-    end
-    return ok
-  end
-
+-- 注入前确认 UI 根节点已生成子节点，避免冷启动面板未建好时点击空节点必败。
+local function wait_ui_root_ready(deps, exe, timeout_seconds, host)
+  local interval_ms = 200
+  local budget_s = math.min(math.max(tonumber(timeout_seconds) or 10, 0.2), 10)
+  local max_attempts = math.max(1, math.ceil(budget_s * 1000 / interval_ms))
+  local last
   for attempt = 1, max_attempts do
-    local page = host.query_log_markers(deps, exe, round.play_session, cursor)
-    if not page then
-      abort_reason = "日志 grep/游标查询返回非 0 或响应缺少有效游标"
-      break
-    end
-    cursor = page.cursor
-    round.log_match_count = (round.log_match_count or 0) + (page.match_count or #page.lines)
-    for _, line in ipairs(page.lines) do
-      if line:find("[TEST:BEGIN]", 1, true) then
-        if not begun then begun = true; begin_suite = line:match("%[TEST:BEGIN%]%s*([^%s]+)") end
-      elseif line:find("[TEST:GEOM]", 1, true) then
-        round.geom[#round.geom + 1] = line
-      elseif line:find("[TEST:FAIL]", 1, true) and begun then
-        fail_markers = fail_markers + 1
-      elseif line:find("[TEST:SCREENSHOT_REQUEST]", 1, true) and begun and not shot_error then
-        local label = line:match("%[TEST:SCREENSHOT_REQUEST%]%s*(.-)%s*$") or "checkpoint"
-        if label == "" then label = "checkpoint" end
-        if not captured_labels[label] then
-          captured_labels[label] = true
-          if not take_shot(label_prefix .. "-" .. label) then shot_error = "截图请求抓图失败（label=" .. label .. "）" end
-        end
-      elseif line:find("[TEST:END]", 1, true) and begun and not end_seen then
-        local end_suite, p_text, f_text = line:match("%[TEST:END%]%s*([^%s]+)%s*|%s*passed=(%d+)%s+failed=(%d+)")
-        if p_text and (not end_suite or not begin_suite or end_suite == begin_suite) then
-          end_seen = true
-          end_passed = tonumber(p_text) or 0
-          end_failed = tonumber(f_text) or 1
-        end
-      end
-    end
-    if shot_error then break end
-    if end_seen then break end
-    local trace_info, trace_err = host.read_trace(deps, exe, round.play_session)
-    if not trace_info then
-      abort_reason = "轮询期 log trace 失败：" .. tostring(trace_err)
-      break
-    end
-    round.summary.errorCount = trace_info.errorCount
-    round.summary.warningCount = trace_info.warningCount
-    if trace_info.error_unknown or trace_info.errorCount > 0 then
-      abort_reason = "运行期 log trace 出现错误（errorCount=" .. tostring(trace_info.errorCount) .. "）"
-      break
-    end
+    local res = host.exec_platform(deps, exe, "client", probes.UI_ROOT_READY_CODE)
+    last = res
+    if type(res) == "table" and res.ok == true then return true end
     if attempt < max_attempts then deps.sleep(interval_ms) end
   end
+  return false, last
+end
 
-  if end_seen then
-    round.passed = end_passed
-    round.failed = math.max(end_failed, fail_markers)
-    if #round.screenshots == 0 and not take_shot(label_prefix .. "-end") then
-      shot_error = "结束兜底截图未落盘"
+local function near_aspect(w, h, target)
+  if not w or not h or w <= 0 or h <= 0 then return false end
+  return math.abs((w / h) - target) <= 0.02
+end
+
+local function merge_annotated(target_list, source_list, round)
+  for _, item in ipairs(source_list or {}) do
+    local entry = {}
+    if type(item) == "table" then
+      for k, v in pairs(item) do entry[k] = v end
+    else
+      entry.message = tostring(item)
     end
-  else
-    round.passed = 0
-    round.failed = math.max(round.failed, 1)
-    if #round.screenshots == 0 and not shot_error then take_shot(label_prefix .. "-timeout") end
+    entry.viewport = round.viewport
+    entry.scene = round.scene
+    target_list[#target_list + 1] = entry
   end
-  round.assertions = { passed = round.passed, failed = round.failed }
-  round.failure_reason = shot_error or abort_reason
-    or (not end_seen and ("等待 " .. tostring(timeout_seconds) .. " 秒超时未见 [TEST:END]") or nil)
-    or (round.failed > 0 and ("断言失败 failed=" .. tostring(round.failed)) or nil)
-  return end_seen and round.failed == 0 and shot_error == nil and abort_reason == nil
 end
 
 local function merge_report(report, round)
@@ -281,6 +207,47 @@ local function merge_report(report, round)
   report.summary.warningCount = report.summary.warningCount + (round.summary.warningCount or 0)
   for _, line in ipairs(round.geom) do report.geom[#report.geom + 1] = line end
   for _, path in ipairs(round.screenshots) do report.screenshots[#report.screenshots + 1] = path end
+  merge_annotated(report.errors, round.errors, round)
+  merge_annotated(report.warnings, round.warnings, round)
+end
+
+local function check_a3_dimensions(deps, round, vp, shots)
+  round.screenshot_details = {}
+  local first_dims = nil
+  for _, shot in ipairs(shots or {}) do
+    local dims = png_dimensions(deps, shot.path)
+      or ((tonumber(shot.width) and tonumber(shot.height)) and { width = tonumber(shot.width), height = tonumber(shot.height) } or nil)
+    if dims then
+      round.screenshot_details[#round.screenshot_details + 1] = { path = shot.path, width = dims.width, height = dims.height }
+      if first_dims == nil then first_dims = dims end
+    else
+      round.screenshot_details[#round.screenshot_details + 1] = { path = shot.path }
+    end
+  end
+  if first_dims == nil then
+    return false, "未获取到截图 PNG 实测尺寸"
+  end
+  round.screenshot_size = { width = first_dims.width, height = first_dims.height }
+  local dev = round.device_resolution or {}
+  local cam = round.camera_viewport_size or {}
+  if vp.ratio == "Free" then
+    if math.abs(dev.width - vp.width) > 1 or math.abs(dev.height - vp.height) > 1 then
+      return false, string.format("A3 画幅不符：请求 %s，实测 device_resolution=%sx%s", vp.label, tostring(dev.width), tostring(dev.height))
+    end
+    if math.abs(cam.width - vp.width) > 2 or math.abs(cam.height - vp.height) > 2 then
+      return false, string.format("A3 相机视口与请求画幅不符：请求 %s，camera_viewport_size=%sx%s", vp.label, tostring(cam.width), tostring(cam.height))
+    end
+  else
+    if not near_aspect(dev.width, dev.height, 4 / 3) or not near_aspect(cam.width, cam.height, 4 / 3) then
+      return false, string.format("A3 画幅比例偏离 4x3：device=%sx%s camera=%sx%s", tostring(dev.width), tostring(dev.height), tostring(cam.width), tostring(cam.height))
+    end
+  end
+  if math.abs(first_dims.width - dev.width) > 2 or math.abs(first_dims.height - dev.height) > 2
+    or math.abs(first_dims.width - cam.width) > 2 or math.abs(first_dims.height - cam.height) > 2 then
+    return false, string.format("A3 截图 PNG 尺寸与运行时视口不一致：png=%sx%s device=%sx%s camera=%sx%s",
+      tostring(first_dims.width), tostring(first_dims.height), tostring(dev.width), tostring(dev.height), tostring(cam.width), tostring(cam.height))
+  end
+  return true
 end
 
 function M.run(deps, opts, host, ctx)
@@ -340,9 +307,9 @@ function M.run(deps, opts, host, ctx)
             round.startup_summary = { errorCount = round.summary.errorCount, warningCount = round.summary.warningCount }
             if not startup_logs_ok then
               round.error = "启动期 log trace 洁净检查未通过"
-              round.failed = 1
+              round.failed = math.max(round.failed, 1)
             else
-              local mode_ok = host.check_build_mode(deps, ctx.exe, opts, round)
+              local mode_ok, server_gm = host.check_build_mode(deps, ctx.exe, opts, round)
               local res_info, res_err = host.exec_platform(deps, ctx.exe, "client", host.resolution_code)
               if type(res_info) == "table" then
                 round.resolution = {
@@ -355,16 +322,42 @@ function M.run(deps, opts, host, ctx)
                 round.camera_viewport_size = round.resolution.camera_viewport
               end
               local script_path = root_path .. "/client/test/ui/" .. scene_name .. "_playtest.lua"
-              local script_ok
+              local script_ok, script_info
               if not mode_ok then
                 round.error = "双端构建开关或 --expect-mode 检查失败"
                 round.failed = math.max(round.failed, 1)
-              elseif not positive_pair(round.device_resolution or {}) then
-                round.error = "运行时设备分辨率读取失败：" .. tostring(res_err or res_info)
+              elseif server_gm == false and DEV_ONLY_SCENE[scene_name] then
+                round.error = "场景 " .. scene_name .. " 需要开发构建（GM_ENABLED=true），当前为生产构建，拒绝硬点不存在的 gm_* 控件"
+                round.failed = math.max(round.failed, 1)
+              elseif not positive_pair(round.device_resolution or {}) or not positive_pair(round.camera_viewport_size or {}) then
+                round.error = "运行时设备分辨率或相机视口读取失败：" .. tostring(res_err or res_info)
                 round.failed = math.max(round.failed, 1)
               else
-                script_ok = poll_scene_script(deps, ctx.exe, timeout_seconds, host, round, script_path, ctx.evidence_dir)
-                if not script_ok then round.error = round.failure_reason or "界面自测脚本未通过" end
+                local ui_ready, ui_detail = wait_ui_root_ready(deps, ctx.exe, timeout_seconds, host)
+                if not ui_ready then
+                  round.error = "注入前 UI 根/面板未就绪：" .. tostring(type(ui_detail) == "table" and ui_detail.reason or ui_detail)
+                  round.failed = math.max(round.failed, 1)
+                else
+                  script_ok, script_info = host.run_playtest_script(deps, ctx.exe, {
+                    script_path = script_path,
+                    session_id = session_id,
+                    expected_suite = SCENE_SUITE[scene_name],
+                    timeout_seconds = timeout_seconds,
+                    allow_warnings = opts.allow_warnings == true,
+                    report = round,
+                    evidence_dir = ctx.evidence_dir,
+                    fallback_end_label = vp.label .. "-" .. scene_name .. "-end",
+                    fallback_timeout_label = vp.label .. "-" .. scene_name .. "-timeout",
+                    skip_final_logs = true,
+                  })
+                  local a3_ok, a3_err = check_a3_dimensions(deps, round, vp, script_info and script_info.shots)
+                  if not script_ok then
+                    round.error = (script_info and script_info.failure_reason) or "界面自测脚本未通过"
+                  elseif not a3_ok then
+                    round.error = a3_err
+                  end
+                  if not script_ok or not a3_ok then round.failed = math.max(round.failed, 1) end
+                end
               end
             end
           end

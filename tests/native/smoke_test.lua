@@ -85,7 +85,7 @@ describe("实机试玩冒烟 smoke 快速门禁", function()
     assert.are.equal(1, count_exec(calls, "server"))
     assert.are.equal(1, #calls.traces)
     assert.are.equal("new-s", arg_value(calls.traces[1], "--play-session"))
-    assert.are.equal(1, calls.stops)
+    assert.are.equal(0, calls.stops, "默认 quick 档位向后兼容基线契约：只检不停")
     local logs = all_logs(calls)
     assert.is_truthy(logs:find("客户端挂载检查通过", 1, true), logs)
     assert.is_truthy(logs:find("实机试玩冒烟通过", 1, true), logs)
@@ -99,7 +99,7 @@ describe("实机试玩冒烟 smoke 快速门禁", function()
     assert.is_true(report.mode.client_gm_enabled)
   end)
 
-  it("--no-restart 在运行中不重启不停止并沿用当前会话，未运行时启动并在结束时停止", function()
+  it("默认 quick 始终只检不停：复用会话与本轮启动会话均不自动 play stop", function()
     local running_deps, running_calls = fake.make({
       initial_status = { in_game_runtime = true, editor_state = "playing", play_session = "reuse-s" },
     })
@@ -114,7 +114,11 @@ describe("实机试玩冒烟 smoke 快速门禁", function()
     })
     assert.are.equal(0, smoke.run(idle_deps, smoke.parse_args({ "--no-restart" })))
     assert.is_true(called_play(idle_calls, "start"))
-    assert.are.equal(1, idle_calls.stops)
+    assert.are.equal(0, idle_calls.stops, "quick 档即使由本轮启动也不在结束时自动停止")
+
+    local quick_deps, quick_calls = fake.make({})
+    assert.are.equal(0, smoke.run(quick_deps, smoke.parse_args({ "--tier", "quick", "--timeout", "5" })))
+    assert.are.equal(0, quick_calls.stops)
   end)
 
   it("客户端 view 或 input 任一未挂载时退出 1 且不进入 tick、模式与日志检查", function()
@@ -142,7 +146,7 @@ describe("实机试玩冒烟 smoke 快速门禁", function()
     local deps, calls = fake.make({ ticks = { 42, 42 } })
     assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
     assert.are.equal(0, #calls.traces)
-    assert.are.equal(1, calls.stops)
+    assert.are.equal(0, calls.stops)
   end)
 
   it("log trace 错误非零或查询非零退出码时退出 1", function()
@@ -211,14 +215,39 @@ describe("实机试玩冒烟 smoke 快速门禁", function()
     assert.are.equal(1, smoke.run(expect_dev_mismatch, { timeout = 5, expect_mode = "prod" }))
   end)
 
-  it("超时未进入 playing 时退出 1 并清理本轮启动的试玩", function()
+  it("quick 超时未进入 playing 时退出 1 且不自动 play stop（与基线一致）", function()
     local deps, calls = fake.make({
       initial_status = { in_game_runtime = false, editor_state = "idle", play_session = "old" },
       ready_status = { in_game_runtime = true, editor_state = "loading", play_session = "new" },
     })
     assert.are.equal(1, smoke.run(deps, { timeout = 2 }))
-    assert.are.equal(1, calls.stops)
+    assert.are.equal(0, calls.stops)
     assert.are.equal(0, #calls.traces)
+  end)
+
+  it("stop_play 闭环核实 idle/edit_mode：OUTCOME_UNKNOWN 后轮询确认，未真正退出则判失败", function()
+    local pass_pages = { {
+      matches = { "[TEST:BEGIN] core_live_playtest", "[TEST:END] core_live_playtest | passed=4 failed=0" },
+      cursor = { fileIdentity = "f", offset = 10 },
+    } }
+    local ok_unknown, ok_unknown_calls = fake.make({
+      stop_unknown = true, stop_unknown_completes = true, grep_pages = pass_pages,
+    })
+    assert.are.equal(0, smoke.run(ok_unknown, smoke.parse_args({ "--tier", "core", "--timeout", "5" })))
+    assert.are.equal(1, ok_unknown_calls.stops)
+    assert.is_true(report_of(ok_unknown_calls).stop_ok)
+
+    local stuck_unknown, stuck_unknown_calls = fake.make({
+      stop_unknown = true, grep_pages = pass_pages,
+    })
+    assert.are.equal(1, smoke.run(stuck_unknown, smoke.parse_args({ "--tier", "core", "--timeout", "2" })))
+    assert.is_false(report_of(stuck_unknown_calls).stop_ok)
+
+    local stuck_exit0, stuck_exit0_calls = fake.make({
+      stop_stuck_in_game = true, grep_pages = pass_pages,
+    })
+    assert.are.equal(1, smoke.run(stuck_exit0, smoke.parse_args({ "--tier", "core", "--timeout", "2" })))
+    assert.is_false(report_of(stuck_exit0_calls).stop_ok)
   end)
 
   it("play restart 命令显式携带至少 30 秒的 --timeout 预算", function()

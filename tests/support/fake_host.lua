@@ -146,11 +146,6 @@ function FakeHost:make_player(user_id)
   return player
 end
 
--- 从商品目录真源查询商品键对应的平台正式 RawId，供测试断言与假宿主商品表对齐。
-function FakeHost:goods_raw_id(product)
-  return GoodsCatalog.get_raw_id(product)
-end
-
 function FakeHost:add_player(player)
   return self.players_service:add_player(player)
 end

@@ -155,4 +155,65 @@ describe('smoke 发布复核：商品只读可达性与生产 GM 边界', functi
     assert.are.equal(1, smoke.run(deps_noop, { timeout = 5 }))
     assert.is_truthy(all_logs(calls_noop):find('朝向', 1, true))
   end)
+
+  it('商品 GetGoodsInfo 的 RawId 为 nil 也判失败（不再允许 nil 跳过核对）', function()
+    local missing_raw = {}
+    for _, e in ipairs(fake.GOODS_FIXTURE) do missing_raw[e.raw_id] = { RawId = e.raw_id, IsForSale = true } end
+    missing_raw['ayx0SFBQdmOAyYV8'] = { IsForSale = true }
+    local deps, calls = fake.make({ server_gm = true, goods = missing_raw })
+    assert.are.equal(1, smoke.run(deps, { release_check = true }))
+    assert.is_truthy(all_logs(calls):find('SNAKE_BODY', 1, true))
+    assert.is_truthy(all_logs(calls):find('RawId', 1, true))
+  end)
+
+  it('H1/C6：服务端运行容器存在同名 GM 开发通道节点时直接判失败', function()
+    local deps, calls = fake.make({ server_gm = false, client_gm = false, dev_channel_node_exists = true })
+    assert.are.equal(1, smoke.run(deps, { timeout = 5 }))
+    assert.is_truthy(all_logs(calls):find('snake_gm_dev', 1, true) or all_logs(calls):find('开发通道', 1, true))
+    local pr = report_of(calls).prod_boundary
+    assert.is_true(pr == nil or pr.ok ~= true)
+  end)
+
+  it('H1/C6：双路伪造使用合法 GM_COMMAND score.add 信封，监听器清理且区分开发通道异常类型', function()
+    local deps, calls = fake.make({ server_gm = false, client_gm = false })
+    assert.are.equal(0, smoke.run(deps, { timeout = 5 }))
+    for _, fire in ipairs(calls.remote_fires) do
+      local msg = Protocol.decode_payload(fire.payload)
+      assert.is_table(msg)
+      assert.are.equal('gm_command', msg.type)
+      assert.are.equal('score.add', msg.action)
+      assert.are.equal(5000, msg.value)
+      assert.are.equal(Protocol.CHANNELS.COMMAND, msg.channel)
+      assert.is_string(msg.request_id)
+    end
+    assert.is_true(#calls.message_listeners >= 1)
+    for _, entry in ipairs(calls.message_listeners) do
+      assert.is_true(entry.disposed, '临时 on_message 监听器验证结束后必须 dispose')
+    end
+
+    local generic_err = fake.make({ server_gm = false, client_gm = false, dev_fire_generic_error = true })
+    assert.are.equal(1, smoke.run(generic_err, { timeout = 5 }))
+
+    local unreg_err = fake.make({ server_gm = false, client_gm = false, dev_fire_unregistered_error = true })
+    assert.are.equal(0, smoke.run(unreg_err, { timeout = 5 }))
+  end)
+
+  it('H1/C6：生产误注册开发监听执行 score.add +5000、或仅收到 GM_INJECT 均判失败', function()
+    local misreg, mcalls = fake.make({ server_gm = false, client_gm = false, dev_channel_registered = true })
+    assert.are.equal(1, smoke.run(misreg, { timeout = 5 }))
+    assert.is_true(mcalls.forged_applied >= 1)
+    assert.is_truthy(all_logs(mcalls):find('伪造', 1, true) or all_logs(mcalls):find('score', 1, true))
+
+    local inject_only = fake.make({ server_gm = false, client_gm = false, force_gm_inject_on_forge = true })
+    assert.are.equal(1, smoke.run(inject_only, { timeout = 5 }))
+  end)
+
+  it('C5：朝向须朝目标显著收敛而非噪声抖动，限频桶 rate_limited 可重试恢复', function()
+    local noise, ncalls = fake.make({ server_gm = false, client_gm = false, turn_converge_fraction = 0.02 })
+    assert.are.equal(1, smoke.run(noise, { timeout = 5 }))
+    assert.is_truthy(all_logs(ncalls):find('朝向', 1, true))
+
+    local retry_ok = fake.make({ server_gm = false, client_gm = false, rate_limit_once = true })
+    assert.are.equal(0, smoke.run(retry_ok, { timeout = 5 }))
+  end)
 end)

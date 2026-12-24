@@ -21,6 +21,17 @@ local EXPECTED_PRODUCTS = {
   Mode.PARADISE_COIN,
 }
 
+-- 独立的 7 项正式 RawId 精确字面量真源：防止真源内部拼写或互换错误与真源自证同时全绿。
+local EXPECTED_RAW_IDS = {
+  [Upgrade.SNAKE_BODY] = "ayx0SFBQdmOAyYV8",
+  [Upgrade.SPEED] = "ayx0SVBQdmOAyYV9",
+  [Upgrade.SIZE] = "ayx0SlBQdmOAyYV+",
+  [Upgrade.MAGNET] = "ayx0S1BQdmOAyYV/",
+  [Upgrade.REVIVE_TIME_CARD] = "ayx0TFBQdmOAyYWA",
+  [Mode.KEEP_REVIVE] = "ayx0WlBQdmOAyYWG",
+  [Mode.PARADISE_COIN] = "ayx0W1BQdmOAyYWH",
+}
+
 local function is_upgrade(product)
   return Config.PERMANENT_UPGRADES[product] ~= nil
 end
@@ -60,6 +71,47 @@ describe("正式商品 RawId 单一真源契约", function()
     end
   end)
 
+  it("7 项正式 RawId 逐项等于独立字面量期望，真源拼写或键值互换立即失败", function()
+    for _, product in ipairs(EXPECTED_PRODUCTS) do
+      local expected = EXPECTED_RAW_IDS[product]
+      assert.is_string(expected)
+      assert.are.equal(expected, GoodsCatalog.get_raw_id(product), product)
+      assert.are.equal(expected, GoodsCatalog.raw_ids[product], product)
+    end
+    for _, entry in ipairs(GoodsCatalog.list()) do
+      assert.are.equal(EXPECTED_RAW_IDS[entry.product], entry.raw_id)
+    end
+  end)
+
+  it("只读代理 pairs state 不泄漏底表、next 不枚举原始键、物化表可与字面量真源比较", function()
+    local iter_fn, state = pairs(GoodsCatalog.raw_ids)
+    assert.is_function(iter_fn)
+    local materialized = {}
+    for k, v in iter_fn, state do
+      materialized[k] = v
+    end
+    assert.are.same(EXPECTED_RAW_IDS, materialized)
+
+    if state == nil then
+      assert.is_nil(state, "当前只读代理 __pairs 的 state 应为 nil")
+    elseif type(state) == "table" then
+      local before_keys = {}
+      for k in pairs(state) do before_keys[k] = true end
+      local ok_write = pcall(function() state.__probe_write_test = "x" end)
+      if ok_write then
+        assert.is_nil(state.__probe_write_test, "对 pairs state 普通赋值不得留下残留键")
+      end
+      for _, present in pairs(before_keys) do
+        assert.is_true(present)
+      end
+      assert.is_nil(materialized.__probe_write_test)
+      for k in pairs(state) do
+        assert.is_true(before_keys[k] == true, "pairs state 不得新增枚举键: " .. tostring(k))
+      end
+    end
+    assert.is_nil(next(GoodsCatalog.raw_ids))
+  end)
+
   it("只读映射拒绝外部篡改，list 返回独立副本", function()
     local sample_product = EXPECTED_PRODUCTS[1]
     local original_raw_id = GoodsCatalog.get_raw_id(sample_product)
@@ -88,9 +140,9 @@ describe("正式商品 RawId 单一真源契约", function()
 
   it("FakeHost 预注册全部 7 项商品且 RawId 与真源一致", function()
     local fake = FakeHost.new()
+    assert.is_nil(fake.goods_raw_id, "FakeHost 不再暴露 goods_raw_id 自证方法")
     for _, product in ipairs(EXPECTED_PRODUCTS) do
-      local raw_id = GoodsCatalog.get_raw_id(product)
-      assert.are.equal(raw_id, fake:goods_raw_id(product))
+      local raw_id = EXPECTED_RAW_IDS[product]
       local info = fake.commodity_service:GetGoodsInfo(raw_id)
       assert.is_not_nil(info, "FakeHost 未预注册商品: " .. product)
       assert.are.equal(raw_id, info.RawId)
@@ -154,8 +206,7 @@ describe("正式商品 RawId 单一真源契约", function()
           send(player, Message.CHOOSE_REVIVE, account_id .. "-revive", { mode = product })
         end
         assert.are.equal(before_prompts + 1, #commodity.prompt_calls, "商品未唤起支付面板: " .. product)
-        local expected_raw_id = GoodsCatalog.get_raw_id(product)
-        assert.are.equal(expected_raw_id, fake:goods_raw_id(product))
+        local expected_raw_id = EXPECTED_RAW_IDS[product]
         assert.are.equal(expected_raw_id, commodity.prompt_calls[#commodity.prompt_calls].raw_goods_id)
         seen = seen + 1
       end

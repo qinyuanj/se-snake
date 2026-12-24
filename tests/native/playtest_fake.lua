@@ -2,19 +2,14 @@
 local dkjson = require("dkjson")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local M = {}
 
-local GOODS_FIXTURE = {
-  { product = "SNAKE_BODY", raw_id = "ayx0SFBQdmOAyYV8" },
-  { product = "SPEED", raw_id = "ayx0SVBQdmOAyYV9" },
-  { product = "SIZE", raw_id = "ayx0SlBQdmOAyYV+" },
-  { product = "MAGNET", raw_id = "ayx0S1BQdmOAyYV/" },
-  { product = "REVIVE_TIME_CARD", raw_id = "ayx0TFBQdmOAyYWA" },
-  { product = "keep_revive", raw_id = "ayx0WlBQdmOAyYWG" },
-  { product = "paradise_coin", raw_id = "ayx0W1BQdmOAyYWH" },
-}
+-- 商品条目直接派生自单一真源列表，测试夹具不再维护第二份 RawId 字面量表。
+local GOODS_FIXTURE = GoodsCatalog.list()
 M.GOODS_FIXTURE = GOODS_FIXTURE
+
 
 local function copy_value(value)
   if type(value) ~= "table" then return value end
@@ -61,15 +56,7 @@ local function sandbox_require(state, platform, bootstrap)
       return { Bootstrap = bootstrap, Input = {} }
     end
     if name == "server.gate.goods_catalog" then
-      local catalog = {}
-      function catalog.list() return copy_value(GOODS_FIXTURE) end
-      function catalog.get_raw_id(product)
-        for _, entry in ipairs(GOODS_FIXTURE) do
-          if entry.product == product then return entry.raw_id end
-        end
-        return nil
-      end
-      return catalog
+      return GoodsCatalog
     end
     error("探针意外 require: " .. tostring(name))
   end
@@ -102,6 +89,7 @@ function M.make(state)
     files = {}, dirs = {}, shot_files = {}, goods_queries = {},
     pointer_calls = {}, pointer_events = {}, gm_actions = {}, removed = {},
     prompt_calls = 0, get_goods_calls = 0, forged_applied = 0, stops = 0, plays = 0,
+    message_listeners = {}, gm_inject_emitted = 0,
   }
   local ticks = state.ticks or { 10, 12 }
   local tick_reads = 0
@@ -128,7 +116,15 @@ function M.make(state)
   local sim_session = (state.initial_status and state.initial_status.play_session) or "ps-0"
   local session_counter = tonumber(tostring(sim_session):match("(%d+)$")) or 0
 
+  local message_listeners = {}
+  local function emit_to_client(message)
+    for _, entry in ipairs(message_listeners) do
+      if not entry.disposed then pcall(entry.fn, message) end
+    end
+  end
+
   local input_node = {}
+  input_node.advance = function() return true end
   input_node.select_color = function(self_or_idx, maybe_idx)
     local idx = type(self_or_idx) == "number" and self_or_idx or maybe_idx
     prod_state.has_snake = true
@@ -136,13 +132,26 @@ function M.make(state)
     prod_state.mode = "HUD"
     return true
   end
+  local rate_limit_budget = state.rate_limit_once and 1 or 0
   input_node.set_direction = function(self_or_x, a, b)
     local dx, dy
     if type(self_or_x) == "number" then dx, dy = self_or_x, a else dx, dy = a, b end
     calls.directions[#calls.directions + 1] = { dx = dx, dy = dy }
-    if state.normal_turn_works == false then return false, "rate_limited" end
+    if state.normal_turn_works == false or rate_limit_budget > 0 then
+      if rate_limit_budget > 0 then rate_limit_budget = rate_limit_budget - 1 end
+      return false, "rate_limited"
+    end
     if state.direction_noop ~= true and type(dx) == "number" and type(dy) == "number" then
-      prod_state.heading = math.atan(dy, dx)
+      local target = math.atan(dy, dx)
+      local frac = state.turn_converge_fraction or 1
+      if frac == 1 then
+        prod_state.heading = target
+      else
+        local diff = target - prod_state.heading
+        while diff > math.pi do diff = diff - 2 * math.pi end
+        while diff < -math.pi do diff = diff + 2 * math.pi end
+        prod_state.heading = prod_state.heading + diff * frac
+      end
     end
     return true
   end
@@ -206,12 +215,15 @@ function M.make(state)
       seen[n.Name] = true
       out[#out + 1] = n
     end
-    for name, n in pairs(node_by_name) do
-      if not seen[name] then out[#out + 1] = n end
+    if not state.empty_ui_root then
+      for name, n in pairs(node_by_name) do
+        if not seen[name] then out[#out + 1] = n end
+      end
     end
     table.sort(out, function(a, b) return tostring(a.Name) < tostring(b.Name) end)
     return out
   end
+  ui_root.GetChildren = function() return ui_root.GetDescendants() end
   ui_root.FindFirstChild = function(_, name)
     for _, n in ipairs(state.ui_nodes or {}) do
       if n.Name == name then return n end
@@ -271,8 +283,24 @@ function M.make(state)
     GetRootNode = function() refresh_nodes(); return ui_root end,
     GetDeviceResolution = function() return { x = view_w, y = view_h } end,
   }
+  local function gm_container_children()
+    if state.dev_channel_node_exists then return { { Name = Kernel.DevConfig.GM_CHANNEL or "snake_gm_dev" } } end
+    return {}
+  end
+  local gm_container = {
+    GetChildren = function() return gm_container_children() end,
+    FindFirstChild = function(_, name)
+      for _, child in ipairs(gm_container_children()) do
+        if child.Name == name then return child end
+      end
+      return nil
+    end,
+  }
   local game = {
     GetService = function(_, service_name)
+      if service_name == "ReplicatedStorage" or service_name == "ReplicatedFirst" or service_name == "ServerStorage" then
+        return gm_container
+      end
       if service_name == "CommodityService" then return commodity_service end
       if service_name == "GameViewService" then return game_view_service end
       if service_name == "CameraService" then
@@ -281,7 +309,7 @@ function M.make(state)
       end
       if service_name == "World" then
         current_camera.ViewportSize.x, current_camera.ViewportSize.y = view_w, view_h
-        return { CurrentCamera = current_camera }
+        return { CurrentCamera = current_camera, GetChildren = function() return {} end }
       end
       if service_name == "Players" then
         return { LocalPlayer = { PlayerGui = { EuiManager = eui_manager } } }
@@ -291,6 +319,17 @@ function M.make(state)
   }
 
   local bootstrap = {}
+  bootstrap.on_message = function(fn)
+    local entry = { fn = fn, disposed = false }
+    message_listeners[#message_listeners + 1] = entry
+    calls.message_listeners[#calls.message_listeners + 1] = entry
+    local handle = { disposed = false }
+    handle.dispose = function()
+      entry.disposed = true
+      handle.disposed = true
+    end
+    return handle
+  end
   bootstrap.view = function()
     view_calls = view_calls + 1
     if state.view_missing then return nil end
@@ -310,11 +349,12 @@ function M.make(state)
     local modes = prod_state.revive_remaining <= 0 and { "free", "paradise_coin", "keep_revive" } or {}
     local view_table = {
       local_entity_id = prod_state.has_snake and 101 or nil, snakes = snakes,
-      local_player = { revive = {
+      local_player = { entity_id = 101, account_id = "acc-local", revive = {
         remaining_ticks = prod_state.revive_remaining, total_ticks = prod_state.revive_total,
         available_modes = modes,
       } },
-      revive_waiting = prod_state.mode == "ReviveWaiting" and { { death_x_m = 2, death_y_m = 3 } } or {},
+      revive_waiting = prod_state.mode == "ReviveWaiting"
+        and { { entity_id = 101, account_id = "acc-local", death_x_m = 2, death_y_m = 3 } } or {},
     }
     return setmetatable(view_table, {
       __index = function(_, key)
@@ -342,6 +382,7 @@ function M.make(state)
     if type(fields) == "table" and fields.action == "score.set" then
       prod_state.score = fields.value or prod_state.score
     elseif type(fields) == "table" and fields.action == "immortal.on" then
+      if state.immortal_gm_fail then return false, "gm_immortal_failed" end
       prod_state.golden_ticks = math.floor((fields.value or 120) * 30)
     elseif type(fields) == "table" and fields.action == "quick.kill" and not state.pointer_kill_noop then
       prod_state.has_snake = false
@@ -353,6 +394,41 @@ function M.make(state)
     return true
   end
 
+  -- 与 server/gate/host.lua 对齐：主通道 is_gm=false 直接丢弃 GM_COMMAND；开发通道仅在注册监听时按白名单字段执行并回发 GM_INJECT。
+  local GM_ALLOWED = {
+    action = true, target_id = true, x_m = true, y_m = true,
+    pickup_kind = true, skill = true, value = true, text = true,
+    type = true, seq = true, version = true, channel = true, request_id = true,
+  }
+  local function apply_server_gm(message)
+    for key, _ in pairs(message) do
+      if not GM_ALLOWED[key] then return false end
+    end
+    local action = message.action
+    if type(action) ~= "string" or not action:match("^[A-Za-z0-9_%.-]+$") then return false end
+    if action == "score.add" or action == "score.delta" then
+      if type(message.value) ~= "number" then return false end
+      prod_state.score = prod_state.score + message.value
+    elseif action == "score.set" then
+      if type(message.value) ~= "number" then return false end
+      prod_state.score = message.value
+    elseif action == "immortal.on" then
+      prod_state.golden_ticks = math.floor((message.value or 10) * 30)
+    else
+      return false
+    end
+    calls.forged_applied = calls.forged_applied + 1
+    return true
+  end
+  local function emit_gm_inject(text)
+    calls.gm_inject_emitted = calls.gm_inject_emitted + 1
+    emit_to_client({
+      type = Protocol.MESSAGE_TYPES.EVENT,
+      channel = Protocol.CHANNELS.EVENT,
+      events = { { event_type = Protocol.EVENT_TYPES.GM_INJECT, text = text or "gm" } },
+    })
+  end
+
   local remote_event = {
     New = function(channel_name)
       if channel_name == Protocol.CHANNELS.COMMAND and state.remote_new_fail_main then
@@ -361,15 +437,35 @@ function M.make(state)
       local remote = { channel_name = channel_name, destroyed = false }
       remote.FireServer = function(_, payload)
         calls.remote_fires[#calls.remote_fires + 1] = { name = channel_name, payload = payload }
-        local decoded_ok, message = pcall(Protocol.decode_payload, payload)
         local on_main = channel_name == Protocol.CHANNELS.COMMAND
+        if not on_main then
+          if state.dev_fire_generic_error then error("remote fire permission/internal failure") end
+          if state.dev_fire_unregistered_error then error("channel not registered: snake_gm_dev") end
+        end
+        local decoded_ok, decoded = pcall(Protocol.decode_payload, payload)
+        local message = (decoded_ok and type(decoded) == "table") and decoded or nil
+        local dev_registered = state.server_gm == true
+        if state.dev_channel_registered ~= nil then dev_registered = state.dev_channel_registered end
         local mode = state.accept_forged_on or (state.accept_forged_gm == true and "both" or "none")
-        local should_apply = mode == "both" or (mode == "main" and on_main) or (mode == "dev" and not on_main)
-        if should_apply and decoded_ok and type(message) == "table" and message.type == "gm_command" then
-          if message.action == "score.set" and type(message.value) == "number" then
-            prod_state.score = message.value
-            calls.forged_applied = calls.forged_applied + 1
+        local forced = mode == "both" or (mode == "main" and on_main) or (mode == "dev" and not on_main)
+        local should_exec = false
+        if message ~= nil and message.type == "gm_command" then
+          if forced then
+            should_exec = true
+          elseif on_main then
+            -- host.lua:1274 主通道 is_gm=false 对 GM_COMMAND 直接 return，不进入 runtime 也不消耗 seq。
+            should_exec = state.prod_accepts_main_gm == true and message.channel == Protocol.CHANNELS.COMMAND
+          elseif dev_registered then
+            -- 开发通道回调 is_gm=true 时接受 GM_COMMAND 信封，但生产误注册监听即为失守。
+            should_exec = message.channel == Protocol.CHANNELS.COMMAND
           end
+        end
+        if should_exec and message ~= nil then
+          local applied = apply_server_gm(message)
+          if applied then emit_gm_inject("积分/属性已改写") end
+          if state.force_gm_inject_on_forge then emit_gm_inject("forced inject") end
+        elseif state.force_gm_inject_on_forge and message ~= nil and message.type == "gm_command" then
+          emit_gm_inject("forced inject")
         end
         return true
       end
@@ -427,6 +523,10 @@ function M.make(state)
       return state.pointer_probe_exit or 0, dkjson.encode(probe), ""
     elseif action == "click" then
       calls.pointer_events[#calls.pointer_events + 1] = { action = action, points = points, argv = argv }
+      if state.pointer_click_bad_json then return 0, "pointer click broken json", "" end
+      if state.pointer_click_fail or (state.pointer_free_click_fail and prod_state.mode == "ReviveWaiting") then
+        return 1, dkjson.encode({ ok = false, error = "SendInput click failed" }), ""
+      end
       if not state.pointer_click_noop then
         if prod_state.mode == "ReviveWaiting" and prod_state.revive_remaining <= 0 then
           prod_state.has_snake = true
@@ -468,6 +568,7 @@ function M.make(state)
       return 0, dkjson.encode({ ok = true, released = not no_release }), ""
     elseif action == "release" then
       calls.pointer_events[#calls.pointer_events + 1] = { action = action, argv = argv }
+      if state.pointer_release_fail then return 1, dkjson.encode({ ok = false, error = "release failed" }), "" end
       prod_state.knob_dx, prod_state.knob_dy = 0, 0
       prod_state.pointer_held = false
       if state.pointer_release_sticky then prod_state.knob_dx = joy.Size.x * 0.3 end
@@ -491,7 +592,14 @@ function M.make(state)
     repo_root = state.repo_root or "D:/fake/repo",
     ensure_dir = function(path) calls.dirs[#calls.dirs + 1] = path; return true end,
     write_file = function(path, body) calls.files[path] = body; return true end,
+    path_exists = function(path)
+      if state.existing_dirs and state.existing_dirs[path] then return true end
+      if calls.files[path .. "/report.json"] ~= nil then return true end
+      for _, d in ipairs(calls.dirs) do if d == path then return true end end
+      return false
+    end,
     read_file = function(path)
+      if calls.files[path] ~= nil then return calls.files[path] end
       if calls.shot_files[path] then
         local w, h = 1280, 720
         for _, argv in ipairs(calls.screenshots) do
@@ -510,6 +618,7 @@ function M.make(state)
       return body
     end,
     file_size = function(path)
+      if calls.files[path] ~= nil then return #calls.files[path] end
       if calls.shot_files[path] then return calls.shot_files[path] end
       if state.existing_sizes and state.existing_sizes[path] then return state.existing_sizes[path] end
       return nil
@@ -555,12 +664,27 @@ function M.make(state)
           value = state.initial_status
         end
         value = value or { in_game_runtime = true, editor_state = "playing", play_session = "ps-1" }
-        return 0, dkjson.encode(value), ""
+        local status_copy = {}
+        for k, v in pairs(value) do status_copy[k] = v end
+        if status_copy.edit_mode == nil then
+          status_copy.edit_mode = status_copy.in_game_runtime == false and status_copy.editor_state == "idle"
+        end
+        return 0, dkjson.encode(status_copy), ""
       end
       if has_arg(argv, "play") then
         if has_arg(argv, "stop") then
           calls.stops = calls.stops + 1
-          if not state.stop_exit and use_dynamic_play then
+          if state.stop_unknown then
+            if state.stop_unknown_completes and not state.stop_stuck_in_game then
+              sim_in_game = false
+              sim_editor_state = "idle"
+            end
+            return 1, dkjson.encode({
+              ok = false, outcome_certainty = "indeterminate",
+              error = { code = "OUTCOME_UNKNOWN", message = "stop timeout" },
+            }), ""
+          end
+          if not state.stop_exit and not state.stop_stuck_in_game and use_dynamic_play then
             sim_in_game = false
             sim_editor_state = "idle"
           end
