@@ -496,3 +496,75 @@ Write-Output ("cpu_ms=" + [math]::Round($cpuMs, 1) + ";wall_ms=" + $sw.ElapsedMi
     end
   end)
 end)
+
+describe("native 与 unit 专用测试车道分片契约", function()
+  it("native 与 unit 文件清单互不重叠，并集精确等于 full 文件全集", function()
+    local native_files, native_set = lane_file_oracle("native")
+    local unit_files, unit_set = lane_file_oracle("unit")
+    local full_files = lane_file_oracle("full")
+    assert.is_true(#native_files > 10 and #unit_files > 20)
+    for path in pairs(native_set) do
+      assert.is_nil(unit_set[path], "文件同时落入 native 与 unit: " .. path)
+      assert.is_nil(path:match("^tests/unit/snake/"), "native 混入单元测试: " .. path)
+    end
+    for path in pairs(unit_set) do
+      assert.matches("^tests/unit/snake/", path)
+    end
+    local union = {}
+    for _, f in ipairs(native_files) do union[#union + 1] = f end
+    for _, f in ipairs(unit_files) do union[#union + 1] = f end
+    table.sort(union)
+    assert.are.same(full_files, union)
+
+    for _, lane_files in ipairs({ native_files, unit_files }) do
+      local buckets = test.plan_global_shards(REPO, lane_files, 4)
+      local seen, bucket_union = {}, {}
+      for k = 1, 4 do
+        for _, f in ipairs(buckets[k].files) do
+          assert.is_nil(seen[f], "分桶重复包含文件: " .. f)
+          seen[f] = true
+          bucket_union[#bucket_union + 1] = f
+        end
+      end
+      table.sort(bucket_union)
+      assert.are.same(lane_files, bucket_union)
+    end
+  end)
+
+  it("CLI 支持 native 与 unit 车道，unit 4 路 --shard successes 之和等于本车道全量且不跑 native", function()
+    local hcode, hout = run_cli({ "--help" })
+    assert.are.equal(0, hcode, hout)
+    assert.matches("native", hout)
+    assert.matches("unit", hout)
+
+    -- 「缓存」同时命中 native 与 unit 的用例名，用于交叉验证两条车道互不串台。
+    local filter_args = { "--jobs", "2", "--no-cache", "--compact", "--", "--filter=缓存" }
+    local function run_filtered(lane, extra)
+      local args = { lane }
+      for _, a in ipairs(extra or {}) do args[#args + 1] = a end
+      for _, a in ipairs(filter_args) do args[#args + 1] = a end
+      local code, out = run_cli(args)
+      assert.are.equal(0, code, out)
+      local sum = summary_line(out)
+      assert.is_not_nil(sum, out)
+      local suc, fail, err, pend = sum:match("(%d+) succ[^ /]+ / (%d+) fail[^ /]+ / (%d+) err[^ /]+ / (%d+) pend[^ ]+")
+      assert.are.equal("0", fail)
+      assert.are.equal("0", err)
+      assert.are.equal("0", pend)
+      return tonumber(suc)
+    end
+
+    local unit_all = run_filtered("unit")
+    local native_all = run_filtered("native")
+    local fast_all = run_filtered("fast")
+    assert.is_true(unit_all > 0 and native_all > 0)
+    assert.is_true(native_all < fast_all, "native 车道不得混入 unit 用例")
+    assert.is_true(unit_all < fast_all, "unit 车道不得混入 native 用例")
+
+    local unit_shards_sum = 0
+    for k = 1, 4 do
+      unit_shards_sum = unit_shards_sum + run_filtered("unit", { "--shard", tostring(k) .. "/4" })
+    end
+    assert.are.equal(unit_all, unit_shards_sum)
+  end)
+end)
