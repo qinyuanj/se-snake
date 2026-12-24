@@ -1277,7 +1277,6 @@ function Purchase:_drain_account_work(node)
   end)
   if current_item ~= nil then
     self:_untrack_processing(account_id, current_item.pending)
-    current_item = nil
   end
   node.draining = false
   if self._disposed or (self._is_session_alive ~= nil and not self._is_session_alive()) then
