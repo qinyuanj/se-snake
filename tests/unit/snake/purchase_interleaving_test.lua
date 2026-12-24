@@ -690,7 +690,7 @@ describe("购买交错时序", function()
     fake:advance_time(TIMEOUT_S)
     assert.are.equal(1, #fake:outbound(Channel.SHOP))
 
-    buy(player, "third-3", Upgrade.BOOST)
+    buy(player, "third-3", Upgrade.MAGNET)
     assert.are.equal(2, #commodity.prompt_calls)
     local conflict = receipt_at(Channel.SHOP, 2)
     assert.are.equal("third-3", conflict.request_id)
