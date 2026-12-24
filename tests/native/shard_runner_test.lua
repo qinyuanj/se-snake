@@ -26,11 +26,12 @@ describe("tools.test 历史耗时权重基线与本地分桶", function()
       count = count + 1
     end
     assert.is_true(count >= 30, "基线慢文件数量不足 30: " .. tostring(count))
-    assert.are.equal(96475, test_weights["tests/unit/snake/host_persistence_test.lua"])
+    assert.is_nil(test_weights["tests/unit/snake/host_persistence_test.lua"])
+    assert.are.equal(15922, test_weights["tests/unit/snake/host_purchase_timeout_test.lua"])
   end)
 
   it("本地分桶权重优先取缓存有效 ms（含 timings_only），缺失时回退基线再回退字节数", function()
-    local slow = "tests/unit/snake/host_persistence_test.lua"
+    local slow = "tests/unit/snake/host_purchase_timeout_test.lua"
     fs.write_file(SANDBOX .. "/" .. slow, "-- 仅十个字节左右\n")
     local baseline_ms = test_weights[slow]
 
@@ -158,10 +159,10 @@ describe("tools.test 跨机确定性 --shard 分桶与公开 CLI", function()
     local dir_a = SANDBOX .. "/no-cache"
     local dir_b = SANDBOX .. "/poisoned-cache"
     local slow = {
-      "tests/unit/snake/host_persistence_test.lua",
       "tests/unit/snake/purchase_interleaving_test.lua",
       "tests/unit/snake/npc_test.lua",
-      "tests/unit/snake/real_engine_adapter_test.lua",
+      "tests/unit/snake/host_purchase_timeout_test.lua",
+      "tests/unit/snake/host_persistence_queue_test.lua",
     }
     local files = {}
     for _, f in ipairs(slow) do
@@ -171,10 +172,10 @@ describe("tools.test 跨机确定性 --shard 分桶与公开 CLI", function()
     end
     fs.write_file(dir_b .. "/.toolcache/test-cache.lua", [[
 return { files = {
-  ["tests/unit/snake/host_persistence_test.lua"] = { ms = 1 },
-  ["tests/unit/snake/purchase_interleaving_test.lua"] = { ms = 999999 },
-  ["tests/unit/snake/npc_test.lua"] = { ms = 1 },
-  ["tests/unit/snake/real_engine_adapter_test.lua"] = { ms = 1 },
+  ["tests/unit/snake/purchase_interleaving_test.lua"] = { ms = 1 },
+  ["tests/unit/snake/npc_test.lua"] = { ms = 999999 },
+  ["tests/unit/snake/host_purchase_timeout_test.lua"] = { ms = 1 },
+  ["tests/unit/snake/host_persistence_queue_test.lua"] = { ms = 1 },
 } }
 ]] .. "\n")
     local a = test.plan_global_shards(dir_a, files, 2)
