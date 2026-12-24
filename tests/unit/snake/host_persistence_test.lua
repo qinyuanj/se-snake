@@ -3,7 +3,6 @@ local HostTestHelpers = require("tests.support.host_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
-local GateHarness = require("tests.support.server_gate_harness")
 local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 
@@ -154,18 +153,162 @@ local function install_deferred_task_queue(fake)
   }
 end
 
+local function install_yielding_task(fake)
+  local suspended = {}
+  local base_spawn = fake.task_service.Spawn
+  fake.task_service.Spawn = function(_, fn)
+    local task = coroutine.create(fn)
+    local ok, label = coroutine.resume(task)
+    assert(ok, label)
+    if coroutine.status(task) == "suspended" then
+      local key = label or "default"
+      assert.is_nil(suspended[key])
+      suspended[key] = task
+    end
+    return true
+  end
+  local function resume(label)
+    local key = label or "default"
+    local task = assert(suspended[key])
+    local ok, err = coroutine.resume(task)
+    if coroutine.status(task) == "dead" then
+      suspended[key] = nil
+    end
+    assert(ok, err)
+    assert.are.equal("dead", coroutine.status(task))
+  end
+  local function close()
+    fake.task_service.Spawn = base_spawn
+    for key, task in pairs(suspended) do
+      coroutine.close(task)
+      suspended[key] = nil
+    end
+  end
+  return resume, close
+end
+
 describe("server.gate Host 持久化与商业化集成", function()
   local fake
+  local close_tasks
+  local original_gm_enabled
+
+  local function yielding_tasks()
+    local resume
+    resume, close_tasks = install_yielding_task(fake)
+    return resume
+  end
 
   before_each(function()
+    close_tasks = nil
+    original_gm_enabled = DevConfig.GM_ENABLED
     fake = FakeHost.new()
     fake:install()
   end)
 
   after_each(function()
     ServerApp.Host.dispose()
+    DevConfig.GM_ENABLED = original_gm_enabled
+    if close_tasks ~= nil then
+      close_tasks()
+    end
     fake:uninstall()
   end)
+
+  it("读档抛错重试耗尽后门控重载，快照同步余额、累计复活和五种永久等级", function()
+    local host = ServerApp.Host
+    local store = fake:account_store()
+    local levels = { SNAKE_BODY = 2, SPEED = 1, SIZE = 1, MAGNET = 1, REVIVE_TIME_CARD = 1 }
+    store.data["acc-1"] = make_account_record(73, 29, levels, 8, 0)
+    local resume = yielding_tasks()
+    store.get_failures = 4
+    store.on_call = function(op, key)
+      if op == "GetAsync" and key == "acc-1" then
+        store.on_call = nil
+        coroutine.yield()
+      end
+    end
+    assert.is_true(host.mount())
+    local player = fake:add_player(fake:make_player("acc-1"))
+    assert.are.equal("loading", host.get_account_status("acc-1"))
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 90, {
+      request_id = "while-loading",
+    }))
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.is_nil(assert(latest_snapshot_for(fake, player)).local_player)
+    resume()
+    assert.are.equal("load_failed", host.get_account_status("acc-1"))
+    assert.are.equal(4, count_store_calls(store, "GetAsync", "acc-1"))
+    local errors = host.get_account_errors().persistence
+    assert.are.equal(4, #errors)
+    for attempt, failure in ipairs(errors) do
+      assert.are.equal("get_async", failure.op)
+      assert.are.equal("acc-1", failure.account_id)
+      assert.are.equal("acc-1", failure.key)
+      assert.are.equal(attempt, failure.attempt)
+      assert.are.equal(4, failure.max_attempts)
+      assert.is_truthy(failure.error:find("simulated_get_error", 1, true))
+    end
+    errors[1].op = "changed"
+    assert.are.equal("get_async", host.get_account_errors().persistence[1].op)
+
+    spawn_board_player(fake, player)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal("loaded", host.get_account_status("acc-1"))
+    assert.are.equal(5, count_store_calls(store, "GetAsync", "acc-1"))
+    assert.are.equal(0, count_store_calls(store, "UpdateAsync", "acc-1"))
+    local local_player = assert(assert(latest_snapshot_for(fake, player)).local_player)
+    assert.are.equal(73, local_player.gold_beans)
+    assert.are.equal(29, local_player.paradise_coins)
+    assert.are.equal(8, local_player.lifetime_revive_count)
+    assert.are.same(levels, local_player.upgrades)
+    wait_until_revive_waiting(fake, player)
+    assert.are.equal(5, count_store_calls(store, "GetAsync", "acc-1"))
+    local waiting = assert(latest_snapshot_for(fake, player)).local_player.revive
+    assert.are.equal(Formulas.reviveWaitTicks(0, 1), waiting.total_ticks)
+    assert.is_true(waiting.total_ticks < Formulas.reviveWaitTicks(0, 0))
+  end)
+
+  for _, lifecycle in ipairs({ "离场重进", "销毁重挂", "同一纪元再重载" }) do
+    it("丢弃迟到成功的旧读档结果：" .. lifecycle, function()
+      local host = ServerApp.Host
+      local store = fake:account_store()
+      local resume = yielding_tasks()
+      local read = store.GetAsync
+      store.data["acc-1"] = make_account_record(7)
+      store.GetAsync = function(self, key)
+        local record = read(self, key)
+        if key == "acc-1" then
+          self.GetAsync = read
+          coroutine.yield()
+        end
+        return record
+      end
+      assert.is_true(host.mount())
+      local player = fake:add_player(fake:make_player("acc-1"))
+      assert.are.equal("loading", host.get_account_status("acc-1"))
+      store.data["acc-1"] = make_account_record(41, 0, { SNAKE_BODY = 2 })
+      if lifecycle == "离场重进" then
+        fake:remove_player(player)
+        player = fake:add_player(fake:make_player("acc-1"))
+      elseif lifecycle == "销毁重挂" then
+        assert.is_true(host.dispose())
+        assert.is_true(host.mount())
+      else
+        assert.is_true(host.load_account(player))
+      end
+      assert.are.equal("loaded", host.get_account_status("acc-1"))
+      resume()
+      assert.are.equal("loaded", host.get_account_status("acc-1"))
+      assert.are.equal(2, count_store_calls(store, "GetAsync", "acc-1"))
+      assert.are.equal(0, count_store_calls(store, "UpdateAsync", "acc-1"))
+      assert.are.same({}, host.get_account_errors().persistence)
+      spawn_board_player(fake, player)
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local local_player = assert(assert(latest_snapshot_for(fake, player)).local_player)
+      assert.are.equal(41, local_player.gold_beans)
+      assert.are.equal(2, local_player.upgrades.SNAKE_BODY)
+    end)
+  end
 
   it("经 FakeHost 完整打通 校验→面板扣费→持久化成功→回执 与 request_id 幂等", function()
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
@@ -681,6 +824,392 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.same({
       { rank = 1, account_id = "acc-1", value = 1 },
     }, message.entries)
+  end)
+
+  it("补写按键排序遇首错停下，离线成功项仍广播并复用原增量 ID", function()
+    local host = ServerApp.Host
+    local account_store = fake:account_store()
+    local store = fake:ordered_store("snake_revives")
+    local players = {}
+    assert.is_true(host.mount())
+    for _, id in ipairs({ "acc-c", "acc-b", "acc-a" }) do
+      account_store.data[id] = make_account_record(0, Config.REVIVE.PARADISE_COIN_REVIVE_PRICE)
+      local player = fake:make_player(id)
+      players[#players + 1] = player
+      spawn_board_player(fake, player)
+    end
+    wait_until_revive_waiting(fake, players)
+    for _, player in ipairs(players) do
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+        request_id = "retry-ordered-revive",
+        mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+      }))
+      fake.commodity_service:complete_purchase("paradise_coin_revive", 1, player)
+    end
+    store.set_failures = 12
+    fake:advance_time(FIXED_STEP_S)
+    local ids = {}
+    for _, player in ipairs(players) do
+      local id = player.UserId
+      local record = account_store.data[id]
+      assert.are.equal(1, record.lifetime_revive_count)
+      assert.are.equal(1, #record.processed_leaderboard_delta_order)
+      ids[id] = record.processed_leaderboard_delta_order[1]
+      assert.is_truthy(ids[id]:match("^ld:%d+:revives:%d+:" .. id:gsub("%-", "%%-") .. ":1$"))
+      assert.is_nil(store.data[id])
+    end
+    local errors = host.get_account_errors().persistence
+    assert.are.equal(12, #errors)
+    for index, failure in ipairs(errors) do
+      assert.are.equal("ordered_set_async", failure.op)
+      assert.are.equal(failure.account_id, failure.key)
+      assert.are.equal((index - 1) % 4 + 1, failure.attempt)
+      assert.are.equal(4, failure.max_attempts)
+      assert.is_truthy(failure.error:find("simulated_set_error", 1, true))
+    end
+
+    fake:remove_player(players[3])
+    local calls = {}
+    account_store.on_call = function(op, key)
+      if op == "UpdateAsync" and key ~= LEADERBOARD_META_KEY then
+        calls[#calls + 1] = key
+        if key == "acc-b" then
+          error("update-retry-failure")
+        end
+      end
+    end
+    local ok, err = host.retry_pending_leaderboards()
+    assert.is_false(ok)
+    assert.is_truthy(err:find("update-retry-failure", 1, true))
+    assert.are.same({ "acc-a", "acc-b", "acc-b", "acc-b", "acc-b" }, calls)
+    assert.are.equal(1, store.data["acc-a"])
+    assert.is_nil(store.data["acc-b"])
+    assert.is_nil(store.data["acc-c"])
+    local broadcasts = leaderboard_broadcasts(fake, REVIVES_BOARD)
+    assert.are.equal(1, #broadcasts)
+    assert.are.equal(1, broadcasts[1].data_version)
+    assert.are.same({ { rank = 1, account_id = "acc-a", value = 1 } }, broadcasts[1].entries)
+    local update_error = host.get_account_errors().persistence[16]
+    assert.are.equal("update_async", update_error.op)
+    assert.are.equal("acc-b", update_error.account_id)
+    assert.are.equal("acc-b", update_error.key)
+    assert.are.equal(4, update_error.attempt)
+    assert.are.equal(4, update_error.max_attempts)
+    assert.is_truthy(update_error.error:find("update-retry-failure", 1, true))
+
+    local before = assert(latest_snapshot_for(fake, players[1])).tick
+    account_store.on_call = nil
+    assert.is_true(host.retry_pending_leaderboards())
+    local retry_calls = count_store_calls(account_store, "UpdateAsync")
+    assert.is_true(host.retry_pending_leaderboards())
+    assert.are.equal(retry_calls, count_store_calls(account_store, "UpdateAsync"))
+    fake:advance_time(host.LEADERBOARD.REFRESH_COOLDOWN_S + SNAPSHOT_STEP_S)
+    assert.is_true(assert(latest_snapshot_for(fake, players[1])).tick > before)
+    for id, delta_id in pairs(ids) do
+      assert.are.equal(1, account_store.data[id].lifetime_revive_count)
+      assert.are.same({ delta_id }, account_store.data[id].processed_leaderboard_delta_order)
+      assert.are.equal(1, store.data[id])
+    end
+    broadcasts = leaderboard_broadcasts(fake, REVIVES_BOARD)
+    assert.are.equal(2, #broadcasts)
+    assert.are.equal(3, broadcasts[2].data_version)
+    assert.are.equal(3, #broadcasts[2].entries)
+  end)
+
+  local function prepare_paid_revives(ids)
+    local store = fake:account_store()
+    local players = {}
+    local gm_enabled = DevConfig.GM_ENABLED
+    DevConfig.GM_ENABLED = true
+    local mounted, err = ServerApp.Host.mount()
+    assert.is_true(mounted, err)
+    for index, id in ipairs(ids) do
+      local player = fake:make_player(id)
+      players[index] = player
+      store.data[id] = make_account_record(0, Config.REVIVE.PARADISE_COIN_REVIVE_PRICE)
+      spawn_board_player(fake, player)
+    end
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local gm = fake:remote(DevConfig.GM_CHANNEL)
+    for _, player in ipairs(players) do
+      local message = assert(Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 1, {
+        request_id = "keeper-quick-kill", action = "quick.kill",
+      }))
+      gm.OnServerEvent:Fire(player, assert(Protocol.encode(message)))
+    end
+    fake:advance_time(SNAPSHOT_STEP_S)
+    DevConfig.GM_ENABLED = gm_enabled
+    for _, player in ipairs(players) do
+      assert.is_not_nil(assert(latest_snapshot_for(fake, player)).local_player.revive)
+    end
+    return store, players
+  end
+
+  local function choose_paid_revive(player)
+    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+      request_id = "keeper-paid-revive",
+      mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+    }))
+    fake.commodity_service:complete_purchase("paradise_coin_revive", 1, player)
+  end
+
+  it("前序写入让出期间另一账号重载，排队增量恢复后恰好入账一次", function()
+    local host = ServerApp.Host
+    local store, players = prepare_paid_revives({ "acc-1", "acc-2" })
+    local projection = fake:ordered_store("snake_revives")
+    local resume = yielding_tasks()
+    store.on_call = function(op, key)
+      if op == "UpdateAsync" and key == "acc-1" then
+        coroutine.yield("write")
+      elseif op == "GetAsync" and key == "acc-2" then
+        coroutine.yield("read")
+      end
+    end
+    choose_paid_revive(players[1])
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, count_store_calls(store, "UpdateAsync", "acc-1"))
+    choose_paid_revive(players[2])
+    fake:advance_time(FIXED_STEP_S)
+    assert.is_true(host.load_account(players[2]))
+    assert.are.equal("loading", host.get_account_status("acc-2"))
+
+    resume("write")
+    assert.are.equal(1, projection.data["acc-1"])
+    assert.are.equal(0, count_store_calls(store, "UpdateAsync", "acc-2"))
+    assert.are.equal(0, store.data["acc-2"].lifetime_revive_count)
+    resume("read")
+    assert.are.equal("loaded", host.get_account_status("acc-2"))
+    assert.are.equal(2, count_store_calls(store, "GetAsync", "acc-2"))
+    assert.are.equal(1, store.data["acc-2"].lifetime_revive_count)
+    assert.are.equal(1, #store.data["acc-2"].processed_leaderboard_delta_order)
+    assert.are.equal(1, projection.data["acc-2"])
+    assert.is_true(host.retry_pending_leaderboards())
+    assert.are.equal(1, count_store_calls(store, "UpdateAsync", "acc-2"))
+  end)
+
+  it("源写 transform 前离场，运维补写仍不得恢复旧增量", function()
+    local host = ServerApp.Host
+    local store, players = prepare_paid_revives({ "acc-1" })
+    local projection = fake:ordered_store("snake_revives")
+    local resume = yielding_tasks()
+    store.on_call = function(op, key)
+      if op == "UpdateAsync" and key == "acc-1" then
+        store.on_call = nil
+        coroutine.yield()
+      end
+    end
+    choose_paid_revive(players[1])
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, count_store_calls(store, "UpdateAsync", "acc-1"))
+    fake:remove_player(players[1])
+    resume()
+    local replacement = fake:add_player(fake:make_player("acc-1"))
+    assert.is_true(host.load_account(replacement))
+    assert.is_true(host.retry_pending_leaderboards())
+    assert.are.equal(1, count_store_calls(store, "UpdateAsync", "acc-1"))
+    assert.are.equal(0, store.data["acc-1"].lifetime_revive_count)
+    assert.is_nil(projection.data["acc-1"])
+    assert.are.equal(0, count_store_calls(store, "UpdateAsync", LEADERBOARD_META_KEY))
+  end)
+
+  it("同纪元重载后旧源写迟到，重进快照仍保持新余额与等级", function()
+    local host = ServerApp.Host
+    local store, players = prepare_paid_revives({ "acc-1" })
+    local projection = fake:ordered_store("snake_revives")
+    local resume = yielding_tasks()
+    local update = store.UpdateAsync
+    store.UpdateAsync = function(self, key, transform)
+      local result = update(self, key, transform)
+      if key == "acc-1" then
+        self.UpdateAsync = update
+        coroutine.yield()
+      end
+      return result
+    end
+    choose_paid_revive(players[1])
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(1, store.data["acc-1"].lifetime_revive_count)
+    store.data["acc-1"].gold_beans = 47
+    store.data["acc-1"].permanent_levels.SNAKE_BODY = 2
+    assert.is_true(host.load_account(players[1]))
+    assert.are.equal(2, count_store_calls(store, "GetAsync", "acc-1"))
+    resume()
+    assert.are.equal(1, projection.data["acc-1"])
+    fake:remove_player(players[1])
+    local replacement = fake:make_player("acc-1")
+    spawn_board_player(fake, replacement)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local snapshot = assert(assert(latest_snapshot_for(fake, replacement)).local_player)
+    assert.are.equal(2, count_store_calls(store, "GetAsync", "acc-1"))
+    assert.are.equal(47, snapshot.gold_beans)
+    assert.are.equal(2, snapshot.upgrades.SNAKE_BODY)
+    assert.are.equal(1, snapshot.lifetime_revive_count)
+  end)
+
+  it("榜单任务 Spawn 派发失败可查询，运维恢复后原增量恰好写入一次", function()
+    local host = ServerApp.Host
+    local store, players = prepare_paid_revives({ "acc-1" })
+    local projection = fake:ordered_store("snake_revives")
+    choose_paid_revive(players[1])
+    local spawn = fake.task_service.Spawn
+    fake.task_service.Spawn = function() error("simulated_spawn_failure") end
+    fake:advance_time(FIXED_STEP_S)
+    assert.are.equal(0, count_store_calls(store, "UpdateAsync", "acc-1"))
+    local errors = host.get_account_errors().persistence
+    assert.are.equal(1, #errors)
+    local failure = errors[1]
+    assert.are.equal("leaderboard_spawn", failure.op)
+    assert.are.equal("acc-1", failure.account_id)
+    assert.are.equal("host_task_failed", failure.error)
+    assert.are.equal(1, failure.attempt)
+    assert.are.equal(1, failure.max_attempts)
+    assert.is_truthy(failure.key:match("^ld:%d+:revives:%d+:acc%-1:1$"))
+
+    fake.task_service.Spawn = spawn
+    assert.is_true(host.retry_pending_leaderboards())
+    assert.is_true(host.retry_pending_leaderboards())
+    assert.are.equal(1, count_store_calls(store, "UpdateAsync", "acc-1"))
+    assert.are.same({ failure.key }, store.data["acc-1"].processed_leaderboard_delta_order)
+    assert.are.equal(1, store.data["acc-1"].lifetime_revive_count)
+    assert.are.equal(1, projection.data["acc-1"])
+  end)
+
+  it("快照回调重入重载和补写，数据面结束前不派发榜单写入", function()
+    local host = ServerApp.Host
+    local store, players = prepare_paid_revives({ "acc-1" })
+    local projection = fake:ordered_store("snake_revives")
+    choose_paid_revive(players[1])
+    local snapshots = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local send = snapshots.FireClient
+    local observed
+    local spawn_depth, max_spawn_depth = 0, 0
+    local spawn = fake.task_service.Spawn
+    fake.task_service.Spawn = function(self, work)
+      spawn_depth = spawn_depth + 1
+      max_spawn_depth = math.max(max_spawn_depth, spawn_depth)
+      local result = spawn(self, work)
+      spawn_depth = spawn_depth - 1
+      return result
+    end
+    snapshots.FireClient = function(self, player, payload)
+      snapshots.FireClient = send
+      send(self, player, payload)
+      local loaded = host.load_account(player)
+      local retried = host.retry_pending_leaderboards()
+      observed = {
+        loaded, retried, count_store_calls(store, "GetAsync", "acc-1"),
+        count_store_calls(store, "UpdateAsync", "acc-1"),
+      }
+    end
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.same({ true, true, 1, 0 }, observed)
+    assert.are.equal(2, count_store_calls(store, "GetAsync", "acc-1"))
+    assert.are.equal(1, count_store_calls(store, "UpdateAsync", "acc-1"))
+    assert.are.equal(1, projection.data["acc-1"])
+    assert.are.equal(1, max_spawn_depth)
+  end)
+
+  it("接入连接重入首次命令，所有档案读取均处于宿主 Task 内", function()
+    local host = ServerApp.Host
+    local store = fake:account_store()
+    local first, second = fake:make_player("acc-1"), fake:make_player("acc-2")
+    store.data["acc-2"] = make_account_record(71, 12, { SNAKE_BODY = 2 }, 4)
+    local reads = {}
+    store.on_call = function(op, key)
+      if op == "GetAsync" and key ~= LEADERBOARD_META_KEY then
+        reads[#reads + 1] = { key, fake.task_service.depth > 0 }
+      end
+    end
+    local connect = first.LoseClient.Connect
+    first.LoseClient.Connect = function(self, callback)
+      local connection = connect(self, callback)
+      send_command_as(fake, second, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
+        request_id = "connect-enter",
+      }))
+      send_command_as(fake, second, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
+        request_id = "connect-color", color_index = 3,
+      }))
+      return connection
+    end
+    assert.is_true(host.mount())
+    spawn_board_player(fake, first)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    assert.are.equal("loaded", host.get_account_status("acc-2"))
+    assert.are.equal(2, #reads)
+    assert.are.same({ ["acc-1"] = true, ["acc-2"] = true }, {
+      [reads[1][1]] = reads[1][2], [reads[2][1]] = reads[2][2],
+    })
+    local snapshot = assert(latest_snapshot_for(fake, second))
+    assert.are.equal(3, assert(find_snake_by_account(snapshot, "acc-2")).color_index)
+    local local_player = assert(snapshot.local_player)
+    assert.are.equal(71, local_player.gold_beans)
+    assert.are.equal(12, local_player.paradise_coins)
+    assert.are.equal(4, local_player.lifetime_revive_count)
+    assert.are.equal(2, local_player.upgrades.SNAKE_BODY)
+  end)
+
+  it("源写已提交后顶号，补写只恢复投影和版本且同批在线增量正常入账", function()
+    local host = ServerApp.Host
+    local account_store = fake:account_store()
+    local store = fake:ordered_store("snake_revives")
+    local first = fake:make_player("acc-1")
+    local second = fake:make_player("acc-2")
+    local players = { first, second }
+    assert.is_true(host.mount())
+    for _, player in ipairs(players) do
+      account_store.data[player.UserId] = make_account_record(0, Config.REVIVE.PARADISE_COIN_REVIVE_PRICE)
+      spawn_board_player(fake, player)
+    end
+    wait_until_revive_waiting(fake, players)
+    for _, player in ipairs(players) do
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+        request_id = "stale-write-revive",
+        mode = Protocol.REVIVE_MODES.PARADISE_COIN,
+      }))
+      fake.commodity_service:complete_purchase("paradise_coin_revive", 1, player)
+    end
+    local resume = yielding_tasks()
+    local update = account_store.UpdateAsync
+    local suspended_id
+    account_store.UpdateAsync = function(self, key, transform)
+      local record = update(self, key, transform)
+      if key ~= LEADERBOARD_META_KEY then
+        self.UpdateAsync = update
+        suspended_id = key
+        coroutine.yield()
+      end
+      return record
+    end
+    fake:advance_time(FIXED_STEP_S)
+    assert.is_not_nil(suspended_id)
+    local other_id = suspended_id == "acc-1" and "acc-2" or "acc-1"
+    assert.are.equal(1, account_store.data[suspended_id].lifetime_revive_count)
+    assert.are.equal(0, account_store.data[other_id].lifetime_revive_count)
+
+    local replacement = fake:make_player(suspended_id)
+    account_store.data[suspended_id].gold_beans = 47
+    fake:add_player(replacement)
+    assert.is_true(host.load_account(replacement))
+    assert.are.equal("loaded", host.get_account_status(suspended_id))
+    resume()
+    assert.is_nil(store.data[suspended_id])
+    assert.are.equal(1, store.data[other_id])
+    local broadcasts = leaderboard_broadcasts(fake, REVIVES_BOARD)
+    assert.are.equal(1, #broadcasts)
+    assert.are.equal(1, broadcasts[1].data_version)
+    assert.are.same({ { rank = 1, account_id = other_id, value = 1 } }, broadcasts[1].entries)
+    spawn_board_player(fake, replacement)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local player = assert(assert(latest_snapshot_for(fake, replacement)).local_player)
+    assert.are.equal(47, player.gold_beans)
+    assert.are.equal(1, player.lifetime_revive_count)
+    assert.is_true(host.retry_pending_leaderboards())
+    assert.are.equal(1, store.data[suspended_id])
+    assert.are.equal(1, account_store.data[suspended_id].lifetime_revive_count)
+    assert.are.equal(1, #account_store.data[suspended_id].processed_leaderboard_delta_order)
+    local ok, refreshed = host.refresh_leaderboard(REVIVES_BOARD)
+    assert.is_true(ok)
+    assert.are.equal(2, assert(refreshed).data_version)
   end)
 
   it("经 Host 永久强化写入后超时重试，玩家已复活仍同步已提交等级", function()
@@ -1618,58 +2147,6 @@ describe("server.gate Host 持久化与商业化集成", function()
     assert.are.same({ rank = 1, account_id = "external", value = 9 }, force_message.entries[1])
     assert.are.equal(4, #leaderboard_broadcasts(fake, board))
     assert.are.equal(4, count_store_calls(store, "GetSortedAsync") - read_start)
-  end)
-end)
-
-describe("AccountTransactions owner 端口契约", function()
-  it("已 LOADED 但上下文同步失败时不重读档且可重试，就绪后缓存同步结果", function()
-    local status = "loaded"
-    local load_calls = 0
-    local sync_calls = 0
-    local sync_ok = false
-    local transactions = GateHarness.Transactions.Account.new({
-      persistence = {
-        get_status = function()
-          return status
-        end,
-        load_account = function()
-          load_calls = load_calls + 1
-          status = "loaded"
-          return true, {}, nil
-        end,
-        get_account_context = function()
-          return { gold_beans = 7, permanent_levels = { SNAKE_BODY = 1 } }
-        end,
-      },
-      arena = {
-        sync_account_context = function(_, account_id, context)
-          assert.are.equal("acc-sync", account_id)
-          assert.are.equal(7, context.gold_beans)
-          sync_calls = sync_calls + 1
-          return sync_ok, sync_ok and nil or "context_sync_failed"
-        end,
-      },
-    })
-
-    local ready, err = transactions:ensure_ready("acc-sync")
-    assert.is_false(ready)
-    assert.are.equal("context_sync_failed", err)
-    assert.are.equal("loaded", status)
-    assert.are.equal(1, sync_calls)
-    assert.are.equal(0, load_calls)
-
-    ready, err = transactions:ensure_ready("acc-sync")
-    assert.is_false(ready)
-    assert.are.equal("context_sync_failed", err)
-    assert.are.equal(2, sync_calls)
-    assert.are.equal(0, load_calls)
-
-    sync_ok = true
-    assert.is_true(transactions:ensure_ready("acc-sync"))
-    assert.are.equal(3, sync_calls)
-    assert.are.equal(0, load_calls)
-    assert.is_true(transactions:ensure_ready("acc-sync"))
-    assert.are.equal(3, sync_calls)
   end)
 end)
 

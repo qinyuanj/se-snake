@@ -76,7 +76,10 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@class ServerHostSession
 ---@field runtime SnakeRuntime
 ---@field persistence SnakePersistence
----@field account_transactions table
+---@field account_transactions SnakeAccountTransactions
+---@field leaderboard_transactions SnakeLeaderboardTransactions
+---@field transaction_ports SnakeTransactionPorts
+---@field account_generations table<string, integer>
 ---@field purchase SnakePurchaseOrchestrator
 ---@field task_service any
 ---@field players table<string, ServerPlayerEpoch>
@@ -89,10 +92,12 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@field tree SpokeTreeInstance?
 ---@field ports any
 ---@field control_queue fun()[]
+---@field deferred_tasks fun()[]
 ---@field pending_joins table<string, ServerJoinIntent>
 ---@field initial_joins ServerJoinIntent[]?
 ---@field control_ready boolean
----@field flushing boolean
+---@field flushing thread?
+---@field dispatching boolean
 ---@field in_frame boolean
 ---@field pending_delta_s number
 ---@field attaching integer
@@ -109,6 +114,7 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@field ready boolean
 ---@field connections any[]
 ---@field is_current fun(): boolean
+---@field account SnakeAccountGate
 
 ---@class ServerJoinIntent
 ---@field account_id string
@@ -218,29 +224,55 @@ end
 
 local function flush_control(session)
   local tree = session.tree
-  if tree == nil or active_session ~= session or session.flushing or session.in_frame
-    or session.attaching > 0 or not tree:has_pending() then
+  local owner = session.flushing
+  if tree == nil or not session_alive(session) or session.in_frame or session.attaching > 0
+    or (owner ~= nil and (not session.dispatching or coroutine.status(owner) ~= "suspended"))
+    or (not tree:has_pending() and #session.deferred_tasks == 0) then
     return
   end
-  session.flushing = true
-  local ok, err = pcall(tree.flush, tree)
-  if tree.fault ~= nil or not ok then
-    report_control_error(tree.fault or err)
+  local thread = coroutine.running()
+  session.flushing = thread
+  session.dispatching = false
+  while session_alive(session) do
+    if tree:has_pending() then
+      local ok, err = pcall(tree.flush, tree)
+      if tree.fault ~= nil or not ok then
+        report_control_error(tree.fault or err)
+        break
+      end
+    end
+    if session.control_ready and active_session == session then
+      session.control_ready = false
+      drain_control(session)
+    end
+    local tasks = session.deferred_tasks
+    if #tasks > 0 then
+      session.deferred_tasks = {}
+      for index = 1, #tasks do
+        if not session_alive(session) then
+          break
+        end
+        session.dispatching = true
+        local ok, err = pcall(tasks[index])
+        session.flushing = thread
+        session.dispatching = false
+        if not ok then
+          report_control_error(err)
+        end
+      end
+    end
+    if not tree:has_pending() and #session.deferred_tasks == 0 then
+      break
+    end
   end
-  if session.control_ready then
-    session.control_ready = false
-    drain_control(session)
-  end
-  session.flushing = false
+  session.flushing = nil
 end
 
 local function enqueue_control(session, fn)
   local queue = session.control_queue
   queue[#queue + 1] = fn
-  if not session.flushing then
-    session.ports:request_tick()
-    flush_control(session)
-  end
+  session.ports:request_tick()
+  flush_control(session)
 end
 
 local function spawn_task(session, fn)
@@ -774,6 +806,7 @@ local function revoke_player(session, epoch, offline)
   end
   session.purchase:cancel_pending(account_id)
   session.persistence:cancel_load(account_id)
+  session.persistence:discard_waiting_leaderboard_deltas(account_id)
   for _, state in pairs(session.leaderboards) do
     state.waiting[account_id] = nil
   end
@@ -913,6 +946,9 @@ end
 local PlayerEpoch = Spoke.Epoch.extend("OnlinePlayer", {
   auto_arm_tick_after_init = false,
   init = function(epoch, builder)
+    epoch.account = epoch.session.account_transactions:bind(
+      builder, epoch.account_id, epoch.is_current, epoch.session.transaction_ports
+    )
     builder:on_cleanup(function()
       revoke_player(epoch.session, epoch, true)
     end)
@@ -1028,6 +1064,7 @@ local function attach_player(session, intent)
   epoch.is_current = function()
     return epoch.ready and owns_player(session, epoch)
   end
+  session.account_generations[account_id] = (session.account_generations[account_id] or 0) + 1
   session.players[account_id] = epoch
   session.player_objects[player] = epoch
   session.player_order[#session.player_order + 1] = account_id
@@ -1118,23 +1155,14 @@ local function collect_online_players(online_players)
   return result
 end
 
-local function reload_player(session, epoch)
-  return run_spawned(session, function()
-    if not epoch.is_current() then
-      return false, "player_offline"
-    end
-    return session.account_transactions:reload(epoch.account_id, epoch.is_current)
-  end)
-end
-
 ---@param intent ServerJoinIntent
 local function join_player(session, intent)
   local epoch, err = attach_player(session, intent)
   if epoch == nil then
     return err == "player_offline", err
   end
-  if epoch.is_current() and session.account_transactions:needs_load(intent.account_id) then
-    local _, load_err = reload_player(session, epoch)
+  if session.tree ~= nil and epoch.is_current() and epoch.account.needs_load() then
+    local _, load_err = epoch.account.reload()
     if load_err == "host_task_failed" then
       return false, load_err
     end
@@ -1263,25 +1291,35 @@ local function connect_session_signals(session, builder, added, removing, comman
     local called, epoch = pcall(command_player, session, player)
     session.attaching = session.attaching - 1
     flush_control(session)
-    if not called or epoch == nil or not epoch.is_current() then
+    if not called or epoch == nil or not owns_player(session, epoch) then
       return
     end
-    run_spawned(session, function()
+    local function apply_command()
       if not epoch.is_current() then
         return false, "player_offline"
       end
       if gm_fields ~= nil then
         return submit_gm_payload(session, epoch.account_id, gm_fields)
       end
-      local ready, err = session.account_transactions:ensure_ready(epoch.account_id, epoch.is_current)
-      if not ready then
-        return false, err
-      end
-      if not epoch.is_current() then
-        return false, "player_offline"
-      end
       return session.runtime:receive_command(epoch.account_id, message)
-    end)
+    end
+    local function run_command()
+      return run_spawned(session, function()
+        if not epoch.is_current() then
+          return false, "player_offline"
+        end
+        if gm_fields ~= nil then
+          return apply_command()
+        end
+        return epoch.account.when_ready(apply_command)
+      end)
+    end
+    if not epoch.ready then
+      local tasks = session.deferred_tasks
+      tasks[#tasks + 1] = run_command
+    else
+      run_command()
+    end
   end
 
   return track_connect(builder, added, on_player_added)
@@ -1374,6 +1412,25 @@ local function init_session(session, builder)
   }))
   session.persistence = persistence
   session.account_transactions = Transactions.Account.new({ persistence = persistence, arena = runtime })
+  session.transaction_ports = {
+    flush = function()
+      flush_control(session)
+    end,
+    defer = function(work)
+      local tasks = session.deferred_tasks
+      tasks[#tasks + 1] = work
+    end,
+    spawn = function(work)
+      return run_spawned(session, function()
+        local ok, err = work()
+        flush_control(session)
+        return ok, err
+      end)
+    end,
+    resume_leaderboards = function(account_id)
+      session.leaderboard_transactions:resume_after_load(account_id)
+    end,
+  }
   local purchase = builder:use(Purchase.new({
     persistence = persistence,
     commerce = build_commerce_port(session, commodity_service),
@@ -1429,17 +1486,25 @@ local function init_session(session, builder)
     end
     return purchase:request_purchase(player, account_id, message)
   end)
-  local leaderboard_transactions = Transactions.Leaderboard.new({
+  local leaderboard_transactions = Transactions.Leaderboard.new(builder, {
     persistence = persistence,
     run_nonce = tostring(math.random(1, 2147483647)),
-    spawn = function(fn)
-      return run_spawned(session, fn)
-    end,
+    ports = session.transaction_ports,
     is_session_active = function()
       return active_session == session
     end,
     player_epoch = function(account_id)
       return session.players[account_id]
+    end,
+    account_guard = function(account_id)
+      local epoch = session.players[account_id]
+      if epoch ~= nil then
+        return epoch.is_current
+      end
+      local generation = session.account_generations[account_id]
+      return function()
+        return session.account_generations[account_id] == generation
+      end
     end,
     on_boards_changed = function(boards)
       leaderboard_boards_changed(session, boards)
@@ -1450,6 +1515,7 @@ local function init_session(session, builder)
       end
     end,
   })
+  session.leaderboard_transactions = leaderboard_transactions
   runtime:bind_event_observer(function(events)
     leaderboard_transactions:observe(events)
   end)
@@ -1527,6 +1593,8 @@ function Host.mount()
     leaderboards = {},
     outbound = {},
     control_queue = {},
+    deferred_tasks = {},
+    account_generations = {},
     pending_joins = {},
     initial_joins = {},
     attaching = 0,
@@ -1538,12 +1606,27 @@ function Host.mount()
   root.session = session
   mounting_session = session
   local tree, fault = Spoke.SpokeTree.spawn_manual(root, nil, { rollback_on_error = true })
+  session.tree = tree
+  if fault == nil and tree.fault == nil and not session.cancelled then
+    local initial_epochs = {}
+    for _, account_id in ipairs(session.player_order) do
+      initial_epochs[#initial_epochs + 1] = session.players[account_id]
+    end
+    for _, epoch in ipairs(initial_epochs) do
+      if epoch.is_current() and epoch.account.needs_load() then
+        local _, err = epoch.account.reload()
+        if err == "host_task_failed" then
+          session.init_error = "initial_player_join_failed"
+          break
+        end
+      end
+    end
+  end
   mounting_session = nil
-  if fault ~= nil or tree.fault ~= nil or session.cancelled then
+  if fault ~= nil or tree.fault ~= nil or session.cancelled or session.init_error ~= nil then
     tree:dispose()
     return false, session.init_error or "host_unavailable"
   end
-  session.tree = tree
   active_session = session
   if #session.control_queue > 0 then
     session.ports:request_tick()
@@ -1581,7 +1664,10 @@ function Host.load_account(player)
   if epoch == nil then
     return false, err
   end
-  return reload_player(session, epoch)
+  if not epoch.is_current() then
+    return false, "player_offline"
+  end
+  return epoch.account.reload()
 end
 
 ---@param account_id string
@@ -1602,11 +1688,7 @@ function Host.retry_pending_leaderboards()
   if session == nil then
     return false, "not_mounted"
   end
-  return run_spawned(session, function()
-    local ok, err, changed_boards = session.persistence:retry_pending_leaderboards()
-    leaderboard_boards_changed(session, changed_boards)
-    return ok, err
-  end)
+  return session.leaderboard_transactions:retry_pending()
 end
 
 ---@param board string

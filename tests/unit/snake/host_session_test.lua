@@ -253,7 +253,6 @@ describe("server.gate Host 会话与玩家归属", function()
       local send_receipt = revive.FireClient
       revive.FireClient = function() error("receipt send fault") end
       local old_loaded, old_err, latest_loaded
-      local receipt_error
       snapshots.FireClient = function(self, target, payload)
         snapshots.FireClient = send
         send(self, target, payload)
@@ -267,17 +266,18 @@ describe("server.gate Host 会话与玩家归属", function()
         Helpers.send_command_as(fake, latest, assert(Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
           request_id = "queued-receipt", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
         })))
-        for _, failure in ipairs(Host.get_account_errors().purchase) do
-          if failure.stage == "send_receipt" and failure.request_id == "queued-receipt" then
-            receipt_error = failure
-          end
-        end
       end
       fake:advance_time(SNAPSHOT_STEP)
       assert.is_false(old_loaded)
       assert.are.equal("player_offline", old_err)
       if entry == "load_account" then
         assert.is_true(latest_loaded)
+      end
+      local receipt_error
+      for _, failure in ipairs(Host.get_account_errors().purchase) do
+        if failure.stage == "send_receipt" and failure.request_id == "queued-receipt" then
+          receipt_error = failure
+        end
       end
       assert.is_not_nil(receipt_error)
       assert.are.equal(0, old.LoseClient:listener_count())
