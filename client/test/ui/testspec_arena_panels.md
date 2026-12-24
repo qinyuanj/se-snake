@@ -63,11 +63,12 @@
 | `revive_modal_mask` / `revive_modal_bg` | EUIImage | `revive_root` | 遮罩与底板 |
 | `revive_countdown_caption` / `revive_countdown_value` | EUITextLabel | `revive_modal_bg` | 复活等待倒计时 |
 | `revive_penalty_card` / `revive_penalty_text` | EUIImage / EUITextLabel | `revive_modal_bg` | 等待代价 |
-| `revive_mode_<mode>_card` / `_label` / `_price` / `_status` / `_button` | EUIImage / EUITextLabel | `revive_modal_bg` 或方式卡 | 三种复活方式子卡（`free` / `paradise_coin` / `keep_revive`） |
+| `revive_mode_<mode>_card` | EUIImage | `revive_modal_bg` | 三种复活方式子卡（`free` / `paradise_coin` / `keep_revive`） |
+| `revive_mode_<mode>_label` / `_price` / `_status` / `_button` / `_button_text` | EUITextLabel / EUIImage | `revive_mode_<mode>_card` | 方式卡内标题、价格、状态与复活按钮（禁用态 `TouchEnabled=false` 且染色 `BTN_DISABLED`） |
 | `revive_shop_title` / `revive_shop_card` | EUITextLabel / EUIImage | `revive_modal_bg` | 复活商城标题与卡片 |
 | `revive_shop_<KEY>_name` / `_price` / `_status` | EUITextLabel | `revive_shop_card` | 商品名、金豆价格与效果说明文案（`_status` 静态展示 `effect_text`） |
 | `revive_shop_<KEY>_level` | EUITextLabel | `revive_shop_card` | 永久强化当前等级 |
-| `revive_shop_<KEY>_button` | EUIImage + 子 EUITextLabel（`<KEY>_button_text`） | `revive_shop_card` | 购买按钮；动态购买状态文案在 `_button_text` 上（「购买 / 已满级 / 待确认 / 不可用」），禁用态表现为 `TouchEnabled=false` |
+| `revive_shop_<KEY>_button` | EUIImage + 子 EUITextLabel（`revive_shop_<KEY>_button_text`） | `revive_shop_card` | 购买按钮；动态购买状态文案在 `revive_shop_<KEY>_button_text` 上（「购买 / 已满级 / 待确认 / 不可用」），禁用态表现为 `TouchEnabled=false` 且染色 `BTN_DISABLED` |
 | `revive_feedback_text` | EUITextLabel | `revive_modal_bg` | 购买反馈 |
 
 ### 开发期 GM 抽屉（仅开发构建存在）
@@ -94,7 +95,7 @@
 - **HUD**：数值与状态行随快照刷新；持有头顶技能时右上技能卡显示技能名与图标，无技能时整卡隐藏、右下技能键置灰。
 - **榜单**：`btn_toggle_leaderboard` 点击切换榜单模态；榜单展开时收起 GM 抽屉并隐藏 GM 入口。4 个榜签互斥切换：同一时刻只显示一个人屠/复活子卡或一张平台展示卡；满 10 条数据时按模态安全高度计算可见行数（横屏目标画幅 10 行全显），所有行与子卡不得越出底板安全区。
 - **榜单满数据自测**：`leaderboard_playtest` 在真实 4 Tab 联动断言后关闭自动榜单，用公开 `Bootstrap.create_leaderboard_panel` 创建手动实例并注入两榜各 10 条合法榜单消息；脚本通过 按节点稳定 `UnitId` 对 `GetRootNode():GetDescendants()` 做的创建前后差集收集本实例节点，避免与自动实例同名节点混淆，脚本结束后随下一轮试玩重启回收。
-- **复活**：玩家阵亡后 `revive_root` 展示倒计时、三种复活方式卡与 5 项永久强化商城。免费复活倒计时未归零时禁用（状态「等待中」，归零后「可复活」）；商城按钮动态文案在子标签 `_button_text`（「购买 / 已满级 / 待确认 / 不可用」），`_status` 为静态效果说明；仅 `_button_text` 为「购买」时 `TouchEnabled=true`。自测脚本先用真实 GM 击杀验证服务端倒计时与实时状态，再用公开 `Bootstrap.create_revive_panel` 手动实例覆盖「已满级 / 不可用 / 待确认 / 购买」组合态并截图。
+- **复活**：玩家阵亡后 `revive_root` 展示倒计时、三种复活方式卡与 5 项永久强化商城。免费复活倒计时未归零时禁用（状态「等待中」，归零后「可复活」）；商城按钮动态文案在子标签 `revive_shop_<KEY>_button_text`（「购买 / 已满级 / 待确认 / 不可用」），`_status` 为静态效果说明；可用/禁用态同时核对 `TouchEnabled` 与按钮颜色（`BTN_GOLD`/`BTN_BLUE` vs `BTN_DISABLED`）。自测脚本先经真实 GM 击杀验证服务端正倒计时严格递减与实时状态，再用公开 `Bootstrap.create_revive_panel` 手动实例先验默认 Z 层顺序，再临时 `+1000` 局部 Z 避免与底层自动复活面板叠绘，覆盖「已满级 / 不可用 / 待确认 / 购买」组合态并截图。
 - **GM 抽屉**：`gm_toggle` 点击展开/收起；Tab 按钮切换页容器，同一时刻只有一个页可见；控件点击通过开发通道发送指令，客户端状态行先显示「已发送：<动作>」，随后被服务端 `GM_INJECT` 回执覆盖为实际结果（如「速度档位 → 1」「无敌锁开启 10 秒」）。
 - **GM 联动**：属性加档、改分、发技能、开无敌后，服务端权威状态回灌快照，HUD 的速度档位、积分、头顶技能卡与增益行（金钟罩倒计时）必须同步变化。
 - **按钮结构**：`EUIImage` 色块承载点击与染色（`TouchEnabled` + `OnClicked`），文案一律挂在子 `EUITextLabel`（`<name>_text`），因此按钮自身的 `FontSize` 为空，字号断言必须读子标签。
@@ -113,3 +114,7 @@
 ## 5. 设计意图
 
 选色与战斗 HUD 用冷暗半透材质压住战场背景，弹窗类界面用明亮浅白底板把信息拉离战场；所有几何来自 `ui_layout.lua` 的多画幅双轴缩放，父容器是真容器，子节点坐标相对父容器左下角原点换算；GM 抽屉只读局内状态并只改局内属性，不提供永久强化测试入口，因此不存在污染账号数据的面。
+
+## 多画幅实机采集约定
+
+- 覆盖 ≥2 档不同长宽比（如编辑态 `GameViewService` 切 `Ratio4X3` 1166×874 与 `Free` 1280×720），每场景独立重启试玩轮，逐轮记录 `play_session`、`[TEST:GEOM]` 实际节点矩形/字号、截图尺寸与 `log trace`（要求 `errors=0, warnings=0`）。
