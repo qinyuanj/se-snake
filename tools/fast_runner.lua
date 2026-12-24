@@ -581,8 +581,6 @@ local function run_suite(suite, prefix, file_path)
       else
         local full_name = full_prefix == "" and child.name or (full_prefix .. " " .. child.name)
         if matches_filters(full_name, opts.filters, opts.filter_outs) then
-          io.stdout:write("\n[CASE_BEGIN] " .. file_path .. " :: " .. full_name .. "\n")
-          io.stdout:flush()
           local befores, afters = {}, {}
           collect_hooks(suite, "before_each", befores)
           collect_hooks(suite, "after_each", afters)
@@ -612,8 +610,6 @@ local function run_suite(suite, prefix, file_path)
               report_hook_error(file_path, full_name, "after_each", aerr, atrace)
             end
           end
-          io.stdout:write("[CASE_END] " .. full_name .. "\n")
-          io.stdout:flush()
         end
       end
     end
