@@ -2,26 +2,119 @@ name: test
 
 on:
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
   push:
     branches:
       - main
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+  workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.route.outputs.tier }}
+      scope: ${{ steps.route.outputs.scope }}
+      run_unit: ${{ steps.route.outputs.run_unit }}
+      native_mode: ${{ steps.route.outputs.native_mode }}
+      unit_shards: ${{ steps.route.outputs.unit_shards }}
+      unit_shard_count: ${{ steps.route.outputs.unit_shard_count }}
+      reason: ${{ steps.route.outputs.reason }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 计算四级变更范围（任何异常兜底 T3 全量）
+        id: route
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set +e
+          tmp_dir="$${RUNNER_TEMP:-/tmp}"
+          files_file="$tmp_dir/ci-pr-files.txt"
+          cand_out="$tmp_dir/ci-scope-candidate.out"
+          final_out="$tmp_dir/ci-scope-final.out"
+          rm -f "$files_file" "$cand_out" "$final_out"
+          : > "$files_file"
+
+          write_fallback() {
+            {
+              echo "tier=T3"
+              echo "scope=full"
+              echo "run_unit=true"
+              echo "native_mode=native-with-slow"
+              echo "unit_shards=[1,2,3,4]"
+              echo "unit_shard_count=4"
+              echo "reason=$1"
+            } > "$final_out"
+          }
+
+          has_all_keys() {
+            local f="$1"
+            [ -s "$f" ] || return 1
+            for k in tier scope run_unit native_mode unit_shards unit_shard_count reason; do
+              grep -q "^$k=" "$f" || return 1
+            done
+            grep -q '^run_unit=true' "$f" || grep -q '^run_unit=false' "$f" || return 1
+            return 0
+          }
+
+          write_fallback "默认兜底 T3 全量（仅当 PR 分类完整成功时覆盖）"
+
+          lua_bin=""
+          for cand in lua5.4 lua; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -e 'os.exit(_VERSION == "Lua 5.4" and 0 or 1)' >/dev/null 2>&1; then
+              lua_bin="$cand"
+              break
+            fi
+          done
+          if [ -z "$lua_bin" ] && [ "$EVENT_NAME" = "pull_request" ]; then
+            sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq lua5.4 >/dev/null 2>&1
+            if command -v lua5.4 >/dev/null 2>&1 && lua5.4 -e 'os.exit(_VERSION == "Lua 5.4" and 0 or 1)' >/dev/null 2>&1; then
+              lua_bin="lua5.4"
+            fi
+          fi
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            write_fallback "非 PR 事件（$EVENT_NAME），执行 T3 全量矩阵"
+          elif [ -z "$lua_bin" ]; then
+            write_fallback "Lua 5.4 不可用且自动安装失败，Fail-Closed 兜底 T3 全量"
+          else
+            gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename' > "$files_file" 2>"$tmp_dir/ci-gh-err.txt"
+            gh_code=$?
+            if [ $gh_code -ne 0 ] || [ ! -s "$files_file" ]; then
+              write_fallback "PR 文件列表 API 失败或为空（exit=$gh_code），Fail-Closed 兜底 T3 全量"
+            else
+              "$lua_bin" tools/ci_scope.lua --event "$EVENT_NAME" --files-file "$files_file" --github-output "$cand_out"
+              if [ $? -eq 0 ] && has_all_keys "$cand_out"; then
+                cp "$cand_out" "$final_out"
+              else
+                write_fallback "范围分类脚本异常或输出不完整，Fail-Closed 兜底 T3 全量"
+              fi
+            fi
+          fi
+
+          if ! has_all_keys "$final_out"; then
+            write_fallback "输出自检失败，最终兜底 T3 全量"
+          fi
+          cat "$final_out" >> "$GITHUB_OUTPUT"
+          cat "$final_out"
+          exit 0
+
   static-and-native:
     name: static-and-native
+    needs: [scope]
     runs-on: windows-latest
     steps:
       - name: 检出仓库
@@ -35,6 +128,7 @@ jobs:
           token: ${{ github.token }}
 
       - name: 缓存 Luacheck 静态文件哈希缓存
+        if: needs.scope.outputs.native_mode != 'docs-contract'
         uses: actions/cache@v4
         with:
           path: .toolcache/luacheck-lint-cache.lua
@@ -43,25 +137,46 @@ jobs:
             ${{ runner.os }}-luacheck-1.2.0-1-${{ hashFiles('.luacheckrc') }}-
             ${{ runner.os }}-luacheck-1.2.0-1-
 
-      - name: 运行 EmmyLua 门禁
+      - name: 运行 T0 工程配置契约与配置语法检查
+        if: needs.scope.outputs.native_mode == 'docs-contract'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          lua tools/cli.lua test fast --no-cache --compact -- tests/native/repo_contracts_test.lua
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          lua tools/cli.lua test fast --no-cache --compact -- tests/native/lint_test.lua --filter 语法契约
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 运行 EmmyLua 门禁（T1/T2/T3）
+        if: needs.scope.outputs.native_mode != 'docs-contract'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           lua tools/cli.lua emmylua
 
+      - name: 运行原生门禁（不含 slow）
+        if: needs.scope.outputs.native_mode == 'native-only'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          lua tools/cli.lua test fast --no-cache --compact -- tests/native
+
       - name: 运行原生静态、契约与 slow transport 测试
+        if: needs.scope.outputs.native_mode == 'native-with-slow'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           lua tools/cli.lua test native --jobs 2 --no-cache --compact
 
   unit:
-    name: unit (${{ matrix.shard }}/4)
+    name: unit (${{ needs.scope.outputs.scope }} ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }})
+    needs: [scope]
+    if: needs.scope.outputs.run_unit == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.scope.outputs.unit_shards) }}
     steps:
       - name: 检出仓库
         uses: actions/checkout@v7
@@ -73,30 +188,61 @@ jobs:
         with:
           token: ${{ github.token }}
 
-      - name: 运行第 ${{ matrix.shard }}/4 路玩法单元测试分片
+      - name: 运行第 ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} 路玩法单元测试分片
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          lua tools/cli.lua test unit --shard ${{ matrix.shard }}/4 --jobs 2 --no-cache --compact
+          lua tools/cli.lua test unit --scope ${{ needs.scope.outputs.scope }} --shard ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} --jobs 2 --no-cache --compact
 
   gate:
     name: gate
     runs-on: ubuntu-latest
-    needs: [static-and-native, unit]
+    needs: [scope, static-and-native, unit]
     if: always()
     steps:
-      - name: 校验上游 Job 全部成功
+      - name: 校验四级路由声明与上游 Job 结果严格一致
         shell: pwsh
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
           STATIC_AND_NATIVE_RESULT: ${{ needs.static-and-native.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
+          RUN_UNIT: ${{ needs.scope.outputs.run_unit }}
+          TIER: ${{ needs.scope.outputs.tier }}
+          ROUTE_SCOPE: ${{ needs.scope.outputs.scope }}
+          NATIVE_MODE: ${{ needs.scope.outputs.native_mode }}
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host "tier: $env:TIER, scope: $env:ROUTE_SCOPE, native_mode: $env:NATIVE_MODE"
+          Write-Host "run_unit: $env:RUN_UNIT"
+          Write-Host "scope result: $env:SCOPE_RESULT"
           Write-Host "static-and-native result: $env:STATIC_AND_NATIVE_RESULT"
           Write-Host "unit result: $env:UNIT_RESULT"
-          if ($env:STATIC_AND_NATIVE_RESULT -ne 'success' -or $env:UNIT_RESULT -ne 'success') {
-            Write-Host "上游 Job 未全部成功，gate 判定失败"
+          $ok = $true
+          if ($env:SCOPE_RESULT -ne 'success') {
+            Write-Host "scope Job 未成功（$env:SCOPE_RESULT）"
+            $ok = $false
+          }
+          if ($env:STATIC_AND_NATIVE_RESULT -ne 'success') {
+            Write-Host "static-and-native Job 未成功（$env:STATIC_AND_NATIVE_RESULT）"
+            $ok = $false
+          }
+          if ($env:RUN_UNIT -ceq 'true') {
+            if ($env:UNIT_RESULT -ne 'success') {
+              Write-Host "声明执行 unit 但 unit 结果不是 success（$env:UNIT_RESULT）"
+              $ok = $false
+            }
+          } elseif ($env:RUN_UNIT -ceq 'false') {
+            if ($env:UNIT_RESULT -ne 'skipped') {
+              Write-Host "声明跳过 unit 但 unit 结果不是 skipped（$env:UNIT_RESULT）"
+              $ok = $false
+            }
+          } else {
+            Write-Host "run_unit 输出缺失或非法（Fail-Closed）"
+            $ok = $false
+          }
+          if (-not $ok) {
+            Write-Host "gate 判定失败"
             exit 1
           }
-          Write-Host "全部上游 Job 成功，gate 通过"
+          Write-Host "gate 校验通过"
           exit 0

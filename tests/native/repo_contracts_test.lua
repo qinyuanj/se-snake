@@ -1098,7 +1098,7 @@ describe("repo mechanical contracts", function()
     assert.is_not_nil(usage:find("native", 1, true))
     assert.is_not_nil(usage:find("unit", 1, true))
   end)
-  it("CI 工作流契约：test.yml 拆为 static-and-native、4 路 unit 矩阵与 gate 汇聚且工具链装配单一真源", function()
+  it("CI 工作流契约：test.yml 四级 scope 路由、三档原生门禁、弹性 unit 矩阵与 gate 汇聚且工具链单一真源", function()
     local wf = read_text(".github/workflows/test.yml")
     local action_path = ".github/actions/setup-ci-toolchain/action.yml"
     local act_f = io.open(action_path, "rb")
@@ -1125,29 +1125,31 @@ describe("repo mechanical contracts", function()
     end
 
     assert.is_true(wf:sub(1, #"name: test\n") == "name: test\n")
-    assert.are.equal(2, count_sub(wf, "paths-ignore:"))
-    assert.are.equal(2, count_sub(wf, '"docs/**"'))
-    assert.are.equal(2, count_sub(wf, "**/*.md"))
-    assert.is_not_nil(wf:find("permissions:\n  contents: read\n", 1, true))
+    assert.are.equal(0, count_sub(wf, "paths-ignore"), "严禁保留 paths-ignore 跳过必需检查")
+    assert.is_not_nil(wf:find("  pull_request:\n", 1, true))
+    assert.is_not_nil(wf:find("  push:\n    branches:\n      - main\n  workflow_dispatch:\n", 1, true))
+    assert.is_not_nil(wf:find("permissions:\n  contents: read\n  pull-requests: read\n", 1, true))
     assert.is_not_nil(wf:find("group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}", 1, true))
     assert.is_not_nil(wf:find("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", 1, true))
 
-    assert.are.equal(3, count_sub(wf, "runs-on:"), "只应有 3 类 Job")
+    assert.are.equal(4, count_sub(wf, "runs-on:"), "只应有 scope、static-and-native、unit、gate 四个 Job")
+    assert.is_not_nil(wf:find("\n  scope:\n    name: scope\n    runs-on: ubuntu-latest", 1, true))
     assert.is_not_nil(wf:find("\n  static-and-native:\n", 1, true))
-    assert.is_not_nil(wf:find("name: static-and-native\n    runs-on: windows-latest", 1, true))
+    assert.is_not_nil(wf:find("name: static-and-native\n    needs: [scope]\n    runs-on: windows-latest", 1, true))
     assert.is_not_nil(wf:find("\n  unit:\n", 1, true))
-    assert.is_not_nil(wf:find("name: unit (${{ matrix.shard }}/4)", 1, true))
+    assert.is_not_nil(wf:find("needs: [scope]\n    if: needs.scope.outputs.run_unit == 'true'", 1, true))
+    assert.is_not_nil(wf:find("name: unit (${{ needs.scope.outputs.scope }} ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }})", 1, true))
     assert.is_not_nil(wf:find("fail-fast: false", 1, true))
-    assert.is_not_nil(wf:find("shard: [1, 2, 3, 4]", 1, true))
+    assert.is_not_nil(wf:find("shard: ${{ fromJSON(needs.scope.outputs.unit_shards) }}", 1, true))
     assert.is_not_nil(wf:find("\n  gate:\n", 1, true))
     assert.is_not_nil(wf:find("name: gate\n    runs-on: ubuntu-latest", 1, true))
-    assert.is_not_nil(wf:find("needs: [static-and-native, unit]", 1, true))
+    assert.is_not_nil(wf:find("needs: [scope, static-and-native, unit]", 1, true))
     assert.is_not_nil(wf:find("if: always()", 1, true))
     assert.is_nil(wf:find("test-full", 1, true))
-    assert.is_nil(wf:lower():find("mutat", 1, true), "工作流严禁接入 mutation 或 mutate 车道")
+    assert.is_nil(wf:lower():find("mutat", 1, true), "工作流严禁接入变异测试或对应车道")
 
-    assert.are.equal(2, count_sub(wf, "actions/checkout@v7"))
-    assert.are.equal(2, count_sub(wf, "persist-credentials: false"))
+    assert.are.equal(3, count_sub(wf, "actions/checkout@v7"))
+    assert.are.equal(3, count_sub(wf, "persist-credentials: false"))
     assert.are.equal(2, count_sub(wf, "uses: ./.github/actions/setup-ci-toolchain"))
     assert.are.equal(2, count_sub(wf, "token: ${{ github.token }}"))
     local sha = "38565382384631F419BCC2C55CB97A43D0780F6658D1EFC7EEDAD3039BBCC792"
@@ -1164,9 +1166,17 @@ describe("repo mechanical contracts", function()
       assert.is_not_nil(act:find(token, 1, true), "复合 Action 缺少 " .. token)
     end
 
+    assert.is_not_nil(wf:find('gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq \'.[].filename\'', 1, true))
+    assert.is_not_nil(wf:find("tools/ci_scope.lua --event", 1, true))
+    assert.is_not_nil(wf:find("docs-contract", 1, true))
+    assert.is_not_nil(wf:find("native-only", 1, true))
+    assert.is_not_nil(wf:find("native-with-slow", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua emmylua", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 2 --no-cache --compact", 1, true))
-    assert.is_not_nil(wf:find("lua tools/cli.lua test unit --shard ${{ matrix.shard }}/4 --jobs 2 --no-cache --compact", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test fast --no-cache --compact -- tests/native\n", 1, true))
+    assert.is_not_nil(wf:find("--filter 语法契约", 1, true))
+    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test unit --scope ${{ needs.scope.outputs.scope }} --shard ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} --jobs 2 --no-cache --compact", 1, true))
 
     assert.is_not_nil(wf:find("uses: actions/cache@v4", 1, true))
     assert.are.equal(1, count_sub(wf, "actions/cache@"), "只缓存 Luacheck 静态文件哈希缓存")
@@ -1177,11 +1187,15 @@ describe("repo mechanical contracts", function()
 
     local gate_start = assert(wf:find("\n  gate:\n", 1, true))
     local gate_block = wf:sub(gate_start + 1)
+    assert.is_not_nil(gate_block:find("needs.scope.result", 1, true))
     assert.is_not_nil(gate_block:find("needs.static-and-native.result", 1, true))
     assert.is_not_nil(gate_block:find("needs.unit.result", 1, true))
+    assert.is_not_nil(gate_block:find("needs.scope.outputs.run_unit", 1, true))
+    assert.is_not_nil(gate_block:find("needs.scope.outputs.tier", 1, true))
+    assert.is_not_nil(gate_block:find("needs.scope.outputs.native_mode", 1, true))
   end)
 
-  it("CI gate 脚本行为：全 success 退出 0，任一 failure/cancelled/skipped 打印状态并退出 1", function()
+  it("CI gate 脚本行为：按 run_unit 与四级声明严格核对上游结果，任何意外跳过、缺失或失败均退出 1", function()
     local fs = require("tests.support.fs_fixture")
     local seam = require("tools.seam")
     local wf = read_text(".github/workflows/test.yml")
@@ -1196,26 +1210,47 @@ describe("repo mechanical contracts", function()
         break
       end
     end
-    assert.is_true(#lines > 3, "gate run 脚本提取失败")
+    assert.is_true(#lines > 10, "gate run 脚本提取失败")
 
     local dir = fs.repo_root() .. "/tmp/ci-gate-contract"
     fs.rmrf(dir)
     fs.mkdirp(dir)
     local cases = {
-      { r1 = "success", r2 = "success", expected = 0 },
-      { r1 = "failure", r2 = "success", expected = 1 },
-      { r1 = "cancelled", r2 = "success", expected = 1 },
-      { r1 = "skipped", r2 = "success", expected = 1 },
-      { r1 = "success", r2 = "failure", expected = 1 },
-      { r1 = "success", r2 = "cancelled", expected = 1 },
+      { tier = "T0", sr = "success", r1 = "success", ru = "false", r2 = "skipped", expected = 0 },
+      { tier = "T1", sr = "success", r1 = "success", ru = "false", r2 = "skipped", expected = 0 },
+      { tier = "T2a", sr = "success", r1 = "success", ru = "true", r2 = "success", expected = 0 },
+      { tier = "T2c", sr = "success", r1 = "success", ru = "true", r2 = "success", expected = 0 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "true", r2 = "success", expected = 0 },
+      { tier = "T3", sr = "failure", r1 = "skipped", ru = "true", r2 = "skipped", expected = 1 },
+      { tier = "T3", sr = "cancelled", r1 = "success", ru = "true", r2 = "success", expected = 1 },
+      { tier = "T3", sr = "skipped", r1 = "skipped", ru = "false", r2 = "skipped", expected = 1 },
+      { tier = "T0", sr = "success", r1 = "failure", ru = "false", r2 = "skipped", expected = 1 },
+      { tier = "T1", sr = "success", r1 = "cancelled", ru = "false", r2 = "skipped", expected = 1 },
+      { tier = "T2b", sr = "success", r1 = "failure", ru = "true", r2 = "success", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "cancelled", ru = "true", r2 = "success", expected = 1 },
+      { tier = "T0", sr = "success", r1 = "success", ru = "false", r2 = "success", expected = 1 },
+      { tier = "T1", sr = "success", r1 = "success", ru = "false", r2 = "failure", expected = 1 },
+      { tier = "T0", sr = "success", r1 = "success", ru = "false", r2 = "cancelled", expected = 1 },
+      { tier = "T1", sr = "success", r1 = "success", ru = "false", r2 = "", expected = 1 },
+      { tier = "T2a", sr = "success", r1 = "success", ru = "true", r2 = "skipped", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "true", r2 = "skipped", expected = 1 },
+      { tier = "T2b", sr = "success", r1 = "success", ru = "true", r2 = "failure", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "true", r2 = "cancelled", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "", r2 = "skipped", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "", r2 = "success", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "yes", r2 = "success", expected = 1 },
+      { tier = "T3", sr = "success", r1 = "success", ru = "True", r2 = "success", expected = 1 },
     }
     for i, c in ipairs(cases) do
-      local body = string.format("$env:STATIC_AND_NATIVE_RESULT = %q\n$env:UNIT_RESULT = %q\n", c.r1, c.r2)
-        .. table.concat(lines, "\n") .. "\n"
+      local body = string.format(
+        "$env:SCOPE_RESULT = %q\n$env:STATIC_AND_NATIVE_RESULT = %q\n$env:UNIT_RESULT = %q\n$env:RUN_UNIT = %q\n$env:TIER = %q\n$env:ROUTE_SCOPE = 'test'\n$env:NATIVE_MODE = 'test'\n",
+        c.sr, c.r1, c.r2, c.ru, c.tier) .. table.concat(lines, "\n") .. "\n"
       local path = string.format("%s/gate-case-%d.ps1", dir, i)
       fs.write_file(path, body)
       local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", path }, cwd = dir, tmp_dir = dir })
-      assert.are.equal(c.expected, code, string.format("r1=%s r2=%s 期望退出 %d:\n%s", c.r1, c.r2, c.expected, out))
+      assert.are.equal(c.expected, code, string.format(
+        "case=%d tier=%s sr=%s r1=%s ru=%s r2=%s 期望退出 %d:\n%s",
+        i, c.tier, c.sr, c.r1, c.ru, c.r2, c.expected, out))
       assert.is_not_nil(out:find(c.r1, 1, true), out)
       assert.is_not_nil(out:find(c.r2, 1, true), out)
     end
