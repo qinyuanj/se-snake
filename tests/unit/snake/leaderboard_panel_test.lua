@@ -1,6 +1,7 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
+local Spoke = require("common.packages.spoke.api")
 
 local MAX_VISIBLE_ENTRIES = 10
 local MIN_FONT_SIZE = 12
@@ -90,6 +91,10 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     local expected_direct = {
       "leaderboard_title",
       "leaderboard_subtitle",
+      "leaderboard_tab_kills",
+      "leaderboard_tab_revives",
+      "leaderboard_tab_contribution",
+      "leaderboard_tab_coins",
       "leaderboard_kills_card",
       "leaderboard_revives_card",
       "leaderboard_platform_title",
@@ -167,10 +172,10 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     assert.are.equal("复活榜", factory.nodes.leaderboard_revives_title.Text)
     assert.is_true(factory.nodes.leaderboard_kills_empty.Visible)
     assert.are.equal("暂无上榜数据", factory.nodes.leaderboard_kills_empty.Text)
-    assert.is_true(factory.nodes.leaderboard_platform_contribution_title.Visible)
+    assert.is_false(factory.nodes.leaderboard_platform_contribution_title.Visible)
     assert.are.equal("贡献榜", factory.nodes.leaderboard_platform_contribution_title.Text)
     assert.is_true(factory.nodes.leaderboard_platform_contribution_source.Text:find("平台默认", 1, true) ~= nil)
-    assert.is_true(factory.nodes.leaderboard_platform_coins_title.Visible)
+    assert.is_false(factory.nodes.leaderboard_platform_coins_title.Visible)
     assert.are.equal("投币榜", factory.nodes.leaderboard_platform_coins_title.Text)
     assert.is_true(factory.nodes.leaderboard_platform_coins_source.Text:find("不自建", 1, true) ~= nil)
 
@@ -218,6 +223,9 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       { rank = 1, account_id = "acc-9", value = 12 },
     })
     assert.is_true(panel:apply_message(revives))
+    assert.is_true(factory.nodes.leaderboard_tab_revives:simulate_click())
+    assert.is_false(factory.nodes.leaderboard_kills_card.Visible)
+    assert.is_true(factory.nodes.leaderboard_revives_card.Visible)
     assert.are.equal("复活", factory.nodes.leaderboard_revives_value_caption.Text)
     assert.are.equal("1", factory.nodes.leaderboard_revives_row_1_rank.Text)
     assert.are.equal("acc-9", factory.nodes.leaderboard_revives_row_1_player.Text)
@@ -225,6 +233,7 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     assert.are.equal("acc-2", factory.nodes.leaderboard_kills_row_1_player.Text)
     assert.are.equal(2, #panel:view().boards_by_id.kills.entries)
 
+    assert.is_true(factory.nodes.leaderboard_tab_kills:simulate_click())
     local mixed = leaderboard_message(22, Protocol.LEADERBOARD_BOARDS.KILLS, 4, {
       { rank = 1, account_id = "acc-real", value = 8 },
       { rank = 2, account_id = "npc-1", value = 99, kind = Protocol.ENTITY_KINDS.NPC },
@@ -249,6 +258,34 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     local unknown_board = leaderboard_message(24, "contribution", 1, {})
     assert.is_false(panel:apply_message(unknown_board))
     assert.are.equal(initial_count, factory.create_count)
+  end)
+
+  it("外部 Manual 树在冲刷前零写，同版回放立即拷贝且等值不穿透", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.LeaderboardPanel.new(factory):Init()
+    local tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder) panel:attach_spoke(builder) end))
+    local row = factory.nodes.leaderboard_kills_row_1_value
+    local writes = row.set_text_calls
+    local message = leaderboard_message(1, "kills", 1, { { rank = 1, account_id = "acc-1", value = 5 } })
+    panel:Relayout(1920, 1080)
+    assert.is_true(panel:apply_message(message))
+    message.entries[1].value = 8
+    assert.are.equal(writes, row.set_text_calls)
+    tree:flush()
+    assert.are.equal("5", row.Text)
+    assert.is_true(row.Visible)
+    assert.is_true(panel:apply_message(message))
+    assert.are.equal("5", row.Text)
+    tree:flush()
+    assert.are.equal("8", row.Text)
+    writes = row.set_text_calls
+    assert.is_true(panel:apply_message(message))
+    tree:flush()
+    assert.are.equal(writes, row.set_text_calls)
+    assert.is_nil(tree.fault)
+    panel:dispose()
+    tree:dispose()
+    factory:dispose()
   end)
 
   it("Relayout 在横屏与竖屏下原地重排两块榜单和平台展示区，零新建零查找", function()
@@ -307,7 +344,8 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       local kills_title_rect = kills_title:world_rect()
       local revives_title_rect = revives_title:world_rect()
       assert.is_true(title:is_effectively_visible())
-      assert.is_true(platform_title:is_effectively_visible())
+      assert.is_true(factory.nodes.leaderboard_tab_kills:simulate_click())
+      assert.is_false(platform_title:is_effectively_visible())
       assert_rect_inside(kills_card_rect, safe_bg_rect, kills_card.name .. " 九宫格边框")
       assert_rect_inside(revives_card_rect, safe_bg_rect, revives_card.name .. " 九宫格边框")
       assert_rect_inside(title:world_rect(), safe_bg_rect, "leaderboard_title 九宫格边框")
@@ -326,6 +364,7 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
         assert.is_true(kills_title_rect.x < revives_title_rect.x)
       end
       for _, board_id in ipairs({ "kills", "revives" }) do
+        assert.is_true(factory.nodes["leaderboard_tab_" .. board_id]:simulate_click())
         local prefix = "leaderboard_" .. board_id
         local card = factory.nodes[prefix .. "_card"]
         local card_rect = card:world_rect()
@@ -335,11 +374,8 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
           assert_rect_inside(node:world_rect(), card_rect, node.name)
         end
         local previous_row_rect = nil
-        local visible_row_count = panel._visible_row_count
-        assert.is_true(
-          visible_row_count >= 1 and visible_row_count <= MAX_VISIBLE_ENTRIES,
-          "可见行数应落在 1.." .. MAX_VISIBLE_ENTRIES
-        )
+        -- 844×390 的安全高度只能容纳 1 行，其余画幅可容纳全部 10 行。
+        local visible_row_count = sh == 390 and 1 or MAX_VISIBLE_ENTRIES
         for row = 1, MAX_VISIBLE_ENTRIES do
           local row_prefix = prefix .. "_row_" .. tostring(row)
           local rank = factory.nodes[row_prefix .. "_rank"]
@@ -380,10 +416,20 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
       end
       local platform_cards = {}
       for _, platform_id in ipairs({ "contribution", "coins" }) do
+        assert.is_true(factory.nodes["leaderboard_tab_" .. platform_id]:simulate_click())
+        assert_visible_geometry(factory, sw, sh)
+        assert.is_true(platform_title:is_effectively_visible())
+        assert.is_false(kills_card.Visible)
+        assert.is_false(revives_card.Visible)
         local prefix = "leaderboard_platform_" .. platform_id
         local card = factory.nodes[prefix .. "_card"]
         local card_rect = card:world_rect()
         assert.is_true(card:is_effectively_visible(), card.name .. " 应可见")
+        local other = platform_id == "contribution" and "coins" or "contribution"
+        assert.is_false(factory.nodes["leaderboard_platform_" .. other .. "_card"].Visible)
+        assert.are.equal(platform_id, panel:view().selected_board)
+        local color = factory.nodes["leaderboard_tab_" .. platform_id].Color
+        assert.are.same({ r = 255, g = 224, b = 130, a = 255 }, color)
         assert_rect_inside(card_rect, safe_bg_rect, card.name .. " 九宫格边框")
         local title_node = factory.nodes[prefix .. "_title"]
         local source_node = factory.nodes[prefix .. "_source"]
@@ -399,7 +445,9 @@ describe("client.arena_panels LeaderboardPanel 榜单面板", function()
     assert.is_true(title_font_by_width[1280] < title_font_by_width[1920])
     assert.is_true(title_font_by_width[1920] < title_font_by_width[2560])
 
+    assert.is_true(factory.nodes.leaderboard_tab_kills:simulate_click())
     assert.is_true(panel:Relayout(1920, 1080))
+    assert.is_true(factory.nodes.leaderboard_kills_row_10_rank.Visible)
     local snapshot = snapshot_geometry(factory)
     local layout_width = factory.layout_width
     local layout_height = factory.layout_height
@@ -444,6 +492,15 @@ describe("R4榜单昵称：LeaderboardPanel 玩家列展示 display_name 并回�
       { { rank = 1, account_id = "_b64_abc", value = 13 } }
     )))
     assert.are.equal("_b64_abc", factory.nodes.leaderboard_kills_row_1_player.Text, "后续无昵称消息须清掉池槽旧昵称")
+    assert.is_false(factory.nodes.leaderboard_kills_row_2_rank.Visible)
+    assert.are.equal("", factory.nodes.leaderboard_kills_row_2_player.Text)
+    panel:set_visible(false)
+    assert.is_true(panel:apply_message(leaderboard_message(3, "kills", 2, {
+      { rank = 1, account_id = "_b64_abc", value = 14 },
+    })))
+    assert.is_false(factory.nodes.leaderboard_kills_row_1_rank.Visible)
+    panel:set_visible(true)
+    assert.are.equal("14", factory.nodes.leaderboard_kills_row_1_value.Text)
 
     local invalid_cases = {
       "",

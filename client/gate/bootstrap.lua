@@ -520,7 +520,7 @@ end
 
 ---@param rgba table?
 function EuiNodeAdapter:set_text_color(rgba)
-  apply_adapter_color(self, "TextColor", rgba)
+  return apply_adapter_color(self, "TextColor", rgba)
 end
 
 ---@param opacity number?
@@ -629,7 +629,7 @@ end
 ---@param rgba table?
 function EuiButtonAdapter:set_text_color(rgba)
   if self._label ~= nil then
-    self._label:set_text_color(rgba)
+    return self._label:set_text_color(rgba)
   end
 end
 
@@ -654,7 +654,7 @@ EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
 
 function EuiButtonAdapter:on_click(callback)
-  return self._factory:connect(self._node.OnClicked, callback)
+  return self._factory:connect(self._node.OnClicked, callback) ~= nil
 end
 
 ---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
@@ -992,6 +992,11 @@ end
 
 function EuiUiFactory:_manage_panel_writes()
   self._panel_managed = true
+end
+
+function EuiUiFactory:_flush_panel()
+  local session = self._session
+  if session ~= nil and self._slot_key ~= nil then flush_control(session) end
 end
 
 function EuiUiFactory:_panel_projected()
@@ -2106,7 +2111,7 @@ local function create_skill_button(session, factory)
     end
     session.input:cast_skill(held_skill)
   end)
-  if click_conn == nil then
+  if not click_conn then
     return nil
   end
   return button
@@ -2144,7 +2149,7 @@ local function create_leaderboard_toggle(session, factory)
     session.panel_intent:set(mode ~= MODE_LEADERBOARD and MODE_LEADERBOARD or nil)
     flush_control(session)
   end)
-  if click_conn == nil then
+  if not click_conn then
     return nil
   end
   return button
@@ -2174,6 +2179,7 @@ local function create_gm_panel(session, factory)
       else
         current_panel:set_status("指令发送失败")
       end
+      flush_control(session)
     end,
   })
   panel = created
@@ -2312,9 +2318,13 @@ local UI_SLOT_MODE = {
 
 local function modal_hide_pending(session, mode)
   local hud, color, revive = session.hud_panel, session.color_panel, session.revive_panel
+  local leaderboard, gm = session.leaderboard_panel, session.gm_panel
   if (mode ~= MODE_HUD and hud ~= nil and not hud:_projection_hidden())
     or (mode ~= MODE_SELECT_COLOR and color ~= nil and not color:_projection_hidden())
-    or (mode ~= MODE_REVIVE_WAITING and revive ~= nil and not revive:_projection_hidden()) then
+    or (mode ~= MODE_REVIVE_WAITING and revive ~= nil and not revive:_projection_hidden())
+    or (mode ~= MODE_LEADERBOARD and leaderboard ~= nil and not leaderboard:_projection_hidden())
+    or (mode ~= MODE_DEV_GM and not (mode == MODE_HUD and session.active_ui_mode == MODE_HUD)
+      and gm ~= nil and not gm:_projection_hidden()) then
     return true
   end
   for factory in pairs(session.ui_retries) do
@@ -2386,6 +2396,8 @@ local function drive_control(session)
     if session.hud_panel ~= nil then session.hud_panel:_request_projection_retry() end
     if session.color_panel ~= nil then session.color_panel:_request_projection_retry() end
     if session.revive_panel ~= nil then session.revive_panel:_request_projection_retry() end
+    if session.leaderboard_panel ~= nil then session.leaderboard_panel:_request_projection_retry() end
+    if session.gm_panel ~= nil then session.gm_panel:_request_projection_retry() end
     if recheck_modal then session.modal_revision:set(session.modal_revision:now() + 1) end
   end
   flush_ui(session)
@@ -2869,9 +2881,13 @@ local function create_color_panel(session, factory)
   return created
 end
 
-local function create_leaderboard_panel(session, factory)
+local function create_leaderboard_panel(session, factory, scope)
   local panel = UiKit.LeaderboardPanel.new(factory)
   panel:Init()
+  -- 会话内手动实例默认隐藏，保留榜单订阅，后续显隐由调用方控制。
+  if scope == nil and session ~= nil then
+    panel:set_visible(false)
+  end
   if session ~= nil then
     local listener = session.channel:on_message(function(message)
       if active_session ~= session then
@@ -3097,10 +3113,14 @@ install_auto_mount = function(builder, session)
     factory._dedicated_panel = true
     local resource, knob = slot.create(session, factory, scope)
     assert(resource, knob or "ui_slot_unavailable")
-    if slot.key == "hud_panel" or slot.key == "color_panel" or slot.key == "revive_panel" then
+    if not slot.control then
       retain(factory._cleanups, resource.dispose, resource)
       resource:attach_spoke(scope)
-      resource:set_visible(false)
+      if slot.key == "gm_panel" then
+        resource:set_mode(false, false)
+      else
+        resource:set_visible(false)
+      end
     end
     local layout_width, layout_height = 0, 0
     local function relayout(next_width, next_height)

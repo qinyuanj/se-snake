@@ -36,6 +36,7 @@ local Spoke = require("common.packages.spoke.api")
 ---@field _manage_panel_writes (fun(self: table))?
 ---@field _slot_key string?
 ---@field _panel_projected (fun(self: table))?
+---@field _flush_panel (fun(self: table))?
 ---@field _stop_panel_writes (fun(self: table))?
 local PanelRuntime = {}
 
