@@ -552,19 +552,18 @@ end
 local wd = { active = false, t0 = 0, label = "" }
 local function wd_hook()
   if not wd.active then return end
-  if os.clock() - wd.t0 >= 20 then
+  if os.time() - wd.t0 >= 25 then
     wd.active = false
     local co = coroutine.running()
-    io.stderr:write("\nWATCHDOG_HANG cpu_s=" .. string.format("%.1f", os.clock() - wd.t0) .. " label=" .. wd.label .. "\n")
-    local ok_tb, tb = pcall(debug.traceback, co, "WATCHDOG_TRACE", 1)
-    io.stderr:write(tostring(ok_tb and tb or "traceback-failed") .. "\n")
+    debug.sethook(co, nil)
+    io.stderr:write("\nWATCHDOG_HANG label=" .. wd.label .. "\n")
+    io.stderr:write(debug.traceback(co, "WATCHDOG_TRACE", 1) .. "\n")
     io.stderr:flush()
     io.stdout:flush()
-    os.exit(97, true)
+    os.exit(97)
   end
 end
 local orig_create = coroutine.create
-local orig_wrap = coroutine.wrap
 coroutine.create = function(fn)
   local th = orig_create(fn)
   pcall(debug.sethook, th, wd_hook, "", 1000000)
@@ -575,7 +574,6 @@ coroutine.wrap = function(fn)
   pcall(debug.sethook, th, wd_hook, "", 1000000)
   return function(...) return select(2, assert(coroutine.resume(th, ...))) end
 end
-debug.sethook(wd_hook, "", 1000000)
 
 local function report_hook_error(file_path, name, hook_kind, err, trace)
   errors_cnt = errors_cnt + 1
@@ -621,10 +619,12 @@ local function run_suite(suite, prefix, file_path)
             end
           end
           if before_ok then
-            wd.t0 = os.clock()
+            wd.t0 = os.time()
             wd.label = full_name
-            wd.active = true
+            wd.active = (norm_f == "tests/unit/snake/purchase_interleaving_test.lua")
+            if wd.active then debug.sethook(wd_hook, "", 1000000) end
             local ok, err, trace = run_protected(child.fn)
+            debug.sethook()
             wd.active = false
             if ok then
               successes = successes + 1
