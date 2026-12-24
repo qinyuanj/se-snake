@@ -26,7 +26,7 @@
 
 Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白名单精确到文件与直接子级面板模块：服务端 `server/gate/host.lua`、`runtime.lua`、`purchase.lua`、`persistence.lua`、`transactions.lua`；客户端 `client/gate/bootstrap.lua`、`client/gate/channel.lua`；`client/arena_panels/` 直接子级单个 `.lua` 文件（不含 `init.lua` 与子目录）；以及 `tests/`。`common/arena_rules/`、`common/arena_messages/`、`server/arena/`、`client/arena_view/`、`client/gate/input.lua`、两个 `gate/api.lua` 与所有白名单外文件继续禁止导入，任何模块都不得深层引用 `common.packages.spoke.*` 内部模块。SE 引擎全局白名单严格保持仅 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个宿主适配入口，不因面板或事务协作者获准导入 Spoke 而扩大。面板使用 Spoke 时仍须遵守 ADR-0004 的 `UiFactory` 注入、原地重排与隐藏不销毁契约。上游 `0538aeb` 的 builder 非嵌套 Tick 复用与封存、单 `Dock` 256 槽位溢出告警、`SpokeTree` 的 `rollback_on_error` 事务回滚及 `Reaction` 静态触发器契约见 ADR-0005。
 
-`server/gate/api.lua` 只公开 `Host`。损坏档案、存储冲突与购买补偿的底层异常测试经 `tests/support/server_gate_harness.lua` 注入存储替身，覆盖不减少，但测试专用构造器不进入生产门面。
+`server/gate/api.lua` 只公开 `Host`。损坏档案与存储冲突的底层异常测试经 `tests/support/server_gate_harness.lua` 注入存储替身，购买编排与补偿经公开 `Host` 门面与宿主端口验证，覆盖不减少，且测试专用构造器不进入生产门面。
 
 `Host` 的以下公开方法属于正式运维 API（与 open issue #61 User Story 9 对齐），不是纯测试观察接口：
 

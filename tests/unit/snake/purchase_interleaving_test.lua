@@ -658,4 +658,111 @@ describe("购买交错时序", function()
     assert.is_true(nodes.revive_mode_free_button.TouchEnabled)
     assert.is_false(nodes.revive_shop_REVIVE_TIME_CARD_button.TouchEnabled)
   end)
+
+  it("前序落盘让出跨截止窗口时不误判新单超时且守住互斥槽", function()
+    local player = join()
+    buy(player, "late-1", Upgrade.SIZE)
+    assert.are.equal(1, #commodity.prompt_calls)
+    fake:advance_time(TIMEOUT_S)
+    local timeout = receipt_at(Channel.SHOP, 1)
+    assert.are.equal("late-1", timeout.request_id)
+    assert.are.equal(Reason.PURCHASE_TIMEOUT, timeout.reason)
+
+    local update_async = store.UpdateAsync
+    local yielded = false
+    store.UpdateAsync = function(self, key, transform_fn)
+      if not yielded then
+        yielded = true
+        coroutine.yield()
+      end
+      return update_async(self, key, transform_fn)
+    end
+
+    local late_pay = coroutine.create(function()
+      pay(player, "ayx0SlBQdmOAyYV+")
+    end)
+    assert(coroutine.resume(late_pay))
+    assert.are.equal("suspended", coroutine.status(late_pay))
+
+    buy(player, "active-2", Upgrade.SPEED)
+    assert.are.equal(2, #commodity.prompt_calls)
+    pay(player, "ayx0SVBQdmOAyYV9")
+    fake:advance_time(TIMEOUT_S)
+    assert.are.equal(1, #fake:outbound(Channel.SHOP))
+
+    buy(player, "third-3", Upgrade.BOOST)
+    assert.are.equal(2, #commodity.prompt_calls)
+    local conflict = receipt_at(Channel.SHOP, 2)
+    assert.are.equal("third-3", conflict.request_id)
+    assert.is_false(conflict.ok)
+    assert.are.equal(Reason.CONFLICT, conflict.reason)
+
+    assert(coroutine.resume(late_pay))
+    assert.are.equal("dead", coroutine.status(late_pay))
+
+    local record = orders({ "late-1", "active-2" })
+    assert.are.equal(1, record.permanent_levels[Upgrade.SIZE])
+    assert.are.equal(1, record.permanent_levels[Upgrade.SPEED])
+    assert.are.equal(4, #fake:outbound(Channel.SHOP))
+    local first_ok = receipt_at(Channel.SHOP, 3)
+    assert.are.equal("late-1", first_ok.request_id)
+    assert.is_true(first_ok.ok)
+    assert.are.equal(1, first_ok.level)
+    local second_ok = receipt_at(Channel.SHOP, 4)
+    assert.are.equal("active-2", second_ok.request_id)
+    assert.is_true(second_ok.ok)
+    assert.are.equal(1, second_ok.level)
+  end)
+
+  it("前序落盘让出期间付款先于开窗失败不发失败回执吞掉成功回执", function()
+    local player = join()
+    buy(player, "late-1", Upgrade.SIZE)
+    fake:advance_time(TIMEOUT_S)
+    assert.are.equal(1, #fake:outbound(Channel.SHOP))
+
+    local update_async = store.UpdateAsync
+    local yielded = false
+    store.UpdateAsync = function(self, key, transform_fn)
+      if not yielded then
+        yielded = true
+        coroutine.yield()
+      end
+      return update_async(self, key, transform_fn)
+    end
+
+    local late_pay = coroutine.create(function()
+      pay(player, "ayx0SlBQdmOAyYV+")
+    end)
+    assert(coroutine.resume(late_pay))
+    assert.are.equal("suspended", coroutine.status(late_pay))
+
+    commodity.on_prompt = function()
+      coroutine.yield()
+      error("面板返回异常", 0)
+    end
+    local prompting = coroutine.create(function()
+      buy(player, "active-2", Upgrade.SPEED)
+    end)
+    assert(coroutine.resume(prompting))
+    assert.are.equal("suspended", coroutine.status(prompting))
+
+    pay(player, "ayx0SVBQdmOAyYV9")
+    assert(coroutine.resume(prompting))
+    assert.are.equal("dead", coroutine.status(prompting))
+    assert.are.equal(1, #fake:outbound(Channel.SHOP))
+
+    assert(coroutine.resume(late_pay))
+    assert.are.equal("dead", coroutine.status(late_pay))
+
+    local record = orders({ "late-1", "active-2" })
+    assert.are.equal(1, record.permanent_levels[Upgrade.SIZE])
+    assert.are.equal(1, record.permanent_levels[Upgrade.SPEED])
+    assert.are.equal(3, #fake:outbound(Channel.SHOP))
+    local first_ok = receipt_at(Channel.SHOP, 2)
+    assert.are.equal("late-1", first_ok.request_id)
+    assert.is_true(first_ok.ok)
+    local second_ok = receipt_at(Channel.SHOP, 3)
+    assert.are.equal("active-2", second_ok.request_id)
+    assert.is_true(second_ok.ok)
+  end)
 end)
