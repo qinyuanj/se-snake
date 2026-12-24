@@ -610,6 +610,10 @@ local function run_suite(suite, prefix, file_path)
           local befores, afters = {}, {}
           collect_hooks(suite, "before_each", befores)
           collect_hooks(suite, "after_each", afters)
+          wd.t0 = os.time()
+          wd.label = full_name .. " [before]"
+          wd.active = tostring(file_path):find("purchase_interleaving_test", 1, true) ~= nil
+          if wd.active then debug.sethook(wd_hook, "", 1000000) end
           local before_ok = true
           for bi = 1, #befores do
             local bok, berr, btrace = run_protected(befores[bi])
@@ -620,12 +624,8 @@ local function run_suite(suite, prefix, file_path)
           end
           if before_ok then
             wd.t0 = os.time()
-            wd.label = full_name
-            wd.active = (norm_f == "tests/unit/snake/purchase_interleaving_test.lua")
-            if wd.active then debug.sethook(wd_hook, "", 1000000) end
+            wd.label = full_name .. " [body]"
             local ok, err, trace = run_protected(child.fn)
-            debug.sethook()
-            wd.active = false
             if ok then
               successes = successes + 1
             elseif errortype(err) == "failure" then
@@ -636,12 +636,16 @@ local function run_suite(suite, prefix, file_path)
               fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
             end
           end
+          wd.t0 = os.time()
+          wd.label = full_name .. " [after]"
           for ai = #afters, 1, -1 do
             local aok, aerr, atrace = run_protected(afters[ai])
             if not aok then
               report_hook_error(file_path, full_name, "after_each", aerr, atrace)
             end
           end
+          debug.sethook()
+          wd.active = false
         end
       end
     end
