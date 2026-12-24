@@ -1,0 +1,256 @@
+name: build-ci-toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "目标 GitHub Release tag（用于发布预构建 CI 工具链）"
+        required: true
+        default: "ci-toolchain-v1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build-windows-toolchain
+    runs-on: windows-latest
+    steps:
+      - name: 配置 MSVC 编译环境
+        uses: step-security/msvc-dev-cmd@v1
+
+      - name: 编译固定版本 Lua 5.4.6 / LuaRocks 3.12.2 并安装锁定依赖
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install "hererocks @ https://github.com/luarocks/hererocks/archive/ec31d070ae0076415c0175a2006b29496494d37a.zip"
+          python -m hererocks .hererocks --lua 5.4.6 --luarocks 3.12.2 --target vs
+          $bin = (Resolve-Path .hererocks/bin).Path
+          $env:PATH = "$bin;$env:PATH"
+          luarocks install busted 2.3.0-1
+          luarocks install luafilesystem 1.9.0-1
+          luarocks install dkjson 2.11-1
+          luarocks install luacheck 1.2.0-1
+
+      - name: 下载并校验 EmmyLua 0.25.1 诊断器
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $emmyUrl = "https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/download/0.25.1/emmylua_check-win32-x64.zip"
+          $expectedSha = "577982E68D925972D8AE35F54B5F384AD77A84A2E31E340BD663D1EFD2EF5983"
+          $emmyZip = Join-Path $env:RUNNER_TEMP "emmylua_check-0.25.1-win32-x64.zip"
+          $emmyExtract = Join-Path $env:RUNNER_TEMP "emmylua-0.25.1-extract"
+          curl.exe -L --fail --retry 3 -o $emmyZip $emmyUrl
+          if ($LASTEXITCODE -ne 0) { throw "下载 EmmyLua 失败，退出码 $LASTEXITCODE" }
+          $actualSha = (Get-FileHash -LiteralPath $emmyZip -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "EmmyLua 压缩包 SHA-256 不匹配：期望 $expectedSha，实际 $actualSha"
+          }
+          if (Test-Path -LiteralPath $emmyExtract) {
+            Remove-Item -LiteralPath $emmyExtract -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $emmyZip -DestinationPath $emmyExtract -Force
+          $emmyExe = Get-ChildItem -Path $emmyExtract -Recurse -Filter emmylua_check.exe | Select-Object -First 1
+          if (-not $emmyExe) { throw "EmmyLua 压缩包中未找到 emmylua_check.exe" }
+          # 连同 emmylua_check.exe 同目录依赖一起放入 bin，确保单包自洽
+          Copy-Item -Path (Join-Path $emmyExe.DirectoryName "*") -Destination ".hererocks/bin" -Recurse -Force
+          & (Join-Path (Resolve-Path ".hererocks/bin").Path "emmylua_check.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "emmylua_check 自检运行失败" }
+
+      - name: 重写可重定位包装脚本并打包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rootFull = (Resolve-Path ".hererocks").Path
+          $binDir = Join-Path $rootFull "bin"
+
+          # 显式使用 %~dp0 生成自包含包装脚本，同时注入包内 LUA_PATH / LUA_CPATH
+          function Write-RelocatableRockBat([string]$rockName, [string]$scriptName, [string]$batName) {
+            $entry = Get-ChildItem -Path ".hererocks/lib/luarocks/rocks-5.4/$rockName" -Recurse -Filter $scriptName |
+              Where-Object { -not $_.PSIsContainer } | Select-Object -First 1
+            if (-not $entry) { throw "找不到 $rockName 入口脚本：$scriptName" }
+            $relScript = $entry.FullName.Substring($rootFull.Length + 1)
+            $batContent = @(
+              '@echo off'
+              'setlocal'
+              'set "ROOT=%~dp0.."'
+              'set "LUA_PATH=%ROOT%\share\lua\5.4\?.lua;%ROOT%\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua"'
+              'set "LUA_CPATH=%ROOT%\lib\lua\5.4\?.dll;.\?.dll"'
+              "`"%~dp0lua.exe`" `"%ROOT%\$relScript`" %*"
+            ) -join "`r`n"
+            Set-Content -LiteralPath (Join-Path $binDir $batName) -Value ($batContent + "`r`n") -Encoding ascii -NoNewline
+          }
+
+          Write-RelocatableRockBat -rockName 'busted' -scriptName 'busted' -batName 'busted.bat'
+          Write-RelocatableRockBat -rockName 'luacheck' -scriptName 'luacheck' -batName 'luacheck.bat'
+
+          # 清理携带构建机绝对路径的 hererocks 激活与管理包装脚本，仅保留可重定位运行时入口
+          Get-ChildItem -Path $binDir -File | Where-Object {
+            $_.Name -match '^(activate.*|get_deactivated_path\.lua|luarocks.*\.bat)$'
+          } | Remove-Item -Force
+
+          # 确认剩余所有 .bat 包装脚本均使用 %~dp0 且无任何盘符或 .hererocks 硬编码路径
+          $remainingBats = Get-ChildItem -Path $binDir -Filter "*.bat" -File
+          if ($remainingBats.Count -eq 0) { throw "工具链 bin 目录缺少 .bat 包装脚本" }
+          foreach ($bat in $remainingBats) {
+            $content = Get-Content -LiteralPath $bat.FullName -Raw
+            if ($content -match '[A-Za-z]:[\\/]' -or $content -match '(?i)\.hererocks' -or $content -notmatch '%~dp0') {
+              throw "包装脚本存在不可重定位路径：$($bat.Name)"
+            }
+          }
+
+          $archive = "ci-toolchain-lua5.4.6-busted2.3.0-1-luacheck1.2.0-1-emmylua0.25.1-win-x64.zip"
+          if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+          Compress-Archive -Path ".hererocks/*" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToUpperInvariant()
+          "$hash  $archive" | Set-Content -Path "$archive.sha256" -Encoding ascii
+          Write-Host "Archive: $archive"
+          Write-Host "SHA-256: $hash"
+
+      - name: 上传工具链构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-toolchain-win-x64
+          path: |
+            ci-toolchain-lua5.4.6-busted2.3.0-1-luacheck1.2.0-1-emmylua0.25.1-win-x64.zip
+            ci-toolchain-lua5.4.6-busted2.3.0-1-luacheck1.2.0-1-emmylua0.25.1-win-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: verify-relocatable-without-msvc
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: 下载工具链构建产物
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-toolchain-win-x64
+          path: .
+
+      - name: 在异目录且无 MSVC 环境下校验全部入口
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = "ci-toolchain-lua5.4.6-busted2.3.0-1-luacheck1.2.0-1-emmylua0.25.1-win-x64.zip"
+          $shaFile = "$archive.sha256"
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToUpperInvariant()
+          $shaText = (Get-Content -LiteralPath $shaFile -Raw).Trim()
+          if ($shaText -ne "$actualHash  $archive") {
+            throw "zip SHA-256 与 .sha256 文件内容不一致：$actualHash vs $shaText"
+          }
+
+          $dest = Join-Path $env:RUNNER_TEMP "verify-relocated-toolchain"
+          $emptyCwd = Join-Path $env:RUNNER_TEMP "verify-empty-cwd"
+          if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+          if (Test-Path -LiteralPath $emptyCwd) { Remove-Item -LiteralPath $emptyCwd -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $emptyCwd | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+
+          $binDir = Join-Path $dest "bin"
+          $batFiles = Get-ChildItem -Path $binDir -Filter "*.bat" -File
+          if ($batFiles.Count -eq 0) { throw "解压后 bin 目录下缺少 .bat 包装脚本" }
+          foreach ($bat in $batFiles) {
+            $content = Get-Content -LiteralPath $bat.FullName -Raw
+            if ($content -match '(?i)\.hererocks' -or $content -match '[A-Za-z]:[\\/]') {
+              throw "包装脚本包含硬编码路径：$($bat.Name)"
+            }
+          }
+
+          Push-Location $emptyCwd
+          try {
+            $env:PATH = "$binDir;$env:PATH"
+            # 先在未设外部 LUA_PATH / LUA_CPATH 时验证包装脚本和独立二进制自包含可用
+            Remove-Item Env:LUA_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:LUA_CPATH -ErrorAction SilentlyContinue
+
+            $cleanBusted = busted --version 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $cleanBusted -notmatch '2\.3\.0') {
+              throw "未设置外部 LUA_PATH/LUA_CPATH 时 busted --version 失败：$cleanBusted"
+            }
+            $cleanLuacheck = luacheck --version 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $cleanLuacheck -notmatch '1\.2\.0') {
+              throw "未设置外部 LUA_PATH/LUA_CPATH 时 luacheck --version 失败：$cleanLuacheck"
+            }
+            $emmyVersion = emmylua_check --version 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $emmyVersion -notmatch '0\.25\.1') {
+              throw "emmylua_check --version 校验失败：$emmyVersion"
+            }
+
+            # 注入消费端同款 LUA_PATH / LUA_CPATH，验证解释器与全部 C/Lua 模块直载
+            $env:LUA_PATH = "$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua"
+            $env:LUA_CPATH = "$dest\lib\lua\5.4\?.dll;.\?.dll"
+            $luaVersion = lua -v 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $luaVersion -notmatch '5\.4\.6') {
+              throw "lua -v 校验失败：$luaVersion"
+            }
+            lua -e "local lfs = require('lfs'); local dkjson = require('dkjson'); local lc = require('luacheck'); local lcc = require('luacheck.config'); local la = require('luassert'); assert(lc._VERSION == '1.2.0'); assert(type(lcc.load_config) == 'function'); assert(type(la.are) == 'table'); print('verify ok:', lfs._VERSION, dkjson.version, lc._VERSION)"
+            if ($LASTEXITCODE -ne 0) { throw "lfs / dkjson / luacheck / luacheck.config / luassert 加载失败" }
+          } finally {
+            Pop-Location
+          }
+
+  publish:
+    name: publish-release
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: 下载已验证的工具链产物
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-toolchain-win-x64
+          path: .
+
+      - name: 发布或覆盖更新 GitHub Release 并写入摘要
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = "ci-toolchain-lua5.4.6-busted2.3.0-1-luacheck1.2.0-1-emmylua0.25.1-win-x64.zip"
+          $shaFile = "$archive.sha256"
+          $shaText = (Get-Content -LiteralPath $shaFile -Raw).Trim()
+          $repo = $env:REPO
+          if ([string]::IsNullOrWhiteSpace($env:TAG)) { throw "Release tag 不能为空" }
+          $notes = (
+            @(
+              "预构建 Windows CI 工具链：Lua 5.4.6 + LuaRocks 3.12.2 + Busted 2.3.0-1 + LuaFileSystem 1.9.0-1 + dkjson 2.11-1 + Luacheck 1.2.0-1 + EmmyLua 0.25.1（已通过无 MSVC 异目录自检）。",
+              "",
+              "最新 SHA-256：",
+              "",
+              '```text',
+              $shaText,
+              '```'
+            ) -join "`n"
+          )
+          # 查询 release 是否存在时不因非零退出码直接抛错
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $env:TAG --repo $repo *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($releaseExists) {
+            gh release upload $env:TAG $archive $shaFile --clobber --repo $repo
+            gh release edit $env:TAG --repo $repo --notes $notes
+          } else {
+            gh release create $env:TAG $archive $shaFile --repo $repo --title "CI Toolchain ($env:TAG)" --notes $notes
+          }
+          $summary = (
+            @(
+              "### 已发布 CI 预构建工具链：$env:TAG",
+              "",
+              "文件：$archive",
+              "",
+              "SHA-256：",
+              "",
+              '```text',
+              $shaText,
+              '```'
+            ) -join "`n"
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
