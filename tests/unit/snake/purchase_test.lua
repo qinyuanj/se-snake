@@ -10,8 +10,8 @@ local Upgrade, Mode, Reason = Protocol.UPGRADES, Protocol.REVIVE_MODES, Protocol
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
 local ACCOUNT = "purchase-unit"
-local RAW_BODY = "snake_body"
-local RAW_SPEED = "speed"
+local RAW_BODY = "ayx0SFBQdmOAyYV8"
+local RAW_SPEED = "ayx0SVBQdmOAyYV9"
 
 local function collapse_trace(trace)
   local ordered = {}
@@ -177,18 +177,18 @@ describe("ReviveShop 购买编排公开门面契约", function()
     assert.are.equal(0, store.data[ACCOUNT].permanent_levels.SNAKE_BODY)
 
     waiting(player)
-    commodity.goods.speed.IsForSale = false
+    commodity.goods[RAW_SPEED].IsForSale = false
     buy(player, "not-for-sale", Upgrade.SPEED)
     list = receipts()
     assert.are.equal(2, #list)
     assert.are.equal(Reason.NOT_FOR_SALE, list[2].reason)
-    commodity.goods.speed.IsForSale = true
-    commodity.goods.snake_body.Price = { [fake.enums.CurrencyType.GOLD] = body_price + 99 }
+    commodity.goods[RAW_SPEED].IsForSale = true
+    commodity.goods[RAW_BODY].Price = { [fake.enums.CurrencyType.GOLD] = body_price + 99 }
     buy(player, "price-mismatch", Upgrade.SNAKE_BODY)
     list = receipts()
     assert.are.equal(3, #list)
     assert.are.equal(Reason.CONFLICT, list[3].reason)
-    commodity.goods.snake_body.Price = { [fake.enums.CurrencyType.GOLD] = body_price }
+    commodity.goods[RAW_BODY].Price = { [fake.enums.CurrencyType.GOLD] = body_price }
     assert.are.equal(0, #commodity.prompt_calls)
     assert.are.equal(0, store.data[ACCOUNT].permanent_levels.SPEED)
     assert.are.equal(0, store.data[ACCOUNT].permanent_levels.SNAKE_BODY)
