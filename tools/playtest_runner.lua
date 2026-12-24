@@ -4,6 +4,8 @@ local editor = require("tools.editor")
 local editor_cli = require("tools.editor_cli")
 local seam = require("tools.seam")
 local probes = require("tools.playtest_probes")
+local matrix = require("tools.playtest_matrix")
+local pointer = require("tools.playtest_pointer")
 
 local M = {}
 
@@ -18,29 +20,39 @@ M.PROD_TURN_SETTLE_MS = 1200
 M.MARKER_PATTERN = "\\[TEST:"
 M.END_PATTERN = "\\[TEST:END\\]"
 
-local TIERS = { quick = true, core = true }
+local TIERS = { quick = true, core = true, matrix = true, pointer = true }
 local EXPECT_MODES = { dev = true, prod = true }
 
 function M.usage()
   return table.concat({
     "用法: lua tools/cli.lua smoke [--no-restart] [--timeout <秒>] [--allow-warnings]",
-    "      [--expect-mode <dev|prod>] [--release-check] [--tier <quick|core>] [--screenshot]",
+    "      [--expect-mode <dev|prod>] [--release-check] [--tier <quick|core|matrix|pointer>] [--screenshot]",
+    "      [--pointer-check]",
+    "      [--scenes <csv>] [--viewports <csv>]",
+    "      lua tools/cli.lua smoke --clean-evidence <YYYYMMDD-HHMMSS>",
     "",
-    "  --no-restart       已在游戏运行时中则复用当前会话不重启（结束时也不停止该会话）；否则启动/重启，本轮启动的试玩结束时执行 play stop 清理",
-    "  --timeout <秒>     进入 playing、客户端挂载及深检套件结束标记的单阶段超时秒数，默认 120（核心深检建议显式传 180~300）",
+    "  --no-restart       已在游戏运行时中则复用当前会话不重启（结束时也不停止该会话）；否则启动/重启，本轮启动的试玩结束时执行 play stop 清理；matrix 档不可用",
+    "  --timeout <秒>     进入 playing、客户端挂载及深检/矩阵单轮结束标记的单阶段超时秒数，默认 120（核心深检建议显式传 180~300）",
     "  --allow-warnings   排障时显式放宽告警检查：warningCount 非零不判失败，但打印告警条数与每条明细；错误仍零容忍",
     "  --expect-mode <模式>  要求双端 DevConfig.GM_ENABLED 与期望一致：dev=true、prod=false；默认仅核对双端布尔值完全一致",
     "  --release-check    追加发布复核：7 项正式商品只读 GetGoodsInfo 可售性检查（零扣费、绝不唤起支付面板）",
-    "  --tier <档位>      quick（默认）日常快速门禁：挂载 + latest_tick 递增 + 双端开关一致 + 错误告警双零；core 为单轮 Studio 核心 3D/10 技能/阵亡稳态深检",
-    "  --screenshot       quick 档位结束时额外采集一张游戏截图；core 档位默认按截图检查点/结束标记自动采集",
+    "  --tier <档位>      quick（默认）日常快速门禁；core 为单轮 Studio 核心深检；matrix 为多画幅 5 组界面视觉矩阵（按需自动编排）",
+    "  --screenshot       quick 档位结束时额外采集一张游戏截图；core/matrix 档位按截图检查点与结束标记自动采集",
+    "  --scenes <csv>     仅 --tier matrix 可用：逗号分隔子集，默认 color,hud,gm,leaderboard,revive，未知或空场景返回 2",
+    "  --viewports <csv>  仅 --tier matrix 可用：预设 4x3（GameViewService Ratio4X3）或 WxH 如 1280x720/1920x1080（Free + SetViewSize），默认 4x3,1280x720",
+    "  --clean-evidence <时间戳>  显式清理某一个 evidence/playtest-<时间戳> 目录（仅接受精确时间戳、拒绝路径穿越，清理后不执行冒烟）",
+    "  --pointer-check    --tier pointer 的别名：按需桌面真实指针抽检，不挤入默认 quick 冒烟，要求开发构建与可见桌面窗口",
+    "  pointer 抽检说明：外部 pwsh + Win32 SendInput 真实鼠标完成选色点击、摇杆两正交拖拽与松手归零、阵亡隐藏复活后换点重拖；",
+    "                    无可见窗口/最小化/隔离桌面/虚拟屏无表面时报告 status=skipped 并记录原因，退出码 0，绝不回退 OnClicked 或信号直调。",
     "",
     "参数组合与生产边界：",
     "  - 任意档位下实测双端 GM_ENABLED=false（生产构建）都会自动追加生产 GM 边界复核；--release-check 与 --expect-mode dev|prod 可与 quick 自由组合。",
     "  - --tier core 隐含要求开发构建（双端 GM_ENABLED=true）；可搭配 --expect-mode dev 或 --release-check，与 --expect-mode prod 互斥（用法错误退出 2）。",
-    "  - 未实现的多画幅档位（如 matrix）与未知档位均视为非法参数返回 2，统一预留给后续视觉矩阵编排分派。",
+    "  - --tier matrix 按 画幅外循环 × 场景内循环 逐轮执行：先 play stop 回编辑态空闲 -> GameViewService 切画幅 -> play start 新会话 -> 挂载/启动日志洁净 -> 只读分辨率 -> --file 注入 -> 会话隔离游标轮询与截图 -> 终态日志 -> play stop。",
+    "  - --scenes/--viewports 在非 matrix 档传入、或 matrix 与 --no-restart 同用均返回退出码 2；部分场景失败仍完成其余轮次与报告并返回 1。未知档位返回 2。",
     "",
     "检查项：Bootstrap.view/input 挂载、latest_tick 严格递增、双端 GM 开关一致、log trace 按当前 play_session 检查错误与告警双零。",
-    "证据包：evidence/playtest-<时间戳>/ 下保存 report.json 与截图 PNG，不自动删除。",
+    "证据包：evidence/playtest-<时间戳>/ 下保存 report.json 与截图 PNG，绝不自动删除；确认审查完毕后可显式执行 --clean-evidence <时间戳> 或手工删除对应目录。",
     "退出码：0 成功 / 1 检查失败 / 2 用法错误 / 3 editor-cli 不可用",
   }, "\n") .. "\n"
 end
@@ -50,6 +62,7 @@ function M.parse_args(args)
     timeout = 120, no_restart = false, tier = "quick",
     allow_warnings = false, release_check = false, screenshot = false,
   }
+  local scenes_set, viewports_set, pointer_check_flag = false, false, false
   local i = 1
   while i <= #args do
     local a = args[i]
@@ -57,6 +70,8 @@ function M.parse_args(args)
       opts.help = true
     elseif a == "--no-restart" then
       opts.no_restart = true
+    elseif a == "--pointer-check" then
+      pointer_check_flag = true
     elseif a == "--allow-warnings" then
       opts.allow_warnings = true
     elseif a == "--release-check" then
@@ -74,7 +89,7 @@ function M.parse_args(args)
       i = i + 1
       local tier = args[i]
       if tier == nil or not TIERS[tier] then
-        return nil, "--tier 仅支持 quick 或 core（收到 " .. tostring(tier) .. "）"
+        return nil, "--tier 仅支持 quick、core、matrix 或 pointer（收到 " .. tostring(tier) .. "）"
       end
       if opts.tier_explicit ~= nil and opts.tier_explicit ~= tier then
         return nil, "--tier 档位参数冲突"
@@ -91,6 +106,25 @@ function M.parse_args(args)
         return nil, "--expect-mode 模式参数冲突"
       end
       opts.expect_mode = mode
+    elseif a == "--scenes" then
+      i = i + 1
+      if args[i] == nil then return nil, "--scenes 缺少参数值" end
+      local list, list_err = matrix.parse_scenes(args[i])
+      if not list then return nil, tostring(list_err) end
+      opts.scenes, scenes_set = list, true
+    elseif a == "--viewports" then
+      i = i + 1
+      if args[i] == nil then return nil, "--viewports 缺少参数值" end
+      local list, list_err = matrix.parse_viewports(args[i])
+      if not list then return nil, tostring(list_err) end
+      opts.viewports, viewports_set = list, true
+    elseif a == "--clean-evidence" then
+      i = i + 1
+      local stamp = args[i]
+      if type(stamp) ~= "string" or not stamp:match("^%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d$") then
+        return nil, "--clean-evidence 必须指定精确时间戳 YYYYMMDD-HHMMSS"
+      end
+      opts.clean_evidence = stamp
     else
       return nil, "未知参数 " .. tostring(a)
     end
@@ -98,6 +132,29 @@ function M.parse_args(args)
   end
   if not opts.help and opts.tier == "core" and opts.expect_mode == "prod" then
     return nil, "--tier core 需要开发构建 DevGM，不能与 --expect-mode prod 同用"
+  end
+  if not opts.help and (scenes_set or viewports_set) and opts.tier ~= "matrix" then
+    return nil, "--scenes/--viewports 仅在 --tier matrix 下允许使用"
+  end
+  if not opts.help and pointer_check_flag then
+    if opts.tier_explicit ~= nil and opts.tier_explicit ~= "pointer" then
+      return nil, "--pointer-check 与 --tier " .. tostring(opts.tier_explicit) .. " 冲突"
+    end
+    opts.tier = "pointer"
+  end
+  if not opts.help and opts.tier == "pointer" and opts.expect_mode == "prod" then
+    return nil, "--tier pointer 需要开发构建 GM quick.kill，不能与 --expect-mode prod 同用"
+  end
+  if not opts.help and opts.tier == "matrix" then
+    if opts.no_restart then return nil, "--tier matrix 需要逐轮重启试玩，不能与 --no-restart 同用" end
+    opts.scenes = opts.scenes or assert(matrix.parse_scenes(nil))
+    opts.viewports = opts.viewports or assert(matrix.parse_viewports(nil))
+  end
+  if not opts.help and opts.clean_evidence then
+    if opts.tier_explicit ~= nil or scenes_set or viewports_set or opts.no_restart or opts.release_check
+      or opts.screenshot or opts.expect_mode ~= nil or opts.allow_warnings then
+      return nil, "--clean-evidence 是独立清理动作，不能与冒烟运行参数混用"
+    end
   end
   opts.tier_explicit = nil
   return opts
@@ -114,6 +171,8 @@ local function make_deps(overrides, env)
     write_file = overrides.write_file or function(path, body) return seam.write_file(path, body) end,
     read_file = overrides.read_file or function(path) return seam.read_file(path) end,
     file_size = overrides.file_size or function(path) return seam.size(path) end,
+    remove = overrides.remove or function(path) return seam.remove(path) end,
+    locate_pwsh = overrides.locate_pwsh or function() return seam.which("pwsh") end,
     repo_root = overrides.repo_root or (env and env.repo_root) or seam.absolute("."),
   }
   if overrides.capture_split then
@@ -525,7 +584,9 @@ local function capture_screenshot(deps, exe, evidence_dir, label, report)
       end
       if not exists_already then report.screenshots[#report.screenshots + 1] = path end
       deps.log("截图已落盘：" .. path)
-      return true
+      local decoded = decode_json(stdout)
+      local inner = type(decoded) == "table" and (type(decoded.data) == "table" and decoded.data or decoded) or {}
+      return true, { path = path, width = tonumber(inner.width), height = tonumber(inner.height), bytes = size }
     end
     deps.log(string.format("截图失败（第 %d/%d 次，%s）：%s", attempt, M.SCREENSHOT_RETRIES, label,
       failure_detail(code, stdout, stderr)))
@@ -713,6 +774,21 @@ function M.run(deps, opts, env)
   local timeout_seconds = tonumber(opts.timeout) or 120
   deps = make_deps(deps, env)
   local evidence_root = tostring(deps.repo_root or "."):gsub("\\", "/"):gsub("/+$", "")
+  if opts.clean_evidence ~= nil then
+    local stamp = opts.clean_evidence
+    if type(stamp) ~= "string" or not stamp:match("^%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d$") then
+      deps.log("失败：--clean-evidence 时间戳格式非法")
+      return 2
+    end
+    local target_dir = evidence_root .. "/evidence/playtest-" .. stamp
+    local ok_remove, remove_err = deps.remove(target_dir)
+    if ok_remove ~= true then
+      deps.log("失败：清理证据目录失败（" .. target_dir .. "）：" .. tostring(remove_err))
+      return 1
+    end
+    deps.log("已显式清理证据目录：" .. target_dir)
+    return 0
+  end
   local evidence_dir = evidence_root .. "/evidence/playtest-" .. sanitize_name(deps.now())
   local report = {
     schema = "se-snake.smoke-report/v1",
@@ -732,7 +808,8 @@ function M.run(deps, opts, env)
   end
   local function finish(code)
     report.exit_code = code
-    report.ok = code == 0
+    if report.status ~= "skipped" then report.status = code == 0 and "passed" or "failed" end
+    report.ok = code == 0 and report.status ~= "skipped"
     report.assertions = { passed = report.passed, failed = report.failed }
     deps.ensure_dir(evidence_dir)
     local report_path = evidence_dir .. "/report.json"
@@ -766,7 +843,22 @@ function M.run(deps, opts, env)
   local started_by_run = false
   local session_id = nil
 
+  local function build_host()
+    return {
+      query_status = query_status, wait_until_playing = wait_until_playing, wait_until_mounted = wait_until_mounted,
+      exec_platform = exec_platform, exec_client = exec_client, check_logs = check_logs, check_build_mode = check_build_mode,
+      read_trace = read_trace, query_log_markers = query_log_markers, capture_screenshot = capture_screenshot,
+      stop_play = stop_play, call_cli = call_cli, decode_json = decode_json, resolution_code = probes.RESOLUTION_CODE,
+      log_poll_interval_ms = M.LOG_POLL_INTERVAL_MS,
+    }
+  end
   local function execute()
+    if opts.tier == "pointer" then
+      return pointer.run(deps, opts, build_host(), { report = report, evidence_dir = evidence_dir, timeout = timeout_seconds, exe = exe })
+    end
+    if opts.tier == "matrix" then
+      return matrix.run(deps, opts, build_host(), { report = report, evidence_dir = evidence_dir, timeout = timeout_seconds, exe = exe })
+    end
     if opts.no_restart and in_runtime then
       deps.log("--no-restart：当前已在游戏运行时中，复用当前会话（" .. status_label(initial) .. "）")
       session_id = wait_until_playing(deps, exe, timeout_seconds, nil)

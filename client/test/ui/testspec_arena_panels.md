@@ -118,3 +118,6 @@
 ## 多画幅实机采集约定
 
 - 覆盖 ≥2 档不同长宽比（如编辑态 `GameViewService` 切 `Ratio4X3` 1166×874 与 `Free` 1280×720），每场景独立重启试玩轮，逐轮记录 `play_session`、`[TEST:GEOM]` 实际节点矩形/字号、截图尺寸与 `log trace`（要求 `errors=0, warnings=0`）。
+- 统一自动入口：`lua tools/cli.lua smoke --tier matrix --viewports 4x3,1280x720`；可选 `--scenes color,hud,gm,leaderboard,revive` 子集与 `--timeout` / `--allow-warnings` / `--expect-mode`（`matrix` 与 `--no-restart` 互斥）。证据包保存在 `evidence/playtest-<时间戳>/report.json` 与 PNG，不自动删除；确认审查后可执行 `lua tools/cli.lua smoke --clean-evidence <YYYYMMDD-HHMMSS>` 显式清理单个证据目录。
+- 手动实例夹具职责：5 组脚本保留各自视觉与多画幅安全带断言；`leaderboard_playtest` 的手动满 10 行榜单实例与 `revive_playtest` 的 `ReviveShop` 组合态仅用于满数据排版与终态截图验收，编排器只消费 `[TEST:*]` 标记与终态截图，不在离线或矩阵工具里复刻这些逻辑分支断言。
+- 真实桌面指针抽检（独立于矩阵框架点击路径）：`lua tools/cli.lua smoke --tier pointer`（需开发构建与可见桌面游戏窗口）。工具经外部 Win32 `SendInput` 完成选色点击与左下摇杆两正交方向拖拽、松手归零、阵亡隐藏后另一落点重拖；无可见窗口时报告 `status="skipped"` 与原因（退出码 0），绝不降级为 `OnClicked` 或 `Bootstrap.input():set_direction`。
