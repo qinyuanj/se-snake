@@ -236,7 +236,7 @@ return { files = {
         args[#args + 1] = "--filter"
         args[#args + 1] = "归一化"
       else
-        args[#args + 1] = "--filter=归一化"
+        args[#args + 1] = "--filter=request_id"
       end
       local code, out = run_cli(args)
       assert.are.equal(0, code, out)
@@ -245,10 +245,11 @@ return { files = {
     assert.are.equal(before_cache, seam.read_file(cache_file))
   end)
 
+  -- 过滤词用纯 ASCII（request_id 命中 4 个跨文件纯逻辑用例），避免英文 CI 代码页把中文参数解码成乱码。
   it("fast 引擎 --shard 1/2 + 2/2 冷跑总 successes 与全量冷跑完全一致且跨进程可复现", function()
     local cache_file = REPO .. "/.toolcache/test-cache.lua"
     local before_cache = seam.read_file(cache_file)
-    local code_all, out_all = run_cli({ "fast", "--jobs", "4", "--no-cache", "--compact", "--", "--filter=归一化" })
+    local code_all, out_all = run_cli({ "fast", "--jobs", "4", "--no-cache", "--compact", "--", "--filter=request_id" })
     assert.are.equal(0, code_all, out_all)
     local all_success = tonumber(out_all:match("(%d+) successes /"))
     assert.is_true(all_success and all_success > 0, out_all)
@@ -258,7 +259,7 @@ return { files = {
     for _, extra in ipairs({ { "--shard", "1/2" }, { "--shard=2/2" } }) do
       local args = { "fast" }
       for _, a in ipairs(extra) do args[#args + 1] = a end
-      for _, a in ipairs({ "--jobs", "2", "--no-cache", "--compact", "--", "--filter=归一化" }) do
+      for _, a in ipairs({ "--jobs", "2", "--no-cache", "--compact", "--", "--filter=request_id" }) do
         args[#args + 1] = a
       end
       local code, out = run_cli(args)
@@ -273,19 +274,19 @@ return { files = {
     end
     assert.are.equal(all_success, total, "两个分片 successes 之和必须等于全量冷跑")
 
-    local _, repeat_out = run_cli({ "fast", "--shard", "1/2", "--jobs", "2", "--no-cache", "--compact", "--", "--filter=归一化" })
+    local _, repeat_out = run_cli({ "fast", "--shard", "1/2", "--jobs", "2", "--no-cache", "--compact", "--", "--filter=request_id" })
     assert.are.equal(first_summary, summary_line(repeat_out))
     assert.are.equal(before_cache, seam.read_file(cache_file))
   end)
 
   it("CLI --shard 1/4 到 4/4 四路冷跑 successes 之和同样等于全量且无失败错误", function()
-    local _, out_all = run_cli({ "fast", "--jobs", "4", "--no-cache", "--compact", "--", "--filter=归一化" })
+    local _, out_all = run_cli({ "fast", "--jobs", "4", "--no-cache", "--compact", "--", "--filter=request_id" })
     local all_success = tonumber(out_all:match("(%d+) successes /"))
     assert.is_true(all_success and all_success > 0, out_all)
     local total = 0
     for k = 1, 4 do
       local code, out = run_cli({
-        "fast", "--shard", tostring(k) .. "/4", "--jobs", "2", "--no-cache", "--compact", "--", "--filter=归一化",
+        "fast", "--shard", tostring(k) .. "/4", "--jobs", "2", "--no-cache", "--compact", "--", "--filter=request_id",
       })
       assert.are.equal(0, code, out)
       local sum = assert(summary_line(out), out)
@@ -299,7 +300,7 @@ return { files = {
 
   it("busted 引擎 --shard 桶内 --jobs 1 与 --jobs 2 执行结果一致且支持非空子集", function()
     local function busted_run(jobs)
-      local args = { "fast", "--engine", "busted", "--no-cache", "--compact", "--shard", "1/2", "--jobs", tostring(jobs), "--", "--filter=退出码" }
+      local args = { "fast", "--engine", "busted", "--no-cache", "--compact", "--shard", "1/2", "--jobs", tostring(jobs), "--", "--filter=request_id" }
       local code, out = run_cli(args)
       assert.are.equal(0, code, out)
       local sum = summary_line(out)
@@ -498,8 +499,9 @@ describe("native 与 unit 专用测试车道分片契约", function()
     assert.matches("native", hout)
     assert.matches("unit", hout)
 
-    -- 「缓存」同时命中 native 与 unit 的用例名，用于交叉验证两条车道互不串台。
-    local filter_args = { "--jobs", "2", "--no-cache", "--compact", "--", "--filter=缓存" }
+    -- 用纯 ASCII 词 input（native 与 unit 各命中 1 个轻量用例）交叉验证两条车道互不串台：
+    -- 实测约束是英文 Windows（ACP=1252）下中文参数经 seam.capture 的 cmd /c 会按 ANSI 解码成乱码。
+    local filter_args = { "--jobs", "2", "--no-cache", "--compact", "--", "--filter=input" }
     local function run_filtered(lane, extra)
       local args = { lane }
       for _, a in ipairs(extra or {}) do args[#args + 1] = a end
