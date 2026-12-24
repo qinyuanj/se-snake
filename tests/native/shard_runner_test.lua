@@ -319,36 +319,6 @@ describe("分片轮询非忙等睡眠与超时清理", function()
     fs.rmrf(SANDBOX)
   end)
 
-  -- 在子进程仍存活时采样其累计 CPU 毫秒数，避免进程退出后句柄信息缓存失真。
-  local function measure_child_cpu(script_path, sample_ms, args)
-    local ps1 = SANDBOX .. "/measure_cpu.ps1"
-    fs.write_file(ps1, [=[
-param([string]$lua, [string]$script, [int]$sampleMs, [string]$extraArg)
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-if ($extraArg -ne "") {
-  $p = Start-Process -FilePath $lua -ArgumentList @($script, $extraArg) -PassThru
-} else {
-  $p = Start-Process -FilePath $lua -ArgumentList $script -PassThru
-}
-Start-Sleep -Milliseconds $sampleMs
-$cpuMs = -1.0
-try { $cpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0 } catch {}
-$p.WaitForExit()
-$sw.Stop()
-Write-Output ("cpu_ms=" + [math]::Round($cpuMs, 1) + ";wall_ms=" + $sw.ElapsedMilliseconds + ";exit=" + $p.ExitCode)
-]=] .. "\n")
-    local argv = {
-      "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-      "-File", ps1, interpreter.path(), script_path, tostring(sample_ms), args or "",
-    }
-    local code, out = seam.capture({ argv = argv, cwd = REPO, tmp_dir = SANDBOX })
-    assert.are.equal(0, code, out)
-    local cpu = tonumber(out:match("cpu_ms=([%d%.]+)"))
-    local wall = tonumber(out:match("wall_ms=(%d+)"))
-    local exit_code_num = tonumber(out:match("exit=(%d+)"))
-    return cpu, wall, exit_code_num, out
-  end
-
   it("seam.sleep 超过 20ms 使用真睡眠：原生与禁用 luasystem 回退都不占满单核", function()
     local variants = {
       { name = "native", prelude = "" },
@@ -360,11 +330,16 @@ Write-Output ("cpu_ms=" + [math]::Round($cpuMs, 1) + ";wall_ms=" + $sw.ElapsedMi
         "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path\n"
         .. v.prelude
         .. "local seam = require(\"tools.seam\")\nseam.sleep(1500)\n")
-      local cpu_ms, wall_ms, child_exit = measure_child_cpu(script, 900)
-      assert.are.equal(0, child_exit, v.name)
-      assert.is_true(wall_ms >= 1200, v.name .. " 睡眠时长不足 wall_ms=" .. tostring(wall_ms))
-      assert.is_true(cpu_ms >= 0 and cpu_ms < 250,
-        v.name .. " 睡眠期间 CPU 占用过高（疑似忙等）: cpu_ms=" .. tostring(cpu_ms))
+      local m = assert(seam.measure_child({
+        argv = { interpreter.path(), script },
+        sample_ms = 900,
+        cwd = REPO,
+        tmp_dir = SANDBOX,
+      }))
+      assert.are.equal(0, m.exit_code, v.name)
+      assert.is_true(m.wall_ms >= 1200, v.name .. " 睡眠时长不足 wall_ms=" .. tostring(m.wall_ms))
+      assert.is_true(m.cpu_ms >= 0 and m.cpu_ms < 250,
+        v.name .. " 睡眠期间 CPU 占用过高（疑似忙等）: cpu_ms=" .. tostring(m.cpu_ms))
     end
   end)
 
@@ -451,28 +426,13 @@ Write-Output ("cpu_ms=" + [math]::Round($cpuMs, 1) + ";wall_ms=" + $sw.ElapsedMi
       "os.exit(0)",
     }, "\n") .. "\n")
 
-    local ps1 = SANDBOX .. "/measure_parent.ps1"
-    fs.write_file(ps1, [=[
-param([string]$lua, [string]$script)
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$p = Start-Process -FilePath $lua -ArgumentList $script -PassThru
-Start-Sleep -Milliseconds 2500
-$cpuMs = -1.0
-try { $cpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0 } catch {}
-$p.WaitForExit()
-$sw.Stop()
-Write-Output ("cpu_ms=" + [math]::Round($cpuMs, 1) + ";wall_ms=" + $sw.ElapsedMilliseconds)
-]=] .. "\n")
-    local mcode, mout = seam.capture({
-      argv = {
-        "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-File", ps1, interpreter.path(), entry,
-      },
-      cwd = REPO, tmp_dir = SANDBOX,
-    })
-    assert.are.equal(0, mcode, mout)
-    local cpu_ms = tonumber(mout:match("cpu_ms=([%d%.]+)"))
-    local wall_ms = tonumber(mout:match("wall_ms=(%d+)"))
+    local m = assert(seam.measure_child({
+      argv = { interpreter.path(), entry },
+      sample_ms = 2500,
+      cwd = REPO,
+      tmp_dir = SANDBOX,
+    }))
+    local cpu_ms, wall_ms = m.cpu_ms, m.wall_ms
     local parent_exit = tonumber(fs.slurp(code_file))
     local out = fs.slurp(log_file) or ""
 

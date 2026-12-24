@@ -320,6 +320,165 @@ local function collect_host_adapter_lua_files()
   return files
 end
 
+-- 子进程可见窗口机械契约（Issue #136）：PowerShell Start-Process 默认 ShellExecute 会触发
+-- Windows 11 默认终端委派弹出可见 Windows Terminal 窗口，必须显式 -WindowStyle Hidden 或 -NoNewWindow。
+-- 本文件含负例样本字面量，与 SPOKE_SCAN_EXCLUDED 同理跳过全仓字面量扫描，改由正负例自测覆盖。
+local START_PROCESS_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
+local START_PROCESS_EXEMPT_MARKER = "allow%-visible%-start%-process:%s*%S"
+
+-- 将 PowerShell 注释与（可选）字符串字面量等长替换为空格（保留换行），避免注释或引号内的伪参数误判。
+local function mask_powershell_noncode(text, mask_strings)
+  local out = {}
+  local i, n = 1, #text
+  local plain = 1
+
+  local function emit_masked(from_idx, to_idx)
+    out[#out + 1] = text:sub(from_idx, to_idx):gsub("[^\n]", " ")
+  end
+
+  while i <= n do
+    local two = text:sub(i, i + 1)
+    local b = text:byte(i)
+    if two == "<#" then
+      out[#out + 1] = text:sub(plain, i - 1)
+      local _, close_end = text:find("#>", i + 2, true)
+      local stop = close_end or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    elseif b == 35 then -- 注释符 #
+      out[#out + 1] = text:sub(plain, i - 1)
+      local nl = text:find("\n", i, true)
+      local stop = nl and (nl - 1) or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    elseif mask_strings and b == 39 then -- 单引号字符串，两个单引号为转义
+      out[#out + 1] = text:sub(plain, i - 1)
+      local j = i + 1
+      while j <= n do
+        if text:byte(j) == 39 then
+          if text:byte(j + 1) == 39 then
+            j = j + 2
+          else
+            break
+          end
+        else
+          j = j + 1
+        end
+      end
+      local stop = j <= n and j or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    elseif mask_strings and b == 34 then -- 双引号字符串，反引号为转义前缀
+      out[#out + 1] = text:sub(plain, i - 1)
+      local j = i + 1
+      while j <= n do
+        local cj = text:byte(j)
+        if cj == 96 then
+          j = j + 2
+        elseif cj == 34 then
+          break
+        else
+          j = j + 1
+        end
+      end
+      local stop = j <= n and j or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    else
+      i = i + 1
+    end
+  end
+  out[#out + 1] = text:sub(plain, n)
+  return table.concat(out)
+end
+
+local function split_lines(text)
+  local lines = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
+local function find_ps_start_process_violations(label, src)
+  local joined = src:gsub("\r\n", "\n"):gsub("`[ \t]*\n", " ")
+  local code_lines = split_lines(mask_powershell_noncode(joined, true))
+  local raw_lines = split_lines(joined)
+  local violations = {}
+
+  for line_no, line in ipairs(code_lines) do
+    local c = line:lower()
+    if c:find("start-process", 1, true) then
+      local exempt = raw_lines[line_no]:lower():find(START_PROCESS_EXEMPT_MARKER) ~= nil
+      local pos = 1
+      while true do
+        local s, e = c:find("start-process", pos, true)
+        if s == nil then break end
+        local before = s > 1 and c:sub(s - 1, s - 1) or ""
+        local after = c:sub(e + 1, e + 1)
+        if before:match("[%w_%-]") == nil and after:match("[%w_%-]") == nil then
+          local stop = c:find("[;|]", e + 1)
+          local seg = c:sub(e + 1, stop and (stop - 1) or #c)
+          local has_hidden = seg:find("%-windowstyle%s+hidden%f[^%a]") ~= nil
+            or seg:find("%-windowstyle%s*=%s*hidden%f[^%a]") ~= nil
+            or seg:find("%-nonewwindow%f[^%a]") ~= nil
+          if not has_hidden and not exempt then
+            violations[#violations + 1] = string.format(
+              "%s:%d: Start-Process 必须带 -WindowStyle Hidden（或 -NoNewWindow）", label, line_no
+            )
+          end
+        end
+        pos = e + 1
+      end
+    end
+  end
+  return violations
+end
+
+local function find_start_process_violations(path, src)
+  if path:match("%.ps1$") or path:match("%.psm1$") then
+    return find_ps_start_process_violations(path, src)
+  end
+  local violations = {}
+  for _, literal in ipairs(scan_lua(src).literals) do
+    if literal:lower():find("start-process", 1, true) then
+      for _, message in ipairs(find_ps_start_process_violations(path, literal)) do
+        violations[#violations + 1] = message
+      end
+    end
+  end
+  return violations
+end
+
+local function should_scan_start_process(path)
+  local in_root = path:match("^tools/") ~= nil or path:match("^tests/") ~= nil
+  local right_ext = path:match("%.lua$") ~= nil or path:match("%.ps1$") ~= nil or path:match("%.psm1$") ~= nil
+  return in_root and right_ext and not path:match("/packages/") and START_PROCESS_SCAN_EXCLUDED[path] == nil
+end
+
+local function collect_start_process_violations()
+  local files = {}
+  for _, root in ipairs({ "tools", "tests" }) do
+    for _, path in ipairs(walk_files_recursive(root)) do
+      if should_scan_start_process(path) then
+        files[#files + 1] = path
+      end
+    end
+  end
+  local violations = {}
+  for _, path in ipairs(files) do
+    for _, message in ipairs(find_start_process_violations(path, read_text(path))) do
+      violations[#violations + 1] = message
+    end
+  end
+  table.sort(violations)
+  return files, violations
+end
+
 local function find_text_format_violations(path, content)
   local violations = {}
   if content:sub(1, 3) == UTF8_BOM then
@@ -2039,6 +2198,80 @@ describe("repo mechanical contracts", function()
       "return note, tag, longText",
     }, string.char(10))
     assert.are.same({}, find_engine_type_userdata_violations("client/gate/fixture.lua", cleanLua))
+  end)
+
+  it("子进程隐藏窗口契约：tools/ 与 tests/ 中 PowerShell Start-Process 必须显式隐藏窗口", function()
+    local files, violations = collect_start_process_violations()
+    assert.is_true(#files >= 20, "扫描范围内文件数异常偏少: " .. tostring(#files))
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("子进程隐藏窗口契约正负例自测：拦截裸 Start-Process，放行隐藏参数、豁免注释、注释与文本", function()
+    local badSamples = {
+      {
+        path = "tools/fixture.ps1",
+        src = "$p = Start-Process -FilePath $lua -ArgumentList $script -PassThru",
+        count = 1,
+      },
+      {
+        path = "tools/fixture.ps1",
+        src = 'Start-Process -FilePath $lua -ArgumentList "-WindowStyle Hidden" -PassThru',
+        count = 1,
+      },
+      {
+        path = "tools/fixture.ps1",
+        src = "$a = Start-Process a -PassThru; $b = Start-Process b -WindowStyle Hidden -PassThru",
+        count = 1,
+      },
+      {
+        path = "tools/fixture.ps1",
+        src = table.concat({ "START-PROCESS -FilePath x `", "  -PassThru" }, "\n"),
+        count = 1,
+      },
+      {
+        path = "tests/native/fixture_test.lua",
+        src = table.concat({
+          "local ps = [=[",
+          "$p = Start-Process -FilePath $lua -PassThru",
+          "$p = Start-Process -FilePath $lua -WindowStyle Hidden -PassThru",
+          "]=]",
+          "return ps",
+        }, "\n"),
+        count = 1,
+      },
+    }
+    for _, sample in ipairs(badSamples) do
+      local hits = find_start_process_violations(sample.path, sample.src)
+      assert.are.equal(sample.count, #hits, sample.src)
+      for _, hit in ipairs(hits) do
+        assert.is_truthy(hit:find("-WindowStyle Hidden", 1, true), hit)
+      end
+    end
+
+    local cleanPs = table.concat({
+      "$p = Start-Process -FilePath $lua -ArgumentList @($script) -WindowStyle Hidden -PassThru",
+      "Start-Process pwsh -WindowStyle=Hidden",
+      "Start-Process ping -NoNewWindow",
+      "# Start-Process 注释中的裸调用应豁免",
+      "<# Start-Process 多行注释块中的裸调用也应豁免 #>",
+      'Write-Output "Start-Process 双引号字符串文本不应误报"',
+      "Write-Output 'Start-Process 单引号字符串文本不应误报'",
+      "Get-ChildItem -Start-ProcessFoo",
+      "$p = Start-Process notepad -PassThru # allow-visible-start-process: 测试需要人工观察交互窗口",
+    }, "\n")
+    assert.are.same({}, find_start_process_violations("tools/clean.ps1", cleanPs))
+
+    local cleanLua = table.concat({
+      "-- local ps = 'Start-Process foo -PassThru'",
+      'local plain = "普通文本"',
+      'local hidden_ps = [[Start-Process -FilePath $lua -WindowStyle Hidden -PassThru]]',
+      "return plain, hidden_ps",
+    }, "\n")
+    assert.are.same({}, find_start_process_violations("tests/native/clean_test.lua", cleanLua))
+    assert.is_false(should_scan_start_process("tests/native/repo_contracts_test.lua"))
+    assert.is_false(should_scan_start_process("server/gate/host.lua"))
+    assert.is_true(should_scan_start_process("tools/seam.lua"))
+    assert.is_true(should_scan_start_process("tools/screenshot_capture.ps1"))
   end)
 
   it("文本格式契约：一方 Lua、Markdown 与 JSON 使用 LF 且不含 UTF-8 BOM", function()
