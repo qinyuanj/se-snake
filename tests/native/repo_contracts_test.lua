@@ -871,10 +871,9 @@ local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
     },
   },
   ["tests/support/server_gate_harness.lua"] = {
-    reason = "服务端门 harness 仅向既有底层端口测试提供持久化与购买编排。",
+    reason = "服务端门 harness 仅向既有持久化端口契约测试提供 Persistence。",
     modules = {
       ["server.gate.persistence"] = true,
-      ["server.gate.purchase"] = true,
     },
   },
 }
@@ -1376,7 +1375,9 @@ describe("repo mechanical contracts", function()
   end)
 
   it("服务端 gate 内部模块不回流已拆除的测试导出与构造参数", function()
-    assert.is_nil(require("tests.support.server_gate_harness").Transactions)
+    local harness = require("tests.support.server_gate_harness")
+    assert.is_nil(harness.Transactions)
+    assert.is_nil(harness.Purchase)
     local persistence_module = require("server.gate.persistence")
     assert.is_nil(persistence_module.new_default_record)
     assert.is_nil(persistence_module.to_account_context)
