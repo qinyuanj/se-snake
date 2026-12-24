@@ -5,6 +5,7 @@
 ---@type any
 local RunService = game:GetService("RunService")
 if RunService == nil or not RunService:IsStudio() then return end
+local Bootstrap = require("client.gate.api").Bootstrap
 local TF = require("client.test.ui.ui_playtest_framework")
 
 local TABS = { "attr", "body", "skill", "immortal", "quick" }
@@ -15,6 +16,8 @@ local steps = {
     TF.safeClick(r, "color_3_button")
   end },
   { name = "wait_enter", delay = 1.5, fn = function(r)
+    -- 开抽屉导航前先预开无敌，避免无操控蛇在点击「无敌开」按钮前已撞墙进入复活态。
+    Bootstrap.send_gm({ action = "immortal.on", value = 120 })
     r:assertVisible("hud_card_visible", TF.findNode("hud_card_bg"))
   end },
   TF.scene("展开 GM 抽屉"),
@@ -48,11 +51,15 @@ local steps = {
     r:assertVisible("gm_page_immortal_visible", TF.findNode("gm_page_immortal"))
     TF.safeClick(r, "gm_immortal_on")
   end },
+  { name = "extend_immortal_for_observation_window", delay = 0.1, fn = function()
+    -- 按钮固定开启 10 秒；按钮链路已验证后，用公开 send_gm 续至 120 秒防止后续 15 秒链路撞墙死亡。
+    Bootstrap.send_gm({ action = "immortal.on", value = 120 })
+  end },
   { name = "wait_immortal_applied", delay = 1.2, fn = function(r)
     local bell_name = TF.findNode("status_golden_bell_name")
     r:assertNotNil("golden_bell_name_exists", bell_name)
     if bell_name ~= nil then
-      r:assertVisible("golden_bell_row_visible", bell_name)
+      -- DevGM 与 HUD 五态互斥：抽屉展开时 HUD 面板整体隐藏，可见性在下方收起抽屉后核对。
       r:assert("golden_bell_row_text",
         bell_name.Text ~= nil and bell_name.Text:find("金钟罩", 1, true) ~= nil,
         "text=" .. tostring(bell_name.Text))
@@ -111,8 +118,27 @@ local steps = {
     r:assert(
       "gm_speed_changed",
       gm_after ~= r.shared.gm_speed_before,
-      "before=" .. tostring(r.shared.gm_score_before) .. " after=" .. tostring(gm_after)
+      "before=" .. tostring(r.shared.gm_speed_before) .. " after=" .. tostring(gm_after)
     )
+  end },
+  { name = "read_size_before", delay = 0.2, fn = function(r)
+    local hud_value = TF.findNode("stat_size_value")
+    local gm_value = TF.findNode("gm_attr_size_value")
+    r:assertNotNil("hud_size_value_exists", hud_value)
+    r:assertNotNil("gm_size_value_exists", gm_value)
+    r.shared.hud_size_before = hud_value ~= nil and hud_value.Text or ""
+    r.shared.gm_size_before = gm_value ~= nil and gm_value.Text or ""
+  end },
+  { name = "click_size_plus", delay = 0.3, fn = function(r)
+    TF.safeClick(r, "gm_attr_size_plus")
+  end },
+  { name = "wait_size_applied", delay = 1.2, fn = function(r)
+    local hud_after = TF.findNode("stat_size_value").Text
+    local gm_after = TF.findNode("gm_attr_size_value").Text
+    r:assert("hud_size_changed", hud_after ~= r.shared.hud_size_before,
+      "before=" .. tostring(r.shared.hud_size_before) .. " after=" .. tostring(hud_after))
+    r:assert("gm_size_changed", gm_after ~= r.shared.gm_size_before,
+      "before=" .. tostring(r.shared.gm_size_before) .. " after=" .. tostring(gm_after))
   end },
   TF.scene("发放头顶技能并回读 HUD"),
   { name = "open_skill_tab", delay = 0.3, fn = function(r)
@@ -132,8 +158,7 @@ local steps = {
         "skill_name=" .. tostring(skill_name.Text)
       )
     end
-    local skill_bg = TF.findNode("hud_skill_bg")
-    r:assertVisible("hud_skill_card_visible", skill_bg)
+    r:assertVisible("gm_drawer_still_open_at_skill", TF.findNode("gm_drawer"))
   end },
   TF.scene("改分并回读 HUD"),
   { name = "open_body_tab", delay = 0.3, fn = function(r)
@@ -160,6 +185,42 @@ local steps = {
       "before=" .. tostring(r.shared.hud_score_before) .. " after=" .. tostring(hud_after))
     r:assert("gm_score_changed", gm_after ~= r.shared.gm_score_before,
       "before=" .. tostring(r.shared.gm_score_before) .. " after=" .. tostring(gm_after))
+    local gm_segments = TF.findNode("gm_body_segment_value")
+    local hud_segments = TF.findNode("stat_segments_value")
+    r:assertNotNil("gm_segment_value_exists", gm_segments)
+    r:assertNotNil("hud_segment_value_exists", hud_segments)
+    if gm_segments ~= nil and hud_segments ~= nil then
+      r:assertEqual("gm_and_hud_segments_consistent", gm_segments.Text, hud_segments.Text)
+    end
+  end },
+  { name = "capture_expected_hud_texts", delay = 0.2, fn = function(r)
+    r.shared.expect_score = TF.findNode("stat_score_value").Text
+    r.shared.expect_speed = TF.findNode("stat_speed_value").Text
+    r.shared.expect_size = TF.findNode("stat_size_value").Text
+  end },
+  { name = "collapse_gm_drawer", delay = 0.3, fn = function(r)
+    TF.safeClick(r, "gm_collapse")
+  end },
+  { name = "verify_hud_linkage_visible_in_hud_mode", delay = 0.6, fn = function(r)
+    r:assertVisible("hud_card_visible_after_collapse", TF.findNode("hud_card_bg"))
+    r:assertVisible("hud_alive_at_linkage_check", TF.findNode("hud_card_bg"))
+    r:assertVisible("golden_bell_row_visible_in_hud", TF.findNode("status_golden_bell_name"))
+    r:assertVisible("hud_skill_card_visible_in_hud", TF.findNode("hud_skill_bg"))
+    r:assert("hud_skill_still_golden_bell", string.find(TF.findNode("skill_name").Text, "金钟罩", 1, true) ~= nil, TF.findNode("skill_name").Text)
+    r:assertEqual("hud_score_matches_gm", TF.findNode("stat_score_value").Text, r.shared.expect_score)
+    r:assertEqual("hud_speed_matches_gm", TF.findNode("stat_speed_value").Text, r.shared.expect_speed)
+    r:assertEqual("hud_size_matches_gm", TF.findNode("stat_size_value").Text, r.shared.expect_size)
+  end },
+  { name = "reopen_gm_drawer_for_final_screenshot", delay = 0.3, fn = function(r)
+    TF.safeClick(r, "gm_toggle")
+  end },
+  { name = "check_gm_reopened_and_body_tab", delay = 0.5, fn = function(r)
+    r:assertVisible("gm_drawer_reopened_visible", TF.findNode("gm_drawer"))
+    TF.safeClick(r, "gm_tab_body")
+  end },
+  { name = "wait_gm_body_tab_for_final_shot", delay = 0.4, fn = function(r)
+    r:assertVisible("gm_drawer_final_expanded", TF.findNode("gm_drawer"))
+    r:assertVisible("gm_body_final_visible", TF.findNode("gm_page_body"))
   end },
   TF.screenshotStep("gm_panel"),
 }

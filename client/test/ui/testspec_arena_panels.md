@@ -50,9 +50,10 @@
 | `leaderboard_modal_mask` | EUIImage | 无 | 全屏遮罩 |
 | `leaderboard_modal_bg` | EUIImage | 无 | 弹窗底板 |
 | `leaderboard_title` / `leaderboard_subtitle` | EUITextLabel | `leaderboard_modal_bg` | 标题与副标题 |
-| `leaderboard_kills_card` / `leaderboard_revives_card` | EUIImage | `leaderboard_modal_bg` | 人屠榜 / 复活榜子卡 |
+| `leaderboard_tab_<id>` | EUIImage + 子 EUITextLabel | `leaderboard_modal_bg` | 4 个互斥榜签：`kills` / `revives` / `contribution` / `coins` |
+| `leaderboard_kills_card` / `leaderboard_revives_card` | EUIImage | `leaderboard_modal_bg` | 人屠榜 / 复活榜子卡；仅当前选中榜签对应的子卡可见 |
 | `leaderboard_<board>_row_<n>_rank/_player/_value` | EUITextLabel | `leaderboard_<board>_card` | 榜单行，最多 10 行 |
-| `leaderboard_platform_contribution_card` / `leaderboard_platform_coins_card` | EUIImage | `leaderboard_modal_bg` | 贡献榜 / 投币榜展示卡 |
+| `leaderboard_platform_contribution_card` / `leaderboard_platform_coins_card` | EUIImage | `leaderboard_modal_bg` | 贡献榜 / 投币榜展示卡；仅对应平台榜签选中时可见 |
 
 ### 复活与复活商城
 
@@ -62,9 +63,11 @@
 | `revive_modal_mask` / `revive_modal_bg` | EUIImage | `revive_root` | 遮罩与底板 |
 | `revive_countdown_caption` / `revive_countdown_value` | EUITextLabel | `revive_modal_bg` | 复活等待倒计时 |
 | `revive_penalty_card` / `revive_penalty_text` | EUIImage / EUITextLabel | `revive_modal_bg` | 等待代价 |
+| `revive_mode_<mode>_card` / `_label` / `_price` / `_status` / `_button` | EUIImage / EUITextLabel | `revive_modal_bg` 或方式卡 | 三种复活方式子卡（`free` / `paradise_coin` / `keep_revive`） |
 | `revive_shop_title` / `revive_shop_card` | EUITextLabel / EUIImage | `revive_modal_bg` | 复活商城标题与卡片 |
+| `revive_shop_<KEY>_name` / `_price` / `_status` | EUITextLabel | `revive_shop_card` | 商品名、金豆价格与效果说明文案（`_status` 静态展示 `effect_text`） |
 | `revive_shop_<KEY>_level` | EUITextLabel | `revive_shop_card` | 永久强化当前等级 |
-| `revive_shop_<KEY>_button` | EUIImage + 子 EUITextLabel | `revive_shop_card` | 购买按钮；禁用态表现为 `TouchEnabled=false` |
+| `revive_shop_<KEY>_button` | EUIImage + 子 EUITextLabel（`<KEY>_button_text`） | `revive_shop_card` | 购买按钮；动态购买状态文案在 `_button_text` 上（「购买 / 已满级 / 待确认 / 不可用」），禁用态表现为 `TouchEnabled=false` |
 | `revive_feedback_text` | EUITextLabel | `revive_modal_bg` | 购买反馈 |
 
 ### 开发期 GM 抽屉（仅开发构建存在）
@@ -89,8 +92,9 @@
 
 - **选色**：单击 `color_N_swatch` 或 `color_N_button` 即刻发送选色指令，无二次确认；服务端确认后面板隐藏，战斗 HUD 出现。
 - **HUD**：数值与状态行随快照刷新；持有头顶技能时右上技能卡显示技能名与图标，无技能时整卡隐藏、右下技能键置灰。
-- **榜单**：`btn_toggle_leaderboard` 点击切换榜单模态；榜单展开时收起 GM 抽屉并隐藏 GM 入口。
-- **复活**：玩家阵亡后 `revive_root` 展示倒计时与复活商城。点击 `revive_shop_<KEY>_button` 发起平台购买，满级和不可售商品的按钮禁用。
+- **榜单**：`btn_toggle_leaderboard` 点击切换榜单模态；榜单展开时收起 GM 抽屉并隐藏 GM 入口。4 个榜签互斥切换：同一时刻只显示一个人屠/复活子卡或一张平台展示卡；满 10 条数据时按模态安全高度计算可见行数（横屏目标画幅 10 行全显），所有行与子卡不得越出底板安全区。
+- **榜单满数据自测**：`leaderboard_playtest` 在真实 4 Tab 联动断言后关闭自动榜单，用公开 `Bootstrap.create_leaderboard_panel` 创建手动实例并注入两榜各 10 条合法榜单消息；脚本通过 按节点稳定 `UnitId` 对 `GetRootNode():GetDescendants()` 做的创建前后差集收集本实例节点，避免与自动实例同名节点混淆，脚本结束后随下一轮试玩重启回收。
+- **复活**：玩家阵亡后 `revive_root` 展示倒计时、三种复活方式卡与 5 项永久强化商城。免费复活倒计时未归零时禁用（状态「等待中」，归零后「可复活」）；商城按钮动态文案在子标签 `_button_text`（「购买 / 已满级 / 待确认 / 不可用」），`_status` 为静态效果说明；仅 `_button_text` 为「购买」时 `TouchEnabled=true`。自测脚本先用真实 GM 击杀验证服务端倒计时与实时状态，再用公开 `Bootstrap.create_revive_panel` 手动实例覆盖「已满级 / 不可用 / 待确认 / 购买」组合态并截图。
 - **GM 抽屉**：`gm_toggle` 点击展开/收起；Tab 按钮切换页容器，同一时刻只有一个页可见；控件点击通过开发通道发送指令，客户端状态行先显示「已发送：<动作>」，随后被服务端 `GM_INJECT` 回执覆盖为实际结果（如「速度档位 → 1」「无敌锁开启 10 秒」）。
 - **GM 联动**：属性加档、改分、发技能、开无敌后，服务端权威状态回灌快照，HUD 的速度档位、积分、头顶技能卡与增益行（金钟罩倒计时）必须同步变化。
 - **按钮结构**：`EUIImage` 色块承载点击与染色（`TouchEnabled` + `OnClicked`），文案一律挂在子 `EUITextLabel`（`<name>_text`），因此按钮自身的 `FontSize` 为空，字号断言必须读子标签。

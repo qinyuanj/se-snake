@@ -2,9 +2,21 @@
 ---@type any
 local RunService = game:GetService("RunService")
 if RunService == nil or not RunService:IsStudio() then return end
+local Bootstrap = require("client.gate.api").Bootstrap
 local TF = require("client.test.ui.ui_playtest_framework")
 
 local STAT_ROWS = { "score", "segments", "speed", "size", "magnet" }
+
+local function eui_manager()
+  ---@type any
+  local players = game:GetService("Players")
+  local lp = players and players.LocalPlayer
+  assert(lp ~= nil, "LocalPlayer unavailable")
+  ---@type any
+  local eui = lp.PlayerGui and lp.PlayerGui.EuiManager
+  assert(eui ~= nil, "EuiManager unavailable")
+  return eui
+end
 
 local steps = {
   TF.scene("选色入场"),
@@ -12,6 +24,8 @@ local steps = {
     TF.safeClick(r, "color_3_button")
   end },
   { name = "wait_enter", delay = 2.5, fn = function(r)
+    -- 开发构建下续无敌，避免无操控蛇在 HUD 多步断言期间撞墙转入复活态污染终态截图。
+    Bootstrap.send_gm({ action = "immortal.on", value = 120 })
     local bg = TF.findNode("color_modal_bg")
     local hud = TF.findNode("hud_card_bg")
     r:assertHidden("color_panel_hidden", bg)
@@ -60,6 +74,40 @@ local steps = {
           "font " .. tostring(gm_label.FontSize))
       end
     end
+  end },
+  { name = "check_controls_inside_screen", delay = 0.2, fn = function(r)
+    local eui = eui_manager()
+    local root = eui:GetRootNode()
+    local rw, rh = root.Size.x, root.Size.y
+    local dev = eui:GetDeviceResolution()
+    for _, name in ipairs({ "hud_card_bg", "hud_status_bg", "joystick_move", "btn_cast_skill", "btn_toggle_leaderboard", "gm_toggle" }) do
+      local node = TF.findNode(name)
+      if node ~= nil then
+        r:assert(name .. "_inside_screen",
+          node.Position.x >= -1 and node.Position.y >= -1
+            and node.Position.x + node.Size.x <= rw + 1
+            and node.Position.y + node.Size.y <= rh + 1,
+          "pos=" .. tostring(node.Position.x) .. "," .. tostring(node.Position.y)
+            .. " size=" .. tostring(node.Size.x) .. "x" .. tostring(node.Size.y)
+            .. " root=" .. tostring(rw) .. "x" .. tostring(rh))
+      end
+    end
+    local skill_label = TF.findNode("btn_cast_skill_text")
+    r:assertNotNil("skill_button_label_exists", skill_label)
+    if skill_label ~= nil then
+      r:assert("skill_button_label_font", skill_label.FontSize ~= nil and skill_label.FontSize >= 12,
+        "font=" .. tostring(skill_label.FontSize))
+    end
+    print("[TEST:GEOM] resolution=" .. tostring(dev.x) .. "x" .. tostring(dev.y)
+      .. " root=" .. tostring(rw) .. "x" .. tostring(rh))
+  end },
+  { name = "hud_visible_before_screenshot", delay = 0.3, fn = function(r)
+    r:assertVisible("hud_card_still_visible_at_shot", TF.findNode("hud_card_bg"))
+    r:assertVisible("joystick_still_visible_at_shot", TF.findNode("joystick_move"))
+    r:assertVisible("skill_button_still_visible_at_shot", TF.findNode("btn_cast_skill"))
+    r:assertVisible("leaderboard_toggle_still_visible_at_shot", TF.findNode("btn_toggle_leaderboard"))
+    local gm_toggle = TF.findNode("gm_toggle")
+    if gm_toggle ~= nil then r:assertVisible("gm_toggle_still_visible_at_shot", gm_toggle) end
   end },
   TF.screenshotStep("hud"),
 }
