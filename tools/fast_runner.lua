@@ -549,32 +549,6 @@ local function run_protected(fn)
   return ok, err, trace
 end
 
-local wd = { active = false, t0 = 0, label = "" }
-local function wd_hook()
-  if not wd.active then return end
-  if os.time() - wd.t0 >= 25 then
-    wd.active = false
-    local co = coroutine.running()
-    debug.sethook(co, nil)
-    io.stderr:write("\nWATCHDOG_HANG label=" .. wd.label .. "\n")
-    io.stderr:write(debug.traceback(co, "WATCHDOG_TRACE", 1) .. "\n")
-    io.stderr:flush()
-    io.stdout:flush()
-    os.exit(97)
-  end
-end
-local orig_create = coroutine.create
-coroutine.create = function(fn)
-  local th = orig_create(fn)
-  pcall(debug.sethook, th, wd_hook, "", 1000000)
-  return th
-end
-coroutine.wrap = function(fn)
-  local th = orig_create(fn)
-  pcall(debug.sethook, th, wd_hook, "", 1000000)
-  return function(...) return select(2, assert(coroutine.resume(th, ...))) end
-end
-
 local function report_hook_error(file_path, name, hook_kind, err, trace)
   errors_cnt = errors_cnt + 1
   fail_reports[#fail_reports + 1] = string.format(
@@ -607,13 +581,11 @@ local function run_suite(suite, prefix, file_path)
       else
         local full_name = full_prefix == "" and child.name or (full_prefix .. " " .. child.name)
         if matches_filters(full_name, opts.filters, opts.filter_outs) then
+          io.stdout:write("\n[CASE_BEGIN] " .. file_path .. " :: " .. full_name .. "\n")
+          io.stdout:flush()
           local befores, afters = {}, {}
           collect_hooks(suite, "before_each", befores)
           collect_hooks(suite, "after_each", afters)
-          wd.t0 = os.time()
-          wd.label = full_name .. " [before]"
-          wd.active = tostring(file_path):find("purchase_interleaving_test", 1, true) ~= nil
-          if wd.active then debug.sethook(wd_hook, "", 1000000) end
           local before_ok = true
           for bi = 1, #befores do
             local bok, berr, btrace = run_protected(befores[bi])
@@ -623,8 +595,6 @@ local function run_suite(suite, prefix, file_path)
             end
           end
           if before_ok then
-            wd.t0 = os.time()
-            wd.label = full_name .. " [body]"
             local ok, err, trace = run_protected(child.fn)
             if ok then
               successes = successes + 1
@@ -636,16 +606,14 @@ local function run_suite(suite, prefix, file_path)
               fail_reports[#fail_reports + 1] = string.format("Error -> %s\n%s\n%s\n%s", file_path, full_name, tostring(err), trace or "")
             end
           end
-          wd.t0 = os.time()
-          wd.label = full_name .. " [after]"
           for ai = #afters, 1, -1 do
             local aok, aerr, atrace = run_protected(afters[ai])
             if not aok then
               report_hook_error(file_path, full_name, "after_each", aerr, atrace)
             end
           end
-          debug.sethook()
-          wd.active = false
+          io.stdout:write("[CASE_END] " .. full_name .. "\n")
+          io.stdout:flush()
         end
       end
     end
