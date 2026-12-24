@@ -4,9 +4,11 @@ local UiKit = require("client.arena_panels.api")
 local FakeHost = require("tests.support.fake_host")
 local FakeUI = require("tests.support.fake_ui_factory")
 local Helpers = require("tests.support.host_test_helpers")
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local Channel, Message = Protocol.CHANNELS, Protocol.MESSAGE_TYPES
 local Upgrade, Mode, Reason = Protocol.UPGRADES, Protocol.REVIVE_MODES, Protocol.REJECTION_REASONS
+local goods_raw_id = GoodsCatalog.get_raw_id
 local ACCOUNT = "purchase-interleaving"
 local SNAPSHOT_STEP_S = 0.2
 local TIMEOUT_S = 15.01
@@ -111,14 +113,14 @@ describe("购买交错时序", function()
 
     buy(player, "B", Upgrade.SIZE)
     review("superseded_purchase", "A", "ambiguous_completion")
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(2, #commodity.prompt_calls)
     assert.are.equal(2, #fake:outbound(Channel.SHOP))
     assert.are.equal(1, orders({ "B" }).permanent_levels.SIZE)
 
     command:Fire(player, original)
     command:Fire(player, original)
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(2, #commodity.prompt_calls)
     assert.are.equal(2, #fake:outbound(Channel.SHOP))
     assert.are.equal(1, orders({ "B" }).permanent_levels.SIZE)
@@ -140,7 +142,7 @@ describe("购买交错时序", function()
     command:Fire(player, original)
     assert.are.equal(4, #commodity.prompt_calls)
     assert.are.equal(2, #fake:outbound(Channel.SHOP))
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(2, orders({ "B", "C" }).permanent_levels.SIZE)
   end)
 
@@ -162,7 +164,7 @@ describe("购买交错时序", function()
       enter(player, 1)
       command:Fire(player, original)
       assert.are.equal(1, #commodity.prompt_calls)
-      pay(player, "ayx0SlBQdmOAyYV+")
+      pay(player, goods_raw_id(Upgrade.SIZE))
       assert.are.equal(1, orders({ "same-id" }).permanent_levels.SIZE)
       assert.are.equal(1, #fake:outbound(Channel.SHOP))
     end)
@@ -170,19 +172,19 @@ describe("购买交错时序", function()
 
   it("已发停售回执的 ID 换商品也不重开或重发回执", function()
     local player = join()
-    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = false
+    commodity.goods[goods_raw_id(Upgrade.SPEED)].IsForSale = false
     buy(player, "catalog", Upgrade.SPEED)
     local unavailable = receipt_at(Channel.SHOP, 1)
     assert.are.equal("catalog", unavailable.request_id)
     assert.are.equal(Reason.NOT_FOR_SALE, unavailable.reason)
     assert.is_false(unavailable.ok)
-    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = true
+    commodity.goods[goods_raw_id(Upgrade.SPEED)].IsForSale = true
     buy(player, "catalog", Upgrade.SPEED)
     buy(player, "catalog", Upgrade.MAGNET)
     assert.are.equal(0, #commodity.prompt_calls)
     assert.are.equal(1, #fake:outbound(Channel.SHOP))
     buy(player, "new-id", Upgrade.MAGNET)
-    pay(player, "ayx0S1BQdmOAyYV/")
+    pay(player, goods_raw_id(Upgrade.MAGNET))
     assert.are.equal(1, orders({ "new-id" }).permanent_levels.MAGNET)
   end)
 
@@ -199,7 +201,7 @@ describe("购买交错时序", function()
     seq = seq + 1
     local paid = purchase_wire(seq, "B", Upgrade.SIZE)
     command:Fire(player, paid)
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
     review("superseded_purchase", "A", "ambiguous_completion")
     buy(player, "late", Upgrade.MAGNET)
     fake:advance_time(TIMEOUT_S)
@@ -219,14 +221,14 @@ describe("购买交错时序", function()
     enter(other, 2)
     command:Fire(other, first)
     assert.are.equal(other, assert(commodity.prompt_calls[5]).player)
-    pay(other, "ayx0SlBQdmOAyYV+")
+    pay(other, goods_raw_id(Upgrade.SIZE))
 
-    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = false
+    commodity.goods[goods_raw_id(Upgrade.SPEED)].IsForSale = false
     local limit = Protocol.LIMITS.MAX_TRACKED_REQUESTS
     for index = 1, limit do
       buy(player, "unlisted-" .. index, Upgrade.SPEED)
     end
-    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = true
+    commodity.goods[goods_raw_id(Upgrade.SPEED)].IsForSale = true
     assert.are.equal(5, #commodity.prompt_calls)
     local receipts = limit + 5
     assert.are.equal(receipts, #fake:outbound(Channel.SHOP))
@@ -235,22 +237,22 @@ describe("购买交错时序", function()
     assert.are.equal(Reason.NOT_FOR_SALE, last_unlisted.reason)
 
     command:Fire(other, first)
-    pay(other, "ayx0SlBQdmOAyYV+")
+    pay(other, goods_raw_id(Upgrade.SIZE))
     assert.are.same({ "A" }, store.data[other_id].processed_request_order)
     assert.are.equal(1, store.data[other_id].permanent_levels.SIZE)
     command:Fire(player, paid)
-    pay(player, "ayx0SlBQdmOAyYV+")
-    pay(player, "ayx0S1BQdmOAyYV/")
-    pay(player, "ayx0S1BQdmOAyYV/")
+    pay(player, goods_raw_id(Upgrade.SIZE))
+    pay(player, goods_raw_id(Upgrade.MAGNET))
+    pay(player, goods_raw_id(Upgrade.MAGNET))
     assert.are.equal(1, orders({ "B", "late" }).permanent_levels.MAGNET)
 
     command:Fire(player, first)
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(5, #commodity.prompt_calls)
     assert.are.equal(1, orders({ "B", "late" }).permanent_levels.SIZE)
 
     buy(player, "prompt-failed", Upgrade.MAGNET)
-    pay(player, "ayx0S1BQdmOAyYV/")
+    pay(player, goods_raw_id(Upgrade.MAGNET))
     assert.are.equal(5, #commodity.prompt_calls)
     assert.are.equal(receipts + 1, #fake:outbound(Channel.SHOP))
     assert.are.equal(1, orders({ "B", "late" }).permanent_levels.MAGNET)
@@ -259,15 +261,15 @@ describe("购买交错时序", function()
   it("旧 Player 完成重放不得认领同商品新单", function()
     local old = join()
     buy(old, "old", Upgrade.SIZE)
-    pay(old, "ayx0SlBQdmOAyYV+")
+    pay(old, goods_raw_id(Upgrade.SIZE))
     fake:remove_player(old)
     local current = join()
     buy(current, "new", Upgrade.SIZE)
-    pay(old, "ayx0SlBQdmOAyYV+")
+    pay(old, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(1, orders({ "old" }).permanent_levels.SIZE)
     assert.are.equal(1, #fake:outbound(Channel.SHOP))
-    pay(current, "ayx0SlBQdmOAyYV+")
-    pay(current, "ayx0SlBQdmOAyYV+")
+    pay(current, goods_raw_id(Upgrade.SIZE))
+    pay(current, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(2, orders({ "old", "new" }).permanent_levels.SIZE)
     local receipt, recipient = receipt_at(Channel.SHOP, 2)
     assert.are.equal("new", receipt.request_id)
@@ -289,11 +291,11 @@ describe("购买交错时序", function()
         first, second = second, first
         first_id, second_id = second_id, first_id
       end
-      pay(first, "ayx0SlBQdmOAyYV+")
-      pay(first, "ayx0SlBQdmOAyYV+")
+      pay(first, goods_raw_id(Upgrade.SIZE))
+      pay(first, goods_raw_id(Upgrade.SIZE))
       assert.are.equal(1, orders({ first_id }).permanent_levels.SIZE)
-      pay(second, "ayx0SlBQdmOAyYV+")
-      pay(second, "ayx0SlBQdmOAyYV+")
+      pay(second, goods_raw_id(Upgrade.SIZE))
+      pay(second, goods_raw_id(Upgrade.SIZE))
       assert.are.equal(2, orders({ first_id, second_id }).permanent_levels.SIZE)
       for index, id in ipairs({ first_id, second_id }) do
         local receipt, recipient = receipt_at(Channel.SHOP, index + 1)
@@ -319,8 +321,8 @@ describe("购买交错时序", function()
     assert.are.equal("suspended", coroutine.status(third))
     assert.is_true(coroutine.resume(third))
     assert.is_true(coroutine.resume(second))
-    pay(player, "ayx0SlBQdmOAyYV+")
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
+    pay(player, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(1, orders({ "third" }).permanent_levels.SIZE)
     review("superseded_purchase", "first", "ambiguous_completion")
     review("superseded_purchase", "second", "ambiguous_completion")
@@ -335,10 +337,10 @@ describe("购买交错时序", function()
 
   it("裁剪历史后重试仍预留跨商品请求 ID，重复完成不重复入队", function()
     local player = join()
-    enter_retry(player, "retry-key", Upgrade.SIZE, "ayx0SlBQdmOAyYV+")
-    pay(player, "ayx0SlBQdmOAyYV+")
+    enter_retry(player, "retry-key", Upgrade.SIZE, goods_raw_id(Upgrade.SIZE))
+    pay(player, goods_raw_id(Upgrade.SIZE))
     buy(player, "next-size", Upgrade.SIZE)
-    pay(player, "ayx0SlBQdmOAyYV+")
+    pay(player, goods_raw_id(Upgrade.SIZE))
     buy(player, "retry-key", Upgrade.SPEED)
     assert.are.equal(2, #commodity.prompt_calls)
     assert.is_true(Host.retry_pending_purchase(ACCOUNT))
@@ -351,7 +353,7 @@ describe("购买交错时序", function()
 
   it("持久化同键不同商品进入冲突复核并保留原存档", function()
     local player = join()
-    enter_retry(player, "collision", Upgrade.SIZE, "ayx0SlBQdmOAyYV+")
+    enter_retry(player, "collision", Upgrade.SIZE, goods_raw_id(Upgrade.SIZE))
     local record = store.data[ACCOUNT]
     record.permanent_levels.SPEED = 1
     record.processed_request_order = { "collision" }
@@ -376,13 +378,13 @@ describe("购买交错时序", function()
     local weak
     do
       local player = join()
-      enter_retry(player, "size-retry", Upgrade.SIZE, "ayx0SlBQdmOAyYV+")
-      enter_retry(player, "speed-retry", Upgrade.SPEED, "ayx0SVBQdmOAyYV9")
+      enter_retry(player, "size-retry", Upgrade.SIZE, goods_raw_id(Upgrade.SIZE))
+      enter_retry(player, "speed-retry", Upgrade.SPEED, goods_raw_id(Upgrade.SPEED))
       local shop = fake:remote(Channel.SHOP)
       local transmit = shop.FireClient
       shop.FireClient = function() error("回执发送失败", 0) end
       buy(player, "paid-magnet", Upgrade.MAGNET)
-      pay(player, "ayx0S1BQdmOAyYV/")
+      pay(player, goods_raw_id(Upgrade.MAGNET))
       review("send_receipt", "paid-magnet", "回执发送失败")
       weak = setmetatable({ player }, { __mode = "v" })
       fake:remove_player(player)
@@ -461,9 +463,9 @@ describe("购买交错时序", function()
     assert.are.equal(0, #fake:outbound(Channel.SHOP))
     assert.is_true(panel:view().shop_by_id[Upgrade.SIZE].pending)
 
-    pay(current, "ayx0SlBQdmOAyYV+")
+    pay(current, goods_raw_id(Upgrade.SIZE))
     command:Fire(current, wire)
-    pay(current, "ayx0SlBQdmOAyYV+")
+    pay(current, goods_raw_id(Upgrade.SIZE))
     fake:advance_time(TIMEOUT_S)
     assert.are.equal(1, #commodity.prompt_calls)
     assert.are.equal(1, orders({ "retry" }).permanent_levels.SIZE)
@@ -500,7 +502,7 @@ describe("购买交错时序", function()
     assert.are.equal("dead", coroutine.status(prompt))
     assert.are.equal(0, #fake:outbound(Channel.SHOP))
     assert.is_true(panel:view().shop_by_id[Upgrade.SIZE].pending)
-    pay(current, "ayx0SlBQdmOAyYV+")
+    pay(current, goods_raw_id(Upgrade.SIZE))
     command:Fire(current, wire)
     fake:advance_time(TIMEOUT_S)
     assert.are.equal(2, #commodity.prompt_calls)
@@ -515,7 +517,7 @@ describe("购买交错时序", function()
     local command = fake:remote(Channel.COMMAND).OnServerEvent
     local shop = fake:remote(Channel.SHOP)
     local transmit = shop.FireClient
-    commodity.goods["ayx0SlBQdmOAyYV+"].IsForSale = false
+    commodity.goods[goods_raw_id(Upgrade.SIZE)].IsForSale = false
     shop.FireClient = function(self, recipient, payload)
       if recipient == old then
         coroutine.yield()
@@ -531,14 +533,14 @@ describe("购买交错时序", function()
     assert.are.equal(0, #fake:outbound(Channel.SHOP))
 
     fake:remove_player(old)
-    commodity.goods["ayx0SlBQdmOAyYV+"].IsForSale = true
+    commodity.goods[goods_raw_id(Upgrade.SIZE)].IsForSale = true
     local current = join()
     local panel = panel_for(current)
     assert.is_true(panel:begin_purchase(Upgrade.SIZE, "unsent"))
     command:Fire(current, wire)
     assert.are.equal(1, #commodity.prompt_calls)
     assert.are.equal(current, commodity.prompt_calls[1].player)
-    pay(current, "ayx0SlBQdmOAyYV+")
+    pay(current, goods_raw_id(Upgrade.SIZE))
     assert.are.equal(1, orders({ "unsent" }).permanent_levels.SIZE)
     review("send_receipt", "unsent", "新玩家回执首发失败")
     assert.are.equal(0, #fake:outbound(Channel.SHOP))
@@ -573,7 +575,7 @@ describe("购买交错时序", function()
     end
     assert.is_true(panel:begin_revive(Mode.KEEP_REVIVE, "old-revive"))
     send(player, Message.CHOOSE_REVIVE, "old-revive", { mode = Mode.KEEP_REVIVE })
-    pay(player, "ayx0WlBQdmOAyYWG")
+    pay(player, goods_raw_id(Mode.KEEP_REVIVE))
     fake:advance_time(SNAPSHOT_STEP_S)
     local live = assert(snapshot(player))
     assert.is_nil(live.local_player.revive)
@@ -600,8 +602,8 @@ describe("购买交错时序", function()
     send(player, Message.CHOOSE_REVIVE, "unlisted", { mode = Mode.KEEP_REVIVE })
     fake:advance_time(TIMEOUT_S)
     assert.are.equal("复活失败: 付款已超时", nodes.revive_feedback_text.Text)
-    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
-    pay(player, "ayx0WlBQdmOAyYWG")
+    commodity.goods[goods_raw_id(Mode.KEEP_REVIVE)].IsForSale = false
+    pay(player, goods_raw_id(Mode.KEEP_REVIVE))
     review("post_charge_invalid", "unlisted", Reason.NOT_FOR_SALE)
     assert.are.same({ true, true }, applied)
     assert.are.equal("复活失败: 商品未在售", nodes.revive_feedback_text.Text)
@@ -615,11 +617,11 @@ describe("购买交错时序", function()
     assert.is_true(panel:begin_purchase(Upgrade.SIZE, "old-size"))
     buy(player, "old-size", Upgrade.SIZE)
     fake:advance_time(TIMEOUT_S)
-    commodity.goods["ayx0SVBQdmOAyYV9"].IsForSale = false
+    commodity.goods[goods_raw_id(Upgrade.SPEED)].IsForSale = false
     assert.is_true(panel:begin_purchase(Upgrade.SPEED, "new-speed"))
     buy(player, "new-speed", Upgrade.SPEED)
-    commodity.goods["ayx0SlBQdmOAyYV+"] = nil
-    pay(player, "ayx0SlBQdmOAyYV+")
+    commodity.goods[goods_raw_id(Upgrade.SIZE)] = nil
+    pay(player, goods_raw_id(Upgrade.SIZE))
     local receipt = receipt_at(Channel.SHOP, 3)
     assert.are.equal(Reason.NOT_FOUND, receipt.reason)
     assert.are.same({ true, true, true }, applied)
@@ -650,7 +652,7 @@ describe("购买交错时序", function()
       transmit(self, recipient, payload)
     end
     fake:advance_time(2)
-    pay(player, "ayx0TFBQdmOAyYWA")
+    pay(player, goods_raw_id(Upgrade.REVIVE_TIME_CARD))
     assert.are.same({ true }, applied)
     local receipt = receipt_at(Channel.SHOP, 1)
     assert.are.equal(0, receipt.revive_remaining_ticks)
@@ -679,14 +681,14 @@ describe("购买交错时序", function()
     end
 
     local late_pay = coroutine.create(function()
-      pay(player, "ayx0SlBQdmOAyYV+")
+      pay(player, goods_raw_id(Upgrade.SIZE))
     end)
     assert(coroutine.resume(late_pay))
     assert.are.equal("suspended", coroutine.status(late_pay))
 
     buy(player, "active-2", Upgrade.SPEED)
     assert.are.equal(2, #commodity.prompt_calls)
-    pay(player, "ayx0SVBQdmOAyYV9")
+    pay(player, goods_raw_id(Upgrade.SPEED))
     fake:advance_time(TIMEOUT_S)
     assert.are.equal(1, #fake:outbound(Channel.SHOP))
 
@@ -731,7 +733,7 @@ describe("购买交错时序", function()
     end
 
     local late_pay = coroutine.create(function()
-      pay(player, "ayx0SlBQdmOAyYV+")
+      pay(player, goods_raw_id(Upgrade.SIZE))
     end)
     assert(coroutine.resume(late_pay))
     assert.are.equal("suspended", coroutine.status(late_pay))
@@ -746,7 +748,7 @@ describe("购买交错时序", function()
     assert(coroutine.resume(prompting))
     assert.are.equal("suspended", coroutine.status(prompting))
 
-    pay(player, "ayx0SVBQdmOAyYV9")
+    pay(player, goods_raw_id(Upgrade.SPEED))
     assert(coroutine.resume(prompting))
     assert.are.equal("dead", coroutine.status(prompting))
     assert.are.equal(1, #fake:outbound(Channel.SHOP))

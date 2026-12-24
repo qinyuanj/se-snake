@@ -2,16 +2,9 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeServices = require("tests.support.fake_services")
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local Config = Kernel.Config
-local DEFAULT_GOODS_IDS = {
-  [Protocol.UPGRADES.SNAKE_BODY] = "ayx0SFBQdmOAyYV8",
-  [Protocol.UPGRADES.SPEED] = "ayx0SVBQdmOAyYV9",
-  [Protocol.UPGRADES.SIZE] = "ayx0SlBQdmOAyYV+",
-  [Protocol.UPGRADES.MAGNET] = "ayx0S1BQdmOAyYV/",
-  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "ayx0TFBQdmOAyYWA",
-}
-
 local Connection = {}
 Connection.__index = Connection
 
@@ -91,22 +84,27 @@ function FakeHost.new()
   self.players_service = FakeServices.PlayersService.new()
   self.data_store_service = FakeServices.DataStoreService.new()
   self.commodity_service = FakeServices.CommodityService.new()
-  for product, raw_id in pairs(DEFAULT_GOODS_IDS) do
-    local spec = Config.PERMANENT_UPGRADES[product]
+  for _, entry in ipairs(GoodsCatalog.list()) do
+    local product, raw_id = entry.product, entry.raw_id
+    local currency, price
+    local upgrade = Config.PERMANENT_UPGRADES[product]
+    if upgrade ~= nil then
+      currency = self.enums.CurrencyType.GOLD
+      price = upgrade.PRICE_GOLD_BEANS
+    elseif product == Protocol.REVIVE_MODES.KEEP_REVIVE then
+      currency = self.enums.CurrencyType.GOLD
+      price = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
+    else
+      assert(product == Protocol.REVIVE_MODES.PARADISE_COIN, "未预期的商品键: " .. tostring(product))
+      currency = self.enums.CurrencyType.GALLERY
+      price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
+    end
     self.commodity_service:register_goods(raw_id, {
       RawId = raw_id,
       IsForSale = true,
-      Price = { [self.enums.CurrencyType.GOLD] = spec.PRICE_GOLD_BEANS },
+      Price = { [currency] = price },
     })
   end
-  self.commodity_service:register_goods("ayx0WlBQdmOAyYWG", {
-    RawId = "ayx0WlBQdmOAyYWG", IsForSale = true,
-    Price = { [self.enums.CurrencyType.GOLD] = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS },
-  })
-  self.commodity_service:register_goods("ayx0W1BQdmOAyYWH", {
-    RawId = "ayx0W1BQdmOAyYWH", IsForSale = true,
-    Price = { [self.enums.CurrencyType.GALLERY] = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE },
-  })
   self.services.RunService = self.run_service
   self.services.DataStoreService = self.data_store_service
   self.services.CommodityService = self.commodity_service
@@ -146,6 +144,11 @@ function FakeHost:make_player(user_id)
     return tostring(user_id)
   end
   return player
+end
+
+-- 从商品目录真源查询商品键对应的平台正式 RawId，供测试断言与假宿主商品表对齐。
+function FakeHost:goods_raw_id(product)
+  return GoodsCatalog.get_raw_id(product)
 end
 
 function FakeHost:add_player(player)
