@@ -1,8 +1,11 @@
 local seam = require("tools.seam")
 local exit_code = require("tools.exit_code")
 local test_cache = require("tools.test_cache")
+local ci_scope = require("tools.ci_scope")
 
 local M = {}
+
+local VALID_SCOPES = { full = true, client = true, gate = true, arena = true, native = true }
 
 M.LANES = {
   { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/snake" },
@@ -53,7 +56,7 @@ end
 
 function M.usage()
   local lines = {
-    "用法: lua tools/cli.lua test [fast|full|native|unit] [--jobs N] [--shard k/N] [--engine auto|fast|busted] [--no-cache|--fresh] [--shard-timeout SEC] [--compact] [-- <参数>...]",
+    "用法: lua tools/cli.lua test [fast|full|native|unit] [--jobs N] [--shard k/N] [--scope full|client|gate|arena|native] [--engine auto|fast|busted] [--no-cache|--fresh] [--shard-timeout SEC] [--compact] [-- <参数>...]",
     "",
     "在仓库根按测试车道运行测试，通过退出码 0、有失败或错误 1。缺省车道 " .. M.DEFAULT_LANE .. "。",
     "",
@@ -67,6 +70,7 @@ function M.usage()
   lines[#lines + 1] = string.format("--jobs N   并发分片进程数（1..%d）；fast 引擎缺省按 CPU 核数自动并行（上限 %d），busted 引擎缺省 %d。",
     M.MAX_JOBS, M.MAX_JOBS, M.DEFAULT_JOBS)
   lines[#lines + 1] = "--shard k/N   跨机确定性全局分片（1 <= k <= N 正整数，支持 --shard=k/N）：仅用历史耗时基线做全局 LPT 分桶并执行第 k 桶，与 -- 后显式文件/目录路径互斥。"
+  lines[#lines + 1] = "--scope 名称   依赖闭包作用域（full|client|gate|arena|native，支持 --scope=名称）：发现车道文件后按静态闭包先缩全集再分桶，动态依赖 Fail-Closed 选入。"
   lines[#lines + 1] = "--no-cache / --fresh  忽略增量依赖缓存，强制全量冷跑并刷新缓存。"
   lines[#lines + 1] = string.format("--shard-timeout SEC  并行模式下单段墙钟上限（正整数秒，缺省 %d）。",
     M.DEFAULT_SHARD_TIMEOUT)
@@ -99,9 +103,11 @@ local function parse(args)
     engine = "auto",
     no_cache = false,
     shard = nil,
+    scope = "full",
   }
   local seen_lane = false
   local seen_shard = false
+  local seen_scope = false
   local i = 1
   while i <= #args do
     local a = args[i]
@@ -141,6 +147,18 @@ local function parse(args)
       if seen_shard then return nil, "重复指定 --shard（只能指定一次 k/N）" end
       seen_shard = true
       opts.shard = a:sub(9)
+    elseif a == "--scope" then
+      if seen_scope then return nil, "重复指定 --scope（只能指定一次作用域）" end
+      seen_scope = true
+      local value = args[i + 1]
+      if value == nil or value:sub(1, 1) == "-" then
+        return nil, "--scope 后面要跟作用域名（full|client|gate|arena|native）"
+      end
+      opts.scope, i = value, i + 1
+    elseif a:sub(1, 8) == "--scope=" then
+      if seen_scope then return nil, "重复指定 --scope（只能指定一次作用域）" end
+      seen_scope = true
+      opts.scope = a:sub(9)
     elseif a:sub(1, 1) == "-" then
       return nil, "未知参数: " .. a .. "（runner 参数写在 -- 之后）"
     elseif seen_lane then
@@ -151,6 +169,9 @@ local function parse(args)
       opts.lane, seen_lane = a, true
     end
     i = i + 1
+  end
+  if not VALID_SCOPES[opts.scope] then
+    return nil, "未知 --scope 作用域: " .. tostring(opts.scope) .. "（可用作用域: full, client, gate, arena, native）"
   end
   if opts.engine ~= "auto" and opts.engine ~= "fast" and opts.engine ~= "busted" then
     return nil, "--engine 只支持 auto、fast 或 busted（给了 " .. tostring(opts.engine) .. "）"
@@ -544,7 +565,8 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_file
     end
   end
   local jobs = opts.jobs or (has_filter and 1 or detect_auto_jobs())
-  local use_cache = (not opts.no_cache) and (not has_rest) and (not opts.shard)
+  local is_full_scope = (opts.scope == nil or opts.scope == "full")
+  local use_cache = is_full_scope and (not opts.no_cache) and (not has_rest) and (not opts.shard)
 
   if explicit_target then
     local argv = { lua_exe, runner, "--run=" .. opts.lane }
@@ -639,7 +661,7 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_file
     end
 
     if seg_jobs <= 1 then
-      local rep_path = (not has_rest and not opts.shard) and next_report_path() or nil
+      local rep_path = (is_full_scope and not has_rest and not opts.shard) and next_report_path() or nil
       local argv = { lua_exe, runner, "--run=" .. opts.lane }
       if opts.compact then argv[#argv + 1] = "--compact" end
       if rep_path then argv[#argv + 1] = "--report-out=" .. rep_path end
@@ -657,7 +679,7 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_file
     else
       local plans = {}
       for idx, bucket in ipairs(shard_files(root, to_run, seg_jobs, cache)) do
-        local rep_path = (not has_rest and not opts.shard) and next_report_path() or nil
+        local rep_path = (is_full_scope and not has_rest and not opts.shard) and next_report_path() or nil
         local argv = { lua_exe, runner, "--run=" .. opts.lane }
         if opts.compact then argv[#argv + 1] = "--compact" end
         if rep_path then argv[#argv + 1] = "--report-out=" .. rep_path end
@@ -688,7 +710,7 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_file
     seam.remove(report_base)
   end
 
-  if #all_reports > 0 and not has_rest and not opts.shard then
+  if #all_reports > 0 and is_full_scope and not has_rest and not opts.shard then
     test_cache.update_from_report(root, cache, all_reports, run_started_sec)
     test_cache.save(root, cache)
   end
@@ -770,10 +792,11 @@ function M.main(args, env)
   end
 
   local root = repo_root(env)
-  if opts.shard then
+  if opts.shard or opts.scope ~= "full" then
     local bad = rest_explicit_path(root, opts.rest)
     if bad then
-      io.stderr:write("test: --shard 不能与 -- 之后显式指定的测试文件或目录参数混用（冲突参数: " .. bad .. "）\n")
+      local flag = opts.shard and "--shard" or "--scope"
+      io.stderr:write("test: " .. flag .. " 不能与 -- 之后显式指定的测试文件或目录参数混用（冲突参数: " .. bad .. "）\n")
       return exit_code.USAGE
     end
   end
@@ -806,15 +829,27 @@ function M.main(args, env)
   local use_fast = (opts.engine == "fast")
     or (opts.engine == "auto" and fast_runner_supports_rest(root, opts.rest))
   local only_files = nil
-  if opts.shard then
+  if opts.shard or opts.scope ~= "full" then
     local files, find_err = lane_all_files(root, task, all)
     if not files then
       io.stderr:write("test: " .. tostring(find_err) .. "\n")
       return exit_code.FAILURE
     end
-    local buckets = M.plan_global_shards(root, files, opts.shard.n)
-    local bucket = buckets[opts.shard.k]
-    only_files = (bucket and bucket.files) or {}
+    if opts.scope ~= "full" then
+      local filtered, filter_err = ci_scope.filter_files(files, opts.scope, { root = root })
+      if not filtered then
+        io.stderr:write("test: --scope 过滤失败: " .. tostring(filter_err) .. "\n")
+        return exit_code.FAILURE
+      end
+      files = filtered
+    end
+    if opts.shard then
+      local buckets = M.plan_global_shards(root, files, opts.shard.n)
+      local bucket = buckets[opts.shard.k]
+      only_files = (bucket and bucket.files) or {}
+    else
+      only_files = files
+    end
     if #only_files == 0 then
       io.stdout:write("0 successes / 0 failures / 0 errors / 0 pending : 0.00 seconds\n")
       return exit_code.OK
@@ -835,7 +870,7 @@ function M.main(args, env)
   local base_argv = { busted, "--run=" .. opts.lane }
   for _, a in ipairs(opts.rest) do base_argv[#base_argv + 1] = a end
 
-  if opts.shard then
+  if opts.shard or opts.scope ~= "full" then
     return run_busted_global_shard(root, opts, only_files, jobs, base_argv, child_env)
   end
 
