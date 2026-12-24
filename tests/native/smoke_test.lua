@@ -44,7 +44,7 @@ describe("实机试玩冒烟 smoke 快速门禁", function()
     for _, args in ipairs({
       { "--unknown" }, { "--timeout" }, { "--timeout", "0" }, { "--timeout", "-2" },
       { "--timeout", "abc" }, { "--timeout", "inf" }, { "--timeout", "nan" },
-      { "--tier", "matrix" }, { "--tier" }, { "--expect-mode", "staging" }, { "--expect-mode" },
+      { "--tier", "unsupported-tier" }, { "--tier" }, { "--expect-mode", "staging" }, { "--expect-mode" },
       { "--tier", "core", "--expect-mode", "prod" },
       { "--tier", "quick", "--tier", "core" }, { "--expect-mode", "dev", "--expect-mode", "prod" },
     }) do

@@ -1,4 +1,4 @@
--- 实机编排离线测试共享的假 editor-cli 驱动器：只模拟外部命令与宿主沙箱，不访问真实编辑器。
+-- 实机编排离线测试共享的假 editor-cli 与外部指针驱动器：只模拟外部命令与宿主沙箱，不访问真实编辑器。
 local dkjson = require("dkjson")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
@@ -75,6 +75,16 @@ local function sandbox_require(state, platform, bootstrap)
   end
 end
 
+local function be_u32(n)
+  n = math.floor(n or 0)
+  return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
+    math.floor(n / 256) % 256, n % 256)
+end
+
+local function clamp(v, lo, hi)
+  return math.max(lo, math.min(hi, v))
+end
+
 function M.make(state)
   state = state or {}
   if state.server_gm == nil then state.server_gm = true end
@@ -90,18 +100,40 @@ function M.make(state)
     argv = {}, exec = {}, sleeps = {}, logs = {}, status = 0, traces = {},
     greps = {}, screenshots = {}, directions = {}, remote_fires = {},
     files = {}, dirs = {}, shot_files = {}, goods_queries = {},
+    pointer_calls = {}, pointer_events = {}, gm_actions = {}, removed = {},
     prompt_calls = 0, get_goods_calls = 0, forged_applied = 0, stops = 0, plays = 0,
   }
   local ticks = state.ticks or { 10, 12 }
   local tick_reads = 0
   local view_calls = 0
-  local prod_state = { score = prod.score, heading = prod.heading, has_snake = state.has_local_snake ~= false }
+  local initial_snake = state.has_local_snake
+  if initial_snake == nil then initial_snake = state.initial_pointer_mode ~= "SelectColor" end
+  local prod_state = {
+    score = prod.score, heading = prod.heading,
+    has_snake = initial_snake,
+    mode = state.initial_pointer_mode or "SelectColor",
+    knob_dx = 0, knob_dy = 0, revive_remaining = 0, revive_total = state.revive_ticks or 2,
+    color_index = 3, pointer_held = false,
+  }
+  if state.has_local_snake ~= false and state.initial_pointer_mode == "HUD" then
+    prod_state.mode = "HUD"
+  end
+
+  local view_w, view_h = state.view_width or 1166, state.view_height or 874
+  local root_w, root_h = 1920, math.floor(1920 * view_h / view_w + 0.5)
+  local use_dynamic_play = state.statuses == nil and state.ready_status == nil
+  local sim_in_game = state.initial_status and state.initial_status.in_game_runtime == true or false
+  local sim_editor_state = (state.initial_status and state.initial_status.editor_state)
+    or (sim_in_game and "playing" or "idle")
+  local sim_session = (state.initial_status and state.initial_status.play_session) or "ps-0"
+  local session_counter = tonumber(tostring(sim_session):match("(%d+)$")) or 0
 
   local input_node = {}
   input_node.select_color = function(self_or_idx, maybe_idx)
     local idx = type(self_or_idx) == "number" and self_or_idx or maybe_idx
     prod_state.has_snake = true
     prod_state.color_index = idx
+    prod_state.mode = "HUD"
     return true
   end
   input_node.set_direction = function(self_or_x, a, b)
@@ -116,14 +148,77 @@ function M.make(state)
   end
 
   local ui_root = {
-    GetDescendants = function() return state.ui_nodes or {} end,
-    FindFirstChild = function(_, name)
-      for _, node in ipairs(state.ui_nodes or {}) do
-        if node.Name == name then return node end
-      end
-      return nil
-    end,
+    Name = "root", Position = { x = 0, y = 0 }, Size = { x = root_w, y = root_h },
+    Anchor = { x = 0, y = 0 }, Visible = true,
   }
+  local node_by_name = {}
+  local function make_node(name, x, y, w, h, parent)
+    local n = {
+      Name = name, Position = { x = x, y = y }, Size = { x = w, y = h },
+      Anchor = { x = 0, y = 0 }, Visible = true, TouchEnabled = true, Parent = parent or ui_root,
+    }
+    node_by_name[name] = n
+    return n
+  end
+  make_node("color_modal_bg", 500, 250, 900, 580)
+  make_node("color_3_button", 420, 380, 140, 56)
+  make_node("color_1_button", 560, 380, 140, 56)
+  make_node("hud_card_bg", 24, 780, 240, 280)
+  make_node("joystick_move", 50, 50, 180, 180)
+  local joy = node_by_name.joystick_move
+  make_node("joystick_move_knob", 90 - 0.32 * 180 / 2 + 0, 90 - 0.32 * 180 / 2, 0.36 * 180, 0.36 * 180, joy)
+  make_node("revive_root", 0, 0, root_w, root_h)
+  make_node("revive_modal_bg", 480, 200, 960, 680)
+  make_node("revive_mode_free_button", 560, 300, 180, 60)
+
+  local function refresh_nodes()
+    root_w = 1920
+    root_h = math.floor(1920 * view_h / view_w + 0.5)
+    ui_root.Size.x, ui_root.Size.y = root_w, root_h
+    node_by_name.revive_root.Size.x, node_by_name.revive_root.Size.y = root_w, root_h
+    local hud_visible = prod_state.mode == "HUD"
+    local color_visible = prod_state.mode == "SelectColor"
+    local revive_visible = prod_state.mode == "ReviveWaiting"
+    node_by_name.color_modal_bg.Visible = color_visible
+    for _, name in ipairs({ "color_3_button", "color_1_button" }) do
+      node_by_name[name].Visible = color_visible
+      node_by_name[name].TouchEnabled = color_visible
+    end
+    node_by_name.hud_card_bg.Visible = hud_visible
+    node_by_name.joystick_move.Visible = hud_visible
+    node_by_name.joystick_move.TouchEnabled = hud_visible
+    node_by_name.revive_root.Visible = revive_visible
+    node_by_name.revive_modal_bg.Visible = revive_visible
+    node_by_name.revive_mode_free_button.Visible = revive_visible
+    node_by_name.revive_mode_free_button.TouchEnabled = revive_visible and prod_state.revive_remaining <= 0
+    local js = joy.Size.x
+    local knob_size = js * 0.36
+    node_by_name.joystick_move_knob.Size.x = knob_size
+    node_by_name.joystick_move_knob.Size.y = knob_size
+    node_by_name.joystick_move_knob.Position.x = js * 0.5 - knob_size * 0.5 + prod_state.knob_dx
+    node_by_name.joystick_move_knob.Position.y = js * 0.5 - knob_size * 0.5 + prod_state.knob_dy
+  end
+
+  ui_root.GetDescendants = function()
+    refresh_nodes()
+    local seen, out = {}, {}
+    for _, n in ipairs(state.ui_nodes or {}) do
+      seen[n.Name] = true
+      out[#out + 1] = n
+    end
+    for name, n in pairs(node_by_name) do
+      if not seen[name] then out[#out + 1] = n end
+    end
+    table.sort(out, function(a, b) return tostring(a.Name) < tostring(b.Name) end)
+    return out
+  end
+  ui_root.FindFirstChild = function(_, name)
+    for _, n in ipairs(state.ui_nodes or {}) do
+      if n.Name == name then return n end
+    end
+    return node_by_name[name]
+  end
+  ui_root.Parent = nil
 
   local commodity_service = {}
   function commodity_service:GetGoodsInfo(raw_id)
@@ -142,11 +237,54 @@ function M.make(state)
     error("禁止唤起支付面板")
   end
 
+  local game_view_service = { ratio = "Ratio4X3" }
+  function game_view_service:SetViewRatio(ratio)
+    if state.viewport_fail then error("GameViewService 设置画幅失败") end
+    self.ratio = type(ratio) == "table" and (ratio.Name or ratio.name) or tostring(ratio)
+    self.ratio = tostring(self.ratio):gsub("^Enums%.GameViewRatio%.", "")
+    if self.ratio:find("Ratio4X3", 1, true) then
+      self.ratio = "Ratio4X3"
+      view_w, view_h = state.preset_width or 1166, state.preset_height or 874
+    else
+      self.ratio = "Free"
+    end
+    return true
+  end
+  function game_view_service:SetViewSize(w, h)
+    if state.viewport_fail or state.viewport_resize_fail then error("SetViewSize 失败") end
+    view_w, view_h = w, h
+    self.ratio = "Free"
+    return true
+  end
+  function game_view_service:GetViewRatio() return self.ratio end
+  function game_view_service:GetViewSize() return { Width = view_w, Height = view_h } end
+
+  local camera_service = { ViewportSize = { x = view_w, y = view_h } }
+  local current_camera = {
+    ViewportSize = { x = view_w, y = view_h },
+    CFrame = {
+      RightVector = { x = -1, y = 0, z = 0 },
+      LookVector = { x = 0, y = -0.5, z = -0.866 },
+    },
+  }
+  local eui_manager = {
+    GetRootNode = function() refresh_nodes(); return ui_root end,
+    GetDeviceResolution = function() return { x = view_w, y = view_h } end,
+  }
   local game = {
     GetService = function(_, service_name)
       if service_name == "CommodityService" then return commodity_service end
+      if service_name == "GameViewService" then return game_view_service end
+      if service_name == "CameraService" then
+        camera_service.ViewportSize.x, camera_service.ViewportSize.y = view_w, view_h
+        return camera_service
+      end
+      if service_name == "World" then
+        current_camera.ViewportSize.x, current_camera.ViewportSize.y = view_w, view_h
+        return { CurrentCamera = current_camera }
+      end
       if service_name == "Players" then
-        return { LocalPlayer = { PlayerGui = { EuiManager = { GetRootNode = function() return ui_root end } } } }
+        return { LocalPlayer = { PlayerGui = { EuiManager = eui_manager } } }
       end
       error("探针意外服务: " .. tostring(service_name))
     end,
@@ -157,6 +295,9 @@ function M.make(state)
     view_calls = view_calls + 1
     if state.view_missing then return nil end
     if view_calls <= (state.mount_failures or 0) then return nil end
+    if prod_state.mode == "ReviveWaiting" and prod_state.revive_remaining > 0 then
+      prod_state.revive_remaining = prod_state.revive_remaining - 1
+    end
     local snakes = {}
     if prod_state.has_snake then
       snakes[1] = {
@@ -166,7 +307,15 @@ function M.make(state)
         buffs = { golden_bell_ticks = prod_state.golden_ticks }, segments = {},
       }
     end
-    local view_table = { local_entity_id = prod_state.has_snake and 101 or nil, snakes = snakes }
+    local modes = prod_state.revive_remaining <= 0 and { "free", "paradise_coin", "keep_revive" } or {}
+    local view_table = {
+      local_entity_id = prod_state.has_snake and 101 or nil, snakes = snakes,
+      local_player = { revive = {
+        remaining_ticks = prod_state.revive_remaining, total_ticks = prod_state.revive_total,
+        available_modes = modes,
+      } },
+      revive_waiting = prod_state.mode == "ReviveWaiting" and { { death_x_m = 2, death_y_m = 3 } } or {},
+    }
     return setmetatable(view_table, {
       __index = function(_, key)
         if key == "latest_tick" then
@@ -184,12 +333,23 @@ function M.make(state)
   end
   bootstrap.send_gm = function(fields)
     calls.last_send_gm = fields
+    calls.gm_actions[#calls.gm_actions + 1] = copy_value(fields)
     if state.send_gm_ok ~= nil then
       if state.send_gm_ok then return true end
       return false, state.send_gm_err or "gm_disabled"
     end
     if state.client_gm ~= true then return false, "gm_disabled" end
-    if type(fields) == "table" and fields.action == "score.set" then prod_state.score = fields.value or prod_state.score end
+    if type(fields) == "table" and fields.action == "score.set" then
+      prod_state.score = fields.value or prod_state.score
+    elseif type(fields) == "table" and fields.action == "immortal.on" then
+      prod_state.golden_ticks = math.floor((fields.value or 120) * 30)
+    elseif type(fields) == "table" and fields.action == "quick.kill" and not state.pointer_kill_noop then
+      prod_state.has_snake = false
+      prod_state.mode = "ReviveWaiting"
+      prod_state.knob_dx, prod_state.knob_dy = 0, 0
+      prod_state.revive_remaining = state.revive_ticks or 2
+      prod_state.revive_total = prod_state.revive_remaining
+    end
     return true
   end
 
@@ -224,6 +384,8 @@ function M.make(state)
     local sandbox = {
       require = sandbox_require(state, platform, bootstrap),
       game = game, RemoteEvent = remote_event,
+      editor = { GetService = function(_, name) return game:GetService(name) end },
+      Enums = { GameViewRatio = { Ratio4X3 = "Ratio4X3", Free = "Free" } },
       type = type, tostring = tostring, tonumber = tonumber, pcall = pcall,
       ipairs = ipairs, pairs = pairs, next = next, select = select,
       string = string, table = table, math = math,
@@ -236,10 +398,92 @@ function M.make(state)
     return result, nil
   end
 
+  local function handle_pointer_script(argv)
+    local script_idx
+    for i, v in ipairs(argv) do
+      if type(v) == "string" and v:find("pointer_input%.ps1$") then script_idx = i break end
+    end
+    local action = script_idx and argv[script_idx + 1] or "probe"
+    calls.pointer_calls[#calls.pointer_calls + 1] = argv
+    if state.pwsh_exit and state.pwsh_exit > 0 then
+      return state.pwsh_exit, "pwsh crashed", "boom"
+    end
+    local points = dkjson.decode(arg_value(argv, "-PointsJson") or "[]") or {}
+    if action == "probe" then
+      local probe = state.pointer_probe
+      if state.pointer_probe_sequence then
+        local idx = math.min(#calls.pointer_calls, #state.pointer_probe_sequence)
+        probe = state.pointer_probe_sequence[idx]
+      end
+      if probe == nil then
+        probe = {
+          ok = true, visible = true, minimized = false, hwnd = 123456, pid = 4242,
+          viewport_screen = { left = 100, top = 60, width = 1280, height = 720 },
+          virtual_screen = { left = 0, top = 0, width = 1920, height = 1080 },
+          dpi_scale_x = 1, dpi_scale_y = 1, viewport_source = "child_client",
+        }
+      end
+      if type(probe) == "string" then return state.pointer_probe_exit or 0, probe, state.pointer_probe_stderr or "" end
+      return state.pointer_probe_exit or 0, dkjson.encode(probe), ""
+    elseif action == "click" then
+      calls.pointer_events[#calls.pointer_events + 1] = { action = action, points = points, argv = argv }
+      if not state.pointer_click_noop then
+        if prod_state.mode == "ReviveWaiting" and prod_state.revive_remaining <= 0 then
+          prod_state.has_snake = true
+          prod_state.mode = "HUD"
+          prod_state.revive_remaining = 0
+        elseif prod_state.mode == "SelectColor" then
+          prod_state.has_snake = true
+          prod_state.mode = "HUD"
+          prod_state.color_index = 3
+        end
+      end
+      return 0, dkjson.encode({ ok = true }), ""
+    elseif action == "drag" then
+      local no_release = has_arg(argv, "-NoRelease")
+      calls.pointer_events[#calls.pointer_events + 1] = { action = action, points = points, no_release = no_release, argv = argv }
+      local first, last = points[1], points[#points]
+      local turn_index = 0
+      for _, ev in ipairs(calls.pointer_events) do if ev.action == "drag" then turn_index = turn_index + 1 end end
+      local allow_turn = not state.pointer_drag_no_turn and state.pointer_drag_no_turn_on ~= turn_index
+      if first and last then
+        local dx_s, dy_s = last.x - first.x, last.y - first.y
+        local sx_scale = view_w / 1280
+        local sy_scale = view_h / 720
+        local ui_dx = dx_s * root_w / 1280
+        local ui_dy = -dy_s * root_h / 720
+        local mag = math.sqrt(ui_dx * ui_dx + ui_dy * ui_dy)
+        if mag > 2 and allow_turn then
+          local wx, wz = -ui_dx / mag, -ui_dy / mag
+          if state.pointer_drag_wrong_sign then wx, wz = -wx, -wz end
+          prod_state.heading = math.atan(wz, wx)
+        end
+        local half = joy.Size.x * 0.18
+        local lim = joy.Size.x * 0.5 - half
+        prod_state.knob_dx = clamp(ui_dx * sx_scale / math.max(1, sx_scale), -lim, lim)
+        prod_state.knob_dy = clamp(ui_dy * sy_scale / math.max(1, sy_scale), -lim, lim)
+      end
+      prod_state.pointer_held = no_release
+      if not no_release then prod_state.knob_dx, prod_state.knob_dy = 0, 0 end
+      return 0, dkjson.encode({ ok = true, released = not no_release }), ""
+    elseif action == "release" then
+      calls.pointer_events[#calls.pointer_events + 1] = { action = action, argv = argv }
+      prod_state.knob_dx, prod_state.knob_dy = 0, 0
+      prod_state.pointer_held = false
+      if state.pointer_release_sticky then prod_state.knob_dx = joy.Size.x * 0.3 end
+      return 0, dkjson.encode({ ok = true }), ""
+    end
+    return 1, dkjson.encode({ ok = false, error = "unknown action " .. tostring(action) }), ""
+  end
+
   local deps = {
     locate = function()
       if state.locate_missing then return nil, "找不到 editor-cli" end
       return "C:/fake/editor-cli.exe"
+    end,
+    locate_pwsh = function()
+      if state.pwsh_missing then return nil, "找不到 pwsh" end
+      return "C:/fake/pwsh.exe"
     end,
     sleep = function(ms) calls.sleeps[#calls.sleeps + 1] = ms end,
     log = function(message) calls.logs[#calls.logs + 1] = tostring(message) end,
@@ -248,6 +492,16 @@ function M.make(state)
     ensure_dir = function(path) calls.dirs[#calls.dirs + 1] = path; return true end,
     write_file = function(path, body) calls.files[path] = body; return true end,
     read_file = function(path)
+      if calls.shot_files[path] then
+        local w, h = 1280, 720
+        for _, argv in ipairs(calls.screenshots) do
+          if arg_value(argv, "--output") == path then
+            local meta = calls.shot_dims and calls.shot_dims[path]
+            if meta then w, h = meta.width, meta.height end
+          end
+        end
+        return "\137PNG\13\10\26\10" .. "\0\0\0\13IHDR" .. be_u32(w) .. be_u32(h) .. "\0\0\0\0"
+      end
       if state.inline_files and state.inline_files[path] then return state.inline_files[path] end
       local f = io.open(path, "rb")
       if not f then return nil, "missing file" end
@@ -260,11 +514,29 @@ function M.make(state)
       if state.existing_sizes and state.existing_sizes[path] then return state.existing_sizes[path] end
       return nil
     end,
+    remove = function(path)
+      calls.removed[#calls.removed + 1] = path
+      for file_path in pairs(calls.files) do
+        if file_path == path or file_path:sub(1, #path + 1) == path .. "/" then calls.files[file_path] = nil end
+      end
+      return true
+    end,
     capture_split = function(spec)
       local argv = spec.argv
       calls.argv[#calls.argv + 1] = argv
+      for _, value in ipairs(argv) do
+        if type(value) == "string" and value:find("pointer_input%.ps1$") then
+          return handle_pointer_script(argv)
+        end
+      end
       if has_arg(argv, "status") then
         calls.status = calls.status + 1
+        if use_dynamic_play then
+          return 0, dkjson.encode({
+            in_game_runtime = sim_in_game, editor_state = sim_editor_state,
+            edit_mode = sim_editor_state == "idle" and not sim_in_game, play_session = sim_session,
+          }), ""
+        end
         local value
         if calls.status == 1 and state.initial_status then
           value = state.initial_status
@@ -288,15 +560,31 @@ function M.make(state)
       if has_arg(argv, "play") then
         if has_arg(argv, "stop") then
           calls.stops = calls.stops + 1
+          if not state.stop_exit and use_dynamic_play then
+            sim_in_game = false
+            sim_editor_state = "idle"
+          end
           return state.stop_exit or 0, dkjson.encode({ ok = state.stop_exit == nil }), ""
         end
         calls.plays = calls.plays + 1
         calls.play_argv = argv
         if state.play_unknown then
+          if use_dynamic_play then
+            session_counter = session_counter + 1
+            sim_session = "ps-" .. tostring(session_counter)
+            sim_in_game = true
+            sim_editor_state = "playing"
+          end
           return 1, dkjson.encode({
             ok = false, outcome_certainty = "indeterminate",
             error = { code = "OUTCOME_UNKNOWN", message = "Timeout waiting for response" },
           }), ""
+        end
+        if not state.play_exit and use_dynamic_play then
+          session_counter = session_counter + 1
+          sim_session = "ps-" .. tostring(session_counter)
+          sim_in_game = true
+          sim_editor_state = "playing"
         end
         return state.play_exit or 0, dkjson.encode({ ok = state.play_exit == nil }), ""
       end
@@ -308,8 +596,10 @@ function M.make(state)
           state.shot_fail_times = fail_budget - 1
           return 1, "shot failed", "boom"
         end
+        calls.shot_dims = calls.shot_dims or {}
+        calls.shot_dims[output] = { width = view_w, height = view_h }
         if state.shot_no_file ~= true then calls.shot_files[output] = 4096 end
-        return 0, dkjson.encode({ ok = true, width = 1280, height = 720 }), ""
+        return 0, dkjson.encode({ ok = true, width = view_w, height = view_h }), ""
       end
       if has_arg(argv, "trace") then
         calls.traces[#calls.traces + 1] = argv
@@ -335,6 +625,11 @@ function M.make(state)
         if state.log_exit then return state.log_exit, "", "log failed" end
         local idx = math.min(#calls.greps, #(state.grep_pages or {}))
         local page = state.grep_pages and state.grep_pages[idx]
+        if state.grep_pages_by_session then
+          local sess = arg_value(argv, "--play-session")
+          local list = sess and state.grep_pages_by_session[sess]
+          if list then page = list[math.min(#calls.greps, #list)] end
+        end
         if state.log_pages_by_call then page = state.log_pages_by_call[#calls.greps] end
         if page == nil then
           page = { matches = {} }
@@ -359,6 +654,7 @@ function M.make(state)
           if state.file_exec_result ~= nil then
             return 0, dkjson.encode({ success = true, execution_mode = "sync_eval", result = state.file_exec_result }), ""
           end
+          if state.file_exec_exit then return state.file_exec_exit, "inject failed", "boom" end
           return 0, dkjson.encode({ success = true, execution_mode = "sync_eval", result = nil }), ""
         end
         local code_text = argv[#argv]

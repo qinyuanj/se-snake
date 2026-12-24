@@ -5,6 +5,25 @@ M.MOUNT_CODE = "local B = require('client.gate.api').Bootstrap; return B.view() 
 M.TICK_CODE = "local v = require('client.gate.api').Bootstrap.view(); return v and v.latest_tick or nil"
 M.BUILD_MODE_CODE = "return require('common.arena_rules.api').DevConfig.GM_ENABLED == true"
 
+-- 同时读取 EUI 设备分辨率、根节点设计尺寸与相机视口尺寸，全部只读且不依赖新增导出。
+M.RESOLUTION_CODE = [[
+local eui = game:GetService('Players').LocalPlayer.PlayerGui.EuiManager
+local function size_xy(v)
+  if v == nil then return nil end
+  return tonumber(v.x or v.X or v.Width), tonumber(v.y or v.Y or v.Height)
+end
+local dw, dh = size_xy(eui:GetDeviceResolution())
+local rw, rh = size_xy(eui:GetRootNode().Size)
+local vw, vh = nil, nil
+local ok_cam, cam_svc = pcall(function() return game:GetService('CameraService') end)
+if ok_cam and cam_svc ~= nil then vw, vh = size_xy(cam_svc.ViewportSize) end
+if vw == nil or vh == nil then
+  local ok_w, w = pcall(function() return game:GetService('World') end)
+  if ok_w and w ~= nil and w.CurrentCamera ~= nil then vw, vh = size_xy(w.CurrentCamera.ViewportSize) end
+end
+return { device_width = dw, device_height = dh, root_width = rw, root_height = rh, camera_width = vw, camera_height = vh }
+]]
+
 M.GOODS_CODE = [[
 local GoodsCatalog = require('server.gate.goods_catalog')
 local CommodityService = game:GetService('CommodityService')
@@ -180,5 +199,108 @@ return {
 }
 ]=], expected_score, heading_at_turn, restore_heading)
 end
+
+-- 指针抽检只读状态探针：读取节点链坐标、摇杆圆点偏移、蛇头朝向与相机水平基底，不触发任何输入或点击。
+M.POINTER_STATE_CODE = [[
+local Kernel = require('common.arena_rules.api')
+local Bootstrap = require('client.gate.api').Bootstrap
+local eui = game:GetService('Players').LocalPlayer.PlayerGui.EuiManager
+local function size_xy(v)
+  if v == nil then return 0, 0 end
+  return tonumber(v.x or v.X or v.Width) or 0, tonumber(v.y or v.Y or v.Height) or 0
+end
+local function visible_chain(n, root)
+  local cur = n
+  while cur ~= nil and cur ~= root do
+    if cur.Visible == false then return false end
+    cur = cur.Parent
+  end
+  return n ~= nil
+end
+local function node_geom(n, root)
+  if n == nil then return { exists = false, visible = false, touch_enabled = false } end
+  local cx, cy = 0, 0
+  local cur = n
+  local first = true
+  while cur ~= nil and cur ~= root do
+    local p = cur.Position or {}
+    local sx, sy = size_xy(cur.Size)
+    local a = cur.Anchor
+    local ax = a and tonumber(a.x) or 0
+    local ay = a and tonumber(a.y) or 0
+    cx = cx + (tonumber(p.x) or 0) - ax * sx
+    cy = cy + (tonumber(p.y) or 0) - ay * sy
+    if first then cx = cx + sx * 0.5; cy = cy + sy * 0.5; first = false end
+    cur = cur.Parent
+  end
+  local w, h = size_xy(n.Size)
+  return {
+    exists = true, name = tostring(n.Name), visible = visible_chain(n, root),
+    own_visible = n.Visible == true, touch_enabled = n.TouchEnabled == true,
+    w = w, h = h, cx = cx, cy = cy,
+  }
+end
+local view = Bootstrap.view()
+local root = eui:GetRootNode()
+local by_name = {}
+for _, n in ipairs(root:GetDescendants() or {}) do
+  if n.Name ~= nil and by_name[n.Name] == nil then by_name[n.Name] = n end
+end
+local snake = nil
+if type(view) == "table" and view.local_entity_id ~= nil and type(view.snakes) == "table" then
+  for _, s in ipairs(view.snakes) do if s.entity_id == view.local_entity_id then snake = s break end end
+end
+local mode = "UNKNOWN"
+if visible_chain(by_name.revive_modal_bg, root) then mode = 'ReviveWaiting'
+elseif visible_chain(by_name.color_modal_bg, root) then mode = 'SelectColor'
+elseif visible_chain(by_name.hud_card_bg, root) then mode = 'HUD' end
+local dw, dh = size_xy(eui:GetDeviceResolution())
+local rw, rh = size_xy(root.Size)
+local vw, vh = dw, dh
+local ok_cam, cam_svc = pcall(function() return game:GetService('CameraService') end)
+if ok_cam and cam_svc ~= nil and cam_svc.ViewportSize ~= nil then
+  local cw, ch = size_xy(cam_svc.ViewportSize)
+  if cw > 0 and ch > 0 then vw, vh = cw, ch end
+end
+local basis = { right_x = -1, right_z = 0, look_x = 0, look_z = -1 }
+local ok_w, wsvc = pcall(function() return game:GetService('World') end)
+if ok_w and wsvc ~= nil and wsvc.CurrentCamera ~= nil and wsvc.CurrentCamera.CFrame ~= nil then
+  local cf = wsvc.CurrentCamera.CFrame
+  local rv, lv = cf.RightVector, cf.LookVector
+  if rv ~= nil and lv ~= nil then
+    local rx, rz, lx, lz = tonumber(rv.x), tonumber(rv.z), tonumber(lv.x), tonumber(lv.z)
+    if rx and rz and lx and lz then
+      local rl, ll = math.sqrt(rx * rx + rz * rz), math.sqrt(lx * lx + lz * lz)
+      if rl > 1e-6 and ll > 1e-6 then basis = { right_x = rx / rl, right_z = rz / rl, look_x = lx / ll, look_z = lz / ll } end
+    end
+  end
+end
+local joy = node_geom(by_name.joystick_move, root)
+local knob = node_geom(by_name.joystick_move_knob, root)
+local remaining = nil
+local has_free_mode = false
+if type(view) == "table" and type(view.local_player) == "table" and type(view.local_player.revive) == "table" then
+  local rv = view.local_player.revive
+  remaining = tonumber(rv.remaining_ticks)
+  if type(rv.available_modes) == "table" then
+    for _, m in ipairs(rv.available_modes) do if m == "free" then has_free_mode = true end end
+  end
+end
+return {
+  root_w = rw, root_h = rh, vp_w = vw, vp_h = vh, device_w = dw, device_h = dh,
+  mode = mode, gm_enabled = Kernel.DevConfig.GM_ENABLED == true,
+  has_snake = snake ~= nil, heading_rad = snake and tonumber(snake.heading_rad) or nil,
+  joystick = joy, knob = knob,
+  color_button = node_geom(by_name.color_3_button, root),
+  revive_free = node_geom(by_name.revive_mode_free_button, root),
+  knob_dx = knob.cx - joy.cx, knob_dy = knob.cy - joy.cy,
+  revive_remaining = remaining,
+  revive_available_free = mode == "ReviveWaiting" and (has_free_mode or (remaining ~= nil and remaining <= 0)),
+  camera_basis = basis,
+}
+]]
+
+M.POINTER_IMMORTAL_CODE = "local ok, err = require('client.gate.api').Bootstrap.send_gm({ action = 'immortal.on', value = 120 }); return { sent = ok == true, err = err }"
+M.POINTER_KILL_CODE = "local ok, err = require('client.gate.api').Bootstrap.send_gm({ action = 'quick.kill' }); return { sent = ok == true, err = err }"
 
 return M
