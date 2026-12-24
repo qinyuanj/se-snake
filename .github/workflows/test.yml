@@ -41,7 +41,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set +e
-          tmp_dir="$${RUNNER_TEMP:-/tmp}"
+          tmp_dir="${RUNNER_TEMP:-/tmp}"
           files_file="$tmp_dir/ci-pr-files.txt"
           cand_out="$tmp_dir/ci-scope-candidate.out"
           final_out="$tmp_dir/ci-scope-final.out"

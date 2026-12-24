@@ -1327,6 +1327,8 @@ describe("repo mechanical contracts", function()
 
     assert.is_not_nil(wf:find('gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq \'.[].filename\'', 1, true))
     assert.is_not_nil(wf:find("tools/ci_scope.lua --event", 1, true))
+    assert.is_not_nil(wf:find('tmp_dir="${RUNNER_TEMP:-/tmp}"', 1, true), "scope 脚本 tmp_dir 必须正确展开 RUNNER_TEMP")
+    assert.is_nil(wf:find("$${", 1, true), "bash 脚本严禁写 $${VAR}（$$ 会被 bash 展开为进程 PID）")
     assert.is_not_nil(wf:find("docs-contract", 1, true))
     assert.is_not_nil(wf:find("native-only", 1, true))
     assert.is_not_nil(wf:find("native-with-slow", 1, true))
