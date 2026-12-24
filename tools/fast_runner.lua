@@ -549,6 +549,35 @@ local function run_protected(fn)
   return ok, err, trace
 end
 
+local wd = { active = false, count = 0, label = "" }
+local function wd_hook()
+  if not wd.active then return end
+  wd.count = wd.count + 100000
+  if wd.count >= 30000000 then
+    wd.active = false
+    local co = coroutine.running()
+    io.stderr:write("\nWATCHDOG_HANG label=" .. wd.label .. "\n")
+    local ok_tb, tb = pcall(debug.traceback, co, "WATCHDOG_TRACE", 1)
+    io.stderr:write(tostring(ok_tb and tb or "traceback-failed") .. "\n")
+    io.stderr:flush()
+    io.stdout:flush()
+    os.exit(97, true)
+  end
+end
+local orig_create = coroutine.create
+local orig_wrap = coroutine.wrap
+coroutine.create = function(fn)
+  local th = orig_create(fn)
+  pcall(debug.sethook, th, wd_hook, "", 100000)
+  return th
+end
+coroutine.wrap = function(fn)
+  local th = orig_create(fn)
+  pcall(debug.sethook, th, wd_hook, "", 100000)
+  return function(...) return select(2, assert(coroutine.resume(th, ...))) end
+end
+debug.sethook(wd_hook, "", 100000)
+
 local function report_hook_error(file_path, name, hook_kind, err, trace)
   errors_cnt = errors_cnt + 1
   fail_reports[#fail_reports + 1] = string.format(
@@ -593,7 +622,11 @@ local function run_suite(suite, prefix, file_path)
             end
           end
           if before_ok then
+            wd.count = 0
+            wd.label = full_name
+            wd.active = true
             local ok, err, trace = run_protected(child.fn)
+            wd.active = false
             if ok then
               successes = successes + 1
             elseif errortype(err) == "failure" then
