@@ -1116,7 +1116,7 @@ describe("server.gate Host 持久化与商业化集成", function()
     store.data["acc-2"] = make_account_record(71, 12, { SNAKE_BODY = 2 }, 4)
     local reads = {}
     store.on_call = function(op, key)
-      if op == "GetAsync" then
+      if op == "GetAsync" and key ~= LEADERBOARD_META_KEY then
         reads[#reads + 1] = { key, fake.task_service.depth > 0 }
       end
     end
