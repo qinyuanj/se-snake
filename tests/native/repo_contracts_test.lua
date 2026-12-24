@@ -871,9 +871,10 @@ local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
     },
   },
   ["tests/support/server_gate_harness.lua"] = {
-    reason = "服务端门 harness 仅向既有持久化端口契约测试提供 Persistence。",
+    reason = "服务端门 harness 仅向既有测试支撑层与单测转发 Persistence 与正式商品目录真源 GoodsCatalog。",
     modules = {
       ["server.gate.persistence"] = true,
+      ["server.gate.goods_catalog"] = true,
     },
   },
 }

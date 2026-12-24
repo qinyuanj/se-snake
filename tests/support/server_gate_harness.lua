@@ -1,7 +1,9 @@
--- 受支持的 owner 层端口契约测试端口：仅供直接验证 Persistence 的端口契约测试使用，
--- 不是生产门面（生产门面为 server.gate.api，仅导出 Host）；单测绕过 api 深引由本支撑层集中承载。
+-- 受支持的 owner 层测试支撑端口：向持久化端口契约测试转发 Persistence，
+-- 并向离线宿主与单测转发正式商品目录真源（不是生产门面，生产门面为 server.gate.api）。
 local Persistence = require("server.gate.persistence")
+local GoodsCatalog = require("server.gate.goods_catalog")
 
 return {
   Persistence = Persistence,
+  GoodsCatalog = GoodsCatalog,
 }

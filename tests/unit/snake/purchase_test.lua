@@ -3,6 +3,7 @@ local Protocol = require("common.arena_messages.api").Protocol
 local Host = require("server.gate.api").Host
 local FakeHost = require("tests.support.fake_host")
 local Helpers = require("tests.support.host_test_helpers")
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local Config = Kernel.Config
 local Channel, Message = Protocol.CHANNELS, Protocol.MESSAGE_TYPES
@@ -10,8 +11,8 @@ local Upgrade, Mode, Reason = Protocol.UPGRADES, Protocol.REVIVE_MODES, Protocol
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
 local ACCOUNT = "purchase-unit"
-local RAW_BODY = "ayx0SFBQdmOAyYV8"
-local RAW_SPEED = "ayx0SVBQdmOAyYV9"
+local RAW_BODY = GoodsCatalog.get_raw_id(Upgrade.SNAKE_BODY)
+local RAW_SPEED = GoodsCatalog.get_raw_id(Upgrade.SPEED)
 
 local function collapse_trace(trace)
   local ordered = {}
