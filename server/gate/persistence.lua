@@ -108,6 +108,7 @@ end
 local function new_default_record()
   return {
     schema_version = SCHEMA_VERSION,
+    revision = 0,
     gold_beans = 0,
     paradise_coins = 0,
     lifetime_kill_count = 0,
@@ -241,6 +242,13 @@ local function normalize_record(raw)
 
   local record = new_default_record()
   record.schema_version = SCHEMA_VERSION
+  local revision = raw.revision
+  if revision ~= nil then
+    if math.type(revision) ~= "integer" or revision < 0 then
+      return nil, "invalid_field:revision"
+    end
+    record.revision = revision
+  end
   for i = 1, #COUNT_FIELDS do
     local field = COUNT_FIELDS[i]
     local normalized = normalize_count(raw[field])
@@ -320,6 +328,8 @@ end
 ---@field _leaderboard_meta table?
 ---@field _pending_leaderboard_deltas table<string, SnakePendingLeaderboardDelta>
 ---@field _records table<string, table>
+---@field _record_orders table<string, integer>
+---@field _next_record_order integer
 ---@field _loads table<string, SnakeAccountLoad>
 ---@field _is_session_alive (fun(): boolean)?
 ---@field _statuses table<string, SpokeState>
@@ -334,6 +344,7 @@ Persistence.__index = Persistence
 ---@field account_id string
 ---@field status SpokeState
 ---@field previous_status string
+---@field order integer
 ---@field is_current fun(): boolean
 
 ---@class SnakePendingLeaderboardDelta
@@ -341,6 +352,9 @@ Persistence.__index = Persistence
 ---@field account_id string
 ---@field delta integer
 ---@field delta_id string
+---@field source_committed boolean?
+---@field initial_owner (fun(): boolean)?
+---@field queued boolean?
 ---@field in_flight_owner (fun(): boolean)?
 
 ---@param options table?
@@ -370,6 +384,8 @@ function Persistence.new(options)
     _pending_leaderboard_deltas = {},
     _leaderboard_meta = nil,
     _records = {},
+    _record_orders = {},
+    _next_record_order = 0,
     _loads = {},
     _is_session_alive = options.is_session_alive,
     _statuses = {},
@@ -395,6 +411,10 @@ function Persistence:_record_error(op, account_id, key, attempt, max_attempts, e
   while #self._errors > self._max_errors do
     table.remove(self._errors, 1)
   end
+end
+
+function Persistence:record_leaderboard_dispatch_error(account_id, delta_id, err)
+  self:_record_error("leaderboard_spawn", account_id, delta_id, 1, 1, err)
 end
 
 function Persistence:_is_current(is_current)
@@ -439,6 +459,7 @@ function Persistence:get_account_context(account_id)
   end
   for _, entry in pairs(self._pending_leaderboard_deltas) do
     if entry.account_id == account_id and record.processed_leaderboard_deltas[entry.delta_id] == nil
+      and (entry.initial_owner == nil or entry.initial_owner())
       and (entry.in_flight_owner == nil or entry.in_flight_owner()) then
       if entry.board == Protocol.LEADERBOARD_BOARDS.REVIVES then
         local next_count = context.lifetime_revive_count + entry.delta
@@ -465,6 +486,22 @@ function Persistence:get_errors()
   return deep_copy(self._errors)
 end
 
+function Persistence:_next_order()
+  self._next_record_order = self._next_record_order + 1
+  return self._next_record_order
+end
+
+-- 档案版本按真源提交增长。同版本的读写响应按请求顺序安装，兼容无版本的存档与外部刷新。
+function Persistence:_install_record(account_id, record, order)
+  local current = self._records[account_id]
+  if current == nil or record.revision > current.revision
+    or (record.revision == current.revision and order >= self._record_orders[account_id]) then
+    self._records[account_id] = record
+    self._record_orders[account_id] = order
+  end
+  return self._records[account_id]
+end
+
 ---@param account_id string
 ---@param is_current? fun(): boolean
 ---@return SnakeAccountLoad?, string?
@@ -486,6 +523,7 @@ function Persistence:begin_load(account_id, is_current)
     account_id = account_id,
     status = status,
     previous_status = previous ~= nil and previous.previous_status or status:now(),
+    order = self:_next_order(),
     is_current = function()
       return self:_is_current(is_current)
     end,
@@ -547,7 +585,7 @@ function Persistence:finish_load(load, ok, raw, err)
     end
     record = normalized
   end
-  self._records[account_id] = record
+  record = self:_install_record(account_id, record, load.order)
   load.status:set(STATUS.LOADED)
   return true, deep_copy(record), nil
 end
@@ -576,7 +614,7 @@ end
 ---@param account_id string
 ---@param transform_fn fun(record: table, key_info: any): table?
 ---@param is_current? fun(): boolean
----@return boolean, table?, string?, boolean?
+---@return boolean, table?, string?, boolean?, string? source_status
 function Persistence:update_account(account_id, transform_fn, is_current)
   if not self:_is_current(is_current) then
     return false, nil, "stale_task", false
@@ -597,6 +635,9 @@ function Persistence:update_account(account_id, transform_fn, is_current)
     return false, nil, "invalid_transform", false
   end
 
+  local order = self:_next_order()
+  local proposed = false
+  local source_status = "not_submitted"
   ---@type table?
   local last_seen = nil
   ---@type boolean
@@ -608,6 +649,7 @@ function Persistence:update_account(account_id, transform_fn, is_current)
   local function wrapped_transform(current_raw, key_info)
     -- UpdateAsync 冲突重试会重入 transform，每轮必须重置状态。
     last_seen = nil
+    proposed = false
     did_abort = false
     transform_err = nil
     if not self:_is_current(is_current) then
@@ -649,32 +691,48 @@ function Persistence:update_account(account_id, transform_fn, is_current)
       validated.processed_leaderboard_delta_order,
       max_processed_requests
     )
+    if base_record.revision == math.maxinteger then
+      transform_err = "account_revision_exhausted"
+      did_abort = true
+      return nil
+    end
+    validated.revision = base_record.revision + 1
+    proposed = true
     return validated
   end
 
   local ok, result, err = self:_with_retry("update_async", account_id, account_id, function()
-    return store.update_async(account_id, wrapped_transform)
+    proposed = false
+    local called, wrote, value, write_err = pcall(store.update_async, account_id, wrapped_transform)
+    if called and wrote and proposed and value ~= nil then
+      source_status = "committed"
+    elseif proposed then
+      source_status = "uncertain"
+    end
+    if not called then
+      error(wrote, 0)
+    end
+    return wrote, value, write_err
   end, is_current)
   if not ok then
-    return false, nil, err, false
+    return false, nil, err, false, source_status
   end
   if transform_err ~= nil then
     self:_record_error("update_transform", account_id, account_id, 1, 1, transform_err)
-    return false, nil, transform_err, true
+    return false, nil, transform_err, true, source_status
   end
   if did_abort or result == nil then
     if last_seen ~= nil then
-      self._records[account_id] = last_seen
+      self:_install_record(account_id, last_seen, order)
     end
-    return true, deep_copy(self._records[account_id]), nil, true
+    return true, deep_copy(self._records[account_id]), nil, true, source_status
   end
   local normalized, norm_err = normalize_record(result)
   if normalized == nil then
     self:_record_error("normalize_result", account_id, account_id, 1, 1, norm_err)
-    return false, nil, norm_err, false
+    return false, nil, norm_err, false, source_status
   end
-  self._records[account_id] = normalized
-  return true, deep_copy(normalized), nil, false
+  return true, deep_copy(self:_install_record(account_id, normalized, order)), nil, false, source_status
 end
 
 function Persistence:_leaderboard_store(board)
@@ -863,36 +921,31 @@ function Persistence:set_leaderboard_value(board, account_id, integer_value, is_
   return true, nil
 end
 
-function Persistence:_remember_pending_leaderboard_delta(
-  board,
-  account_id,
-  delta,
-  delta_id,
-  is_current
-)
-  local key = pending_leaderboard_key(account_id, delta_id)
-  ---@type SnakePendingLeaderboardDelta?
-  local entry = self._pending_leaderboard_deltas[key]
-  if entry == nil then
-    ---@type SnakePendingLeaderboardDelta
-    entry = {
-      board = board,
-      account_id = account_id,
-      delta = delta,
-      delta_id = delta_id,
-    }
-    self._pending_leaderboard_deltas[key] = entry
-  end
-  entry.board = board
-  entry.account_id = account_id
-  entry.delta = delta
-  entry.delta_id = delta_id
-  entry.in_flight_owner = is_current
-  return entry
-end
-
 function Persistence:_clear_pending_leaderboard_delta(account_id, delta_id)
   self._pending_leaderboard_deltas[pending_leaderboard_key(account_id, delta_id)] = nil
+end
+
+---@param account_id string
+function Persistence:take_waiting_leaderboard_deltas(account_id)
+  ---@type SnakePendingLeaderboardDelta[]
+  local waiting = {}
+  for _, entry in pairs(self._pending_leaderboard_deltas) do
+    if entry.account_id == account_id and entry.initial_owner ~= nil and not entry.queued then
+      entry.queued = true
+      waiting[#waiting + 1] = entry
+    end
+  end
+  table.sort(waiting, function(left, right) return left.delta_id < right.delta_id end)
+  return waiting
+end
+
+function Persistence:discard_waiting_leaderboard_deltas(account_id)
+  local load_failed = self:get_status(account_id) == STATUS.LOAD_FAILED
+  for key, entry in pairs(self._pending_leaderboard_deltas) do
+    if entry.account_id == account_id and entry.initial_owner ~= nil and (load_failed or not entry.initial_owner()) then
+      self._pending_leaderboard_deltas[key] = nil
+    end
+  end
 end
 
 ---@param account_guard? fun(account_id: string): fun(): boolean
@@ -908,58 +961,90 @@ function Persistence:retry_pending_leaderboards(account_guard)
     local key_name = keys[i]
     ---@type SnakePendingLeaderboardDelta?
     local entry = self._pending_leaderboard_deltas[key_name]
-    if entry ~= nil then
+    if entry ~= nil and not entry.queued then
       local current = account_guard and account_guard(entry.account_id) or nil
-      local ok, _, err = self:record_leaderboard_delta(
-        entry.board, entry.account_id, entry.delta, entry.delta_id, current
-      )
-      if not ok then
+      local ok, _, err = self:write_pending_leaderboard_delta(entry, current)
+      if not ok and err ~= "account_loading" then
         return false, err, changed_boards
       end
-      changed_boards[#changed_boards + 1] = entry.board
+      if ok then
+        changed_boards[#changed_boards + 1] = entry.board
+      end
     end
   end
   return true, nil, changed_boards
 end
 
--- 先以账号 DataStore 为真源累加计数，再把最新整数投影写入 OrderedDataStore（非跨库原子）。
 ---@param board string
 ---@param account_id string
 ---@param delta integer
 ---@param delta_id string?
 ---@param is_current? fun(): boolean
----@return boolean, integer?, string?
-function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id, is_current)
+---@return SnakePendingLeaderboardDelta?, string?, boolean?
+function Persistence:stage_leaderboard_delta(board, account_id, delta, delta_id, is_current)
   if not self:_is_current(is_current) then
-    return false, nil, "stale_task"
+    return nil, "stale_task"
   end
   if math.type(delta) ~= "integer" or delta < 1 or delta > MAX_SCORE then
-    return false, nil, "invalid_delta"
+    return nil, "invalid_delta"
   end
-  local field = LEADERBOARD_FIELD_BY_BOARD[board]
-  if field == nil then
-    return false, nil, "unknown_leaderboard"
+  if LEADERBOARD_FIELD_BY_BOARD[board] == nil then
+    return nil, "unknown_leaderboard"
   end
   if not valid_account_id(account_id) then
-    return false, nil, "invalid_account_id"
+    return nil, "invalid_account_id"
   end
   if delta_id == nil then
     self._auto_delta_seq = self._auto_delta_seq + 1
     delta_id = "auto:" .. tostring(self._auto_delta_seq)
   elseif not valid_delta_id(delta_id) then
-    return false, nil, "invalid_delta_id"
+    return nil, "invalid_delta_id"
   end
 
-  local entry = self:_remember_pending_leaderboard_delta(
-    board,
-    account_id,
-    delta,
-    delta_id,
-    is_current
-  )
+  local key = pending_leaderboard_key(account_id, delta_id)
+  local existing = self._pending_leaderboard_deltas[key]
+  if existing ~= nil then
+    if existing.board ~= board or existing.delta ~= delta then
+      return nil, "delta_id_conflict"
+    end
+    return existing, nil, false
+  end
+  local entry = { board = board, account_id = account_id, delta = delta, delta_id = delta_id }
+  self._pending_leaderboard_deltas[key] = entry
+  return entry, nil, true
+end
+
+---@param entry SnakePendingLeaderboardDelta
+---@param is_current? fun(): boolean
+---@return boolean, integer?, string?
+function Persistence:write_pending_leaderboard_delta(entry, is_current)
+  local board, account_id, delta, delta_id = entry.board, entry.account_id, entry.delta, entry.delta_id
+  if self._pending_leaderboard_deltas[pending_leaderboard_key(account_id, delta_id)] ~= entry then
+    return false, nil, "stale_task"
+  end
+  entry.queued = false
+  local initial_owner = entry.initial_owner
+  is_current = initial_owner or is_current
+  if not self:_is_current(is_current) then
+    if initial_owner ~= nil then
+      self:_clear_pending_leaderboard_delta(account_id, delta_id)
+    end
+    return false, nil, "stale_task"
+  end
+  local status = self:get_status(account_id)
+  if status == STATUS.LOADING then
+    return false, nil, "account_loading"
+  end
+  if initial_owner ~= nil and status ~= STATUS.LOADED then
+    self:_clear_pending_leaderboard_delta(account_id, delta_id)
+    return false, nil, "account_not_loaded"
+  end
+  local field = LEADERBOARD_FIELD_BY_BOARD[board]
+  entry.initial_owner = nil
+  entry.in_flight_owner = is_current
   ---@type { total: integer, duplicate: boolean, conflict: boolean? }?
   local outcome = nil
-  local ok, updated, err = self:update_account(account_id, function(record)
+  local ok, updated, err, _, source_status = self:update_account(account_id, function(record)
     outcome = nil
     local existing = record.processed_leaderboard_deltas[delta_id]
     if existing ~= nil then
@@ -970,6 +1055,10 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
         outcome = { total = record[field], duplicate = false, conflict = true }
         return nil
       end
+      outcome = { total = record[field], duplicate = true }
+      return nil
+    end
+    if entry.source_committed then
       outcome = { total = record[field], duplicate = true }
       return nil
     end
@@ -987,14 +1076,22 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
     outcome = { total = next_value, duplicate = false }
     return record
   end, is_current)
+  if source_status == "committed" or (outcome ~= nil and outcome.duplicate) then
+    entry.source_committed = true
+  end
   if not self:_is_current(is_current) then
+    entry.in_flight_owner = nil
+    if initial_owner ~= nil and not entry.source_committed and source_status ~= "uncertain" then
+      self:_clear_pending_leaderboard_delta(account_id, delta_id)
+    end
     return false, nil, "stale_task"
   end
-  if not ok or updated == nil or outcome == nil then
+  if not ok or updated == nil or outcome == nil
+    or (not outcome.conflict and not entry.source_committed) then
     entry.in_flight_owner = nil
-    return false, nil, err
+    return false, nil, err or "leaderboard_source_unconfirmed"
   end
-  local total = outcome.total
+  local total = math.max(outcome.total, updated[field])
   if outcome.conflict then
     self:_clear_pending_leaderboard_delta(account_id, delta_id)
     return false, total, "delta_id_conflict"
@@ -1006,20 +1103,28 @@ function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id
     is_current
   )
   if not projection_ok then
-    if self:_is_current(is_current) then
-      entry.in_flight_owner = nil
-    end
+    entry.in_flight_owner = nil
     return false, total, projection_err
   end
   local version_ok, version_err = self:_update_leaderboard_meta(board, delta_id, is_current)
   if not version_ok then
-    if self:_is_current(is_current) then
-      entry.in_flight_owner = nil
-    end
+    entry.in_flight_owner = nil
     return false, total, version_err
   end
   self:_clear_pending_leaderboard_delta(account_id, delta_id)
   return true, total, nil
+end
+
+-- 先以账号 DataStore 为真源累加计数，再把最新整数投影写入 OrderedDataStore（非跨库原子）。
+function Persistence:record_leaderboard_delta(board, account_id, delta, delta_id, is_current)
+  local entry, err, created = self:stage_leaderboard_delta(board, account_id, delta, delta_id, is_current)
+  if entry == nil then
+    return false, nil, err
+  end
+  if created then
+    entry.initial_owner = is_current
+  end
+  return self:write_pending_leaderboard_delta(entry, is_current)
 end
 
 ---@param board string
@@ -1114,6 +1219,7 @@ function Persistence:dispose()
   self._pending_leaderboard_deltas = {}
   self._leaderboard_meta = nil
   self._records = {}
+  self._record_orders = {}
   self._loads = {}
   self._statuses = {}
 end

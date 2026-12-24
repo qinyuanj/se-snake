@@ -12,12 +12,12 @@ AccountTransactions.__index = AccountTransactions
 ---@class SnakeAccountGate
 ---@field needs_load fun(): boolean
 ---@field reload fun(): boolean, string?
----@field ensure_ready fun(): boolean, string?
+---@field when_ready fun(work: fun(): boolean, string?): boolean, string?
 
 ---@class SnakeAccountRequest
----@field in_task boolean
 ---@field ok boolean?
 ---@field err string?
+---@field waiting (fun(): boolean, string?)[]?
 
 ---@param options table
 ---@return SnakeAccountTransactions
@@ -54,6 +54,8 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
   local pulse = Spoke.Trigger.new("AccountWork")
   ---@type fun()[]
   local queue = {}
+  ---@type SnakeAccountRequest?
+  local loading
 
   local function submit(work)
     queue[#queue + 1] = work
@@ -70,6 +72,22 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
     return ok, err
   end
 
+  local function dispatch_commands(waiting)
+    if waiting == nil then
+      return
+    end
+    ports.defer(function()
+      ports.spawn(function()
+        for _, work in ipairs(waiting) do
+          if is_current() then
+            work()
+          end
+        end
+        return true
+      end)
+    end)
+  end
+
   ---@param request SnakeAccountRequest
   local function start_load(request)
     context_synced:set(false)
@@ -78,6 +96,10 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
       request.ok, request.err = false, err
       return
     end
+    if loading ~= nil and request.waiting == nil then
+      request.waiting = loading.waiting
+    end
+    loading = request
     local function complete(ok, raw, read_err)
       if not is_current() then
         request.ok, request.err = false, "stale_task"
@@ -85,9 +107,18 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
       end
       submit(function()
         local loaded, _, load_err = persistence:finish_load(load, ok, raw, read_err)
+        if loading == request then
+          loading = nil
+        end
         request.ok, request.err = loaded, load_err
         if loaded then
           request.ok, request.err = sync_context()
+          ports.resume_leaderboards(account_id)
+          if request.ok then
+            dispatch_commands(request.waiting)
+          end
+        elseif load_err ~= "stale_task" then
+          persistence:discard_waiting_leaderboard_deltas(account_id)
         end
       end)
     end
@@ -96,13 +127,9 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
       return request.ok ~= false, request.err
     end
     ports.defer(function()
-      if request.in_task then
-        read()
-      else
-        local ok, spawn_err = ports.spawn(read)
-        if not ok and request.ok == nil then
-          complete(false, nil, spawn_err)
-        end
+      local ok, spawn_err = ports.spawn(read)
+      if not ok and request.ok == nil then
+        complete(false, nil, spawn_err)
       end
     end)
   end
@@ -118,45 +145,41 @@ function AccountTransactions:bind(builder, account_id, is_current, ports)
   end, { pulse }))
   builder:on_cleanup(function()
     queue = {}
+    loading = nil
   end)
-
-  local function request(reload, in_task)
-    ---@type SnakeAccountRequest
-    local result = { in_task = in_task }
-    submit(function()
-      local status = persistence:get_status(account_id)
-      if reload or self:needs_load(account_id) then
-        start_load(result)
-      elseif status == Persistence.STATUS.LOADING then
-        result.ok, result.err = false, "account_loading"
-      elseif context_synced:now() then
-        result.ok = true
-      else
-        result.ok, result.err = sync_context()
-      end
-    end)
-    if result.ok == nil and in_task then
-      return false, "account_loading"
-    end
-    return result.ok ~= false, result.err
-  end
 
   return {
     needs_load = function()
       return self:needs_load(account_id)
     end,
     reload = function()
-      return request(true, false)
+      ---@type SnakeAccountRequest
+      local result = {}
+      submit(function()
+        start_load(result)
+      end)
+      return result.ok ~= false, result.err
     end,
-    ensure_ready = function()
+    when_ready = function(work)
       local status = persistence:get_status(account_id)
       if status == Persistence.STATUS.LOADING then
         return false, "account_loading"
       end
       if status == Persistence.STATUS.LOADED and context_synced:now() then
-        return true, nil
+        return work()
       end
-      return request(false, true)
+      submit(function()
+        if self:needs_load(account_id) then
+          start_load({ waiting = { work } })
+        elseif loading ~= nil then
+          local waiting = loading.waiting or {}
+          waiting[#waiting + 1] = work
+          loading.waiting = waiting
+        elseif context_synced:now() or sync_context() then
+          dispatch_commands({ work })
+        end
+      end)
+      return true, nil
     end,
   }
 end
@@ -165,10 +188,12 @@ end
 ---@field flush fun()
 ---@field defer fun(work: fun())
 ---@field spawn fun(work: fun(): boolean, string?): boolean, string?
+---@field resume_leaderboards fun(account_id: string)
 
 ---@class SnakeLeaderboardWork
 ---@field run fun(): boolean, string?, string[]
 ---@field after (fun())?
+---@field deltas SnakePendingLeaderboardDelta[]?
 ---@field ok boolean?
 ---@field err string?
 
@@ -244,10 +269,19 @@ function LeaderboardTransactions:_dispatch()
         self._pulse:invoke()
       end
     end
+    local function release_unstarted(err)
+      for _, entry in ipairs(work.deltas or {}) do
+        if entry.queued then
+          entry.queued = false
+          self._persistence:record_leaderboard_dispatch_error(entry.account_id, entry.delta_id, err)
+        end
+      end
+    end
     local ok, err = self._ports.spawn(function()
       local called, wrote, write_err, boards = pcall(work.run)
       if not called then
         wrote, write_err = false, "host_task_failed"
+        release_unstarted(write_err)
       end
       complete(wrote, write_err)
       if self._is_session_active() then
@@ -259,12 +293,11 @@ function LeaderboardTransactions:_dispatch()
           after()
         end
       end
-      self._ports.flush()
       return wrote, write_err
     end)
     if not ok and work.ok == nil then
+      release_unstarted(err)
       complete(false, err)
-      self._ports.flush()
     end
   end)
 end
@@ -280,55 +313,57 @@ function LeaderboardTransactions:retry_pending()
   return work.ok ~= false, work.err
 end
 
-function LeaderboardTransactions:_consume(events, epochs)
-  if not self._is_session_active() then
-    return {}
-  end
+function LeaderboardTransactions:_stage_deltas(events, epochs)
+  ---@type SnakePendingLeaderboardDelta[]
+  local deltas = {}
   local delta_ordinals = {}
-  local changed_boards = {}
   for i = 1, #events do
-    if not self._is_session_active() then
-      break
-    end
     local event = events[i]
     if event.event_type == Protocol.EVENT_TYPES.LEADERBOARD_DELTA then
       local account_id = event.account_id
       local board = event.board
       local delta = event.delta
-      if type(account_id) == "string"
-        and self._persistence:get_status(account_id) == Persistence.STATUS.LOADED
-        and (board == Protocol.LEADERBOARD_BOARDS.KILLS
-          or board == Protocol.LEADERBOARD_BOARDS.REVIVES)
-        and math.type(delta) == "integer"
-        and delta >= 1
-      then
-        local ordinal_key = board .. "\0" .. tostring(event.tick) .. "\0" .. account_id
-        local ordinal = (delta_ordinals[ordinal_key] or 0) + 1
-        delta_ordinals[ordinal_key] = ordinal
-        local delta_id = "ld:"
-          .. self._run_nonce
-          .. ":"
-          .. board
-          .. ":"
-          .. tostring(event.tick)
-          .. ":"
-          .. account_id
-          .. ":"
-          .. tostring(ordinal)
-        local epoch = epochs[account_id]
-        if epoch ~= nil and epoch.is_current() then
-          local ok = self._persistence:record_leaderboard_delta(
-            board,
-            account_id,
-            delta,
-            delta_id,
-            epoch.is_current
+      local epoch = epochs[account_id]
+      if epoch ~= nil then
+        local status = self._persistence:get_status(account_id)
+        if status == Persistence.STATUS.LOADED or status == Persistence.STATUS.LOADING then
+          local ordinal_key = board .. "\0" .. tostring(event.tick) .. "\0" .. account_id
+          local ordinal = (delta_ordinals[ordinal_key] or 0) + 1
+          delta_ordinals[ordinal_key] = ordinal
+          local delta_id = "ld:"
+            .. self._run_nonce
+            .. ":"
+            .. board
+            .. ":"
+            .. tostring(event.tick)
+            .. ":"
+            .. account_id
+            .. ":"
+            .. tostring(ordinal)
+          local entry, _, created = self._persistence:stage_leaderboard_delta(
+            board, account_id, delta, delta_id, epoch.is_current
           )
-          if ok then
-            changed_boards[board] = true
+          if entry ~= nil and created then
+            entry.initial_owner = epoch.is_current
+            entry.queued = true
+            deltas[#deltas + 1] = entry
           end
         end
       end
+    end
+  end
+  return deltas
+end
+
+function LeaderboardTransactions:_consume(deltas)
+  local changed_boards = {}
+  for _, entry in ipairs(deltas) do
+    if not self._is_session_active() then
+      break
+    end
+    local ok = self._persistence:write_pending_leaderboard_delta(entry)
+    if ok then
+      changed_boards[entry.board] = true
     end
   end
   local boards = {}
@@ -341,6 +376,25 @@ function LeaderboardTransactions:_consume(events, epochs)
     end
   end
   return boards
+end
+
+---@param deltas SnakePendingLeaderboardDelta[]
+---@param after (fun())?
+function LeaderboardTransactions:_enqueue_deltas(deltas, after)
+  self:_enqueue({
+    deltas = deltas,
+    run = function()
+      return true, nil, self:_consume(deltas)
+    end,
+    after = after,
+  })
+end
+
+function LeaderboardTransactions:resume_after_load(account_id)
+  local deltas = self._persistence:take_waiting_leaderboard_deltas(account_id)
+  if #deltas > 0 then
+    self:_enqueue_deltas(deltas)
+  end
 end
 
 function LeaderboardTransactions:_sync_spawns(events, epochs)
@@ -379,14 +433,9 @@ function LeaderboardTransactions:observe(events)
   if epochs == nil then
     return
   end
-  self:_enqueue({
-    run = function()
-      return true, nil, self:_consume(events, epochs)
-    end,
-    after = function()
-      self:_sync_spawns(events, epochs)
-    end,
-  })
+  self:_enqueue_deltas(self:_stage_deltas(events, epochs), function()
+    self:_sync_spawns(events, epochs)
+  end)
 end
 
 return {

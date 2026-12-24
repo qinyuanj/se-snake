@@ -97,7 +97,6 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@field initial_joins ServerJoinIntent[]?
 ---@field control_ready boolean
 ---@field flushing boolean
----@field draining_control boolean
 ---@field in_frame boolean
 ---@field pending_delta_s number
 ---@field attaching integer
@@ -222,48 +221,50 @@ local function drain_control(session)
   end
 end
 
-local function flush_control(session, allow_in_frame)
+local function flush_control(session)
   local tree = session.tree
-  if tree == nil or not session_alive(session) or session.flushing
-    or (session.in_frame and not allow_in_frame) or session.attaching > 0 then
+  if tree == nil or not session_alive(session) or session.flushing or session.in_frame or session.attaching > 0
+    or (not tree:has_pending() and #session.deferred_tasks == 0) then
     return
   end
-  if tree:has_pending() then
-    session.flushing = true
-    local ok, err = pcall(tree.flush, tree)
-    session.flushing = false
-    if tree.fault ~= nil or not ok then
-      report_control_error(tree.fault or err)
-    end
-  end
-  if session.control_ready and active_session == session and not session.in_frame and not session.draining_control then
-    session.control_ready = false
-    session.draining_control = true
-    drain_control(session)
-    session.draining_control = false
-  end
-  local tasks = session.deferred_tasks
-  if #tasks > 0 then
-    session.deferred_tasks = {}
-    for index = 1, #tasks do
-      if not session_alive(session) then
+  session.flushing = true
+  while session_alive(session) do
+    if tree:has_pending() then
+      local ok, err = pcall(tree.flush, tree)
+      if tree.fault ~= nil or not ok then
+        report_control_error(tree.fault or err)
         break
       end
-      local ok, err = pcall(tasks[index])
-      if not ok then
-        report_control_error(err)
+    end
+    if session.control_ready and active_session == session then
+      session.control_ready = false
+      drain_control(session)
+    end
+    local tasks = session.deferred_tasks
+    if #tasks > 0 then
+      session.deferred_tasks = {}
+      for index = 1, #tasks do
+        if not session_alive(session) then
+          break
+        end
+        local ok, err = pcall(tasks[index])
+        if not ok then
+          report_control_error(err)
+        end
       end
     end
+    if not tree:has_pending() and #session.deferred_tasks == 0 then
+      break
+    end
   end
+  session.flushing = false
 end
 
 local function enqueue_control(session, fn)
   local queue = session.control_queue
   queue[#queue + 1] = fn
-  if not session.flushing and not session.draining_control then
-    session.ports:request_tick()
-    flush_control(session)
-  end
+  session.ports:request_tick()
+  flush_control(session)
 end
 
 local function spawn_task(session, fn)
@@ -797,6 +798,7 @@ local function revoke_player(session, epoch, offline)
   end
   session.purchase:cancel_pending(account_id)
   session.persistence:cancel_load(account_id)
+  session.persistence:discard_waiting_leaderboard_deltas(account_id)
   for _, state in pairs(session.leaderboards) do
     state.waiting[account_id] = nil
   end
@@ -1281,25 +1283,35 @@ local function connect_session_signals(session, builder, added, removing, comman
     local called, epoch = pcall(command_player, session, player)
     session.attaching = session.attaching - 1
     flush_control(session)
-    if not called or epoch == nil or not epoch.is_current() then
+    if not called or epoch == nil or not owns_player(session, epoch) then
       return
     end
-    run_spawned(session, function()
+    local function apply_command()
       if not epoch.is_current() then
         return false, "player_offline"
       end
       if gm_fields ~= nil then
         return submit_gm_payload(session, epoch.account_id, gm_fields)
       end
-      local ready, err = epoch.account.ensure_ready()
-      if not ready then
-        return false, err
-      end
-      if not epoch.is_current() then
-        return false, "player_offline"
-      end
       return session.runtime:receive_command(epoch.account_id, message)
-    end)
+    end
+    local function run_command()
+      return run_spawned(session, function()
+        if not epoch.is_current() then
+          return false, "player_offline"
+        end
+        if gm_fields ~= nil then
+          return apply_command()
+        end
+        return epoch.account.when_ready(apply_command)
+      end)
+    end
+    if not epoch.ready then
+      local tasks = session.deferred_tasks
+      tasks[#tasks + 1] = run_command
+    else
+      run_command()
+    end
   end
 
   return track_connect(builder, added, on_player_added)
@@ -1394,14 +1406,21 @@ local function init_session(session, builder)
   session.account_transactions = Transactions.Account.new({ persistence = persistence, arena = runtime })
   session.transaction_ports = {
     flush = function()
-      flush_control(session, true)
+      flush_control(session)
     end,
     defer = function(work)
       local tasks = session.deferred_tasks
       tasks[#tasks + 1] = work
     end,
     spawn = function(work)
-      return run_spawned(session, work)
+      return run_spawned(session, function()
+        local ok, err = work()
+        flush_control(session)
+        return ok, err
+      end)
+    end,
+    resume_leaderboards = function(account_id)
+      session.leaderboard_transactions:resume_after_load(account_id)
     end,
   }
   local purchase = builder:use(Purchase.new({
