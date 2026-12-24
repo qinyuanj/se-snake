@@ -1,0 +1,37 @@
+name: 装配预构建 CI 工具链
+description: 下载 ci-toolchain-v1 预构建包、强校验 SHA-256、解压并注入 PATH 与 Lua 环境变量
+
+inputs:
+  token:
+    description: 用于 gh release download 访问本仓 Release 的 GitHub Token
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: 下载、校验并装配预构建工具链
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $archive = "ci-toolchain-lua5.4.6-busted2.3.0-1-luacheck1.2.0-1-emmylua0.25.1-win-x64.zip"
+        $expected = "38565382384631F419BCC2C55CB97A43D0780F6658D1EFC7EEDAD3039BBCC792"
+        $zipPath = Join-Path $env:RUNNER_TEMP $archive
+        $dest = Join-Path $env:RUNNER_TEMP "ci-toolchain"
+        gh release download ci-toolchain-v1 --repo "${{ github.repository }}" --pattern $archive --dir $env:RUNNER_TEMP --clobber
+        if ($LASTEXITCODE -ne 0) { throw "下载预构建工具链失败（exit=$LASTEXITCODE）" }
+        $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+        if ($actual.ToUpperInvariant() -ne $expected.ToUpperInvariant()) { throw "$archive SHA-256 不匹配: $actual != $expected" }
+        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+        Expand-Archive -Path $zipPath -DestinationPath $dest -Force
+        Remove-Item $zipPath -Force
+        "$(Join-Path $dest 'bin')" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        "LUA_HOME=$dest" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        "LUA_PATH=$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        "LUA_CPATH=$dest\lib\lua\5.4\?.dll;.\?.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        $env:PATH = "$(Join-Path $dest 'bin');$env:PATH"
+        lua -v
+        if ($LASTEXITCODE -ne 0) { throw "lua -v 执行失败（exit=$LASTEXITCODE）" }
+        emmylua_check --version
+        if ($LASTEXITCODE -ne 0) { throw "emmylua_check --version 执行失败（exit=$LASTEXITCODE）" }

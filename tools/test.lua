@@ -1,12 +1,18 @@
 local seam = require("tools.seam")
 local exit_code = require("tools.exit_code")
 local test_cache = require("tools.test_cache")
+local ci_scope = require("tools.ci_scope")
 
 local M = {}
+
+local VALID_SCOPES = {}
+for _, scope_name in ipairs(ci_scope.SCOPES) do VALID_SCOPES[scope_name] = true end
 
 M.LANES = {
   { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/snake" },
   { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 测试" },
+  { name = "native", summary = "原生门禁车道：tests/native 与 tests/native/slow，不含玩法单元测试" },
+  { name = "unit", summary = "玩法单元车道：仅 tests/unit/snake，供跨 VM 分片矩阵使用" },
 }
 M.DEFAULT_LANE = "fast"
 M.DEFAULT_JOBS = 1
@@ -51,7 +57,7 @@ end
 
 function M.usage()
   local lines = {
-    "用法: lua tools/cli.lua test [fast|full] [--jobs N] [--engine auto|fast|busted] [--no-cache|--fresh] [--shard-timeout SEC] [--compact] [-- <参数>...]",
+    "用法: lua tools/cli.lua test [fast|full|native|unit] [--jobs N] [--shard k/N] [--scope " .. ci_scope.scope_list_pattern() .. "] [--engine auto|fast|busted] [--no-cache|--fresh] [--shard-timeout SEC] [--compact] [-- <参数>...]",
     "",
     "在仓库根按测试车道运行测试，通过退出码 0、有失败或错误 1。缺省车道 " .. M.DEFAULT_LANE .. "。",
     "",
@@ -64,6 +70,8 @@ function M.usage()
   lines[#lines + 1] = "--engine auto|fast|busted  执行引擎（缺省 auto：自动使用轻量 Lua 5.4 执行器与多核分片，遇到高级 busted 选项自动回退 busted）。"
   lines[#lines + 1] = string.format("--jobs N   并发分片进程数（1..%d）；fast 引擎缺省按 CPU 核数自动并行（上限 %d），busted 引擎缺省 %d。",
     M.MAX_JOBS, M.MAX_JOBS, M.DEFAULT_JOBS)
+  lines[#lines + 1] = "--shard k/N   跨机确定性全局分片（1 <= k <= N 正整数，支持 --shard=k/N）：仅用历史耗时基线做全局 LPT 分桶并执行第 k 桶，与 -- 后显式文件/目录路径互斥。"
+  lines[#lines + 1] = "--scope 名称   依赖闭包作用域（" .. ci_scope.scope_list_pattern() .. "，支持 --scope=名称）：发现车道文件后按静态闭包先缩全集再分桶，动态依赖 Fail-Closed 选入。"
   lines[#lines + 1] = "--no-cache / --fresh  忽略增量依赖缓存，强制全量冷跑并刷新缓存。"
   lines[#lines + 1] = string.format("--shard-timeout SEC  并行模式下单段墙钟上限（正整数秒，缺省 %d）。",
     M.DEFAULT_SHARD_TIMEOUT)
@@ -95,8 +103,12 @@ local function parse(args)
     compact = false,
     engine = "auto",
     no_cache = false,
+    shard = nil,
+    scope = "full",
   }
   local seen_lane = false
+  local seen_shard = false
+  local seen_scope = false
   local i = 1
   while i <= #args do
     local a = args[i]
@@ -124,6 +136,30 @@ local function parse(args)
       opts.shard_timeout, i = args[i + 1], i + 1
     elseif a:sub(1, 16) == "--shard-timeout=" then
       opts.shard_timeout = a:sub(17)
+    elseif a == "--shard" then
+      if seen_shard then return nil, "重复指定 --shard（只能指定一次 k/N）" end
+      seen_shard = true
+      local value = args[i + 1]
+      if value == nil or value:sub(1, 1) == "-" then
+        return nil, "--shard 后面要跟 k/N 格式的分片参数"
+      end
+      opts.shard, i = value, i + 1
+    elseif a:sub(1, 8) == "--shard=" then
+      if seen_shard then return nil, "重复指定 --shard（只能指定一次 k/N）" end
+      seen_shard = true
+      opts.shard = a:sub(9)
+    elseif a == "--scope" then
+      if seen_scope then return nil, "重复指定 --scope（只能指定一次作用域）" end
+      seen_scope = true
+      local value = args[i + 1]
+      if value == nil or value:sub(1, 1) == "-" then
+        return nil, "--scope 后面要跟作用域名（" .. ci_scope.scope_list_pattern() .. "）"
+      end
+      opts.scope, i = value, i + 1
+    elseif a:sub(1, 8) == "--scope=" then
+      if seen_scope then return nil, "重复指定 --scope（只能指定一次作用域）" end
+      seen_scope = true
+      opts.scope = a:sub(9)
     elseif a:sub(1, 1) == "-" then
       return nil, "未知参数: " .. a .. "（runner 参数写在 -- 之后）"
     elseif seen_lane then
@@ -134,6 +170,9 @@ local function parse(args)
       opts.lane, seen_lane = a, true
     end
     i = i + 1
+  end
+  if not VALID_SCOPES[opts.scope] then
+    return nil, "未知 --scope 作用域: " .. tostring(opts.scope) .. "（可用作用域: " .. ci_scope.scope_list_csv() .. "）"
   end
   if opts.engine ~= "auto" and opts.engine ~= "fast" and opts.engine ~= "busted" then
     return nil, "--engine 只支持 auto、fast 或 busted（给了 " .. tostring(opts.engine) .. "）"
@@ -150,6 +189,21 @@ local function parse(args)
     return nil, string.format("--shard-timeout 要正整数秒（给了 %s）", tostring(opts.shard_timeout))
   end
   opts.shard_timeout = math.floor(timeout)
+  if opts.shard ~= nil then
+    local ks, ns = tostring(opts.shard):match("^(%d+)/(%d+)$")
+    if not ks then
+      return nil, string.format("--shard 格式错误：需为 k/N 形式的正整数（给了 %s）", tostring(opts.shard))
+    end
+    if #ks > 12 or #ns > 12 then
+      return nil, string.format("--shard 分片取值越界：需满足 1 <= k <= N <= 10000（给了 %s）", tostring(opts.shard))
+    end
+    local k, n = tonumber(ks), tonumber(ns)
+    if type(k) ~= "number" or type(n) ~= "number" or math.type(k) ~= "integer" or math.type(n) ~= "integer"
+      or k < 1 or n < 1 or k > n or n > 10000 then
+      return nil, string.format("--shard 分片取值越界：需满足 1 <= k <= N <= 10000（给了 %s）", tostring(opts.shard))
+    end
+    opts.shard = { k = k, n = n }
+  end
   return opts
 end
 
@@ -226,31 +280,65 @@ local function root_files(root, dir, recursive, pattern)
   return files
 end
 
-local DEFAULT_BYTES_PER_MS = 100.0
-local AI_PERF_BENCH_ESTIMATED_MS = 2500
-
-local function shard_files(root, files, jobs, cache)
-  local weighted = {}
-  local cache_files = cache and cache.files or nil
-  for _, file in ipairs(files) do
-    local cached = cache_files and cache_files[file]
-    local w
-    if type(cached) == "table" and type(cached.ms) == "number" and cached.ms > 0 then
-      w = cached.ms
-    else
-      w = (seam.size(root .. "/" .. file) or 0) / DEFAULT_BYTES_PER_MS
-      if file:find("ai_perf_bench", 1, true) then
-        w = AI_PERF_BENCH_ESTIMATED_MS
+-- 收集整个车道全部 ROOT 下的测试文件并去重排序，供跨机全局分桶使用。
+local function lane_all_files(root, task, all)
+  local recursive = lane_setting(task, all, "recursive", false) == true
+  local pattern = lane_setting(task, all, "pattern", "_test")
+  local seen = {}
+  local files = {}
+  for _, dir in ipairs(task.ROOT) do
+    local found, find_err = root_files(root, dir, recursive, pattern)
+    if not found then return nil, find_err end
+    for _, file in ipairs(found) do
+      if not seen[file] then
+        seen[file] = true
+        files[#files + 1] = file
       end
     end
-    weighted[#weighted + 1] = { file = file, weight = w }
   end
-  table.sort(weighted, function(a, b)
-    if a.weight == b.weight then return a.file < b.file end
-    return a.weight > b.weight
-  end)
+  table.sort(files)
+  return files
+end
+
+-- 跳过 --filter/--filter-out 的取值与选项本身，只把显式存在的非选项文件或目录判为路径冲突。
+local REST_VALUE_OPTIONS = {
+  ["--filter"] = true, ["--filter-out"] = true, ["--output"] = true, ["--helper"] = true,
+  ["--lua"] = true, ["--lpath"] = true, ["--cpath"] = true, ["--pattern"] = true,
+  ["--tag"] = true, ["--tags"] = true, ["--exclude-tag"] = true, ["--exclude-tags"] = true,
+  ["--seed"] = true, ["--name"] = true, ["-o"] = true, ["-t"] = true, ["-k"] = true,
+}
+
+-- 跳过已知带值选项后，-- 之后剩余的任何非选项位置参数都是显式测试路径/目录（不要求当前磁盘存在）。
+local function rest_explicit_path(_root, rest)
+  local i = 1
+  while i <= #rest do
+    local a = rest[i]
+    if REST_VALUE_OPTIONS[a] then
+      i = i + 2
+    elseif a:sub(1, 1) == "-" then
+      i = i + 1
+    else
+      return a
+    end
+  end
+  return nil
+end
+local DEFAULT_BYTES_PER_MS = 100.0
+
+local function load_weight_baseline()
+  local ok, weights = pcall(require, "tools.test_weights")
+  if ok and type(weights) == "table" then return weights end
+  return nil
+end
+
+local function by_weight_desc(a, b)
+  if a.weight == b.weight then return a.file < b.file end
+  return a.weight > b.weight
+end
+
+local function lpt_assign(weighted, bucket_count)
   local buckets = {}
-  for i = 1, math.min(jobs, #weighted) do buckets[i] = { weight = 0, files = {} } end
+  for i = 1, bucket_count do buckets[i] = { weight = 0, files = {} } end
   for _, item in ipairs(weighted) do
     local lightest = buckets[1]
     for i = 2, #buckets do
@@ -263,7 +351,58 @@ local function shard_files(root, files, jobs, cache)
   return buckets
 end
 
-local SUMMARY = "(%d+) successes? / (%d+) failures? / (%d+) errors? / (%d+) pending : ([%d%.]+) second"
+local function shard_files(root, files, jobs, cache)
+  local weighted = {}
+  local cache_files = cache and cache.files or nil
+  local baseline = load_weight_baseline()
+  for _, file in ipairs(files) do
+    local cached = cache_files and cache_files[file]
+    local w
+    if type(cached) == "table" and type(cached.ms) == "number" and cached.ms > 0 then
+      w = cached.ms
+    else
+      local ref_ms = baseline and baseline[file]
+      if type(ref_ms) == "number" and ref_ms > 0 then
+        w = ref_ms
+      else
+        w = (seam.size(root .. "/" .. file) or 0) / DEFAULT_BYTES_PER_MS
+      end
+    end
+    weighted[#weighted + 1] = { file = file, weight = w }
+  end
+  table.sort(weighted, by_weight_desc)
+  return lpt_assign(weighted, math.min(jobs, #weighted))
+end
+
+-- 公开纯函数：按缓存耗时 > 历史耗时基线 > 字节数估算的优先级计算权重并做 LPT 分桶。
+M.shard_files = shard_files
+
+-- 公开纯函数：跨机确定性全局 LPT 分桶，固定返回 n 个桶（允许空桶）；
+-- 只用历史基线与字节数权重、不用本机缓存，输入先按字典序归一，同权重按路径字典序打破平局。
+function M.plan_global_shards(root, files, n)
+  local seen = {}
+  local sorted = {}
+  for _, file in ipairs(files) do
+    if not seen[file] then
+      seen[file] = true
+      sorted[#sorted + 1] = file
+    end
+  end
+  table.sort(sorted)
+  local baseline = load_weight_baseline()
+  local weighted = {}
+  for _, file in ipairs(sorted) do
+    local ref_ms = baseline and baseline[file]
+    local w = (type(ref_ms) == "number" and ref_ms > 0)
+      and ref_ms or ((seam.size(root .. "/" .. file) or 0) / DEFAULT_BYTES_PER_MS)
+    weighted[#weighted + 1] = { file = file, weight = w }
+  end
+  table.sort(weighted, by_weight_desc)
+  return lpt_assign(weighted, n)
+end
+
+local SHARD_POLL_INTERVAL_MS = 200
+local SUMMARY = "(%d+) successe?s? / (%d+) failures? / (%d+) errors? / (%d+) pending : ([%d%.]+) second"
 
 local function summary_of(text)
   local found
@@ -292,12 +431,8 @@ local function is_clean_pass(code, output)
 end
 local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
   local timeout = shard_timeout or M.DEFAULT_SHARD_TIMEOUT
-  local started = os.clock()
   local items = {}
-
-  local last_idx = #plans
-  for i = 1, last_idx - 1 do
-    local plan = plans[i]
+  for i, plan in ipairs(plans) do
     items[i] = {
       index = i,
       count = #plan.files,
@@ -307,40 +442,11 @@ local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
     }
   end
 
-  local local_plan = plans[last_idx]
-  local local_code, local_out = seam.capture({ argv = local_plan.argv, cwd = root, tmp_dir = tmp_dir, env = local_plan.env })
-  items[last_idx] = {
-    index = last_idx,
-    count = #local_plan.files,
-    files = local_plan.files,
-    report_path = local_plan.report_path,
-    code = local_code,
-    output = local_out,
-    reported = true,
-  }
-  local local_clean = is_clean_pass(local_code, local_out)
-  if not compact or not local_clean then
-    print_block(string.format("--- 分片 %d/%d（%d 个文件）退出码 %d ---", last_idx, #plans, #local_plan.files, local_code), local_out)
-  end
-
-  local finished = 1
-  while finished < #items do
-    if os.clock() - started > timeout then
-      for i = 1, last_idx - 1 do
-        local item = items[i]
-        if not item.reported then
-          item.reported = true
-          item.code = nil
-          item.output = seam.bg_output(item.handle)
-          finished = finished + 1
-          print_block(string.format(
-            "--- 分片 %d/%d（%d 个文件）超过 %d 秒没有完成，按崩溃计 ---\n--- 日志目录 %s ---\n--- 文件清单: %s ---",
-            item.index, #items, item.count, timeout, item.handle.dir, table.concat(item.files, ", ")), item.output)
-        end
-      end
-      break
-    end
-    for i = 1, last_idx - 1 do
+  local total_count = #items
+  local finished = 0
+  local started = seam.wall_time()
+  while finished < total_count do
+    for i = 1, total_count do
       local item = items[i]
       if not item.reported then
         local code = seam.bg_done(item.handle)
@@ -350,8 +456,7 @@ local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
           item.output = seam.bg_output(item.handle)
           finished = finished + 1
           local clean = is_clean_pass(code, item.output)
-          local header = string.format("--- 分片 %d/%d（%d 个文件）退出码 %d ---",
-            item.index, #items, item.count, code)
+          local header = string.format("--- 分片 %d/%d（%d 个文件）退出码 %d ---", i, total_count, item.count, code)
           if code ~= 0 then
             header = header .. "\n--- 日志目录 " .. item.handle.dir .. " ---"
           else
@@ -363,9 +468,62 @@ local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
         end
       end
     end
-    if finished < #items then seam.sleep(5) end
+    if finished >= total_count then break end
+
+    local elapsed = seam.wall_time() - started
+    if elapsed > timeout then
+      local timed_out = {}
+      for i = 1, total_count do
+        local item = items[i]
+        if not item.reported then timed_out[#timed_out + 1] = item end
+      end
+      for _, item in ipairs(timed_out) do seam.kill_bg(item.handle) end
+      seam.sleep(50)
+      for _, item in ipairs(timed_out) do
+        item.reported = true
+        item.code = nil
+        item.output = seam.bg_output(item.handle)
+        finished = finished + 1
+        print_block(string.format(
+          "--- 分片 %d/%d（%d 个文件）超过 %d 秒没有完成，按崩溃计 ---\n--- 日志目录 %s ---\n--- 文件清单: %s ---",
+          item.index, total_count, item.count, timeout, item.handle.dir, table.concat(item.files, ", ")), item.output)
+      end
+      break
+    end
+
+    local pending = {}
+    for i = 1, total_count do
+      local item = items[i]
+      if not item.reported then pending[#pending + 1] = item.handle end
+    end
+    local remain_ms = math.max(1, math.floor((timeout - elapsed) * 1000))
+    seam.wait_any_bg(pending, math.min(SHARD_POLL_INTERVAL_MS, remain_ms))
   end
   return items
+end
+
+local function new_totals()
+  return { successes = 0, failures = 0, errors = 0, pending = 0, crashed = 0 }
+end
+
+local function account_shard(totals, code, output)
+  local sum = (code ~= nil) and summary_of(output or "") or nil
+  if sum then
+    totals.successes = totals.successes + sum.successes
+    totals.failures = totals.failures + sum.failures
+    totals.errors = totals.errors + sum.errors
+    totals.pending = totals.pending + sum.pending
+  else
+    totals.crashed = totals.crashed + 1
+    totals.errors = totals.errors + 1
+  end
+  return code ~= 0
+end
+
+local function print_crashed_note(totals)
+  if totals.crashed > 0 then
+    io.stdout:write(string.format("test: %d 个分片没有输出汇总行（没跑完或超时），已计入 errors\n", totals.crashed))
+  end
 end
 
 local function fast_runner_supports_rest(root, rest)
@@ -396,7 +554,7 @@ local function load_report_entries(path)
   return nil
 end
 
-local function run_fast_engine(root, opts, _cfg, task, all, child_env)
+local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_files)
   local lua_exe = current_lua_exe()
   local runner = root .. "/tools/fast_runner.lua"
   if not seam.exists(runner) then
@@ -405,7 +563,7 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
   end
 
   local tmp_dir = root .. "/tmp"
-  local started = os.clock()
+  local started = seam.wall_time()
   local run_started_sec = os.time()
   local has_rest = #opts.rest > 0
   local has_filter = false
@@ -429,7 +587,8 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
     end
   end
   local jobs = opts.jobs or (has_filter and 1 or detect_auto_jobs())
-  local use_cache = (not opts.no_cache) and (not has_rest)
+  local is_full_scope = (opts.scope == nil or opts.scope == "full")
+  local use_cache = is_full_scope and (not opts.no_cache) and (not has_rest) and (not opts.shard)
 
   if explicit_target then
     local argv = { lua_exe, runner, "--run=" .. opts.lane }
@@ -442,31 +601,21 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
       print_block("", output)
     else
       io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
-        sum.successes, sum.failures, sum.errors, sum.pending, os.clock() - started))
+        sum.successes, sum.failures, sum.errors, sum.pending, seam.wall_time() - started))
     end
     return failed and exit_code.FAILURE or exit_code.OK
   end
 
   local cache = test_cache.load(root)
   local stat_memo, dir_memo = {}, {}
-  local totals = { successes = 0, failures = 0, errors = 0, pending = 0, crashed = 0 }
+  local totals = new_totals()
   local cached_files_count = 0
   local ran_files_count
   local all_reports = {}
   local failed = false
 
   local function account(code, output)
-    local sum = summary_of(output or "")
-    if sum then
-      totals.successes = totals.successes + sum.successes
-      totals.failures = totals.failures + sum.failures
-      totals.errors = totals.errors + sum.errors
-      totals.pending = totals.pending + sum.pending
-    else
-      totals.crashed = totals.crashed + 1
-      totals.errors = totals.errors + 1
-    end
-    if code ~= 0 then failed = true end
+    if account_shard(totals, code, output) then failed = true end
   end
 
   local recursive = lane_setting(task, all, "recursive", false) == true
@@ -485,13 +634,17 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
   end
 
   local all_files = {}
-  for _, dir in ipairs(task.ROOT) do
-    local found, find_err = root_files(root, dir, recursive, pattern)
-    if not found then
-      io.stderr:write("test: " .. find_err .. "\n")
-      return exit_code.FAILURE
+  if only_files then
+    for _, file in ipairs(only_files) do all_files[#all_files + 1] = file end
+  else
+    for _, dir in ipairs(task.ROOT) do
+      local found, find_err = root_files(root, dir, recursive, pattern)
+      if not found then
+        io.stderr:write("test: " .. find_err .. "\n")
+        return exit_code.FAILURE
+      end
+      for _, file in ipairs(found) do all_files[#all_files + 1] = file end
     end
-    for _, file in ipairs(found) do all_files[#all_files + 1] = file end
   end
 
   local to_run = {}
@@ -520,7 +673,7 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
     end
 
     if seg_jobs <= 1 then
-      local rep_path = (not has_rest) and next_report_path() or nil
+      local rep_path = (is_full_scope and not has_rest and not opts.shard) and next_report_path() or nil
       local argv = { lua_exe, runner, "--run=" .. opts.lane }
       if opts.compact then argv[#argv + 1] = "--compact" end
       if rep_path then argv[#argv + 1] = "--report-out=" .. rep_path end
@@ -538,7 +691,7 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
     else
       local plans = {}
       for idx, bucket in ipairs(shard_files(root, to_run, seg_jobs, cache)) do
-        local rep_path = (not has_rest) and next_report_path() or nil
+        local rep_path = (is_full_scope and not has_rest and not opts.shard) and next_report_path() or nil
         local argv = { lua_exe, runner, "--run=" .. opts.lane }
         if opts.compact then argv[#argv + 1] = "--compact" end
         if rep_path then argv[#argv + 1] = "--report-out=" .. rep_path end
@@ -569,14 +722,12 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
     seam.remove(report_base)
   end
 
-  if #all_reports > 0 and not has_rest then
+  if #all_reports > 0 and is_full_scope and not has_rest and not opts.shard then
     test_cache.update_from_report(root, cache, all_reports, run_started_sec)
     test_cache.save(root, cache)
   end
 
-  if totals.crashed > 0 then
-    io.stdout:write(string.format("test: %d 个分片没有输出汇总行（没跑完或超时），已计入 errors\n", totals.crashed))
-  end
+  print_crashed_note(totals)
   if totals.successes + totals.failures + totals.errors == 0 then
     io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
   end
@@ -585,7 +736,44 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env)
     cache_note = string.format(" (ran %d files, cached %d files)", ran_files_count, cached_files_count)
   end
   io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds%s\n",
-    totals.successes, totals.failures, totals.errors, totals.pending, os.clock() - started, cache_note))
+    totals.successes, totals.failures, totals.errors, totals.pending, seam.wall_time() - started, cache_note))
+  if failed or totals.failures + totals.errors > 0 then return exit_code.FAILURE end
+  return exit_code.OK
+end
+
+-- 跨机 --shard 的 busted 执行路径：只把选中的第 k 桶文件交给 busted，桶内再按 --jobs 并行。
+local function run_busted_global_shard(root, opts, bucket_files, jobs, base_argv, child_env)
+  local tmp_dir = root .. "/tmp"
+  local started = seam.wall_time()
+  local seg_jobs = math.min(jobs, #bucket_files)
+  local plans = {}
+  local function make_argv(files)
+    local argv = {}
+    for _, a in ipairs(base_argv) do argv[#argv + 1] = a end
+    for _, f in ipairs(files) do argv[#argv + 1] = f end
+    return argv
+  end
+  if seg_jobs <= 1 then
+    plans[1] = { argv = make_argv(bucket_files), files = bucket_files, env = child_env("1") }
+  else
+    local cache = test_cache.load(root)
+    for idx, bucket in ipairs(shard_files(root, bucket_files, seg_jobs, cache)) do
+      plans[#plans + 1] = {
+        argv = make_argv(bucket.files),
+        files = bucket.files,
+        env = child_env(tostring(idx)),
+      }
+    end
+  end
+
+  local totals = new_totals()
+  local failed = false
+  for _, item in ipairs(run_shards(root, tmp_dir, plans, opts.compact, opts.shard_timeout)) do
+    if account_shard(totals, item.code, item.output) then failed = true end
+  end
+  print_crashed_note(totals)
+  io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
+    totals.successes, totals.failures, totals.errors, totals.pending, seam.wall_time() - started))
   if failed or totals.failures + totals.errors > 0 then return exit_code.FAILURE end
   return exit_code.OK
 end
@@ -602,6 +790,14 @@ function M.main(args, env)
   end
 
   local root = repo_root(env)
+  if opts.shard or opts.scope ~= "full" then
+    local bad = rest_explicit_path(root, opts.rest)
+    if bad then
+      local flag = opts.shard and "--shard" or "--scope"
+      io.stderr:write("test: " .. flag .. " 不能与 -- 之后显式指定的测试文件或目录参数混用（冲突参数: " .. bad .. "）\n")
+      return exit_code.USAGE
+    end
+  end
   local cfg, cfg_err = load_config(root)
   if not cfg then
     io.stderr:write("test: " .. cfg_err .. "\n")
@@ -630,8 +826,40 @@ function M.main(args, env)
 
   local use_fast = (opts.engine == "fast")
     or (opts.engine == "auto" and fast_runner_supports_rest(root, opts.rest))
+  local only_files = nil
+  if opts.shard or opts.scope ~= "full" then
+    local files, find_err = lane_all_files(root, task, all)
+    if not files then
+      io.stderr:write("test: " .. tostring(find_err) .. "\n")
+      return exit_code.FAILURE
+    end
+    if opts.scope ~= "full" then
+      local filtered, filter_err = ci_scope.filter_files(files, opts.scope, { root = root })
+      if not filtered then
+        io.stderr:write("test: --scope 过滤失败: " .. tostring(filter_err) .. "\n")
+        return exit_code.FAILURE
+      end
+      if #filtered == 0 then
+        io.stderr:write("test: --scope " .. opts.scope .. " 在车道 " .. opts.lane
+          .. " 过滤后命中 0 个测试文件，Fail-Closed 拒绝以 0 successes 退出 0\n")
+        return exit_code.FAILURE
+      end
+      files = filtered
+    end
+    if opts.shard then
+      local buckets = M.plan_global_shards(root, files, opts.shard.n)
+      local bucket = buckets[opts.shard.k]
+      only_files = (bucket and bucket.files) or {}
+    else
+      only_files = files
+    end
+    if #only_files == 0 then
+      io.stdout:write("0 successes / 0 failures / 0 errors / 0 pending : 0.00 seconds\n")
+      return exit_code.OK
+    end
+  end
   if use_fast then
-    return run_fast_engine(root, opts, cfg, task, all, child_env)
+    return run_fast_engine(root, opts, cfg, task, all, child_env, only_files)
   end
 
   local busted = seam.which("busted")
@@ -645,12 +873,16 @@ function M.main(args, env)
   local base_argv = { busted, "--run=" .. opts.lane }
   for _, a in ipairs(opts.rest) do base_argv[#base_argv + 1] = a end
 
+  if opts.shard or opts.scope ~= "full" then
+    return run_busted_global_shard(root, opts, only_files, jobs, base_argv, child_env)
+  end
+
   if jobs <= 1 then
     if not opts.compact then
       if seam.spawn({ argv = base_argv, cwd = root, env = child_env() }) ~= 0 then return exit_code.FAILURE end
       return exit_code.OK
     end
-    local started = os.clock()
+    local started = seam.wall_time()
     local code, output = seam.capture({ argv = base_argv, cwd = root, tmp_dir = root .. "/tmp", env = child_env() })
     local sum = summary_of(output or "")
     local failed = code ~= 0 or not sum or sum.failures > 0 or sum.errors > 0
@@ -658,7 +890,7 @@ function M.main(args, env)
       print_block("", output)
       if not sum then
         io.stdout:write("test: 没有输出汇总行（没跑完或超时），已计入 errors\n")
-        io.stdout:write(string.format("0 successes / 0 failures / 1 errors / 0 pending : %.2f seconds\n", os.clock() - started))
+        io.stdout:write(string.format("0 successes / 0 failures / 1 errors / 0 pending : %.2f seconds\n", seam.wall_time() - started))
       end
       return exit_code.FAILURE
     end
@@ -666,7 +898,7 @@ function M.main(args, env)
       io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
     end
     io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
-      sum.successes, sum.failures, sum.errors, sum.pending, os.clock() - started))
+      sum.successes, sum.failures, sum.errors, sum.pending, seam.wall_time() - started))
     return exit_code.OK
   end
 
@@ -681,22 +913,12 @@ function M.main(args, env)
   end
 
   local tmp_dir = root .. "/tmp"
-  local started = os.clock()
-  local totals = { successes = 0, failures = 0, errors = 0, pending = 0, crashed = 0 }
+  local started = seam.wall_time()
+  local totals = new_totals()
   local failed = false
 
   local function account(code, output)
-    local sum = summary_of(output or "")
-    if sum then
-      totals.successes = totals.successes + sum.successes
-      totals.failures = totals.failures + sum.failures
-      totals.errors = totals.errors + sum.errors
-      totals.pending = totals.pending + sum.pending
-    else
-      totals.crashed = totals.crashed + 1
-      totals.errors = totals.errors + 1
-    end
-    if code ~= 0 then failed = true end
+    if account_shard(totals, code, output) then failed = true end
   end
 
   for _, segment in ipairs(segments_of(task)) do
@@ -732,7 +954,8 @@ function M.main(args, env)
         return exit_code.FAILURE
       end
       local plans = {}
-      for _, bucket in ipairs(shard_files(root, files, jobs, nil)) do
+      local cache = test_cache.load(root)
+      for _, bucket in ipairs(shard_files(root, files, jobs, cache)) do
         local argv = { busted, "--run=" .. opts.lane }
         for _, a in ipairs(opts.rest) do argv[#argv + 1] = a end
         for _, file in ipairs(bucket.files) do argv[#argv + 1] = file end
@@ -747,14 +970,12 @@ function M.main(args, env)
     end
   end
 
-  if totals.crashed > 0 then
-    io.stdout:write(string.format("test: %d 个分片没有输出汇总行（没跑完或超时），已计入 errors\n", totals.crashed))
-  end
+  print_crashed_note(totals)
   if totals.successes + totals.failures + totals.errors == 0 then
     io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
   end
   io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
-    totals.successes, totals.failures, totals.errors, totals.pending, os.clock() - started))
+    totals.successes, totals.failures, totals.errors, totals.pending, seam.wall_time() - started))
   if failed or totals.failures + totals.errors > 0 then return exit_code.FAILURE end
   return exit_code.OK
 end

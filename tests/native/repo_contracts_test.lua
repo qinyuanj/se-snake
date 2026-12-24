@@ -3,14 +3,13 @@ local lfs = require("lfs")
 local json = require("dkjson")
 local sha256 = require("tools.sha256")
 local lua_literal = require("tools.lua_literal")
+local lua_scan = require("tools.lua_scan")
 
 local textCache = {}
-local luaScanCache = {}
-local BYTE_DASH = string.byte("-")
-local BYTE_DQUOTE = string.byte('"')
-local BYTE_SQUOTE = string.byte("'")
-local BYTE_BACKSLASH = string.byte("\\")
-local BYTE_LBRACKET = string.byte("[")
+local scan_lua = lua_scan.scan
+local skip_lua_space = lua_scan.skip_space
+local read_static_string_literal = lua_scan.read_string_literal
+local decode_short_string = lua_literal.decode_short_string
 
 local function read_text(path)
   local cached = textCache[path]
@@ -23,165 +22,6 @@ local function read_text(path)
   f:close()
   textCache[path] = content
   return content
-end
-
-local function count_newlines(src, a, b)
-  if b < a then
-    return 0
-  end
-  local _, count = src:sub(a, b):gsub("\n", "")
-  return count
-end
-
--- 轻量 Lua 词法扫描：分别产出剔除注释与字符串后的代码、仅剔除注释的代码、字符串字面量与注释块。
-local function scan_lua(src)
-  local cached = luaScanCache[src]
-  if cached ~= nil then
-    return cached
-  end
-  local both = {}
-  local noComments = {}
-  local literals = {}
-  local comments = {}
-  local i, n = 1, #src
-  local plain = 1
-  local line = 1
-
-  local function flush(upto)
-    if upto >= plain then
-      local text = src:sub(plain, upto)
-      both[#both + 1] = text
-      noComments[#noComments + 1] = text
-      line = line + count_newlines(src, plain, upto)
-    end
-  end
-
-  while i <= n do
-    local b = src:byte(i)
-    if b == BYTE_DASH and i < n and src:byte(i + 1) == BYTE_DASH then
-      flush(i - 1)
-      local eq = src:match("^%-%-%[(=*)%[", i)
-      local e
-      local isBlock = eq ~= nil
-      if isBlock then
-        local close = "]" .. eq .. "]"
-        local _, found = src:find(close, i + 4 + #eq, true)
-        e = found or n
-      else
-        local nl = src:find("\n", i, true)
-        e = nl and (nl - 1) or n
-      end
-      local raw = src:sub(i, e)
-      local startLine = line
-      local endLine = line + count_newlines(src, i, e)
-      local body = isBlock and raw:gsub("^%-%-%[=*%[", ""):gsub("%]=*%]$", "") or raw
-      comments[#comments + 1] = {
-        line = startLine,
-        endLine = endLine,
-        block = isBlock,
-        raw = raw,
-        text = body,
-      }
-      line = endLine
-      local masked = raw:gsub("[^\n]", " ")
-      both[#both + 1] = masked
-      noComments[#noComments + 1] = masked
-      i = e + 1
-      plain = i
-    elseif b == BYTE_DQUOTE or b == BYTE_SQUOTE then
-      flush(i - 1)
-      local j = i + 1
-      local closed = false
-      while j <= n do
-        local sb = src:byte(j)
-        if sb == BYTE_BACKSLASH then
-          j = j + 2
-        elseif sb == b then
-          closed = true
-          break
-        else
-          j = j + 1
-        end
-      end
-      if closed then
-        literals[#literals + 1] = src:sub(i + 1, j - 1)
-      end
-      local stop = closed and j or n
-      line = line + count_newlines(src, i, stop)
-      both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
-      noComments[#noComments + 1] = src:sub(i, stop)
-      i = stop + 1
-      plain = i
-    elseif b == BYTE_LBRACKET then
-      local eq = src:match("^%[(=*)%[", i)
-      if eq ~= nil then
-        flush(i - 1)
-        local close = "]" .. eq .. "]"
-        local s, e = src:find(close, i + 2 + #eq, true)
-        if e ~= nil then
-          literals[#literals + 1] = src:sub(i + 2 + #eq, s - 1)
-        end
-        local stop = e or n
-        line = line + count_newlines(src, i, stop)
-        both[#both + 1] = src:sub(i, stop):gsub("[^\n]", " ")
-        noComments[#noComments + 1] = src:sub(i, stop)
-        i = stop + 1
-        plain = i
-      else
-        i = i + 1
-      end
-    else
-      i = i + 1
-    end
-  end
-  flush(n)
-
-  local res = {
-    code = table.concat(both),
-    noComments = table.concat(noComments),
-    literals = literals,
-    comments = comments,
-  }
-  luaScanCache[src] = res
-  return res
-end
-
-local function skip_lua_space(src, position)
-  local _, last = src:find("^[ \t\r\n]*", position)
-  return last + 1
-end
-
-local decode_short_string = lua_literal.decode_short_string
-
-local function read_static_string_literal(src, position)
-  local first = src:byte(position)
-  if first == BYTE_DQUOTE or first == BYTE_SQUOTE then
-    local cursor = position + 1
-    while cursor <= #src do
-      local current = src:byte(cursor)
-      if current == BYTE_BACKSLASH then
-        cursor = cursor + 2
-      elseif current == first then
-        return decode_short_string(src:sub(position + 1, cursor - 1)), cursor + 1
-      else
-        cursor = cursor + 1
-      end
-    end
-    return nil, position
-  end
-  local equals = src:match("^%[(=*)%[", position)
-  if equals ~= nil then
-    local close = "]" .. equals .. "]"
-    local close_start, close_end = src:find(close, position + 2 + #equals, true)
-    if close_start ~= nil then
-      local value = src:sub(position + 2 + #equals, close_start - 1)
-      if value:sub(1, 1) == "\n" then
-        value = value:sub(2)
-      end
-      return value, close_end + 1
-    end
-  end
-  return nil, position
 end
 
 local function find_static_requires(src)
@@ -318,6 +158,165 @@ local function collect_host_adapter_lua_files()
   end
   table.sort(files)
   return files
+end
+
+-- 子进程可见窗口机械契约（Issue #136）：PowerShell Start-Process 默认 ShellExecute 会触发
+-- Windows 11 默认终端委派弹出可见 Windows Terminal 窗口，必须显式 -WindowStyle Hidden 或 -NoNewWindow。
+-- 本文件含负例样本字面量，与 SPOKE_SCAN_EXCLUDED 同理跳过全仓字面量扫描，改由正负例自测覆盖。
+local START_PROCESS_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
+local START_PROCESS_EXEMPT_MARKER = "allow%-visible%-start%-process:%s*%S"
+
+-- 将 PowerShell 注释与（可选）字符串字面量等长替换为空格（保留换行），避免注释或引号内的伪参数误判。
+local function mask_powershell_noncode(text, mask_strings)
+  local out = {}
+  local i, n = 1, #text
+  local plain = 1
+
+  local function emit_masked(from_idx, to_idx)
+    out[#out + 1] = text:sub(from_idx, to_idx):gsub("[^\n]", " ")
+  end
+
+  while i <= n do
+    local two = text:sub(i, i + 1)
+    local b = text:byte(i)
+    if two == "<#" then
+      out[#out + 1] = text:sub(plain, i - 1)
+      local _, close_end = text:find("#>", i + 2, true)
+      local stop = close_end or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    elseif b == 35 then -- 注释符 #
+      out[#out + 1] = text:sub(plain, i - 1)
+      local nl = text:find("\n", i, true)
+      local stop = nl and (nl - 1) or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    elseif mask_strings and b == 39 then -- 单引号字符串，两个单引号为转义
+      out[#out + 1] = text:sub(plain, i - 1)
+      local j = i + 1
+      while j <= n do
+        if text:byte(j) == 39 then
+          if text:byte(j + 1) == 39 then
+            j = j + 2
+          else
+            break
+          end
+        else
+          j = j + 1
+        end
+      end
+      local stop = j <= n and j or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    elseif mask_strings and b == 34 then -- 双引号字符串，反引号为转义前缀
+      out[#out + 1] = text:sub(plain, i - 1)
+      local j = i + 1
+      while j <= n do
+        local cj = text:byte(j)
+        if cj == 96 then
+          j = j + 2
+        elseif cj == 34 then
+          break
+        else
+          j = j + 1
+        end
+      end
+      local stop = j <= n and j or n
+      emit_masked(i, stop)
+      i = stop + 1
+      plain = i
+    else
+      i = i + 1
+    end
+  end
+  out[#out + 1] = text:sub(plain, n)
+  return table.concat(out)
+end
+
+local function split_lines(text)
+  local lines = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
+local function find_ps_start_process_violations(label, src)
+  local joined = src:gsub("\r\n", "\n"):gsub("`[ \t]*\n", " ")
+  local code_lines = split_lines(mask_powershell_noncode(joined, true))
+  local raw_lines = split_lines(joined)
+  local violations = {}
+
+  for line_no, line in ipairs(code_lines) do
+    local c = line:lower()
+    if c:find("start-process", 1, true) then
+      local exempt = raw_lines[line_no]:lower():find(START_PROCESS_EXEMPT_MARKER) ~= nil
+      local pos = 1
+      while true do
+        local s, e = c:find("start-process", pos, true)
+        if s == nil then break end
+        local before = s > 1 and c:sub(s - 1, s - 1) or ""
+        local after = c:sub(e + 1, e + 1)
+        if before:match("[%w_%-]") == nil and after:match("[%w_%-]") == nil then
+          local stop = c:find("[;|]", e + 1)
+          local seg = c:sub(e + 1, stop and (stop - 1) or #c)
+          local has_hidden = seg:find("%-windowstyle%s+hidden%f[^%a]") ~= nil
+            or seg:find("%-windowstyle%s*=%s*hidden%f[^%a]") ~= nil
+            or seg:find("%-nonewwindow%f[^%a]") ~= nil
+          if not has_hidden and not exempt then
+            violations[#violations + 1] = string.format(
+              "%s:%d: Start-Process 必须带 -WindowStyle Hidden（或 -NoNewWindow）", label, line_no
+            )
+          end
+        end
+        pos = e + 1
+      end
+    end
+  end
+  return violations
+end
+
+local function find_start_process_violations(path, src)
+  if path:match("%.ps1$") or path:match("%.psm1$") then
+    return find_ps_start_process_violations(path, src)
+  end
+  local violations = {}
+  for _, literal in ipairs(scan_lua(src).literals) do
+    if literal:lower():find("start-process", 1, true) then
+      for _, message in ipairs(find_ps_start_process_violations(path, literal)) do
+        violations[#violations + 1] = message
+      end
+    end
+  end
+  return violations
+end
+
+local function should_scan_start_process(path)
+  local in_root = path:match("^tools/") ~= nil or path:match("^tests/") ~= nil
+  local right_ext = path:match("%.lua$") ~= nil or path:match("%.ps1$") ~= nil or path:match("%.psm1$") ~= nil
+  return in_root and right_ext and not path:match("/packages/") and START_PROCESS_SCAN_EXCLUDED[path] == nil
+end
+
+local function collect_start_process_violations()
+  local files = {}
+  for _, root in ipairs({ "tools", "tests" }) do
+    for _, path in ipairs(walk_files_recursive(root)) do
+      if should_scan_start_process(path) then
+        files[#files + 1] = path
+      end
+    end
+  end
+  local violations = {}
+  for _, path in ipairs(files) do
+    for _, message in ipairs(find_start_process_violations(path, read_text(path))) do
+      violations[#violations + 1] = message
+    end
+  end
+  table.sort(violations)
+  return files, violations
 end
 
 local function find_text_format_violations(path, content)
@@ -1070,6 +1069,280 @@ describe("repo mechanical contracts", function()
     end
   end)
 
+  it("测试车道契约：native 与 unit 专用车道在 .busted 与 tools.test 注册且不重不漏拼成 full", function()
+    local bustedCfg = dofile(".busted")
+    local function root_set(lane)
+      assert.is_table(bustedCfg[lane], "缺少 .busted 车道 " .. lane)
+      local set = {}
+      for _, dir in ipairs(bustedCfg[lane].ROOT) do set[dir] = true end
+      return set
+    end
+    assert.are.same({ ["tests/native"] = true, ["tests/native/slow"] = true }, root_set("native"))
+    assert.are.same({ ["tests/unit/snake"] = true }, root_set("unit"))
+    local nativeRoots, unitRoots = root_set("native"), root_set("unit")
+    for dir in pairs(nativeRoots) do
+      assert.is_nil(unitRoots[dir], "native 与 unit 车道 ROOT 重叠: " .. dir)
+    end
+    local union = {}
+    for dir in pairs(nativeRoots) do union[dir] = true end
+    for dir in pairs(unitRoots) do union[dir] = true end
+    assert.are.same(root_set("full"), union, "native + unit 的 ROOT 并集必须等于 full")
+
+    local test_mod = require("tools.test")
+    local lanes = {}
+    for _, l in ipairs(test_mod.LANES) do lanes[l.name] = true end
+    assert.is_true(lanes.native == true, "tools.test.LANES 缺少 native 车道")
+    assert.is_true(lanes.unit == true, "tools.test.LANES 缺少 unit 车道")
+    local usage = test_mod.usage()
+    assert.is_not_nil(usage:find("fast|full|native|unit", 1, true), "usage 用法行需列出全部车道: " .. usage)
+    assert.is_not_nil(usage:find("native", 1, true))
+    assert.is_not_nil(usage:find("unit", 1, true))
+  end)
+  it("CI 工作流契约：test.yml 四级 scope 路由、三档原生门禁、弹性 unit 矩阵与 gate 汇聚且工具链单一真源", function()
+    local ci_scope = require("tools.ci_scope")
+    local wf = read_text(".github/workflows/test.yml")
+    local action_path = ".github/actions/setup-ci-toolchain/action.yml"
+    local act = read_text(action_path)
+    local scope_script_path = ".github/scripts/ci-scope.ps1"
+    local scope_ps1 = read_text(scope_script_path)
+
+    local function count_sub(hay, needle)
+      local n, pos = 0, 1
+      while true do
+        local s, e = hay:find(needle, pos, true)
+        if not s then break end
+        n = n + 1
+        pos = e + 1
+      end
+      return n
+    end
+
+    for _, raw in ipairs({ wf, act, scope_ps1 }) do
+      assert.is_true(raw:sub(1, 3) ~= UTF8_BOM, "CI 配置文件不得含 UTF-8 BOM")
+      assert.is_nil(raw:find("\r", 1, true), "CI 配置文件必须使用 LF 换行")
+      assert.are.equal("\n", raw:sub(-1), "CI 配置文件末尾必须有换行")
+      assert.is_nil(raw:find("[ \t]\n"), "CI 配置文件不得有行尾空白")
+    end
+
+    -- 防回流守卫：严禁 $${ 双美元误展开和 set +e 静默吞错。
+    assert.is_nil(wf:find("$${", 1, true), "test.yml 严禁出现 $${（bash 会展开 $$ 为 PID）")
+    assert.is_nil(wf:find("set +e", 1, true), "test.yml 严禁使用 set +e 静默吞掉写入错误")
+    assert.is_nil(scope_ps1:find("$${", 1, true), "ci-scope.ps1 严禁出现 $${")
+    assert.is_nil(scope_ps1:find("set +e", 1, true), "ci-scope.ps1 严禁使用 set +e")
+
+    assert.is_true(wf:sub(1, #"name: test\n") == "name: test\n")
+    assert.are.equal(0, count_sub(wf, "paths-ignore"), "严禁保留 paths-ignore 跳过必需检查")
+    assert.is_not_nil(wf:find("  pull_request:\n", 1, true))
+    assert.is_not_nil(wf:find("  push:\n    branches:\n      - main\n  workflow_dispatch:\n", 1, true))
+    assert.is_not_nil(wf:find("permissions:\n  contents: read\n  pull-requests: read\n", 1, true))
+    assert.is_not_nil(wf:find("group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}", 1, true))
+    assert.is_not_nil(wf:find("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", 1, true))
+
+    assert.are.equal(4, count_sub(wf, "runs-on:"), "只应有 scope、static-and-native、unit、gate 四个 Job")
+    assert.is_not_nil(wf:find("\n  scope:\n    name: scope\n    runs-on: ubuntu-latest", 1, true))
+    assert.is_not_nil(wf:find("\n  static-and-native:\n", 1, true))
+    assert.is_not_nil(wf:find("name: static-and-native\n    needs: [scope]\n    runs-on: windows-latest", 1, true))
+    assert.is_not_nil(wf:find("\n  unit:\n", 1, true))
+    assert.is_not_nil(wf:find("needs: [scope]\n    if: needs.scope.outputs.run_unit == 'true'", 1, true))
+    assert.is_not_nil(wf:find("name: unit (${{ needs.scope.outputs.scope }} ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }})", 1, true))
+    assert.is_not_nil(wf:find("fail-fast: false", 1, true))
+    assert.is_not_nil(wf:find("shard: ${{ fromJSON(needs.scope.outputs.unit_shards) }}", 1, true))
+    assert.is_not_nil(wf:find("\n  gate:\n    name: gate\n    runs-on: ubuntu-latest\n    needs: [scope, static-and-native, unit]", 1, true))
+    assert.is_not_nil(wf:find("if: always()", 1, true))
+    assert.is_nil(wf:find("test-full", 1, true))
+    assert.is_nil(wf:lower():find("mutat", 1, true), "工作流严禁接入变异测试或对应车道")
+
+    -- 路由 7 键单一真源核对：ci_scope.OUTPUT_KEYS 全部在 scope.outputs 与 ci-scope.ps1 中声明。
+    local scope_start = assert(wf:find("\n  scope:\n", 1, true))
+    local static_start = assert(wf:find("\n  static-and-native:\n", 1, true))
+    local scope_block = wf:sub(scope_start, static_start)
+    for _, key in ipairs(ci_scope.OUTPUT_KEYS) do
+      assert.is_not_nil(scope_block:find(key .. ": ${{ steps.route.outputs." .. key .. " }}", 1, true), "scope.outputs 缺少键 " .. key)
+      assert.is_not_nil(scope_ps1:find('"' .. key .. '"', 1, true), "ci-scope.ps1 缺少键 " .. key)
+    end
+
+    assert.are.equal(3, count_sub(wf, "actions/checkout@v7"))
+    assert.are.equal(3, count_sub(wf, "persist-credentials: false"))
+    assert.are.equal(2, count_sub(wf, "uses: ./.github/actions/setup-ci-toolchain"))
+    assert.are.equal(2, count_sub(wf, "token: ${{ github.token }}"))
+    local sha = "38565382384631F419BCC2C55CB97A43D0780F6658D1EFC7EEDAD3039BBCC792"
+    assert.is_nil(wf:find(sha, 1, true), "test.yml 不得重复粘贴工具链 SHA-256")
+    assert.is_nil(wf:find("gh release download", 1, true), "下载工具链逻辑必须收敛到复合 Action")
+    assert.are.equal(1, count_sub(act, sha))
+    assert.are.equal(1, count_sub(act, "gh release download ci-toolchain-v1"))
+    assert.is_nil(act:find("\njobs:", 1, true), "必须是复合 Action 而非工作流")
+    assert.is_not_nil(act:find("using: composite", 1, true))
+    assert.is_not_nil(act:find("token:", 1, true))
+    assert.is_not_nil(act:find("required: true", 1, true))
+    assert.is_not_nil(act:find("shell: pwsh", 1, true))
+    for _, token in ipairs({ "GH_TOKEN", "GITHUB_PATH", "GITHUB_ENV", "LUA_HOME", "LUA_PATH", "LUA_CPATH", "Get-FileHash", "Expand-Archive", "emmylua_check" }) do
+      assert.is_not_nil(act:find(token, 1, true), "复合 Action 缺少 " .. token)
+    end
+
+    assert.is_not_nil(wf:find("& ./.github/scripts/ci-scope.ps1", 1, true), "scope Job 必须调用 .github/scripts/ci-scope.ps1")
+    for _, token in ipairs({ "--paginate", "--slurp", "previous_filename", "changed_files", "--files-nul", "GITHUB_OUTPUT", "tools/ci_scope.lua" }) do
+      assert.is_not_nil(scope_ps1:find(token, 1, true), "ci-scope.ps1 缺少 " .. token)
+    end
+    assert.is_nil(wf:find("$${", 1, true), "工作流脚本严禁写 $${VAR}")
+    assert.is_not_nil(wf:find("docs-contract", 1, true))
+    assert.is_not_nil(wf:find("native-only", 1, true))
+    assert.is_not_nil(wf:find("native-with-slow", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua emmylua", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 2 --shard-timeout 120 --no-cache --compact", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test fast --no-cache --compact -- tests/native\n", 1, true))
+    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua --filter=工程配置契约", 1, true))
+    assert.is_not_nil(wf:find("tests/native/lint_test.lua --filter=配置文件语法契约", 1, true))
+    assert.is_not_nil(wf:find("lua tools/cli.lua test unit --scope ${{ needs.scope.outputs.scope }} --shard ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} --jobs 2 --no-cache --compact", 1, true))
+
+    assert.is_not_nil(wf:find("uses: actions/cache@v4", 1, true))
+    assert.are.equal(1, count_sub(wf, "actions/cache@"), "只缓存 Luacheck 静态文件哈希缓存")
+    assert.is_not_nil(wf:find("path: .toolcache/luacheck-lint-cache.lua", 1, true))
+    assert.is_not_nil(wf:find("key: ${{ runner.os }}-luacheck-1.2.0-1-${{ hashFiles('.luacheckrc') }}-${{ github.sha }}", 1, true))
+    assert.is_not_nil(wf:find("restore-keys:", 1, true))
+    assert.is_nil(wf:find("test-cache", 1, true), "行为测试跳过缓存绝不入 CI 缓存")
+
+    local gate_start = assert(wf:find("\n  gate:\n", 1, true))
+    local gate_block = wf:sub(gate_start + 1)
+    for _, token in ipairs({
+      "needs.scope.result", "needs.static-and-native.result", "needs.unit.result",
+      "needs.scope.outputs.run_unit", "needs.scope.outputs.tier",
+      "needs.scope.outputs.scope", "needs.scope.outputs.native_mode",
+      "'T0'", "'T1'", "'T2a'", "'T2b'", "'T2c'", "'T3'",
+    }) do
+      assert.is_not_nil(gate_block:find(token, 1, true), "gate 缺少 " .. token)
+    end
+  end)
+
+  it("CI gate 脚本行为：单次 pwsh 循环校验 6 档完整矩阵与所有错配/意外跳过/上游失败组合", function()
+    local fs = require("tests.support.fs_fixture")
+    local seam = require("tools.seam")
+    local wf = read_text(".github/workflows/test.yml")
+    local gate_start = assert(wf:find("\n  gate:\n", 1, true))
+    local gate_block = wf:sub(gate_start + 1)
+    local _, run_end = assert(gate_block:find("run: |\n", 1, true))
+    local lines = {}
+    for line in gate_block:sub(run_end + 1):gmatch("([^\n]*)\n") do
+      if line:sub(1, 8) == "        " then
+        lines[#lines + 1] = line:sub(9)
+      else
+        break
+      end
+    end
+    assert.is_true(#lines > 20, "gate run 脚本提取失败")
+
+    local proc_tag = tostring({}):gsub("[^%w]", "") .. "-" .. tostring(os.getenv("SE_TEST_PROCESS") or "solo"):gsub("[^%w%-]", "_")
+    local dir = fs.repo_root() .. "/tmp/ci-gate-contract-" .. proc_tag
+    fs.rmrf(dir)
+    fs.mkdirp(dir)
+    local gate_ps1 = dir .. "/gate.ps1"
+    fs.write_file(gate_ps1, table.concat(lines, "\n") .. "\n")
+
+    local valid = {
+      T0  = { tier = "T0",  scope = "docs",   nm = "docs-contract",    ru = "false", r2 = "skipped" },
+      T1  = { tier = "T1",  scope = "tools",  nm = "native-with-slow", ru = "false", r2 = "skipped" },
+      T2a = { tier = "T2a", scope = "client", nm = "native-only",      ru = "true",  r2 = "success" },
+      T2b = { tier = "T2b", scope = "gate",   nm = "native-only",      ru = "true",  r2 = "success" },
+      T2c = { tier = "T2c", scope = "arena",  nm = "native-only",      ru = "true",  r2 = "success" },
+      T3  = { tier = "T3",  scope = "full",   nm = "native-with-slow", ru = "true",  r2 = "success" },
+    }
+    local function mk(base_tier, overrides, expected, label)
+      local b = valid[base_tier] or valid.T3
+      local c = { label = label, sr = "success", r1 = "success", tier = b.tier, scope = b.scope, nm = b.nm, ru = b.ru, r2 = b.r2, expected = expected }
+      for k, v in pairs(overrides or {}) do c[k] = v end
+      return c
+    end
+    local cases = {
+      -- 全部 6 档合法元组必须退出 0
+      mk("T0",  nil, 0, "valid_T0"),
+      mk("T1",  nil, 0, "valid_T1"),
+      mk("T2a", nil, 0, "valid_T2a"),
+      mk("T2b", nil, 0, "valid_T2b"),
+      mk("T2c", nil, 0, "valid_T2c"),
+      mk("T3",  nil, 0, "valid_T3"),
+      -- 上游 scope / static-and-native 异常必须退出 1
+      mk("T3",  { sr = "failure", r1 = "skipped", r2 = "skipped" }, 1, "scope_fail"),
+      mk("T3",  { sr = "cancelled" }, 1, "scope_cancel"),
+      mk("T0",  { sr = "skipped" }, 1, "scope_skip"),
+      mk("T0",  { r1 = "failure" }, 1, "native_fail_T0"),
+      mk("T1",  { r1 = "cancelled" }, 1, "native_cancel_T1"),
+      mk("T2b", { r1 = "failure" }, 1, "native_fail_T2b"),
+      mk("T3",  { r1 = "skipped" }, 1, "native_skip_T3"),
+      -- 独立变换 TIER 非法/空/大小写错
+      mk("T3",  { tier = "" }, 1, "tier_empty"),
+      mk("T3",  { tier = "T4" }, 1, "tier_unknown"),
+      mk("T0",  { tier = "t0" }, 1, "tier_case"),
+      -- 独立变换 ROUTE_SCOPE 错配（防止硬编码 test 蒙混）
+      mk("T0",  { scope = "test" }, 1, "scope_bogus_T0"),
+      mk("T1",  { scope = "docs" }, 1, "scope_mismatch_T1"),
+      mk("T2a", { scope = "gate" }, 1, "scope_mismatch_T2a"),
+      mk("T3",  { scope = "" }, 1, "scope_empty_T3"),
+      -- 独立变换 NATIVE_MODE 错配（防止越权使用 docs-contract 或空值跳过原生测试）
+      mk("T0",  { nm = "native-only" }, 1, "nm_mismatch_T0"),
+      mk("T1",  { nm = "docs-contract" }, 1, "nm_downgrade_T1"),
+      mk("T2b", { nm = "docs-contract" }, 1, "nm_downgrade_T2b"),
+      mk("T3",  { nm = "native-only" }, 1, "nm_downgrade_T3"),
+      mk("T3",  { nm = "" }, 1, "nm_empty_T3"),
+      mk("T2c", { nm = "test" }, 1, "nm_bogus_T2c"),
+      -- 独立变换 RUN_UNIT 错配与大小写
+      mk("T0",  { ru = "true", r2 = "success" }, 1, "ru_mismatch_T0"),
+      mk("T3",  { ru = "false", r2 = "skipped" }, 1, "ru_mismatch_T3"),
+      mk("T3",  { ru = "True" }, 1, "ru_case_T3"),
+      mk("T3",  { ru = "" }, 1, "ru_empty_T3"),
+      -- 独立变换 UNIT_RESULT 意外跳过/意外运行/失败/取消/空
+      mk("T0",  { r2 = "success" }, 1, "unit_ran_T0"),
+      mk("T1",  { r2 = "failure" }, 1, "unit_fail_T1"),
+      mk("T0",  { r2 = "cancelled" }, 1, "unit_cancel_T0"),
+      mk("T1",  { r2 = "" }, 1, "unit_empty_T1"),
+      mk("T2a", { r2 = "skipped" }, 1, "unit_skip_T2a"),
+      mk("T3",  { r2 = "skipped" }, 1, "unit_skip_T3"),
+      mk("T2b", { r2 = "failure" }, 1, "unit_fail_T2b"),
+      mk("T3",  { r2 = "cancelled" }, 1, "unit_cancel_T3"),
+      mk("T2c", { r2 = "" }, 1, "unit_empty_T2c"),
+    }
+
+    -- 在单个 pwsh 进程内直接循环调用 & $gate_ps1（捕获 Information 流与真实 $LASTEXITCODE），将 39 次进程启动缩为 1 次。
+    local manifest_path = dir .. "/gate-cases.json"
+    local result_path = dir .. "/gate-results.json"
+    fs.write_file(manifest_path, json.encode({ script = gate_ps1, cases = cases }))
+    local driver_ps1 = dir .. "/gate-driver.ps1"
+    fs.write_file(driver_ps1, table.concat({
+      "param([string]$ManifestPath, [string]$ResultPath)",
+      "$ErrorActionPreference = 'Stop'",
+      "$cfg = Get-Content -LiteralPath $ManifestPath -Raw -Encoding utf8 | ConvertFrom-Json",
+      "$outList = @()",
+      "foreach ($c in $cfg.cases) {",
+      "  $env:SCOPE_RESULT = [string]$c.sr",
+      "  $env:STATIC_AND_NATIVE_RESULT = [string]$c.r1",
+      "  $env:UNIT_RESULT = [string]$c.r2",
+      "  $env:RUN_UNIT = [string]$c.ru",
+      "  $env:TIER = [string]$c.tier",
+      "  $env:ROUTE_SCOPE = [string]$c.scope",
+      "  $env:NATIVE_MODE = [string]$c.nm",
+      "  $global:LASTEXITCODE = 0",
+      "  $captured = & $cfg.script 6>&1 2>&1 | Out-String",
+      "  $code = [int]$LASTEXITCODE",
+      "  $outList += [pscustomobject]@{ label = $c.label; code = $code; out = $captured }",
+      "}",
+      "$outList | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -NoNewline",
+    }, "\n") .. "\n")
+
+    local dcode, dout = seam.capture({
+      argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", driver_ps1, manifest_path, result_path },
+      cwd = dir, tmp_dir = dir,
+    })
+    assert.are.equal(0, dcode, "gate driver 执行失败: " .. tostring(dout))
+    local results = assert(json.decode(assert(fs.slurp(result_path))))
+    assert.are.equal(#cases, #results)
+    for i, c in ipairs(cases) do
+      local r = results[i]
+      assert.are.equal(c.expected, r.code, string.format(
+        "case=%s tier=%s scope=%s nm=%s sr=%s r1=%s ru=%s r2=%s 期望退出 %d，实际 %s:\n%s",
+        c.label, c.tier, c.scope, c.nm, c.sr, c.r1, c.ru, c.r2, c.expected, tostring(r.code), tostring(r.out)))
+      assert.is_not_nil(r.out:find(c.tier, 1, true), c.label .. ": " .. r.out)
+      assert.is_not_nil(r.out:find(c.r2, 1, true), c.label .. ": " .. r.out)
+    end
+    fs.rmrf(dir)
+  end)
   it("spoke 供应链契约：0538aeb 的 35 文件字节数与 SHA-256 账实相符、LF 无 BOM、零幽灵文件", function()
     local manifest = assert(json.decode(read_text("docs/spoke_vendor_manifest.json")))
     assert.is_string(manifest.upstream_commit)
@@ -1852,6 +2125,80 @@ describe("repo mechanical contracts", function()
       "return note, tag, longText",
     }, string.char(10))
     assert.are.same({}, find_engine_type_userdata_violations("client/gate/fixture.lua", cleanLua))
+  end)
+
+  it("子进程隐藏窗口契约：tools/ 与 tests/ 中 PowerShell Start-Process 必须显式隐藏窗口", function()
+    local files, violations = collect_start_process_violations()
+    assert.is_true(#files >= 20, "扫描范围内文件数异常偏少: " .. tostring(#files))
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("子进程隐藏窗口契约正负例自测：拦截裸 Start-Process，放行隐藏参数、豁免注释、注释与文本", function()
+    local badSamples = {
+      {
+        path = "tools/fixture.ps1",
+        src = "$p = Start-Process -FilePath $lua -ArgumentList $script -PassThru",
+        count = 1,
+      },
+      {
+        path = "tools/fixture.ps1",
+        src = 'Start-Process -FilePath $lua -ArgumentList "-WindowStyle Hidden" -PassThru',
+        count = 1,
+      },
+      {
+        path = "tools/fixture.ps1",
+        src = "$a = Start-Process a -PassThru; $b = Start-Process b -WindowStyle Hidden -PassThru",
+        count = 1,
+      },
+      {
+        path = "tools/fixture.ps1",
+        src = table.concat({ "START-PROCESS -FilePath x `", "  -PassThru" }, "\n"),
+        count = 1,
+      },
+      {
+        path = "tests/native/fixture_test.lua",
+        src = table.concat({
+          "local ps = [=[",
+          "$p = Start-Process -FilePath $lua -PassThru",
+          "$p = Start-Process -FilePath $lua -WindowStyle Hidden -PassThru",
+          "]=]",
+          "return ps",
+        }, "\n"),
+        count = 1,
+      },
+    }
+    for _, sample in ipairs(badSamples) do
+      local hits = find_start_process_violations(sample.path, sample.src)
+      assert.are.equal(sample.count, #hits, sample.src)
+      for _, hit in ipairs(hits) do
+        assert.is_truthy(hit:find("-WindowStyle Hidden", 1, true), hit)
+      end
+    end
+
+    local cleanPs = table.concat({
+      "$p = Start-Process -FilePath $lua -ArgumentList @($script) -WindowStyle Hidden -PassThru",
+      "Start-Process pwsh -WindowStyle=Hidden",
+      "Start-Process ping -NoNewWindow",
+      "# Start-Process 注释中的裸调用应豁免",
+      "<# Start-Process 多行注释块中的裸调用也应豁免 #>",
+      'Write-Output "Start-Process 双引号字符串文本不应误报"',
+      "Write-Output 'Start-Process 单引号字符串文本不应误报'",
+      "Get-ChildItem -Start-ProcessFoo",
+      "$p = Start-Process notepad -PassThru # allow-visible-start-process: 测试需要人工观察交互窗口",
+    }, "\n")
+    assert.are.same({}, find_start_process_violations("tools/clean.ps1", cleanPs))
+
+    local cleanLua = table.concat({
+      "-- local ps = 'Start-Process foo -PassThru'",
+      'local plain = "普通文本"',
+      'local hidden_ps = [[Start-Process -FilePath $lua -WindowStyle Hidden -PassThru]]',
+      "return plain, hidden_ps",
+    }, "\n")
+    assert.are.same({}, find_start_process_violations("tests/native/clean_test.lua", cleanLua))
+    assert.is_false(should_scan_start_process("tests/native/repo_contracts_test.lua"))
+    assert.is_false(should_scan_start_process("server/gate/host.lua"))
+    assert.is_true(should_scan_start_process("tools/seam.lua"))
+    assert.is_true(should_scan_start_process("tools/screenshot_capture.ps1"))
   end)
 
   it("文本格式契约：一方 Lua、Markdown 与 JSON 使用 LF 且不含 UTF-8 BOM", function()
