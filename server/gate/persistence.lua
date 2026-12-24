@@ -994,14 +994,15 @@ function Persistence:stage_leaderboard_delta(board, account_id, delta, delta_id,
   if not valid_account_id(account_id) then
     return nil, "invalid_account_id"
   end
-  if delta_id == nil then
+  local stable_id = delta_id
+  if stable_id == nil then
     self._auto_delta_seq = self._auto_delta_seq + 1
-    delta_id = "auto:" .. tostring(self._auto_delta_seq)
-  elseif not valid_delta_id(delta_id) then
+    stable_id = "auto:" .. tostring(self._auto_delta_seq)
+  elseif not valid_delta_id(stable_id) then
     return nil, "invalid_delta_id"
   end
 
-  local key = pending_leaderboard_key(account_id, delta_id)
+  local key = pending_leaderboard_key(account_id, stable_id)
   local existing = self._pending_leaderboard_deltas[key]
   if existing ~= nil then
     if existing.board ~= board or existing.delta ~= delta then
@@ -1009,7 +1010,8 @@ function Persistence:stage_leaderboard_delta(board, account_id, delta, delta_id,
     end
     return existing, nil, false
   end
-  local entry = { board = board, account_id = account_id, delta = delta, delta_id = delta_id }
+  ---@type SnakePendingLeaderboardDelta
+  local entry = { board = board, account_id = account_id, delta = delta, delta_id = stable_id }
   self._pending_leaderboard_deltas[key] = entry
   return entry, nil, true
 end
