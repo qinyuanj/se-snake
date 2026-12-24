@@ -96,7 +96,8 @@ local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
 ---@field pending_joins table<string, ServerJoinIntent>
 ---@field initial_joins ServerJoinIntent[]?
 ---@field control_ready boolean
----@field flushing boolean
+---@field flushing thread?
+---@field dispatching boolean
 ---@field in_frame boolean
 ---@field pending_delta_s number
 ---@field attaching integer
@@ -223,11 +224,15 @@ end
 
 local function flush_control(session)
   local tree = session.tree
-  if tree == nil or not session_alive(session) or session.flushing or session.in_frame or session.attaching > 0
+  local owner = session.flushing
+  if tree == nil or not session_alive(session) or session.in_frame or session.attaching > 0
+    or (owner ~= nil and (not session.dispatching or coroutine.status(owner) ~= "suspended"))
     or (not tree:has_pending() and #session.deferred_tasks == 0) then
     return
   end
-  session.flushing = true
+  local thread = coroutine.running()
+  session.flushing = thread
+  session.dispatching = false
   while session_alive(session) do
     if tree:has_pending() then
       local ok, err = pcall(tree.flush, tree)
@@ -247,7 +252,10 @@ local function flush_control(session)
         if not session_alive(session) then
           break
         end
+        session.dispatching = true
         local ok, err = pcall(tasks[index])
+        session.flushing = thread
+        session.dispatching = false
         if not ok then
           report_control_error(err)
         end
@@ -257,7 +265,7 @@ local function flush_control(session)
       break
     end
   end
-  session.flushing = false
+  session.flushing = nil
 end
 
 local function enqueue_control(session, fn)

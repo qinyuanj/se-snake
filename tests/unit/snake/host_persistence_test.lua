@@ -190,6 +190,7 @@ end
 describe("server.gate Host 持久化与商业化集成", function()
   local fake
   local close_tasks
+  local original_gm_enabled
 
   local function yielding_tasks()
     local resume
@@ -199,12 +200,14 @@ describe("server.gate Host 持久化与商业化集成", function()
 
   before_each(function()
     close_tasks = nil
+    original_gm_enabled = DevConfig.GM_ENABLED
     fake = FakeHost.new()
     fake:install()
   end)
 
   after_each(function()
     ServerApp.Host.dispose()
+    DevConfig.GM_ENABLED = original_gm_enabled
     if close_tasks ~= nil then
       close_tasks()
     end
@@ -916,14 +919,29 @@ describe("server.gate Host 持久化与商业化集成", function()
   local function prepare_paid_revives(ids)
     local store = fake:account_store()
     local players = {}
-    assert.is_true(ServerApp.Host.mount())
+    local gm_enabled = DevConfig.GM_ENABLED
+    DevConfig.GM_ENABLED = true
+    local mounted, err = ServerApp.Host.mount()
+    assert.is_true(mounted, err)
     for index, id in ipairs(ids) do
       local player = fake:make_player(id)
       players[index] = player
       store.data[id] = make_account_record(0, Config.REVIVE.PARADISE_COIN_REVIVE_PRICE)
       spawn_board_player(fake, player)
     end
-    wait_until_revive_waiting(fake, players)
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local gm = fake:remote(DevConfig.GM_CHANNEL)
+    for _, player in ipairs(players) do
+      local message = assert(Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, 1, {
+        request_id = "keeper-quick-kill", action = "quick.kill",
+      }))
+      gm.OnServerEvent:Fire(player, assert(Protocol.encode(message)))
+    end
+    fake:advance_time(SNAPSHOT_STEP_S)
+    DevConfig.GM_ENABLED = gm_enabled
+    for _, player in ipairs(players) do
+      assert.is_not_nil(assert(latest_snapshot_for(fake, player)).local_player.revive)
+    end
     return store, players
   end
 
