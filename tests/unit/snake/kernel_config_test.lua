@@ -1,4 +1,5 @@
 local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local SKILL_IDS = {
   "InkBomb",
@@ -89,6 +90,14 @@ describe("common.arena_rules 公开门面：Config 只读与基础战场配置",
     assert.are.equal(3, Kernel.Config.FOOD.Food3.SCORE)
     assert.are.equal(5, Kernel.Config.FOOD.Food5.SCORE)
     assert.are.equal(10, Kernel.Config.FOOD.Food10.SCORE)
+  end)
+
+  it("蛇身槽位上限 512 节与活体积分上限 5129 分同源，协议槽位上限与规则配置一致", function()
+    -- 协议蛇身槽位上限：一条蛇最多 512 节。
+    assert.are.equal(512, Kernel.Config.SCORE.MAX_SEGMENTS)
+    assert.are.equal(512, Protocol.LIMITS.MAX_SEGMENTS)
+    -- 活体积分上限：512 节 × 10 分 + 最多 9 分未满一节余数 = 5129 分。
+    assert.are.equal(5129, Kernel.Config.SCORE.MAX_LIVE_SCORE)
   end)
 
   it("PermanentUpgrade 售价、限购与满级效果符合 v1.00", function()

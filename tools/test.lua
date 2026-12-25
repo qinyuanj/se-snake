@@ -429,6 +429,15 @@ local function is_clean_pass(code, output)
   local sum = summary_of(output or "")
   return sum ~= nil and sum.failures == 0 and sum.errors == 0
 end
+
+-- Fail-Closed 判定：真正执行过测试之后 0 successes 一律判失败（--filter 写错、车道里没有可跑用例都算），
+-- 只有 --shard 分到的桶本身为空（没有任何文件可跑）才优雅退 0。
+local ZERO_CASES_NOTE = "test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n"
+
+local function no_cases_ran(sum)
+  return type(sum) == "table" and (sum.successes or 0) == 0
+end
+
 local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
   local timeout = shard_timeout or M.DEFAULT_SHARD_TIMEOUT
   local items = {}
@@ -597,6 +606,11 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_file
     local code, output = seam.capture({ argv = argv, cwd = root, tmp_dir = tmp_dir, env = child_env() })
     local sum = summary_of(output or "")
     local failed = code ~= 0 or not sum or sum.failures > 0 or sum.errors > 0
+    local zero_cases = not failed and no_cases_ran(sum)
+    if zero_cases then
+      failed = true
+      io.stdout:write(ZERO_CASES_NOTE)
+    end
     if failed or not opts.compact then
       print_block("", output)
     else
@@ -728,8 +742,10 @@ local function run_fast_engine(root, opts, _cfg, task, all, child_env, only_file
   end
 
   print_crashed_note(totals)
-  if totals.successes + totals.failures + totals.errors == 0 then
-    io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
+  local zero_cases = not failed and no_cases_ran(totals)
+  if zero_cases then
+    failed = true
+    io.stdout:write(ZERO_CASES_NOTE)
   end
   local cache_note = ""
   if cached_files_count > 0 then
@@ -772,6 +788,10 @@ local function run_busted_global_shard(root, opts, bucket_files, jobs, base_argv
     if account_shard(totals, item.code, item.output) then failed = true end
   end
   print_crashed_note(totals)
+  if not failed and no_cases_ran(totals) then
+    failed = true
+    io.stdout:write(ZERO_CASES_NOTE)
+  end
   io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
     totals.successes, totals.failures, totals.errors, totals.pending, seam.wall_time() - started))
   if failed or totals.failures + totals.errors > 0 then return exit_code.FAILURE end
@@ -878,24 +898,25 @@ function M.main(args, env)
   end
 
   if jobs <= 1 then
-    if not opts.compact then
-      if seam.spawn({ argv = base_argv, cwd = root, env = child_env() }) ~= 0 then return exit_code.FAILURE end
-      return exit_code.OK
-    end
+    -- 非 compact 也捕获输出：直连终端时父进程读不到汇总行，0 用例的假绿无从判定。
     local started = seam.wall_time()
     local code, output = seam.capture({ argv = base_argv, cwd = root, tmp_dir = root .. "/tmp", env = child_env() })
     local sum = summary_of(output or "")
     local failed = code ~= 0 or not sum or sum.failures > 0 or sum.errors > 0
-    if failed then
+    local zero_cases = not failed and no_cases_ran(sum)
+    if failed or zero_cases or not opts.compact then
       print_block("", output)
+    end
+    if failed then
       if not sum then
         io.stdout:write("test: 没有输出汇总行（没跑完或超时），已计入 errors\n")
         io.stdout:write(string.format("0 successes / 0 failures / 1 errors / 0 pending : %.2f seconds\n", seam.wall_time() - started))
       end
       return exit_code.FAILURE
     end
-    if sum.successes == 0 then
-      io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
+    if zero_cases then
+      io.stdout:write(ZERO_CASES_NOTE)
+      return exit_code.FAILURE
     end
     io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
       sum.successes, sum.failures, sum.errors, sum.pending, seam.wall_time() - started))
@@ -971,8 +992,9 @@ function M.main(args, env)
   end
 
   print_crashed_note(totals)
-  if totals.successes + totals.failures + totals.errors == 0 then
-    io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
+  if not failed and no_cases_ran(totals) then
+    failed = true
+    io.stdout:write(ZERO_CASES_NOTE)
   end
   io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
     totals.successes, totals.failures, totals.errors, totals.pending, seam.wall_time() - started))

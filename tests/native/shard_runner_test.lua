@@ -541,19 +541,41 @@ return {
     local log_file = SANDBOX .. "/parent_stdout.log"
     local code_file = SANDBOX .. "/parent_code.txt"
     local ready_file = SANDBOX .. "/parent_ready.txt"
+    local timeout_file = SANDBOX .. "/parent_timeout_ms.txt"
     local entry = SANDBOX .. "/run_timeout_case.lua"
     fs.write_file(entry, table.concat({
       "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
       "local test = require(\"tools.test\")",
+      "local seam = require(\"tools.seam\")",
+      -- 只测被测超时预算本身：run_shards 从最后一个分片 spawn 完成起计时，到判定超时并终止子进程树为止。
+      -- measure_child 的 wall_ms 还含 PowerShell 与解释器启动、taskkill 回收和落盘，并行负载下会超过 10 秒误报；
+      -- 单包住 test.main 也不行，spawn 分片的开销同样会淹没 2 秒预算，掩盖提前终止。
+      "local spawned_at, killed_at = nil, nil",
+      "local raw_spawn_bg, raw_kill_bg = seam.spawn_bg, seam.kill_bg",
+      "seam.spawn_bg = function(spec) local h = raw_spawn_bg(spec); spawned_at = seam.wall_time(); return h end",
+      "seam.kill_bg = function(handle) if not killed_at then killed_at = seam.wall_time() end return raw_kill_bg(handle) end",
+      -- CPU 采样必须对准超时轮询窗口：在分片全部 spawn 完、首次进入等待时才报告 ready，
+      -- 否则 1200ms 采样会落在启动阶段，忙等变异也能混过 cpu_ms < 800。
+      "local ready_written = false",
+      "local raw_wait_any_bg = seam.wait_any_bg",
+      "seam.wait_any_bg = function(handles, max_ms)",
+      "  if not ready_written then",
+      "    ready_written = true",
+      "    local rf = assert(io.open(" .. string.format("%q", ready_file) .. ", \"wb\")); rf:write(\"1\"); rf:close()",
+      "  end",
+      "  return raw_wait_any_bg(handles, max_ms)",
+      "end",
       "local log = assert(io.open(" .. string.format("%q", log_file) .. ", \"wb\"))",
       "local sink = { write = function(self, s) log:write(tostring(s)); return self end }",
       "io.stdout = sink; io.stderr = sink",
-      "local rf = assert(io.open(" .. string.format("%q", ready_file) .. ", \"wb\")); rf:write(\"1\"); rf:close()",
       "local code = test.main({ \"fast\", \"--engine\", \"fast\", \"--jobs\", \"2\", \"--shard-timeout\", \"2\", \"--no-cache\", \"--compact\" }, { repo_root = "
         .. string.format("%q", rt) .. " })",
       "log:close()",
       "local f = assert(io.open(" .. string.format("%q", code_file) .. ", \"wb\"))",
       "f:write(tostring(code)); f:close()",
+      "local timeout_ms = (spawned_at and killed_at) and (killed_at - spawned_at) * 1000 or nil",
+      "local ef = assert(io.open(" .. string.format("%q", timeout_file) .. ", \"wb\"))",
+      "ef:write(tostring(timeout_ms)); ef:close()",
       "os.exit(0)",
     }, "\n") .. "\n")
 
@@ -565,11 +587,16 @@ return {
       tmp_dir = SANDBOX,
     }))
     local parent_exit = tonumber(fs.slurp(code_file))
+    local timeout_ms = tonumber(fs.slurp(timeout_file))
     local out = fs.slurp(log_file) or ""
 
     assert.are.equal(1, parent_exit, "超时判崩溃应返回失败退出码: " .. out)
-    assert.is_true(m.wall_ms >= 1500 and m.wall_ms < 10000, "超时时长异常: " .. tostring(m.wall_ms) .. "\n" .. out)
-    assert.is_true(m.cpu_ms >= 0 and m.cpu_ms < 800, "轮询父进程 CPU 过高: cpu_ms=" .. tostring(m.cpu_ms))
+    assert.is_not_nil(timeout_ms, "没有观察到超时终止（超时判据未触发或未终止子进程树）: " .. out)
+    assert.is_true(timeout_ms >= 1900 and timeout_ms < 10000,
+      "应等满 2 秒超时预算后才终止分片，实测 " .. tostring(timeout_ms) .. "ms\n" .. out)
+    -- 采样窗口已对准超时轮询段：实测正常等待 0~16ms，把 wait_any_bg 换成等量自旋则 734~922ms。
+    assert.is_true(m.cpu_ms >= 0, "父进程 CPU 采样失败（进程可能在采样窗口内提前退出）: cpu_ms=" .. tostring(m.cpu_ms))
+    assert.is_true(m.cpu_ms < 400, "超时轮询期间父进程 CPU 过高（疑似忙等）: cpu_ms=" .. tostring(m.cpu_ms))
     assert.is_not_nil(out:find("超过 2 秒没有完成，按崩溃计", 1, true), out)
     assert.is_not_nil(out:find("日志目录", 1, true), out)
     assert.is_not_nil(out:find("1 successes / 0 failures / 1 errors / 0 pending", 1, true), out)
