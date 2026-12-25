@@ -723,7 +723,6 @@ local SPOKE_IMPORTER_FILES = {
   ["server/gate/persistence.lua"] = true,
   ["server/gate/transactions.lua"] = true,
   ["client/gate/bootstrap.lua"] = true,
-  ["client/gate/channel.lua"] = true,
 }
 
 local function is_spoke_panel_module(path)
@@ -785,7 +784,7 @@ local UNIT_FACADE_WHITELIST = {
     },
   },
   ["tests/unit/snake/performance_test.lua"] = {
-    invariant = "空间网格与候选缓冲预分配容量及首拍身份复用无法由公开业务输出等价证明。",
+    invariant = "空间网格与候选缓冲预分配容量及首拍身份复用，以及 NPC AI 惰性网格重建触发次数均无法由公开业务输出等价证明。",
     modules = {
       ["server.arena.spatial_grid"] = true,
     },
@@ -1476,7 +1475,6 @@ describe("repo mechanical contracts", function()
       "server/gate/persistence.lua",
       "server/gate/transactions.lua",
       "client/gate/bootstrap.lua",
-      "client/gate/channel.lua",
       "client/arena_panels/api.lua",
       "client/arena_panels/hud_model.lua",
       "client/arena_panels/leaderboard_model.lua",
@@ -1498,6 +1496,7 @@ describe("repo mechanical contracts", function()
       "server/arena/snapshot.lua",
       "server/gate/api.lua",
       "client/gate/api.lua",
+      "client/gate/channel.lua",
       "client/gate/input.lua",
       "client/arena_view/api.lua",
       "client/arena_view/interpolation.lua",
@@ -1519,7 +1518,6 @@ describe("repo mechanical contracts", function()
       "server/gate/runtime.lua",
       "server/gate/transactions.lua",
       "client/gate/bootstrap.lua",
-      "client/gate/channel.lua",
       "client/arena_panels/hud_model.lua",
       "tests/unit/snake/probe_test.lua",
     }) do

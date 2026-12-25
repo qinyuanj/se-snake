@@ -56,6 +56,75 @@ local function select_color_message(seq, request_id, color_index)
   })
 end
 
+local function build_initial_shop()
+  local upgrades = Kernel.Config.PERMANENT_UPGRADES
+  local shop = {}
+  for product, spec in pairs(upgrades) do
+    shop[product] = {
+      level = 0,
+      max_level = spec.MAX_LEVELS,
+      price_gold_beans = spec.PRICE_GOLD_BEANS,
+      at_max_level = false,
+    }
+  end
+  return shop
+end
+
+local function install_fake_ui(fake, account_id, resolution)
+  local root = { kind = "EUIRootNode" }
+  local nodes_by_name = {}
+  fake.services.Players = {
+    LocalPlayer = {
+      UserId = account_id,
+      PlayerGui = {
+        EuiManager = {
+          GetRootNode = function() return root end,
+          GetDeviceResolution = function() return resolution end,
+        },
+      },
+    },
+  }
+  local prev_world = _G.World
+  local prev_vector2 = _G.Vector2
+  _G.World = {
+    CreateUnit = function(_, unit_type, values)
+      local click_handlers = {}
+      local node = {
+        unit_type = unit_type,
+        Name = values.Name,
+        Parent = values.Parent,
+        Text = values.Text,
+        Visible = values.Visible,
+        Position = values.Position,
+        Size = values.Size,
+        OnClicked = {
+          Connect = function(_, callback)
+            click_handlers[#click_handlers + 1] = callback
+            return { Disconnect = function() end }
+          end,
+        },
+        OnValueChanged = { Connect = function() return { Disconnect = function() end } end },
+        RemoveFromParent = function() end,
+        Destroy = function() end,
+        fire_click = function()
+          for i = 1, #click_handlers do
+            click_handlers[i]()
+          end
+        end,
+      }
+      if values.Name ~= nil then
+        nodes_by_name[values.Name] = node
+      end
+      return node
+    end,
+  }
+  _G.Vector2 = { New = function(x, y) return { x = x, y = y } end }
+  return nodes_by_name, function()
+    _G.World = prev_world
+    _G.Vector2 = prev_vector2
+  end
+end
+
 describe("client.gate Bootstrap 消息通道", function()
   local fake
 
@@ -351,54 +420,9 @@ describe("client.gate Bootstrap 消息通道", function()
   end)
 
   it("回执合并组先更新面板再通知监听，监听内重入消息延后至下一轮且销毁后零分发", function()
-    local root = { kind = "EUIRootNode" }
-    local nodes_by_name = {}
-    fake.services.Players = {
-      LocalPlayer = {
-        UserId = "acc-1",
-        PlayerGui = {
-          EuiManager = {
-            GetRootNode = function() return root end,
-            GetDeviceResolution = function() return { x = 1280, y = 720 } end,
-          },
-        },
-      },
-    }
-    local prev_world = _G.World
-    local prev_vector2 = _G.Vector2
-    _G.World = {
-      CreateUnit = function(_, unit_type, values)
-        local click_handlers = {}
-        local node = {
-          unit_type = unit_type,
-          Name = values.Name,
-          Parent = values.Parent,
-          Text = values.Text,
-          Visible = values.Visible,
-          Position = values.Position,
-          Size = values.Size,
-          OnClicked = {
-            Connect = function(_, callback)
-              click_handlers[#click_handlers + 1] = callback
-              return { Disconnect = function() end }
-            end,
-          },
-          OnValueChanged = { Connect = function() return { Disconnect = function() end } end },
-          RemoveFromParent = function() end,
-          Destroy = function() end,
-          fire_click = function()
-            for i = 1, #click_handlers do
-              click_handlers[i]()
-            end
-          end,
-        }
-        if values.Name ~= nil then
-          nodes_by_name[values.Name] = node
-        end
-        return node
-      end,
-    }
-    _G.Vector2 = { New = function(x, y) return { x = x, y = y } end }
+    local nodes_by_name, restore_ui = install_fake_ui(fake, "acc-1", { x = 1280, y = 720 })
+    local time_card_spec = Kernel.Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD
+    local initial_gold_beans = 20
 
     local ok, err = pcall(function()
       assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
@@ -419,18 +443,12 @@ describe("client.gate Bootstrap 消息通道", function()
         local_player = {
           entity_id = 7,
           account_id = "acc-1",
-          gold_beans = 20,
+          gold_beans = initial_gold_beans,
           paradise_coins = 100,
           lifetime_revive_count = 0,
           session_revive_count = 0,
           upgrades = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
-          shop = {
-            SNAKE_BODY = { level = 0, max_level = 99, price_gold_beans = 10, at_max_level = false },
-            SPEED = { level = 0, max_level = 10, price_gold_beans = 5, at_max_level = false },
-            SIZE = { level = 0, max_level = 10, price_gold_beans = 5, at_max_level = false },
-            MAGNET = { level = 0, max_level = 10, price_gold_beans = 5, at_max_level = false },
-            REVIVE_TIME_CARD = { level = 0, max_level = 12, price_gold_beans = 5, at_max_level = false },
-          },
+          shop = build_initial_shop(),
           revive = {
             death_x_m = 0,
             death_y_m = 0,
@@ -464,10 +482,10 @@ describe("client.gate Bootstrap 消息通道", function()
         product = Protocol.UPGRADES.REVIVE_TIME_CARD,
         ok = true,
         level = 1,
-        max_level = 12,
-        cost = 5,
+        max_level = time_card_spec.MAX_LEVELS,
+        cost = time_card_spec.PRICE_GOLD_BEANS,
         currency = Protocol.CURRENCIES.GOLD_BEANS,
-        balance = 15,
+        balance = initial_gold_beans - time_card_spec.PRICE_GOLD_BEANS,
         revive_remaining_ticks = 30,
       })))
       local revive_wire = assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, 1, {
@@ -512,8 +530,7 @@ describe("client.gate Bootstrap 消息通道", function()
       assert.are.equal(4, #trace, "销毁后各下行通道均不得继续分发")
     end)
 
-    _G.World = prev_world
-    _G.Vector2 = prev_vector2
+    restore_ui()
     assert.is_true(ok, err)
   end)
 

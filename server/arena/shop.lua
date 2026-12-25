@@ -11,9 +11,7 @@ local Shop = {}
 
 local function resolve_session(state, account_id)
   local session = state.sessions[account_id]
-  local is_waiting = session ~= nil
-    and session.entity_id ~= nil
-    and session.revive_waiting ~= nil
+  local is_waiting = Revive.is_waiting(session)
     and state:find_snake_by_account(account_id) == nil
   if not is_waiting then
     return session, nil
@@ -100,15 +98,6 @@ function Shop.purchase(state, account_id, product)
     return result
   end
   local next_level = result.level + 1
-  if product == TIME_CARD_PRODUCT then
-    local session = state.sessions[account_id]
-    if session == nil or session.entity_id == nil or session.revive_waiting == nil then
-      result.ok = false
-      result.reason = REJECTION_REASONS.INVALID_STATE
-      result.cost = 0
-      return result
-    end
-  end
   local account = state.account_contexts[account_id]
   account.permanent_levels[product] = next_level
   result.level = next_level

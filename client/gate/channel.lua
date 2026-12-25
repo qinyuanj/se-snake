@@ -2,6 +2,8 @@
 local Protocol = require("common.arena_messages.api").Protocol
 
 local channels = Protocol.CHANNELS
+-- 下行通道按分发组归类：REVIVE 与 SHOP 共享 "receipt" 合并回执组，
+-- 便于宿主与面板按同一回执流有序消费，避免复活与商店回执互相抢占。
 local CHANNEL_GROUPS = {
   [channels.SNAPSHOT] = "snapshot",
   [channels.EVENT] = "event",
@@ -56,6 +58,11 @@ function Channel.new()
   }, Channel)
 end
 
+-- 注册下行消息监听器：
+-- - 省略 channel_name 时接收全部已分发通道消息；
+-- - 传入 channel_name 时按 CHANNEL_GROUPS 映射到对应分发组，
+--   其中订阅 REVIVE 或 SHOP 均映射到共享的 "receipt" 组（会同时收到复活与商店两类回执）；
+-- - 未登记在 CHANNEL_GROUPS 中的 channel_name 不匹配任何消息。
 ---@param listener fun(message: table)
 ---@param channel_name string?
 ---@return ClientMessageListener?, string?

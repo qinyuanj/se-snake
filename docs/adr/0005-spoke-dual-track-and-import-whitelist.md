@@ -17,11 +17,11 @@ status: accepted
 仅下列位置可经唯一公开门面 `require("common.packages.spoke.api")` 导入响应式原语，引擎全局访问白名单严格保持不变：
 
 - **服务端低频控制面与事务协作者**：`server/gate/host.lua`、`runtime.lua`、`purchase.lua`、`persistence.lua`、`transactions.lua`。它们承担心跳控制面、会话与玩家托管、购买待决、档案加载态与榜单增量事务，均为零引擎全局的纯 Lua 文件。
-- **客户端引导层**：`client/gate/bootstrap.lua`（宿主适配入口）与 `client/gate/channel.lua`（下行协议分类与脉冲分发控制面）。
+- **客户端引导层**：`client/gate/bootstrap.lua`（宿主适配入口）。`client/gate/channel.lua` 已退出 Spoke 轨道（下行分发已改由 `bootstrap.lua` 内经 `Spoke.batch` 直接批处理触发），并从导入白名单收紧移出。
 - **客户端面板深模块**：`client/arena_panels/` 直接子级的单个 `.lua` 文件（不含 `init.lua`，不含子目录），面板模型与面板单测可直接感知并驱动 Spoke 原语。
 - **测试**：`tests/` 下文件可经公开门面导入并以公开原语验证行为。
 
-- **继续禁止的目录与文件**：`common/arena_rules/`、`common/arena_messages/` 等共享规则与共享消息模块；`server/arena/` 战场权威模拟核心；`client/arena_view/` 60 Hz 视图数据面；`client/gate/input.lua` 输入节流数据面；`server/gate/api.lua` 与 `client/gate/api.lua` 纯转发门面。白名单纯粹是导入许可，不代表这些文件必须使用 Spoke。
+- **继续禁止的目录与文件**：`common/arena_rules/`、`common/arena_messages/` 等共享规则与共享消息模块；`server/arena/` 战场权威模拟核心；`client/arena_view/` 60 Hz 视图数据面；`client/gate/channel.lua` 下行通道分发与 `client/gate/input.lua` 输入节流数据面；`server/gate/api.lua` 与 `client/gate/api.lua` 纯转发门面。白名单纯粹是导入许可，不代表这些文件必须使用 Spoke。
 - **严禁深层穿透**：任何模块（含白名单内文件与测试）都不得绕过 `api.lua` 直接 `require("common.packages.spoke.<内部模块>")`，也不得导入镜像外的 `spoke_eggy` 等宿主扩展包。
 - **SE 引擎全局白名单不变**：`.luacheckrc` 中的引擎全局访问仍只属于 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个宿主适配入口，不因 Spoke 导入授权扩展到整个 `gate` 目录或任何面板文件。
 

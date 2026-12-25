@@ -112,10 +112,10 @@ function Session.choose_revive(state, account_id, mode)
   if session == nil then
     return nil, nil, "玩家不在会话中"
   end
-  local waiting = session.revive_waiting
-  if session.entity_id == nil or waiting == nil then
+  if not Revive.is_waiting(session) then
     return nil, nil, "当前不在复活等待态"
   end
+  local waiting = session.revive_waiting
   if session.color_index == nil then
     return nil, nil, "尚未选择配色"
   end

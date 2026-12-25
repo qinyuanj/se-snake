@@ -278,9 +278,7 @@ function Commands.advance_auto_revives(state, events, tick)
   for i = 1, #order do
     local account_id = order[i]
     local session = state.sessions[account_id]
-    if session ~= nil
-      and session.entity_id ~= nil
-      and session.revive_waiting ~= nil
+    if Revive.is_waiting(session)
       and Revive.remaining_ticks(state, session) == 0
     then
       local snake, revived_session = Session.choose_revive(state, account_id, Protocol.REVIVE_MODES.FREE)

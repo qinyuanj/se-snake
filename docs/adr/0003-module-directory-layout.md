@@ -50,7 +50,7 @@ status: accepted
 - **旧路径按文件生效边界**：在对应端的文件实际迁移落地之前，旧路径（`common/kernel`、`common/protocol`、`server/core`、`server/app`、`client/app`、`client/feedback`、`client/ui_kit`）继续有效；机械门禁中的资源 URI 扫描根、宿主授权文件、UI 原地重排扫描名单与负例路径随对应文件同步切换，不提前替换。
 - **既有 ADR 决策不变**：
   - [ADR-0001](0001-repository-foundation.md) 的三端分层与 `*/api.lua` 深模块边界、Spoke `a665942` 只读镜像、`.eggy-workspace` 与 dry-run 优先安全契约、以及质量门禁分工全部保持有效，仅同步标注受迁移影响的实现路径。
-  - [ADR-0002](0002-snapshot-cadence-and-clipping.md) 的 30 Hz 权威模拟、10 Hz 快照广播、50 m 本地蛇头裁剪、3 位小数坐标、协议 v2、按账号单播（无本地蛇时全量退化）与热路径零新增临时分配基线全部保持有效，仅同步标注受迁移影响的实现路径。
+  - [ADR-0002](0002-snapshot-cadence-and-clipping.md) 的 30 Hz 权威模拟、10 Hz 快照广播、50 m 本地蛇头裁剪、3 位小数坐标、现行协议 v3（首批迁移基线曾为 v2，演进记录见 ADR-0002）、按账号单播（无本地蛇时全量退化）与热路径零新增临时分配基线全部保持有效，仅同步标注受迁移影响的实现路径。
 
 ## 已否决的备选
 

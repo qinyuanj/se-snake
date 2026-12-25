@@ -130,7 +130,7 @@ end
 
 function Simulation:validate_revive(account_id)
   local session = self._state.sessions[account_id]
-  if session == nil or session.entity_id == nil or session.revive_waiting == nil then
+  if not Revive.is_waiting(session) then
     return nil
   end
   return session.entity_id

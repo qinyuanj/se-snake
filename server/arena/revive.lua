@@ -7,6 +7,12 @@ local Formulas = Kernel.Formulas
 
 local Revive = {}
 
+---@param session table?
+---@return boolean
+function Revive.is_waiting(session)
+  return session ~= nil and session.entity_id ~= nil and session.revive_waiting ~= nil
+end
+
 ---@param state SimulationState
 ---@param snake table
 ---@return boolean
@@ -53,9 +59,7 @@ end
 ---@return integer?
 function Revive.refresh_waiting(state, account_id)
   local session = state.sessions[account_id]
-  if session == nil
-    or session.entity_id == nil
-    or session.revive_waiting == nil
+  if not Revive.is_waiting(session)
     or state:find_snake_by_account(account_id) ~= nil
   then
     return nil

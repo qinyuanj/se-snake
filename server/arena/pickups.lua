@@ -15,10 +15,9 @@ local DROP_POOL = Protocol.PICKUP_POOLS.DROP
 ---@field pool string?
 ---@field absorbed_by_entity_id integer
 ---@field expires_in_ticks integer
----@field expires_start_tick integer
+---@field spawn_tick integer
 ---@field cooldown_entity_id integer
 ---@field cooldown_ticks integer
----@field cooldown_start_tick integer
 
 ---@class PickupState
 ---@field slots PickupSlot[]
@@ -44,10 +43,9 @@ function Pickups.new()
       pool = nil,
       absorbed_by_entity_id = 0,
       expires_in_ticks = 0,
-      expires_start_tick = 0,
+      spawn_tick = 0,
       cooldown_entity_id = 0,
       cooldown_ticks = 0,
-      cooldown_start_tick = 0,
     }
     free_slots[i] = MAX_PICKUPS - i + 1
   end
@@ -110,11 +108,9 @@ function Pickups:add(
     cooldown_target = 0
   end
   slot.expires_in_ticks = lifetime
-  local start_tick = state.tick or 0
-  slot.expires_start_tick = start_tick
+  slot.spawn_tick = state.tick or 0
   slot.cooldown_entity_id = cooldown_target
   slot.cooldown_ticks = cooldown
-  slot.cooldown_start_tick = start_tick
   state.next_entity_id = state.next_entity_id + 1
   if pool == NATURAL_POOL then
     self.natural_count = self.natural_count + 1
@@ -144,10 +140,9 @@ function Pickups:remove_at(slot_index)
   slot.pool = nil
   slot.absorbed_by_entity_id = 0
   slot.expires_in_ticks = 0
-  slot.expires_start_tick = 0
+  slot.spawn_tick = 0
   slot.cooldown_entity_id = 0
   slot.cooldown_ticks = 0
-  slot.cooldown_start_tick = 0
   self.free_top = self.free_top + 1
   self.free_slots[self.free_top] = slot_index
   return true
