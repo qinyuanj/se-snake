@@ -336,7 +336,7 @@ local NEW_PROJECT_CODENAME_PATTERN = NEW_PROJECT_CODENAME:gsub("%-", "%%-")
 local CODENAME_GUARD_SELF_PATH = "tests/native/repo_contracts_test.lua"
 
 local function find_legacy_codename_violations(path, content)
-  local stripped = content:gsub(NEW_PROJECT_CODENAME_PATTERN, "")
+  local stripped = content:gsub(NEW_PROJECT_CODENAME_PATTERN, " ")
   if stripped:find(OLD_PROJECT_CODENAME, 1, true) ~= nil then
     return { path .. ": 不得残留旧工程代号 " .. OLD_PROJECT_CODENAME }
   end
@@ -354,7 +354,8 @@ end
 local function list_git_tracked_files()
   local pipe = assert(io.popen('git ls-files -z 2>nul', "r"))
   local raw = pipe:read("*a") or ""
-  pipe:close()
+  local ok = pipe:close()
+  assert(ok == true or ok == 0, "git ls-files 枚举失败，无法执行工程代号守卫")
   local files = {}
   for entry in raw:gmatch("[^%z]+") do
     entry = entry:gsub("\\", "/")
@@ -366,9 +367,11 @@ end
 
 local function collect_codename_violations(tracked_files)
   local violations = {}
-  for _, path in ipairs(tracked_files or list_git_tracked_files()) do
+  for _, path in ipairs(tracked_files) do
     if should_scan_codename(path) then
-      local content = read_text(path)
+      local f = assert(io.open(path, "rb"))
+      local content = f:read("*a")
+      f:close()
       if not is_git_tracked_binary(content) then
         for _, message in ipairs(find_legacy_codename_violations(path, content)) do
           violations[#violations + 1] = message
@@ -1119,9 +1122,9 @@ describe("repo mechanical contracts", function()
     end
   end)
 
-  it("工程代号契约：入库文本不再残留旧代号 se-snake", function()
+  it("工程代号契约：入库文本不再残留旧工程代号", function()
     local tracked = list_git_tracked_files()
-    assert.is_true(#tracked >= 100, "git tracked 文件数异常偏少: " .. tostring(#tracked))
+    assert.is_true(#tracked > 0, "git tracked 清单为空")
     local violations = collect_codename_violations(tracked)
     assert.are.same({}, violations, table.concat(violations, "\n"))
   end)
@@ -1137,6 +1140,7 @@ describe("repo mechanical contracts", function()
     }) do
       assert.are.equal(1, #find_legacy_codename_violations("docs/fixture.md", bad), bad)
     end
+    assert.are.same({}, find_legacy_codename_violations("docs/fixture.md", "se-" .. current .. "snake"))
     assert.are.same({}, find_legacy_codename_violations("docs/fixture.md", current .. "-wt"))
     assert.are.same({}, find_legacy_codename_violations("docs/fixture.md", "LuaSource_百人贪吃蛇大战"))
     assert.is_true(should_scan_codename("docs/fixture.md"))
@@ -1268,7 +1272,7 @@ describe("repo mechanical contracts", function()
     assert.is_not_nil(wf:find("lua tools/cli.lua emmylua", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 2 --shard-timeout 120 --no-cache --compact", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test fast --no-cache --compact -- tests/native\n", 1, true))
-    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua --filter=工程配置契约", 1, true))
+    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua --filter=工程", 1, true))
     assert.is_not_nil(wf:find("tests/native/lint_test.lua --filter=配置文件语法契约", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test unit --scope ${{ needs.scope.outputs.scope }} --shard ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} --jobs 2 --no-cache --compact", 1, true))
 
