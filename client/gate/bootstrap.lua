@@ -188,35 +188,20 @@ local function to_engine_font(bold)
   return Enums.TextFontType.YUANTI_REGULAR
 end
 
----@param align string?
----@return any?
-local function to_engine_align_h(align)
-  if Enums == nil or Enums.EUITextHorizontalAlignment == nil then
-    return nil
+local function make_enum_mapper(group, mapping, fallback)
+  return function(align)
+    local values = Enums ~= nil and Enums[group] or nil
+    if values == nil then
+      return nil
+    end
+    return values[mapping[align] or fallback]
   end
-  if align == "center" then
-    return Enums.EUITextHorizontalAlignment.Center
-  end
-  if align == "right" then
-    return Enums.EUITextHorizontalAlignment.Right
-  end
-  return Enums.EUITextHorizontalAlignment.Left
 end
 
----@param align string?
----@return any?
-local function to_engine_align_v(align)
-  if Enums == nil or Enums.EUITextVerticalAlignment == nil then
-    return nil
-  end
-  if align == "top" then
-    return Enums.EUITextVerticalAlignment.Top
-  end
-  if align == "bottom" then
-    return Enums.EUITextVerticalAlignment.Bottom
-  end
-  return Enums.EUITextVerticalAlignment.Center
-end
+local to_engine_align_h = make_enum_mapper("EUITextHorizontalAlignment",
+  { center = "Center", right = "Right" }, "Left")
+local to_engine_align_v = make_enum_mapper("EUITextVerticalAlignment",
+  { top = "Top", bottom = "Bottom" }, "Center")
 
 -- 九宫格安全钳制：上+下 必须小于高度，左+右 必须小于宽度，否则贴图折叠爆裂。
 ---@param stretch table?
@@ -253,15 +238,13 @@ local function write_constructed_field(node, field, constructor, first, second, 
   end
 end
 
+local function clear_failed_slot(factory, slot)
+  factory._failed_slots[slot] = nil
+end
+
 local function apply_ui_slot(factory, node, field, slot)
   local revision = slot.revision
-  local pending = factory._failed_writes[node]
-  if pending ~= nil then
-    pending[field] = nil
-    if next(pending) == nil then
-      factory._failed_writes[node] = nil
-    end
-  end
+  clear_failed_slot(factory, slot)
   local previous = slot.in_flight
   slot.in_flight = revision
   local called, result = pcall(slot.setter, node, field, slot.first, slot.second, slot.third, slot.fourth, slot.fifth)
@@ -278,18 +261,8 @@ local function apply_ui_slot(factory, node, field, slot)
     return slot.clean
   end
   slot.clean = ok
-  pending = factory._failed_writes[node]
-  if ok then
-    if pending ~= nil then
-      pending[field] = nil
-      if next(pending) == nil then factory._failed_writes[node] = nil end
-    end
-  else
-    if pending == nil then
-      pending = {}
-      factory._failed_writes[node] = pending
-    end
-    pending[field] = slot
+  if not ok then
+    factory._failed_slots[slot] = true
     if factory._session ~= nil then
       factory._session.ui_retries[factory] = true
     end
@@ -308,7 +281,7 @@ local function write_ui_node_field(factory, node, field, setter, first, second, 
   end
   local slot = fields[field]
   if slot == nil then
-    slot = { revision = 0 }
+    slot = { revision = 0, node = node, field = field }
     fields[field] = slot
   end
   if slot.setter == setter and slot.first == first and slot.second == second and slot.third == third
@@ -318,7 +291,8 @@ local function write_ui_node_field(factory, node, field, setter, first, second, 
     end
   else
     slot.revision = slot.revision + 1
-    slot.setter, slot.first, slot.second, slot.third, slot.fourth, slot.fifth = setter, first, second, third, fourth, fifth
+    slot.setter, slot.first, slot.second = setter, first, second
+    slot.third, slot.fourth, slot.fifth = third, fourth, fifth
     slot.clean = false
   end
   return apply_ui_slot(factory, node, field, slot)
@@ -338,15 +312,12 @@ local function retry_factory_fields(factory)
     return
   end
   factory._retrying = true
-  for node, fields in pairs(factory._write_slots) do
-    for field, slot in pairs(fields) do
-      if factory._disposed or factory._writes_stopped then
-        break
-      end
-      local pending = factory._failed_writes[node]
-      if pending ~= nil and pending[field] == slot then
-        apply_ui_slot(factory, node, field, slot)
-      end
+  for slot in pairs(factory._failed_slots) do
+    if factory._disposed or factory._writes_stopped then
+      break
+    end
+    if slot.in_flight ~= slot.revision then
+      apply_ui_slot(factory, slot.node, slot.field, slot)
     end
   end
   factory._retrying = false
@@ -356,7 +327,7 @@ local function retry_ui_fields(session)
   for factory in pairs(session.ui_retries) do
     if factory ~= session.joystick_factory then
       retry_factory_fields(factory)
-      if next(factory._failed_writes) == nil then
+      if next(factory._failed_slots) == nil then
         session.ui_retries[factory] = nil
       end
     end
@@ -500,12 +471,27 @@ end
 local EuiNodeAdapter = {}
 EuiNodeAdapter.__index = EuiNodeAdapter
 
-function EuiNodeAdapter:set_text(text)
-  return write_ui_field(self, "Text", write_engine_field, text)
+local function make_field_setter(field)
+  return function(self, value)
+    return write_ui_field(self, field, write_engine_field, value)
+  end
 end
 
-function EuiNodeAdapter:set_image(image)
-  return write_ui_field(self, "Image", write_engine_field, image)
+local function make_number_setter(field)
+  return function(self, value)
+    if type(value) == "number" then
+      return write_ui_field(self, field, write_engine_field, value)
+    end
+  end
+end
+
+local function make_label_forwarder(method)
+  return function(self, value)
+    local label = self._label
+    if label ~= nil then
+      return label[method](label, value)
+    end
+  end
 end
 
 function EuiNodeAdapter:set_color(r, g, b)
@@ -523,45 +509,30 @@ function EuiNodeAdapter:set_text_color(rgba)
   return apply_adapter_color(self, "TextColor", rgba)
 end
 
----@param opacity number?
-function EuiNodeAdapter:set_opacity(opacity)
-  if type(opacity) ~= "number" then return end
-  return write_ui_field(self, "Opacity", write_engine_field, opacity)
-end
-
----@param z_order number?
-function EuiNodeAdapter:set_z_order(z_order)
-  if type(z_order) ~= "number" then return end
-  return write_ui_field(self, "LocalZOrder", write_engine_field, z_order)
-end
-
----@param stretch table?
-function EuiNodeAdapter:set_stretch(stretch)
+local function adapter_set_stretch(self, stretch)
   self._stretch = stretch
   adapter_apply_stretch(self)
 end
 
----@param disabled boolean
-function EuiNodeAdapter:set_disabled(disabled)
-  return write_ui_field(self, "TouchEnabled", write_engine_field, disabled ~= true)
-end
-
-function EuiNodeAdapter:set_visible(visible)
-  return write_ui_field(self, "Visible", write_engine_field, visible)
-end
-
----@param callback fun()
----@return any?
-function EuiNodeAdapter:on_click(callback)
+local function adapter_on_click(self, callback)
   return self._factory:connect(self._node.OnClicked, callback)
 end
 
+local function adapter_set_disabled(self, disabled)
+  return write_ui_field(self, "TouchEnabled", write_engine_field, disabled ~= true)
+end
+
+EuiNodeAdapter.set_text = make_field_setter("Text")
+EuiNodeAdapter.set_image = make_field_setter("Image")
+EuiNodeAdapter.set_opacity = make_number_setter("Opacity")
+EuiNodeAdapter.set_z_order = make_number_setter("LocalZOrder")
+EuiNodeAdapter.set_font_size = make_field_setter("FontSize")
+EuiNodeAdapter.set_stretch = adapter_set_stretch
+EuiNodeAdapter.set_disabled = adapter_set_disabled
+EuiNodeAdapter.set_visible = make_field_setter("Visible")
 EuiNodeAdapter.set_position = adapter_set_position
 EuiNodeAdapter.set_size = adapter_set_size
-
-function EuiNodeAdapter:set_font_size(size)
-  return write_ui_field(self, "FontSize", write_engine_field, size)
-end
+EuiNodeAdapter.on_click = adapter_on_click
 
 ---宿主按钮适配器：底板是 EUIImage 色块，文案是挂在底板下的子 EUITextLabel。
 ---
@@ -588,12 +559,6 @@ end
 local EuiButtonAdapter = {}
 EuiButtonAdapter.__index = EuiButtonAdapter
 
-function EuiButtonAdapter:set_text(text)
-  if self._label ~= nil then
-    return self._label:set_text(text)
-  end
-end
-
 function EuiButtonAdapter:set_visible(visible)
   self._visible = visible
   local ok = write_ui_field(self, "Visible", write_engine_field, visible)
@@ -611,7 +576,6 @@ function EuiButtonAdapter:set_disabled(disabled)
   return ok
 end
 
----@param rgba table?
 function EuiButtonAdapter:set_rgba(rgba)
   if not self._factory._panel_managed and same_rgba(self._normal_rgba, rgba) then
     return
@@ -626,36 +590,14 @@ function EuiButtonAdapter:set_rgba(rgba)
   end
 end
 
----@param rgba table?
-function EuiButtonAdapter:set_text_color(rgba)
-  if self._label ~= nil then
-    return self._label:set_text_color(rgba)
-  end
-end
-
----@param z_order number?
-function EuiButtonAdapter:set_z_order(z_order)
-  if type(z_order) == "number" then return write_ui_field(self, "LocalZOrder", write_engine_field, z_order) end
-end
-
----@param stretch table?
-function EuiButtonAdapter:set_stretch(stretch)
-  self._stretch = stretch
-  adapter_apply_stretch(self)
-end
-
-function EuiButtonAdapter:set_font_size(size)
-  if self._label ~= nil then
-    return self._label:set_font_size(size)
-  end
-end
-
+EuiButtonAdapter.set_text = make_label_forwarder("set_text")
+EuiButtonAdapter.set_text_color = make_label_forwarder("set_text_color")
+EuiButtonAdapter.set_font_size = make_label_forwarder("set_font_size")
+EuiButtonAdapter.set_z_order = make_number_setter("LocalZOrder")
+EuiButtonAdapter.set_stretch = adapter_set_stretch
 EuiButtonAdapter.set_position = adapter_set_position
 EuiButtonAdapter.set_size = adapter_set_size
-
-function EuiButtonAdapter:on_click(callback)
-  return self._factory:connect(self._node.OnClicked, callback) ~= nil
-end
+EuiButtonAdapter.on_click = adapter_on_click
 
 ---绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
 ---@param adapter table
@@ -690,7 +632,7 @@ end
 ---@field _slot_key string?
 ---@field _dedicated_panel boolean?
 ---@field _panel_managed boolean?
----@field _failed_writes table<any, table<string, table>>
+---@field _failed_slots table<table, boolean>
 ---@field _write_slots table<any, table<string, table>>
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
@@ -733,14 +675,16 @@ end
 
 local function seed_ui_fields(factory, node, initial)
   if factory._panel_managed and initial.applied_color == nil then return end
+  local fields = {}
   local function seed(field, setter, first, second, third, fourth, fifth)
     if first == nil then return end
-    factory._write_slots[node][field] = {
+    fields[field] = {
       revision = 0, clean = true, setter = setter,
       first = first, second = second, third = third, fourth = fourth, fifth = fifth,
+      node = node, field = field,
     }
   end
-  factory._write_slots[node] = {}
+  factory._write_slots[node] = fields
   local rgba = initial.applied_color or initial.color
   if rgba ~= nil and Color ~= nil then
     seed("Color", write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
@@ -761,61 +705,43 @@ local function seed_ui_fields(factory, node, initial)
   end
 end
 
----@param factory table
----@param node any
----@param parent_adapter table?
----@param initial table?
----@return table?
-local function wrap_eui_node(factory, node, parent_adapter, initial)
+local function new_node_adapter(factory, node, parent_adapter, initial, adapter_class)
   if node == nil then
     return nil
   end
   initial = initial or {}
   seed_ui_fields(factory, node, initial)
-  local adapter = setmetatable({
+  return setmetatable({
     _factory = factory,
     _node = node,
     _parent_adapter = parent_adapter,
-    _children = nil,
     _logical_x = 0,
     _logical_y = 0,
     _width = 0,
     _height = 0,
     _visible = initial.visible == true,
-    _stretch = nil,
-  }, EuiNodeAdapter)
-  attach_child(parent_adapter, adapter)
+  }, adapter_class)
+end
+
+local function wrap_eui_node(factory, node, parent_adapter, initial)
+  local adapter = new_node_adapter(factory, node, parent_adapter, initial, EuiNodeAdapter)
+  if adapter ~= nil then
+    attach_child(parent_adapter, adapter)
+  end
   return adapter
 end
 
----@param factory table
----@param node any
----@param parent_adapter table?
----@param stretch table?
----@param initial table?
----@return table?
 local function wrap_eui_button(factory, node, parent_adapter, stretch, initial)
-  if node == nil then
+  initial = initial or {}
+  local adapter = new_node_adapter(factory, node, parent_adapter, initial, EuiButtonAdapter)
+  if adapter == nil then
     return nil
   end
-  initial = initial or {}
-  seed_ui_fields(factory, node, initial)
-  local adapter = setmetatable({
-    _factory = factory,
-    _node = node,
-    _parent_adapter = parent_adapter,
-    _children = nil,
-    _logical_x = 0,
-    _logical_y = 0,
-    _width = 0,
-    _height = 0,
-    _visible = initial.visible == true,
-    _stretch = stretch,
-    _normal_rgba = copy_rgba(initial.normal_color),
-    _press_rgba = copy_rgba(initial.press_color),
-    _disable_rgba = copy_rgba(initial.disable_color),
-    _disabled = initial.disabled == true,
-  }, EuiButtonAdapter)
+  adapter._stretch = stretch
+  adapter._normal_rgba = copy_rgba(initial.normal_color)
+  adapter._press_rgba = copy_rgba(initial.press_color)
+  adapter._disable_rgba = copy_rgba(initial.disable_color)
+  adapter._disabled = initial.disabled == true
   attach_child(parent_adapter, adapter)
   return adapter
 end
@@ -839,130 +765,84 @@ function EuiUiFactory:_create_unit(unit_type, values)
   return retain(self._cleanups, dispose_node, node)
 end
 
-function EuiUiFactory:create_container(name, options)
-  if type(options) ~= "table" then
-    options = {}
-  end
-  local parent_node, parent_adapter = resolve_parent(self, options.parent)
-  local node = self:_create_unit("EUILayout", {
+local function base_eui_values(name, parent_node, z_order)
+  return {
     Name = name,
     Parent = parent_node,
     Anchor = Vector2.New(0, 0),
     Visible = false,
-    LocalZOrder = options.z_order or UiKit.Tokens.Z.HUD_BG,
-    Position = Vector2.New(0, 0),
-    Size = Vector2.New(0, 0),
-  })
-  return wrap_eui_node(self, node, parent_adapter, {
-    visible = false,
-    touch_enabled = false,
-    z_order = options.z_order or UiKit.Tokens.Z.HUD_BG,
-  })
-end
-
-function EuiUiFactory:create_label(name, options)
-  if type(options) ~= "table" then
-    options = {}
-  end
-  local parent_node, parent_adapter = resolve_parent(self, options.parent)
-  local text_color = to_engine_color({ 255, 255, 255, 255 })
-  local values = {
-    Name = name,
-    Parent = parent_node,
-    Anchor = Vector2.New(0, 0),
-    Text = options.text or "",
-    TextColor = text_color,
-    FontSize = options.font_size or 16,
-    Visible = false,
-    TouchEnabled = false,
-    SwallowTouchEnabled = false,
-    LocalZOrder = options.z_order or UiKit.Tokens.Z.MODAL_CONTENT,
+    LocalZOrder = z_order,
     Position = Vector2.New(0, 0),
     Size = Vector2.New(0, 0),
   }
-  local font = to_engine_font(options.bold)
-  if font ~= nil then
-    values.Font = font
+end
+
+local function set_optional(values, field, value)
+  if value ~= nil then
+    values[field] = value
   end
-  local align_h = to_engine_align_h(options.align_h)
-  if align_h ~= nil then
-    values.TextHorizontalAlignment = align_h
-  end
-  local align_v = to_engine_align_v(options.align_v)
-  if align_v ~= nil then
-    values.TextVerticalAlignment = align_v
-  end
+end
+
+function EuiUiFactory:create_container(name, options)
+  options = type(options) == "table" and options or {}
+  local parent_node, parent_adapter = resolve_parent(self, options.parent)
+  local z_order = options.z_order or UiKit.Tokens.Z.HUD_BG
+  local node = self:_create_unit("EUILayout", base_eui_values(name, parent_node, z_order))
+  return wrap_eui_node(self, node, parent_adapter, { z_order = z_order })
+end
+
+function EuiUiFactory:create_label(name, options)
+  options = type(options) == "table" and options or {}
+  local parent_node, parent_adapter = resolve_parent(self, options.parent)
+  local rgba = options.color or { 255, 255, 255, 255 }
+  local values = base_eui_values(name, parent_node, options.z_order or UiKit.Tokens.Z.MODAL_CONTENT)
+  values.Text = options.text or ""
+  values.TextColor = to_engine_color(rgba)
+  values.FontSize = options.font_size or 16
+  values.TouchEnabled = false
+  values.SwallowTouchEnabled = false
+  set_optional(values, "Font", to_engine_font(options.bold))
+  set_optional(values, "TextHorizontalAlignment", to_engine_align_h(options.align_h))
+  set_optional(values, "TextVerticalAlignment", to_engine_align_v(options.align_v))
   if options.color ~= nil then
-    local rgba = to_engine_color(options.color)
-    if rgba ~= nil then
-      values.TextColor = rgba
-    end
+    values.TextColor = to_engine_color(options.color) or values.TextColor
   end
   local node = self:_create_unit("EUITextLabel", values)
   return wrap_eui_node(self, node, parent_adapter, {
     text = values.Text,
     font_size = values.FontSize,
-    visible = false,
-    touch_enabled = false,
     z_order = values.LocalZOrder,
-    text_color = options.color or { 255, 255, 255, 255 },
+    text_color = rgba,
   })
 end
 
 function EuiUiFactory:create_image(name, options)
-  if type(options) ~= "table" then
-    options = {}
-  end
+  options = type(options) == "table" and options or {}
   local parent_node, parent_adapter = resolve_parent(self, options.parent)
   local touch_enabled = options.touch_enabled == true
-  local swallow_touch = touch_enabled and (options.swallow_touch ~= false)
-  local values = {
-    Name = name,
-    Parent = parent_node,
-    Anchor = Vector2.New(0, 0),
-    Image = options.image or "",
-    Visible = false,
-    TouchEnabled = touch_enabled,
-    SwallowTouchEnabled = swallow_touch,
-    LocalZOrder = options.z_order or UiKit.Tokens.Z.MODAL_CONTENT,
-    Position = Vector2.New(0, 0),
-    Size = Vector2.New(0, 0),
-  }
+  local values = base_eui_values(name, parent_node, options.z_order or UiKit.Tokens.Z.MODAL_CONTENT)
+  values.Image = options.image or ""
+  values.TouchEnabled = touch_enabled
+  values.SwallowTouchEnabled = touch_enabled and (options.swallow_touch ~= false)
   if options.color ~= nil then
-    local rgba = to_engine_color(options.color)
-    if rgba ~= nil then
-      values.Color = rgba
-    end
+    values.Color = to_engine_color(options.color)
   end
   if type(options.opacity) == "number" then
     values.Opacity = options.opacity
   end
-  if type(options.z_order) == "number" then
-    values.LocalZOrder = options.z_order
-  end
   if type(options.stretch) == "table" then
     values.StretchAreaPercentEnabled = false
   end
-  local node = self:_create_unit("EUIImage", values)
-  local adapter = wrap_eui_node(self, node, parent_adapter, {
+  local adapter = wrap_eui_node(self, self:_create_unit("EUIImage", values), parent_adapter, {
     image = values.Image,
-    visible = false,
     touch_enabled = touch_enabled,
     z_order = values.LocalZOrder,
     opacity = options.opacity,
-    color = options.color,
+    color = values.Color ~= nil and options.color or nil,
   })
-  if adapter == nil then
-    return nil
+  if adapter ~= nil then
+    adapter._stretch = options.stretch
   end
-  if type(options.stretch) == "table" and node ~= nil then
-    node.StretchAreaPercentEnabled = false
-  end
-  if touch_enabled and node ~= nil then
-    node.TouchEnabled = true
-    node.SwallowTouchEnabled = swallow_touch
-  end
-  adapter._stretch = options.stretch
   return adapter
 end
 
@@ -978,8 +858,8 @@ function EuiUiFactory:_stop_panel_writes()
   if self._session ~= nil then
     self._session.ui_retries[self] = nil
   end
-  for node in pairs(self._failed_writes) do
-    self._failed_writes[node] = nil
+  for slot in pairs(self._failed_slots) do
+    self._failed_slots[slot] = nil
   end
 end
 
@@ -1021,7 +901,7 @@ function EuiUiFactory:_for_panel()
     _session = self._session,
     _slot_key = self._slot_key,
     _dedicated_panel = true,
-    _failed_writes = {},
+    _failed_slots = {},
     _write_slots = {},
   }, EuiUiFactory)
   return retain(self._cleanups, EuiUiFactory.dispose, panel_factory)
@@ -1442,9 +1322,7 @@ function WorldRenderFactory:create(descriptor)
 end
 
 function EuiUiFactory:create_button(name, options)
-  if type(options) ~= "table" then
-    options = {}
-  end
+  options = type(options) == "table" and options or {}
   local tokens = UiKit.Tokens
   local parent_node, parent_adapter = resolve_parent(self, options.parent)
   local image = options.image or tokens.ASSET.ROUND_RECT
@@ -1457,34 +1335,19 @@ function EuiUiFactory:create_button(name, options)
   local press_rgba = options.press_color or options.color or tokens.COLOR.BTN_BLUE_PRESS
   local disable_rgba = options.disable_color or tokens.COLOR.BTN_DISABLED
   local applied_rgba = is_disabled and disable_rgba or normal_rgba
-  local values = {
-    Name = name,
-    Parent = parent_node,
-    Anchor = Vector2.New(0, 0),
-    Image = image,
-    Color = to_engine_color(applied_rgba),
-    TouchEnabled = not is_disabled,
-    SwallowTouchEnabled = true,
-    Visible = false,
-    LocalZOrder = options.z_order or tokens.Z.MODAL_CONTENT,
-    Position = Vector2.New(0, 0),
-    Size = Vector2.New(0, 0),
-  }
+  local z_order = options.z_order or tokens.Z.MODAL_CONTENT
+  local values = base_eui_values(name, parent_node, z_order)
+  values.Image = image
+  values.Color = to_engine_color(applied_rgba)
+  values.TouchEnabled = not is_disabled
+  values.SwallowTouchEnabled = true
   if type(stretch) == "table" then
     values.StretchAreaPercentEnabled = false
   end
-  local node = self:_create_unit("EUIImage", values)
-  if node ~= nil then
-    node.TouchEnabled = not is_disabled
-    node.SwallowTouchEnabled = true
-    if type(stretch) == "table" then
-      node.StretchAreaPercentEnabled = false
-    end
-  end
-  local adapter = wrap_eui_button(self, node, parent_adapter, stretch, {
+  local adapter = wrap_eui_button(self, self:_create_unit("EUIImage", values), parent_adapter, stretch, {
     visible = false,
     touch_enabled = not is_disabled,
-    z_order = values.LocalZOrder,
+    z_order = z_order,
     disabled = is_disabled,
     normal_color = normal_rgba,
     press_color = press_rgba,
@@ -1504,7 +1367,7 @@ function EuiUiFactory:create_button(name, options)
     font_size = options.font_size or tokens.FONT_SIZE.BUTTON,
     align_h = "center",
     align_v = "center",
-    z_order = options.z_order or tokens.Z.MODAL_CONTENT,
+    z_order = z_order,
   })
   if label ~= nil then
     label._fill_parent = true
@@ -1521,10 +1384,7 @@ local function read_local_eui_manager(players)
     return nil
   end
   local player_gui = local_player.PlayerGui
-  if player_gui == nil then
-    return nil
-  end
-  return player_gui.EuiManager
+  return player_gui ~= nil and player_gui.EuiManager or nil
 end
 
 local function read_local_user_id(players)
@@ -1541,10 +1401,7 @@ local function resolve_eui_manager()
     return nil
   end
   local ok, manager = pcall(read_local_eui_manager, players)
-  if not ok then
-    return nil
-  end
-  return manager
+  return ok and manager or nil
 end
 
 local function get_ui_root(manager)
@@ -1795,12 +1652,14 @@ end
 
 local function cancel_joystick_hide(session)
   local factory, joystick = session.joystick_factory, session.joystick
-  local pending = factory ~= nil and joystick ~= nil and factory._failed_writes[joystick]
-  if pending and pending.Visible ~= nil and pending.Visible.first == false then
-    pending.Visible = nil
+  if factory == nil or joystick == nil then
+    return
   end
-  if pending and pending.TouchEnabled ~= nil and pending.TouchEnabled.first == false then
-    pending.TouchEnabled = nil
+  for slot in pairs(factory._failed_slots) do
+    if slot.node == joystick and slot.first == false
+      and (slot.field == "Visible" or slot.field == "TouchEnabled") then
+      clear_failed_slot(factory, slot)
+    end
   end
 end
 
@@ -2024,8 +1883,8 @@ local function create_joystick(session, factory)
   local moved_connection = began_connection ~= nil and factory:connect(joystick.OnTouchMoved, function(touch)
     local origin_x = session.joystick_origin_x
     local origin_y = session.joystick_origin_y
-    if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD or session.release_capture:now()
-      or origin_x == nil or origin_y == nil then
+    if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD
+      or session.release_capture:now() or origin_x == nil or origin_y == nil then
       return
     end
     if session.joystick_touch_id ~= nil and touch ~= nil and touch.TouchID ~= session.joystick_touch_id then
@@ -2100,9 +1959,6 @@ local function create_skill_button(session, factory)
   if button == nil then
     return nil
   end
-  button:set_text("无技能")
-  button:set_disabled(true)
-  button:set_visible(false)
   local click_conn = button:on_click(function()
     local held_skill = session.held_skill:now()
     if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD
@@ -2136,10 +1992,6 @@ local function create_leaderboard_toggle(session, factory)
   if button == nil then
     return nil
   end
-  button:set_text("榜单")
-  button:set_font_size(tokens.FONT_SIZE.BUTTON)
-  button:set_disabled(false)
-  button:set_visible(false)
   local click_conn = button:on_click(function()
     local mode = session.active_ui_mode
     if active_session ~= session or session.leaderboard_panel == nil
@@ -2329,8 +2181,8 @@ local function modal_hide_pending(session, mode)
   end
   for factory in pairs(session.ui_retries) do
     if factory._slot_key ~= nil and UI_SLOT_MODE[factory._slot_key] ~= mode then
-      for _, pending in pairs(factory._failed_writes) do
-        if pending.Visible ~= nil and pending.Visible.first == false then
+      for slot in pairs(factory._failed_slots) do
+        if slot.field == "Visible" and slot.first == false then
           return true
         end
       end
@@ -2375,7 +2227,7 @@ local function reconcile_panel_mode(session, mode, skill, release_capture, retry
   local factory = session.joystick_factory
   if retry_joystick and factory ~= nil and session.joystick_visible == (mode == MODE_HUD) then
     retry_factory_fields(factory)
-    if next(factory._failed_writes) == nil then
+    if next(factory._failed_slots) == nil then
       session.ui_retries[factory] = nil
     end
   end
@@ -2390,7 +2242,7 @@ local function drive_control(session)
   if active_session == session then
     session.channel:drain(assert(session.consume))
     local factory = session.joystick_factory
-    if factory ~= nil and session.ui_retries[factory] and next(factory._failed_writes) ~= nil then
+    if factory ~= nil and session.ui_retries[factory] and next(factory._failed_slots) ~= nil then
       session.joystick_retry_revision:set(session.joystick_retry_revision:now() + 1)
     end
     if session.hud_panel ~= nil then session.hud_panel:_request_projection_retry() end
@@ -2810,7 +2662,7 @@ local function new_ui_factory(world, parent, width, height, auto_session)
     _layout = { width = width, height = height },
     _cleanups = {},
     _session = auto_session,
-    _failed_writes = {},
+    _failed_slots = {},
     _write_slots = {},
   }, EuiUiFactory)
 end
@@ -2965,7 +2817,8 @@ local function create_panel(parent, create)
     end
     if session == nil or active_session == session then
       layout_and_sync_panel(panel, session, factory._layout.width, factory._layout.height)
-      if next(factory._failed_writes) ~= nil or (panel._projection_clean ~= nil and not panel:_projection_clean()) then
+      if next(factory._failed_slots) ~= nil
+        or (panel._projection_clean ~= nil and not panel:_projection_clean()) then
         error("panel_sync_failed", 0)
       end
     end
@@ -2988,20 +2841,15 @@ local function create_panel(parent, create)
   return result
 end
 
-function Bootstrap.create_hud(parent)
-  return create_panel(parent, create_hud)
-end
-
-function Bootstrap.create_color_panel(parent)
-  return create_panel(parent, create_color_panel)
-end
-
-function Bootstrap.create_leaderboard_panel(parent)
-  return create_panel(parent, create_leaderboard_panel)
-end
-
-function Bootstrap.create_revive_panel(parent)
-  return create_panel(parent, create_revive_panel)
+for name, create in pairs({
+  create_hud = create_hud,
+  create_color_panel = create_color_panel,
+  create_leaderboard_panel = create_leaderboard_panel,
+  create_revive_panel = create_revive_panel,
+}) do
+  Bootstrap[name] = function(parent)
+    return create_panel(parent, create)
+  end
 end
 
 -- 世界占位渲染工厂入口：只有本宿主适配层可以接触 World/Vector3/Color3 等引擎全局。
