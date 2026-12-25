@@ -338,8 +338,7 @@ local function settle_head_on_head(grid, snakes, capacity, tick)
 end
 
 ---@param state SimulationState
----@param events SnakeEventQueue?
-function Collision.step(state, events)
+function Collision.step(state)
   local tick = state.tick
   local snakes = state.snakes
   local capacity = state.snake_capacity
@@ -419,7 +418,6 @@ function Collision.step(state, events)
       end
     end
   end
-  Collision.settle_deaths(state, events)
 end
 
 ---@param state SimulationState
