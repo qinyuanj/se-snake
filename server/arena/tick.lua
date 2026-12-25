@@ -32,8 +32,8 @@ local function step_entity_settlement(state, _commands, events, _tick)
   DisguiseMine.resolve_triggers(state, events)
 end
 
-local function step_collision_kill(state, _commands, events, _tick)
-  Collision.step(state, events)
+local function step_collision_kill(state, _commands, _events, _tick)
+  Collision.step(state)
 end
 
 local function step_death_drop(state, _commands, events, _tick)
