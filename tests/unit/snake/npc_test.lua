@@ -531,6 +531,121 @@ describe("server.arena 公开门面：NPC 数量档位与生命周期", function
       error(err, 2)
     end
   end)
+
+  it("空场、选色入场、首次补位、阵亡回补、离场退场与重进全过程的 NPC 行为与随机轨迹保持确定性一致", function()
+    local function run_lifecycle()
+      local sim = Core.Simulation.new({ seed = FIXED_SEED })
+      local encoder = Protocol.SnapshotEncoder.new()
+      local wires = {}
+      local all_events = {}
+      local refill_deaths = 0
+      local leaving_deaths = 0
+      local checkpoints = {}
+
+      local function record(tick, observer_account)
+        local wire = assert(sim:write_snapshot_wire(tick, observer_account, encoder))
+        wires[tick] = wire
+        local events = sim:drain_events()
+        all_events[tick] = events
+        for i = 1, #events do
+          local event = events[i]
+          if event.event_type == Protocol.EVENT_TYPES.DEATH and event.account_id == nil then
+            if tick >= 8 and tick <= 130 then
+              refill_deaths = refill_deaths + 1
+            elseif tick >= 131 and tick <= 190 then
+              leaving_deaths = leaving_deaths + 1
+            end
+          end
+        end
+        return sim:snapshot()
+      end
+
+      -- 1. 空场阶段：无真人、无 NPC。
+      for tick = 1, 5 do
+        assert.are.equal(tick, sim:step())
+        local snap = record(tick, nil)
+        assert.are.equal(0, #snap.snakes)
+      end
+
+      -- 2. 仅 ENTER_ROOM 处于选色等待态：仍不生成 NPC。
+      assert.is_true(sim:submit("cycle-p1", enter_message(1, "cycle-p1:enter"), 6))
+      assert.are.equal(6, sim:step())
+      local snap6 = record(6, "cycle-p1")
+      local alive6, active6, leaving6 = npc_partition(snap6)
+      assert.are.same({ 0, 0, 0 }, { alive6, active6, leaving6 })
+
+      -- 3. SelectColor 选色入场并首次补位 50 条 NPC。
+      assert.is_true(sim:submit("cycle-p1", select_color_message(2, "cycle-p1:color", 3), 7))
+      assert.are.equal(7, sim:step())
+      local snap7 = record(7, "cycle-p1")
+      local alive7, active7, leaving7 = npc_partition(snap7)
+      assert.are.same({ 50, 50, 0 }, { alive7, active7, leaving7 })
+
+      -- 4. 保护期后自然阵亡并持续回补至目标 50 条。
+      for tick = 8, 130 do
+        assert.are.equal(tick, sim:step())
+        record(tick, "cycle-p1")
+      end
+      checkpoints.t130 = { npc_partition(sim:snapshot()) }
+
+      -- 5. 真人离场：幸存 NPC 全部转为待退场，阵亡后不再回补。
+      assert.is_true(sim:leave("cycle-p1"))
+      for tick = 131, 190 do
+        assert.are.equal(tick, sim:step())
+        record(tick, nil)
+      end
+      checkpoints.t190 = { npc_partition(sim:snapshot()) }
+
+      -- 6. 真人重进选色：再次按缺口补足至 50 条并继续稳定运行。
+      assert.is_true(sim:submit("cycle-p1", enter_message(3, "cycle-p1:reenter"), 191))
+      assert.is_true(sim:submit("cycle-p1", select_color_message(4, "cycle-p1:recolor", 7), 191))
+      for tick = 191, 220 do
+        assert.are.equal(tick, sim:step())
+        record(tick, "cycle-p1")
+      end
+      local snap220 = sim:snapshot()
+      checkpoints.t220 = { npc_partition(snap220) }
+
+      local npcs220 = snakes_of_kind(snap220, Protocol.ENTITY_KINDS.NPC)
+      return {
+        wires = wires,
+        events = all_events,
+        refill_deaths = refill_deaths,
+        leaving_deaths = leaving_deaths,
+        checkpoints = checkpoints,
+        first_npc = npcs220[1],
+        last_npc = npcs220[#npcs220],
+      }
+    end
+
+    local run_a = run_lifecycle()
+    local run_b = run_lifecycle()
+
+    -- 双同种子实例 220 拍快照线格式与事件流逐拍完全一致。
+    assert.are.same(run_a.wires, run_b.wires)
+    assert.are.same(run_a.events, run_b.events)
+
+    -- 基线固定种子确定性轨迹核对（与按需延迟建网前一致）。
+    assert.are.equal(4, run_a.refill_deaths)
+    assert.are.equal(10, run_a.leaving_deaths)
+    assert.are.same({ 50, 50, 0 }, run_a.checkpoints.t130)
+    assert.are.same({ 40, 0, 40 }, run_a.checkpoints.t190)
+    assert.are.same({ 50, 18, 32 }, run_a.checkpoints.t220)
+    assert.are.equal(52, run_a.first_npc.entity_id)
+    assert.are.equal(3, run_a.first_npc.color_index)
+    assert.are.equal(15, run_a.first_npc.score)
+    assert.is_near(57.171893, run_a.first_npc.x_m, 1e-5)
+    assert.is_near(-9.561399, run_a.first_npc.y_m, 1e-5)
+    assert.is_near(-0.649932, run_a.first_npc.heading_rad, 1e-5)
+    assert.is_true(run_a.first_npc.leaving)
+    assert.are.equal(77, run_a.last_npc.entity_id)
+    assert.are.equal(10, run_a.last_npc.color_index)
+    assert.are.equal(13, run_a.last_npc.score)
+    assert.is_near(49.856516, run_a.last_npc.x_m, 1e-5)
+    assert.is_near(90.309915, run_a.last_npc.y_m, 1e-5)
+    assert.is_near(-0.976621, run_a.last_npc.heading_rad, 1e-5)
+    assert.is_true(run_a.last_npc.leaving)
+  end)
 end)
 
 describe("server.arena.collision：放置物随阵亡与离房的生命周期", function()
