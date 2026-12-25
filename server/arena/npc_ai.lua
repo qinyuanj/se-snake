@@ -471,9 +471,6 @@ local function steer_toward(snake, target)
 end
 
 local function step_snake(state, snake, events, tick, grid)
-  if snake == nil or not snake.in_use or snake.kind ~= NPC_KIND then
-    return
-  end
   local held_skill = snake.held_skill
   if held_skill ~= nil and IMMEDIATE_SKILLS[held_skill] then
     Skills.cast(state, snake, held_skill, events, tick + 1)
@@ -514,9 +511,7 @@ end
 local function run_npcs(state, events, only_pending)
   local snakes = state.snakes
   local tick = state.tick
-  local grid = SpatialGrid.ensure(state)
-  SpatialGrid.rebuild_snakes(grid, state)
-  SpatialGrid.rebuild_pickups(grid, state)
+  local grid = nil
   for i = 1, state.snake_capacity do
     local snake = snakes[i]
     if snake ~= nil
@@ -524,6 +519,11 @@ local function run_npcs(state, events, only_pending)
       and snake.kind == NPC_KIND
       and (not only_pending or (snake.ai_next_decision_tick or 0) == 0)
     then
+      if grid == nil then
+        grid = SpatialGrid.ensure(state)
+        SpatialGrid.rebuild_snakes(grid, state)
+        SpatialGrid.rebuild_pickups(grid, state)
+      end
       step_snake(state, snake, events, tick, grid)
     end
   end

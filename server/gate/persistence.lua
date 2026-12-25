@@ -26,16 +26,17 @@ local STATUS = {
   LOAD_FAILED = "load_failed",
 }
 
-local UPGRADE_LIMITS = {
-  { key = Protocol.UPGRADES.SNAKE_BODY, max = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS },
-  { key = Protocol.UPGRADES.SPEED, max = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS },
-  { key = Protocol.UPGRADES.SIZE, max = Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS },
-  { key = Protocol.UPGRADES.MAGNET, max = Config.PERMANENT_UPGRADES.MAGNET.MAX_LEVELS },
-  {
-    key = Protocol.UPGRADES.REVIVE_TIME_CARD,
-    max = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.MAX_LEVELS,
-  },
-}
+---@type { key: string, max: integer }[]
+local UPGRADE_LIMITS = {}
+for key, spec in pairs(Config.PERMANENT_UPGRADES) do
+  UPGRADE_LIMITS[#UPGRADE_LIMITS + 1] = {
+    key = key,
+    max = spec.MAX_LEVELS,
+  }
+end
+table.sort(UPGRADE_LIMITS, function(left, right)
+  return left.key < right.key
+end)
 
 local COUNT_FIELDS = {
   "gold_beans",
@@ -294,18 +295,17 @@ local function to_account_context(record)
   if record == nil then
     return nil
   end
-  local levels = record.permanent_levels or new_default_levels()
+  local levels = record.permanent_levels
+  local permanent_levels = {}
+  for i = 1, #UPGRADE_LIMITS do
+    local key = UPGRADE_LIMITS[i].key
+    permanent_levels[key] = (levels ~= nil and levels[key]) or 0
+  end
   return {
     gold_beans = record.gold_beans,
     paradise_coins = record.paradise_coins,
     lifetime_revive_count = record.lifetime_revive_count,
-    permanent_levels = {
-      SNAKE_BODY = levels.SNAKE_BODY or 0,
-      SPEED = levels.SPEED or 0,
-      SIZE = levels.SIZE or 0,
-      MAGNET = levels.MAGNET or 0,
-      REVIVE_TIME_CARD = levels.REVIVE_TIME_CARD or 0,
-    },
+    permanent_levels = permanent_levels,
   }
 end
 
