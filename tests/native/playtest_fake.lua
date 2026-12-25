@@ -350,14 +350,19 @@ function M.make(state)
       }
     end
     local modes = prod_state.revive_remaining <= 0 and { "free", "paradise_coin", "keep_revive" } or {}
+    local local_player = { entity_id = 101, account_id = "acc-local" }
+    if prod_state.mode == "ReviveWaiting" then
+      local_player.revive = {
+        remaining_ticks = prod_state.revive_remaining,
+        total_ticks = prod_state.revive_total,
+        death_x_m = 2,
+        death_y_m = 3,
+        available_modes = modes,
+      }
+    end
     local view_table = {
       local_entity_id = prod_state.has_snake and 101 or nil, snakes = snakes,
-      local_player = { entity_id = 101, account_id = "acc-local", revive = {
-        remaining_ticks = prod_state.revive_remaining, total_ticks = prod_state.revive_total,
-        available_modes = modes,
-      } },
-      revive_waiting = prod_state.mode == "ReviveWaiting"
-        and { { entity_id = 101, account_id = "acc-local", death_x_m = 2, death_y_m = 3 } } or {},
+      local_player = local_player,
     }
     return setmetatable(view_table, {
       __index = function(_, key)

@@ -314,7 +314,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     wait_until_revive_waiting(fake, player)
     local snapshots = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     local dead_snap = assert(Protocol.decode(snapshots[#snapshots].payload))
-    assert.are.equal(1, #dead_snap.revive_waiting)
+    assert.is_not_nil(dead_snap.local_player.revive)
 
     send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
       request_id = "host-buy-1",

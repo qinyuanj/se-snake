@@ -150,12 +150,14 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.equal(Protocol.PICKUP_POOLS.DROP, drop.pool)
     assert.is_near(target_before.segments[1].x_m, drop.x_m, EPSILON)
     assert.is_near(target_before.segments[1].y_m, drop.y_m, EPSILON)
-    assert.are.equal(1, #snapshot.revive_waiting)
-    assert.are.equal("acc-target", snapshot.revive_waiting[1].account_id)
-    assert.are.equal(target_before.entity_id, snapshot.revive_waiting[1].entity_id)
+    local target_player = sim:snapshot("acc-target").local_player
+    assert.is_not_nil(target_player)
+    assert.are.equal("acc-target", target_player.account_id)
+    assert.are.equal(target_before.entity_id, target_player.entity_id)
+    assert.is_not_nil(target_player.revive)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE,
-      snapshot.revive_waiting[1].remaining_ticks
+      target_player.revive.remaining_ticks
     )
 
     local events = sim:drain_events()
@@ -236,7 +238,10 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.is_not_nil(find_snake(snapshot, "acc-behind"))
     assert.are.same({}, drop_pickups(snapshot))
     assert.are.equal(1, #snapshot.effects)
-    assert.are.same({}, snapshot.revive_waiting)
+    assert.is_nil(sim:snapshot("acc-caster").local_player.revive)
+    assert.is_nil(sim:snapshot("acc-wide").local_player.revive)
+    assert.is_nil(sim:snapshot("acc-far").local_player.revive)
+    assert.is_nil(sim:snapshot("acc-behind").local_player.revive)
     local events = sim:drain_events()
     assert.are.equal(1, #events)
     assert.are.equal(Protocol.EVENT_TYPES.SKILL_CAST, events[1].event_type)
@@ -280,7 +285,8 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.is_nil(target.held_skill)
     assert.are.equal(11, target.score)
     assert.are.equal(1, #target.segments)
-    assert.are.same({}, snapshot.revive_waiting)
+    assert.is_nil(sim:snapshot("acc-caster").local_player.revive)
+    assert.is_nil(sim:snapshot("acc-target").local_player.revive)
 
     local drops = drop_pickups(snapshot)
     assert.are.equal(2, #drops)
@@ -368,11 +374,13 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     local snapshot = sim:snapshot()
     assert.is_not_nil(find_snake(snapshot, "acc-caster"))
     assert.is_nil(find_snake(snapshot, "acc-target"))
-    assert.are.equal(1, #snapshot.revive_waiting)
-    assert.are.equal("acc-target", snapshot.revive_waiting[1].account_id)
+    local target_player = sim:snapshot("acc-target").local_player
+    assert.is_not_nil(target_player)
+    assert.are.equal("acc-target", target_player.account_id)
+    assert.is_not_nil(target_player.revive)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE,
-      snapshot.revive_waiting[1].remaining_ticks
+      target_player.revive.remaining_ticks
     )
 
     local drops = drop_pickups(snapshot)
@@ -552,7 +560,9 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.equal(30, body_guard.score)
     assert.are.equal(3, #body_guard.segments)
     assert.are.equal(1, #drop_pickups(snapshot))
-    assert.are.equal(1, #snapshot.revive_waiting)
+    assert.is_nil(sim:snapshot("acc-target").local_player.revive)
+    assert.is_nil(sim:snapshot("acc-body-guard").local_player.revive)
+    assert.is_not_nil(sim:snapshot("acc-control").local_player.revive)
     assert.are.equal(1, #snapshot.effects)
 
     local events = sim:drain_events()
@@ -629,7 +639,9 @@ describe("server.arena 公开门面：Scalpel 手术刀", function()
     assert.are.equal(3, #body_prot.segments)
     assert.is_true(target.buffs.protection_ticks > 0)
     assert.are.equal(1, #drop_pickups(snapshot))
-    assert.are.equal(1, #snapshot.revive_waiting)
+    assert.is_nil(sim:snapshot("acc-target").local_player.revive)
+    assert.is_nil(sim:snapshot("acc-body-prot").local_player.revive)
+    assert.is_not_nil(sim:snapshot("acc-control").local_player.revive)
     assert.are.equal(1, #snapshot.effects)
 
     local events = sim:drain_events()
@@ -895,7 +907,7 @@ describe("R1保级：手术刀切段致死的保级复活积分真源", function
     submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.SCALPEL, cast_tick)
     assert.are.equal(cast_tick, sim:step())
     assert.is_nil(find_snake(sim:snapshot(), "acc-target"))
-    assert.are.equal(1, #sim:snapshot().revive_waiting)
+    assert.is_not_nil(sim:snapshot("acc-target").local_player.revive)
     sim:drain_events()
 
     local revive_tick = cast_tick + 1

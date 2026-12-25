@@ -11,7 +11,6 @@ local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
-local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local FORWARD_ARC_COS = math.cos(math.rad(Config.ABSORPTION.FORWARD_ARC_DEG / 2))
 local MAX_HEAD_RADIUS_M = Config.ATTRIBUTES.SIZE.TEMP_MAX_DIAMETER_M / 2
 local MAX_MAGNET_RADIUS_M = Config.ATTRIBUTES.MAGNET.TEMP_MAX_RADIUS_M
@@ -126,11 +125,8 @@ local function apply_pickup(snake, pickup_kind, tick)
     return 0, nil
   end
   local score_delta = food.SCORE
-  snake.score = snake.score + score_delta
+  snake.score = Formulas.clampLiveScore(snake.score + score_delta)
   local segment_count = Formulas.segmentsFromScore(snake.score)
-  if segment_count > MAX_SEGMENTS then
-    segment_count = MAX_SEGMENTS
-  end
   snake.segment_count = segment_count
   if snake.segment_x_m == nil or snake.segment_y_m == nil then
     snake.segment_x_m = snake.segment_x_m or {}

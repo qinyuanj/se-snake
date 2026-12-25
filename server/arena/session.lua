@@ -149,7 +149,7 @@ function Session.choose_revive(state, account_id, mode)
       Formulas.initialScore(new_body_levels) - Formulas.initialScore(old_body_levels)
     )) or 0
     restore = {
-      score = math.min(Protocol.LIMITS.MAX_SCORE, preserved.score + body_score_delta),
+      score = Formulas.clampLiveScore(preserved.score + body_score_delta),
       speed_pickup_count = preserved.speed_pickup_count,
       size_pickup_count = preserved.size_pickup_count,
       magnet_pickup_count = preserved.magnet_pickup_count,

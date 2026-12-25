@@ -38,6 +38,31 @@ describe("common.arena_rules 公开门面：Config 只读与基础战场配置",
     assert.is_false(metaOk)
   end)
 
+  it("Config 的 pairs 迭代 state 不泄漏底表引用且不可篡改", function()
+    local pairs_ok, iter_fn, state, first_key = pcall(pairs, Kernel.Config.EVENTS)
+    assert.is_true(pairs_ok)
+    assert.is_function(iter_fn)
+    assert.is_nil(state)
+
+    local key, value = iter_fn(nil, first_key)
+    assert.are.equal("GM", key)
+    assert.are.equal("Snake_GM", value)
+
+    local write_ok = pcall(function()
+      state.GM = "Hacked"
+    end)
+    assert.is_false(write_ok)
+    assert.are.equal("Snake_GM", Kernel.Config.EVENTS.GM)
+
+    local count = 0
+    for key_name, item in pairs(Kernel.Config.SCORE) do
+      count = count + 1
+      assert.is_truthy(type(key_name) == "string")
+      assert.is_number(item)
+    end
+    assert.are.equal(5, count)
+  end)
+
   it("Arena / 战场尺寸为 200 m × 200 m", function()
     assert.are.equal(200, Kernel.Config.ARENA.WIDTH_M)
     assert.are.equal(200, Kernel.Config.ARENA.HEIGHT_M)

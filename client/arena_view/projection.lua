@@ -64,7 +64,6 @@ function Projection:_refresh(delta_seconds)
   view.pickups = sample.pickups
   view.local_entity_id = sample.local_entity_id
   view.local_player = sample.local_player
-  view.revive_waiting = sample.revive_waiting
 
   ---@type table?
   local local_snake = nil

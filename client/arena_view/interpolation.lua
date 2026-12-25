@@ -6,25 +6,23 @@ local ReadOnly = require("client.arena_view.read_only")
 local Config = Kernel.Config
 local TWO_PI = math.pi * 2
 local TICK_RATE = Config.TICK_RATE
-local EMPTY = ReadOnly.wrap({})
 
 ---@class ClientArenaInterpolationBuffer
 ---@field _local_account_id string?
----@field _prev table?
----@field _curr table?
+---@field _local_entity_id integer?
+---@field _local_player table
+---@field _local_player_present boolean
+---@field _prev ClientArenaInterpolationSlot?
+---@field _curr ClientArenaInterpolationSlot?
 ---@field _render_tick number?
 ---@field _sample_backing table
 ---@field _sample_view table
 ---@field _snakes_backing table
 ---@field _pickups_backing table
----@field _revive_backing table
 ---@field _out_snakes table[]
 ---@field _out_pickups table[]
----@field _out_revive table[]
----@field _out_local_player table
 ---@field _out_snake_count integer
 ---@field _out_pickup_count integer
----@field _out_revive_count integer
 local Interpolation = {}
 Interpolation.__index = Interpolation
 
@@ -115,11 +113,6 @@ local function new_local_player_record()
   return record
 end
 
-local function new_revive_waiting_record()
-  local backing = {}
-  return { backing = backing, view = ReadOnly.wrap(backing) }
-end
-
 local function write_snake_record(record, source)
   local backing = record.backing
   backing.entity_id = source.entity_id
@@ -172,6 +165,47 @@ local function write_pickup_record(record, source)
   backing.cooldown_ticks = source.cooldown_ticks
 end
 
+local function clear_local_shop(record)
+  record.backing.shop = nil
+  for i = 1, #UPGRADE_KEYS do
+    local dst_item = record.shop_item_backings[UPGRADE_KEYS[i]]
+    dst_item.level = nil
+    dst_item.max_level = nil
+    dst_item.price_gold_beans = nil
+    dst_item.at_max_level = nil
+    dst_item.unavailable = nil
+  end
+end
+
+local function clear_local_revive(record)
+  record.backing.revive = nil
+  local revive_backing = record.revive_backing
+  revive_backing.death_x_m = nil
+  revive_backing.death_y_m = nil
+  revive_backing.remaining_ticks = nil
+  revive_backing.total_ticks = nil
+  revive_backing.available_modes = nil
+  for i = 1, record.mode_count do
+    record.modes_backing[i] = nil
+  end
+  record.mode_count = 0
+end
+
+local function clear_local_player(record)
+  local backing = record.backing
+  backing.entity_id = nil
+  backing.account_id = nil
+  backing.gold_beans = nil
+  backing.paradise_coins = nil
+  backing.lifetime_revive_count = nil
+  backing.session_revive_count = nil
+  for i = 1, #UPGRADE_KEYS do
+    record.upgrades_backing[UPGRADE_KEYS[i]] = nil
+  end
+  clear_local_shop(record)
+  clear_local_revive(record)
+end
+
 local function write_local_player(record, source)
   local backing = record.backing
   backing.entity_id = source.entity_id
@@ -197,15 +231,18 @@ local function write_local_player(record, source)
       dst_item.max_level = src_item.max_level
       dst_item.price_gold_beans = src_item.price_gold_beans
       dst_item.at_max_level = src_item.at_max_level
+      dst_item.unavailable = src_item.unavailable == true
     end
     backing.shop = record.shop
   else
-    backing.shop = nil
+    clear_local_shop(record)
   end
 
   local revive = source.revive
   if revive ~= nil then
     local revive_backing = record.revive_backing
+    revive_backing.death_x_m = revive.death_x_m
+    revive_backing.death_y_m = revive.death_y_m
     revive_backing.remaining_ticks = revive.remaining_ticks
     revive_backing.total_ticks = revive.total_ticks
     local modes = revive.available_modes
@@ -220,87 +257,11 @@ local function write_local_player(record, source)
     revive_backing.available_modes = record.modes
     backing.revive = record.revive
   else
-    backing.revive = nil
-    record.revive_backing.remaining_ticks = nil
-    record.revive_backing.total_ticks = nil
-    record.revive_backing.available_modes = nil
-    for i = 1, record.mode_count do
-      record.modes_backing[i] = nil
-    end
-    record.mode_count = 0
+    clear_local_revive(record)
   end
-end
-
-local function copy_local_player_record(destination, source)
-  local target = destination.backing
-  local origin = source.backing
-  target.entity_id = origin.entity_id
-  target.account_id = origin.account_id
-  target.gold_beans = origin.gold_beans
-  target.paradise_coins = origin.paradise_coins
-  target.lifetime_revive_count = origin.lifetime_revive_count
-  target.session_revive_count = origin.session_revive_count
-
-  for i = 1, #UPGRADE_KEYS do
-    local key = UPGRADE_KEYS[i]
-    destination.upgrades_backing[key] = source.upgrades_backing[key]
-  end
-
-  if origin.shop ~= nil then
-    for i = 1, #UPGRADE_KEYS do
-      local key = UPGRADE_KEYS[i]
-      local src_item = source.shop_item_backings[key]
-      local dst_item = destination.shop_item_backings[key]
-      dst_item.level = src_item.level
-      dst_item.max_level = src_item.max_level
-      dst_item.price_gold_beans = src_item.price_gold_beans
-      dst_item.at_max_level = src_item.at_max_level
-    end
-    target.shop = destination.shop
-  else
-    target.shop = nil
-  end
-
-  local source_revive = origin.revive
-  if source_revive ~= nil then
-    local revive_backing = destination.revive_backing
-    revive_backing.remaining_ticks = source.revive_backing.remaining_ticks
-    revive_backing.total_ticks = source.revive_backing.total_ticks
-    local mode_count = source.mode_count
-    for i = 1, mode_count do
-      destination.modes_backing[i] = source.modes_backing[i]
-    end
-    for i = mode_count + 1, destination.mode_count do
-      destination.modes_backing[i] = nil
-    end
-    destination.mode_count = mode_count
-    revive_backing.available_modes = destination.modes
-    target.revive = destination.revive
-  else
-    target.revive = nil
-    destination.revive_backing.remaining_ticks = nil
-    destination.revive_backing.total_ticks = nil
-    destination.revive_backing.available_modes = nil
-    for i = 1, destination.mode_count do
-      destination.modes_backing[i] = nil
-    end
-    destination.mode_count = 0
-  end
-end
-
-local function write_revive_waiting_record(record, source)
-  local backing = record.backing
-  backing.entity_id = source.entity_id
-  backing.account_id = source.account_id
-  backing.remaining_ticks = source.remaining_ticks
-  backing.total_ticks = source.total_ticks
-  backing.session_revive_count = source.session_revive_count
-  backing.death_x_m = source.death_x_m
-  backing.death_y_m = source.death_y_m
 end
 
 ---@class ClientArenaInterpolationSlot
----@field local_account_id string?
 ---@field tick integer
 ---@field seq integer
 ---@field snake_count integer
@@ -309,19 +270,12 @@ end
 ---@field pickup_count integer
 ---@field pickups table[]
 ---@field pickup_by_id table<any, table>
----@field revive_count integer
----@field revive_waiting table[]
----@field local_entity_id integer?
----@field local_player table
----@field local_player_present boolean
 local Slot = {}
 Slot.__index = Slot
 
----@param local_account_id string?
 ---@return ClientArenaInterpolationSlot
-function Slot.new(local_account_id)
+function Slot.new()
   return setmetatable({
-    local_account_id = local_account_id,
     tick = nil,
     seq = nil,
     snake_count = 0,
@@ -330,33 +284,7 @@ function Slot.new(local_account_id)
     pickup_count = 0,
     pickups = {},
     pickup_by_id = {},
-    revive_count = 0,
-    revive_waiting = {},
-    local_entity_id = nil,
-    local_player = new_local_player_record(),
-    local_player_present = false,
   }, Slot)
-end
-
----@param slot ClientArenaInterpolationSlot
-local function update_slot_local_entity_id(slot)
-  local local_entity_id = nil
-  if slot.local_player_present then
-    local_entity_id = slot.local_player.backing.entity_id
-  end
-  if local_entity_id == nil and slot.local_account_id ~= nil then
-    for i = 1, slot.snake_count do
-      local snake = slot.snakes[i]
-      if snake ~= nil then
-        local backing = snake.backing
-        if backing.account_id == slot.local_account_id then
-          local_entity_id = backing.entity_id
-          break
-        end
-      end
-    end
-  end
-  slot.local_entity_id = local_entity_id
 end
 
 ---@param message table
@@ -371,9 +299,6 @@ function Slot:write_snapshot(message)
   end
   self.snake_count = 0
   self.pickup_count = 0
-  self.revive_count = 0
-  self.local_player_present = false
-  self.local_player.backing.revive = nil
 
   local snakes = message.snakes
   for i = 1, #snakes do
@@ -400,26 +325,33 @@ function Slot:write_snapshot(message)
     self.pickup_by_id[source.entity_id] = record
     self.pickup_count = i
   end
+end
 
-  local revive_waiting = message.revive_waiting or EMPTY
-  for i = 1, #revive_waiting do
-    local source = revive_waiting[i]
-    local record = self.revive_waiting[i]
-    if record == nil then
-      record = new_revive_waiting_record()
-      self.revive_waiting[i] = record
+---@param self ClientArenaInterpolationBuffer
+local function update_local_entity_id(self)
+  local current = self._curr
+  if current == nil then
+    self._local_entity_id = nil
+    return
+  end
+  local local_entity_id = nil
+  if self._local_player_present then
+    local_entity_id = self._local_player.backing.entity_id
+  end
+  local local_account_id = self._local_account_id
+  if local_entity_id == nil and local_account_id ~= nil then
+    for i = 1, current.snake_count do
+      local snake = current.snakes[i]
+      if snake ~= nil then
+        local backing = snake.backing
+        if backing.account_id == local_account_id then
+          local_entity_id = backing.entity_id
+          break
+        end
+      end
     end
-    write_revive_waiting_record(record, source)
-    self.revive_count = i
   end
-
-  local local_player = message.local_player
-  if local_player ~= nil then
-    self.local_player_present = true
-    write_local_player(self.local_player, local_player)
-  end
-
-  update_slot_local_entity_id(self)
+  self._local_entity_id = local_entity_id
 end
 
 local function write_interpolated_snake(destination, current, previous, alpha)
@@ -498,12 +430,13 @@ function Interpolation.new(options)
   local sample_backing = {}
   local snakes_backing = {}
   local pickups_backing = {}
-  local revive_backing = {}
   sample_backing.snakes = ReadOnly.wrap(snakes_backing)
   sample_backing.pickups = ReadOnly.wrap(pickups_backing)
-  sample_backing.revive_waiting = ReadOnly.wrap(revive_backing)
   return setmetatable({
     _local_account_id = options.local_account_id,
+    _local_entity_id = nil,
+    _local_player = new_local_player_record(),
+    _local_player_present = false,
     _prev = nil,
     _curr = nil,
     _render_tick = nil,
@@ -511,14 +444,10 @@ function Interpolation.new(options)
     _sample_view = ReadOnly.wrap(sample_backing),
     _snakes_backing = snakes_backing,
     _pickups_backing = pickups_backing,
-    _revive_backing = revive_backing,
     _out_snakes = {},
     _out_pickups = {},
-    _out_revive = {},
-    _out_local_player = new_local_player_record(),
     _out_snake_count = 0,
     _out_pickup_count = 0,
-    _out_revive_count = 0,
   }, Interpolation)
 end
 
@@ -527,27 +456,40 @@ end
 function Interpolation:push(message)
   local current = self._curr
   if current == nil then
-    local first = Slot.new(self._local_account_id)
+    local first = Slot.new()
     first:write_snapshot(message)
     self._curr = first
     self._render_tick = message.tick
-    return
+  else
+    local target = self._prev
+    if target == nil then
+      target = Slot.new()
+    end
+    target:write_snapshot(message)
+    self._prev = current
+    self._curr = target
+    local render_tick = self._render_tick
+    if render_tick == nil or render_tick < current.tick then
+      render_tick = current.tick
+    elseif render_tick > target.tick then
+      render_tick = target.tick
+    end
+    self._render_tick = render_tick
   end
 
-  local target = self._prev
-  if target == nil then
-    target = Slot.new(self._local_account_id)
+  local local_player = message.local_player
+  if local_player ~= nil then
+    self._local_player_present = true
+    write_local_player(self._local_player, local_player)
+    self._sample_backing.local_player = self._local_player.view
+  else
+    if self._local_player_present then
+      clear_local_player(self._local_player)
+    end
+    self._local_player_present = false
+    self._sample_backing.local_player = nil
   end
-  target:write_snapshot(message)
-  self._prev = current
-  self._curr = target
-  local render_tick = self._render_tick
-  if render_tick == nil or render_tick < current.tick then
-    render_tick = current.tick
-  elseif render_tick > target.tick then
-    render_tick = target.tick
-  end
-  self._render_tick = render_tick
+  update_local_entity_id(self)
 end
 
 ---@param delta_seconds number
@@ -577,14 +519,7 @@ end
 ---@param account_id string?
 function Interpolation:set_local_account_id(account_id)
   self._local_account_id = account_id
-  if self._prev ~= nil then
-    self._prev.local_account_id = account_id
-    update_slot_local_entity_id(self._prev)
-  end
-  if self._curr ~= nil then
-    self._curr.local_account_id = account_id
-    update_slot_local_entity_id(self._curr)
-  end
+  update_local_entity_id(self)
 end
 
 ---@return table
@@ -603,12 +538,8 @@ function Interpolation:sample()
     for i = 1, self._out_pickup_count do
       self._pickups_backing[i] = nil
     end
-    for i = 1, self._out_revive_count do
-      self._revive_backing[i] = nil
-    end
     self._out_snake_count = 0
     self._out_pickup_count = 0
-    self._out_revive_count = 0
     return self._sample_view
   end
 
@@ -621,21 +552,28 @@ function Interpolation:sample()
   output.latest_tick = current.tick
   output.render_tick = render_tick
   output.alpha = alpha
-  output.local_entity_id = current.local_entity_id
+  output.local_entity_id = self._local_entity_id
+  if self._local_player_present then
+    output.local_player = self._local_player.view
+  else
+    output.local_player = nil
+  end
 
   for i = 1, current.snake_count do
     local current_snake = current.snakes[i]
-    local output_snake = self._out_snakes[i]
-    if output_snake == nil then
-      output_snake = new_snake_record()
-      self._out_snakes[i] = output_snake
+    if current_snake ~= nil then
+      local output_snake = self._out_snakes[i]
+      if output_snake == nil then
+        output_snake = new_snake_record()
+        self._out_snakes[i] = output_snake
+      end
+      local previous_snake = nil
+      if previous ~= nil then
+        previous_snake = previous.snake_by_id[current_snake.backing.entity_id]
+      end
+      write_interpolated_snake(output_snake, current_snake, previous_snake, alpha)
+      self._snakes_backing[i] = output_snake.view
     end
-    local previous_snake = nil
-    if previous ~= nil then
-      previous_snake = previous.snake_by_id[current_snake.backing.entity_id]
-    end
-    write_interpolated_snake(output_snake, current_snake, previous_snake, alpha)
-    self._snakes_backing[i] = output_snake.view
   end
   for i = current.snake_count + 1, self._out_snake_count do
     self._snakes_backing[i] = nil
@@ -644,43 +582,24 @@ function Interpolation:sample()
 
   for i = 1, current.pickup_count do
     local current_pickup = current.pickups[i]
-    local output_pickup = self._out_pickups[i]
-    if output_pickup == nil then
-      output_pickup = new_pickup_record()
-      self._out_pickups[i] = output_pickup
+    if current_pickup ~= nil then
+      local output_pickup = self._out_pickups[i]
+      if output_pickup == nil then
+        output_pickup = new_pickup_record()
+        self._out_pickups[i] = output_pickup
+      end
+      local previous_pickup = nil
+      if previous ~= nil then
+        previous_pickup = previous.pickup_by_id[current_pickup.backing.entity_id]
+      end
+      write_interpolated_pickup(output_pickup, current_pickup, previous_pickup, alpha)
+      self._pickups_backing[i] = output_pickup.view
     end
-    local previous_pickup = nil
-    if previous ~= nil then
-      previous_pickup = previous.pickup_by_id[current_pickup.backing.entity_id]
-    end
-    write_interpolated_pickup(output_pickup, current_pickup, previous_pickup, alpha)
-    self._pickups_backing[i] = output_pickup.view
   end
   for i = current.pickup_count + 1, self._out_pickup_count do
     self._pickups_backing[i] = nil
   end
   self._out_pickup_count = current.pickup_count
-
-  if current.local_player_present then
-    copy_local_player_record(self._out_local_player, current.local_player)
-    output.local_player = self._out_local_player.view
-  else
-    output.local_player = nil
-  end
-
-  for i = 1, current.revive_count do
-    local output_record = self._out_revive[i]
-    if output_record == nil then
-      output_record = new_revive_waiting_record()
-      self._out_revive[i] = output_record
-    end
-    write_revive_waiting_record(output_record, current.revive_waiting[i].backing)
-    self._revive_backing[i] = output_record.view
-  end
-  for i = current.revive_count + 1, self._out_revive_count do
-    self._revive_backing[i] = nil
-  end
-  self._out_revive_count = current.revive_count
 
   return self._sample_view
 end

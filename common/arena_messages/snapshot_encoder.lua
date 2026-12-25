@@ -10,17 +10,17 @@ local PICKUP_SCHEMA = assert(SNAPSHOT_SCHEMA.defs.pickups.spec.items)
 local PLACED_SCHEMA = assert(SNAPSHOT_SCHEMA.defs.placed.spec.items)
 local PROJECTILE_SCHEMA = assert(SNAPSHOT_SCHEMA.defs.projectiles.spec.items)
 local EFFECT_SCHEMA = assert(SNAPSHOT_SCHEMA.defs.effects.spec.items)
-local REVIVE_SCHEMA = assert(SNAPSHOT_SCHEMA.defs.revive_waiting.spec.items)
 local LOCAL_PLAYER_SCHEMA = assert(SNAPSHOT_SCHEMA.defs.local_player.spec)
 
 local SNAPSHOT_FIELD_ORDER = SNAPSHOT_SCHEMA.order
-if SNAPSHOT_FIELD_ORDER[1] ~= "tick"
+if #SNAPSHOT_FIELD_ORDER ~= 7
+  or SNAPSHOT_FIELD_ORDER[1] ~= "tick"
   or SNAPSHOT_FIELD_ORDER[2] ~= "snakes"
   or SNAPSHOT_FIELD_ORDER[3] ~= "pickups"
   or SNAPSHOT_FIELD_ORDER[4] ~= "placed"
   or SNAPSHOT_FIELD_ORDER[5] ~= "projectiles"
   or SNAPSHOT_FIELD_ORDER[6] ~= "effects"
-  or SNAPSHOT_FIELD_ORDER[7] ~= "revive_waiting"
+  or SNAPSHOT_FIELD_ORDER[7] ~= "local_player"
 then
   error("快照流式编码器要求固定字段顺序")
 end
@@ -303,7 +303,13 @@ local function new_local_player_row()
   for _, key in pairs(messages.UPGRADES) do
     shop[key] = new_item_row()
   end
-  local revive = { available_modes = {} }
+  local revive = {
+    remaining_ticks = 0,
+    total_ticks = 0,
+    death_x_m = 0,
+    death_y_m = 0,
+    available_modes = {},
+  }
   local row = {
     upgrades = {},
     shop = shop,
@@ -323,7 +329,6 @@ end
 ---@field placed_row table
 ---@field projectile_row table
 ---@field effect_row table
----@field revive_row table
 ---@field local_player_row table
 ---@field local_mode_count integer
 ---@field first_snake boolean
@@ -331,7 +336,6 @@ end
 ---@field first_placed boolean
 ---@field first_projectile boolean
 ---@field first_effect boolean
----@field first_revive boolean
 local Encoder = {}
 Encoder.__index = Encoder
 
@@ -353,7 +357,6 @@ function M.new()
     placed_row = {},
     projectile_row = {},
     effect_row = {},
-    revive_row = {},
     local_player_row = new_local_player_row(),
     local_mode_count = 0,
     first_snake = true,
@@ -361,7 +364,6 @@ function M.new()
     first_placed = true,
     first_projectile = true,
     first_effect = true,
-    first_revive = true,
   }, Encoder)
 end
 
@@ -372,7 +374,6 @@ function Encoder:begin(seq, tick)
   self.first_placed = true
   self.first_projectile = true
   self.first_effect = true
-  self.first_revive = true
   push(self, ENVELOPE_PREFIX)
   write_uint(self, constants.VERSION)
   push(self, ENVELOPE_MIDDLE)
@@ -459,22 +460,6 @@ end
 
 function Encoder:end_effects()
   push(self, RBRACKET)
-  push(self, COMMA)
-  push(self, KEY_TOKENS.revive_waiting)
-  push(self, LBRACKET)
-end
-
-function Encoder:add_revive_waiting()
-  if self.first_revive then
-    self.first_revive = false
-  else
-    push(self, COMMA)
-  end
-  serialize_value(self, REVIVE_SCHEMA, self.revive_row)
-end
-
-function Encoder:end_revive_waiting()
-  push(self, RBRACKET)
 end
 
 function Encoder:add_local_player()
@@ -483,7 +468,7 @@ function Encoder:add_local_player()
 end
 
 function Encoder:set_local_modes(modes, count)
-  local destination = self.local_player_row.revive.available_modes
+  local destination = self.local_player_row.revive_backing.available_modes
   for i = count + 1, self.local_mode_count do
     destination[i] = nil
   end

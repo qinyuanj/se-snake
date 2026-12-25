@@ -7,7 +7,7 @@ local Attributes = require("server.arena.attributes")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
-local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
+local MAX_SEGMENTS = assert(math.tointeger(Config.SCORE.MAX_SEGMENTS))
 local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
 local MIN_COLOR_INDEX = assert(math.tointeger(Protocol.LIMITS.MIN_COLOR_INDEX))
 local MAX_COLOR_INDEX = assert(math.tointeger(Config.PALETTE.COLOR_COUNT))
@@ -143,11 +143,7 @@ local function place_at_safe_point(state, snake, rng)
   snake.y_m = y_m
   snake.heading_rad = heading_rad
 
-  local segment_count = Formulas.segmentsFromScore(snake.score)
-  if segment_count > MAX_SEGMENTS then
-    segment_count = MAX_SEGMENTS
-  end
-  snake.segment_count = segment_count
+  snake.segment_count = Formulas.segmentsFromScore(snake.score)
   local segment_x_m = snake.segment_x_m
   local segment_y_m = snake.segment_y_m
   if segment_x_m == nil or segment_y_m == nil then
@@ -167,7 +163,7 @@ local function place_at_safe_point(state, snake, rng)
     snake.segment_y_m = segment_y_m
     snake.segment_grid_next = segment_grid_next
   end
-  for i = 1, segment_count do
+  for i = 1, snake.segment_count do
     segment_x_m[i] = snake.x_m - dir_x * spacing_m * i
     segment_y_m[i] = snake.y_m - dir_y * spacing_m * i
   end

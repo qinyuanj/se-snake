@@ -351,7 +351,15 @@ describe("R1事件：权威事件队列与广播分包不丢事件", function()
       assert.are.equal(3, sim:step())
       local events = sim:drain_events()
       local snapshot = sim:snapshot()
-      assert.are.equal(count, #snapshot.revive_waiting)
+      assert.are.same({}, snapshot.snakes)
+      local waiting_count = 0
+      for i = 1, count do
+        local player = sim:snapshot("acc-burst-" .. tostring(i)).local_player
+        if player ~= nil and player.revive ~= nil then
+          waiting_count = waiting_count + 1
+        end
+      end
+      assert.are.equal(count, waiting_count)
 
       local deaths, gm_events, drops = 0, 0, 0
       for i = 1, #events do

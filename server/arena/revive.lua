@@ -128,31 +128,6 @@ function Revive.remaining_ticks(state, session)
 end
 
 ---@param state SimulationState
----@return table[]
-function Revive.collect_waiting(state)
-  local result = {}
-  local count = 0
-  local order = state.session_order
-  for i = 1, #order do
-    local session = state.sessions[order[i]]
-    local waiting = session ~= nil and session.revive_waiting or nil
-    if waiting ~= nil then
-      count = count + 1
-      result[count] = {
-        entity_id = waiting.entity_id,
-        account_id = order[i],
-        remaining_ticks = Revive.remaining_ticks(state, session),
-        total_ticks = waiting.total_ticks,
-        session_revive_count = session.session_revive_count,
-        death_x_m = waiting.death_x_m,
-        death_y_m = waiting.death_y_m,
-      }
-    end
-  end
-  return result
-end
-
----@param state SimulationState
 ---@param account_id string
 ---@param session table?
 ---@return table?
@@ -186,6 +161,8 @@ function Revive.build_local_player(state, account_id, session)
     player.revive = {
       remaining_ticks = Revive.remaining_ticks(state, session),
       total_ticks = waiting.total_ticks,
+      death_x_m = waiting.death_x_m,
+      death_y_m = waiting.death_y_m,
       available_modes = Revive.available_modes(state),
     }
   end

@@ -12,7 +12,6 @@ local Events = require("server.arena.events")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
-local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local MAX_SCORE = Protocol.LIMITS.MAX_SCORE
 local TICK_RATE = Config.TICK_RATE
 
@@ -71,12 +70,9 @@ end
 ---@param score number
 ---@return integer
 local function apply_score(snake, score, tick)
-  local clamped = clamp_int(score, 0, MAX_SCORE)
+  local clamped = Formulas.clampLiveScore(clamp_int(score, 0, Config.SCORE.MAX_LIVE_SCORE))
   snake.score = clamped
   local segment_count = math.tointeger(Formulas.segmentsFromScore(clamped)) or 0
-  if segment_count > MAX_SEGMENTS then
-    segment_count = MAX_SEGMENTS
-  end
   snake.segment_count = segment_count
   Movement.sync_segments(snake, nil, tick)
   return clamped

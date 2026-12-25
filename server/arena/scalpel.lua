@@ -8,7 +8,6 @@ local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
-local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local SKILL_CONFIG = Config.SKILLS.Scalpel
 local LENGTH_M = SKILL_CONFIG.LENGTH_M
 local WIDTH_M = SKILL_CONFIG.WIDTH_M
@@ -80,14 +79,8 @@ local function cut_body(state, events, caster, victim, first_index, hit_x_m, hit
     DropPool.spawn_food10(state, events, x_m, y_m, victim.entity_id, 0, 0)
   end
   local previous_score = victim.score
-  victim.score = previous_score + score_delta
-  local remaining_segments = math.tointeger(Formulas.segmentsFromScore(victim.score)) or 0
-  if remaining_segments < 0 then
-    remaining_segments = 0
-  elseif remaining_segments > MAX_SEGMENTS then
-    remaining_segments = MAX_SEGMENTS
-  end
-  victim.segment_count = remaining_segments
+  victim.score = Formulas.clampLiveScore(previous_score + score_delta)
+  victim.segment_count = Formulas.segmentsFromScore(victim.score)
   return previous_score
 end
 

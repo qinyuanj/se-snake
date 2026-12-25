@@ -51,7 +51,6 @@ local function snapshot_message(seq, tick, snake)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
     local_player = {
       entity_id = 7,
       account_id = "acc-1",

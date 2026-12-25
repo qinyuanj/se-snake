@@ -130,7 +130,6 @@ function Snapshot.create(state, local_account_id)
     placed = placed,
     projectiles = state.projectiles:snapshot(),
     effects = state.effects:snapshot(),
-    revive_waiting = Revive.collect_waiting(state),
   }
   if local_account_id ~= nil then
     local session = state.sessions[local_account_id]
@@ -284,17 +283,6 @@ local function fill_effect_row(row, slot)
   row.remaining_ticks = slot.remaining_ticks
 end
 
-local function fill_revive_row(row, state, account_id, session)
-  local waiting = session.revive_waiting
-  row.entity_id = waiting.entity_id
-  row.account_id = account_id
-  row.remaining_ticks = Revive.remaining_ticks(state, session)
-  row.total_ticks = waiting.total_ticks
-  row.session_revive_count = session.session_revive_count or 0
-  row.death_x_m = waiting.death_x_m
-  row.death_y_m = waiting.death_y_m
-end
-
 local function fill_shop_item(item_row, level, max_level, price_gold_beans)
   item_row.level = level
   item_row.max_level = max_level
@@ -333,6 +321,8 @@ local function fill_local_player_row(encoder, state, account_id, session)
   if waiting ~= nil then
     revive_row.remaining_ticks = Revive.remaining_ticks(state, session)
     revive_row.total_ticks = waiting.total_ticks
+    revive_row.death_x_m = waiting.death_x_m
+    revive_row.death_y_m = waiting.death_y_m
     local modes = revive_row.available_modes
     local mode_count = Revive.fill_modes(state, modes)
     for i = mode_count + 1, encoder.local_mode_count do
@@ -475,17 +465,6 @@ function Snapshot.write_wire(state, seq, local_account_id, encoder)
     end
   end
   encoder:end_effects()
-
-  local order = state.session_order
-  for i = 1, #order do
-    local account_id = order[i]
-    local session = state.sessions[account_id]
-    if session ~= nil and session.revive_waiting ~= nil then
-      fill_revive_row(encoder.revive_row, state, account_id, session)
-      encoder:add_revive_waiting()
-    end
-  end
-  encoder:end_revive_waiting()
 
   if local_account_id ~= nil then
     local session = state.sessions[local_account_id]

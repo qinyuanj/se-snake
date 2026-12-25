@@ -48,7 +48,6 @@ local function make_snapshot(seq, tick, snakes, pickups, extra)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
   }
   if extra ~= nil then
     for key, value in pairs(extra) do
@@ -484,6 +483,7 @@ describe("client ArenaView 快照投影与相机行为", function()
   it("原样投影权威得分、复活与商城状态，不在本地结算结果", function()
     local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     local shop = make_shop()
+    local available_modes = { "free", "paradise_coin", "keep_revive" }
     local local_player = {
       entity_id = 7,
       account_id = "acc-1",
@@ -500,9 +500,11 @@ describe("client ArenaView 快照投影与相机行为", function()
       },
       shop = shop,
       revive = {
+        death_x_m = 1.25,
+        death_y_m = -2.5,
         remaining_ticks = 120,
         total_ticks = 240,
-        available_modes = { "free", "paradise_coin", "keep_revive" },
+        available_modes = available_modes,
       },
     }
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
@@ -519,20 +521,14 @@ describe("client ArenaView 快照投影与相机行为", function()
       }),
     }, {}, {
       local_player = local_player,
-      revive_waiting = {
-        {
-          entity_id = 9,
-          account_id = "acc-2",
-          remaining_ticks = 90,
-          total_ticks = 180,
-          session_revive_count = 0,
-          death_x_m = 1,
-          death_y_m = 2,
-        },
-      },
     })))
 
     local view = arena_view:view()
+    local first_local_player_view = view.local_player
+    assert.is_nil(view.revive_waiting)
+    for key in pairs(view) do
+      assert.are_not.equal("revive_waiting", key)
+    end
     assert.are.equal(3, view.snakes[1].score)
     assert.are.equal(4, #view.snakes[1].segments)
     assert.are.equal(7, view.local_player.entity_id)
@@ -542,6 +538,8 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(1, view.local_player.session_revive_count)
     assert.are.equal(1, view.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(5, view.local_player.upgrades.REVIVE_TIME_CARD)
+    assert.are.equal(1.25, view.local_player.revive.death_x_m)
+    assert.are.equal(-2.5, view.local_player.revive.death_y_m)
     assert.are.equal(120, view.local_player.revive.remaining_ticks)
     assert.are.equal(240, view.local_player.revive.total_ticks)
     assert.are.equal(3, #view.local_player.revive.available_modes)
@@ -550,16 +548,25 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(20, view.local_player.shop.SNAKE_BODY.max_level)
     assert.are.equal(5, view.local_player.shop.SNAKE_BODY.price_gold_beans)
     assert.is_false(view.local_player.shop.SNAKE_BODY.at_max_level)
+    assert.is_false(view.local_player.shop.SNAKE_BODY.unavailable)
     assert.is_true(view.local_player.shop.SPEED.at_max_level)
     assert.is_true(view.local_player.shop.REVIVE_TIME_CARD.at_max_level)
-    assert.are.equal(1, #view.revive_waiting)
-    assert.are.equal(90, view.revive_waiting[1].remaining_ticks)
 
     shop.SNAKE_BODY.level = 19
+    local_player.revive.death_x_m = 99
+    local_player.revive.death_y_m = -99
+    available_modes[1] = "keep_revive"
     assert.are.equal(2, view.local_player.shop.SNAKE_BODY.level)
+    assert.are.equal(1.25, view.local_player.revive.death_x_m)
+    assert.are.equal(-2.5, view.local_player.revive.death_y_m)
+    assert.are.equal("free", view.local_player.revive.available_modes[1])
 
     arena_view:advance(1)
     view = arena_view:view()
+    assert.are.equal(first_local_player_view, view.local_player)
+    assert.is_nil(view.revive_waiting)
+    assert.are.equal(1.25, view.local_player.revive.death_x_m)
+    assert.are.equal(-2.5, view.local_player.revive.death_y_m)
     assert.are.equal(120, view.local_player.revive.remaining_ticks)
     assert.are.equal(3, view.snakes[1].score)
     assert.are.equal(4, #view.snakes[1].segments)
@@ -575,10 +582,19 @@ describe("client ArenaView 快照投影与相机行为", function()
       view.local_player.revive.remaining_ticks = 1
     end)
     assert.has_error(function()
+      view.local_player.revive.death_x_m = 9
+    end)
+    assert.has_error(function()
+      view.local_player.revive.death_y_m = -9
+    end)
+    assert.has_error(function()
+      view.local_player.revive.available_modes[1] = "keep_revive"
+    end)
+    assert.has_error(function()
       view.local_player.shop.SNAKE_BODY.level = 9
     end)
     assert.has_error(function()
-      view.revive_waiting[1].remaining_ticks = 1
+      view.local_player.shop.SNAKE_BODY.unavailable = true
     end)
 
     local bad_shop_data = make_shop()
@@ -627,5 +643,85 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.is_nil(view.local_player.shop)
     assert.are.equal(10, view.snakes[1].score)
     assert.are.equal(1, #view.snakes[1].segments)
+  end)
+
+  it("商城 unavailable 在快照写入与帧推进中保持精确布尔值且与输入表隔离", function()
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+    local first_shop = make_shop()
+    first_shop.SPEED.at_max_level = false
+    first_shop.SPEED.level = 2
+    first_shop.SPEED.unavailable = true
+    local first_snapshot = make_snapshot(1, 10, {}, {}, {
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 50,
+        paradise_coins = 20,
+        lifetime_revive_count = 0,
+        session_revive_count = 0,
+        upgrades = {
+          SNAKE_BODY = 2,
+          SPEED = 2,
+          SIZE = 1,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 12,
+        },
+        shop = first_shop,
+        revive = {
+          death_x_m = -6.5,
+          death_y_m = 8.25,
+          remaining_ticks = 150,
+          total_ticks = 180,
+          available_modes = { "free" },
+        },
+      },
+    })
+
+    assert.is_true(arena_view:receive_message(first_snapshot))
+    local view = arena_view:view()
+    assert.is_true(view.local_player.shop.SPEED.unavailable)
+    assert.is_false(view.local_player.shop.SNAKE_BODY.unavailable)
+    assert.are.equal(-6.5, view.local_player.revive.death_x_m)
+    assert.are.equal(8.25, view.local_player.revive.death_y_m)
+
+    first_shop.SPEED.unavailable = false
+    first_snapshot.local_player.shop.SPEED.unavailable = false
+    assert.is_true(view.local_player.shop.SPEED.unavailable)
+
+    arena_view:advance(TICK_S)
+    assert.is_true(arena_view:view().local_player.shop.SPEED.unavailable)
+
+    local second_shop = make_shop()
+    second_shop.SPEED.at_max_level = false
+    second_shop.SPEED.level = 2
+    second_shop.SPEED.unavailable = false
+    assert.is_true(arena_view:receive_message(make_snapshot(2, 13, {}, {}, {
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 50,
+        paradise_coins = 20,
+        lifetime_revive_count = 0,
+        session_revive_count = 0,
+        upgrades = {
+          SNAKE_BODY = 2,
+          SPEED = 2,
+          SIZE = 1,
+          MAGNET = 0,
+          REVIVE_TIME_CARD = 12,
+        },
+        shop = second_shop,
+        revive = {
+          death_x_m = -6.5,
+          death_y_m = 8.25,
+          remaining_ticks = 147,
+          total_ticks = 180,
+          available_modes = { "free" },
+        },
+      },
+    })))
+    assert.is_false(arena_view:view().local_player.shop.SPEED.unavailable)
+    arena_view:advance(TICK_S)
+    assert.is_false(arena_view:view().local_player.shop.SPEED.unavailable)
   end)
 end)

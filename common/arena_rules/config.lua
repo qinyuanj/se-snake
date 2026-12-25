@@ -47,7 +47,9 @@ local function protectReadOnly(backing)
       return #backing
     end,
     __pairs = function()
-      return next, backing, nil
+      return function(_, key)
+        return next(backing, key)
+      end, nil, nil
     end,
     __metatable = false,
   })
@@ -97,6 +99,8 @@ local Config = buildReadOnly({
     INITIAL = SCORE_INITIAL,
     PER_SEGMENT = SCORE_PER_SEGMENT,
     MIN_ALIVE = 10,
+    MAX_SEGMENTS = 512,
+    MAX_LIVE_SCORE = 512 * SCORE_PER_SEGMENT + (SCORE_PER_SEGMENT - 1),
   },
   FOOD = {
     Food1 = { SCORE = 1 },

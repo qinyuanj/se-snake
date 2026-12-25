@@ -9,7 +9,7 @@ status: accepted
 ## 双轨架构：高频数据面直通，低频控制面手动响应式
 
 - **高频数据面保持零分配直通**：服务端 30 Hz 固定十阶段权威模拟、NPC 决策、空间网格与 10 Hz 流式裁剪快照编码，以及客户端 60 Hz 快照插值、逐实体渲染描述同步与相机目标更新，继续直接操作预分配缓冲与标量，不为逐实体建立 `State` / `Effect` / `Dock`，不在每拍或每帧无条件冲刷树。ADR-0002 的节拍、裁剪与热路径零新增分配基线不变。
-- **低频控制面使用手动驱动的 `SpokeTree`**：宿主会话生命周期、按账号或 UI 槽位托管的 `Dock`、面板模型派生的互斥显隐与低频购买/档案/榜单事务状态机，使用手动树（`SpokeTree.spawn_manual`）与响应式原语编排；宿主回调先完成数据面推进，仅在 `tree:has_pending()` 为真时于回调出口经宿主自有重入守卫收口一次冲刷，`fault` 由宿主显式观察并转为既有失败码或错误记录。
+- **低频控制面使用手动驱动的 `SpokeTree` 或显式串行队列**：宿主会话生命周期、按账号或 UI 槽位托管的 `Dock`、面板模型派生的互斥显隐与档案/榜单事务状态机，使用手动树（`SpokeTree.spawn_manual`）与响应式原语编排；宿主回调先完成数据面推进，仅在 `tree:has_pending()` 为真时于回调出口经宿主自有重入守卫收口一次冲刷，`fault` 由宿主显式观察并转为既有失败码或错误记录。低频购买事务（`server/gate/purchase.lua`）因同一账号严格串行且状态机由 `_pending`/`_processing`/`_retry` 表显式承载，改用每账号显式 FIFO 工作队列（`draining` 重入守卫 + 宿主会话卸载时 `on_cleanup` 清空）替代每账号一棵 `Epoch`/`Dock`/`Trigger` 子树，玩家会话归属仍由 `PurchasePlayerSession` `Epoch` 托管；若后续给 `purchase.lua` 引入新的响应式状态依赖，须重新评估恢复手动 `SpokeTree`。
 - **对外深模块接口不泄漏 Spoke**：`server/gate/api.lua` 与 `client/gate/api.lua` 等公开门面继续不导出 `SpokeTree`、`Epoch`、`State`、`Signal`、`Trigger` 或插件钩子；调用方与公开行为测试仍零 Spoke 认知。两端既有 `StaticScope` 公开导出已拆除，不随本 ADR 恢复。
 
 ## Spoke 导入白名单

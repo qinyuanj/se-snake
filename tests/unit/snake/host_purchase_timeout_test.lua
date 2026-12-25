@@ -239,7 +239,6 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     local failed_snap = assert(latest_snapshot_for(fake, player))
     assert.is_not_nil(failed_snap.local_player)
     assert.is_not_nil(failed_snap.local_player.revive)
-    assert.are.equal(1, #failed_snap.revive_waiting)
     assert.are.equal(initial_balance, failed_snap.local_player.gold_beans)
     assert.are.equal(0, failed_snap.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
@@ -262,7 +261,6 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     assert.are.equal(initial_balance, completed_snap.local_player.gold_beans)
     assert.are.equal(1, completed_snap.local_player.upgrades.SNAKE_BODY)
     assert.is_not_nil(completed_snap.local_player.revive)
-    assert.are.equal(1, #completed_snap.revive_waiting)
 
     -- 补完一次后 pending 已清除，不可再次补完或重复回执。
     local again_ok, again_err = ServerApp.Host.retry_pending_purchase("acc-1")
@@ -667,7 +665,6 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     assert.are.equal(1, snap_loaded.local_player.upgrades.REVIVE_TIME_CARD)
     assert.are.equal(expected_total, snap_loaded.local_player.revive.total_ticks,
       "load_account 同步减时卡等级后，核心当前复活总时长必须同步按新公式重算")
-    assert.are.equal(expected_total, snap_loaded.revive_waiting[1].total_ticks)
     assert.is_true(snap_loaded.local_player.revive.remaining_ticks > 0)
 
     local retry_ok, retry_status = ServerApp.Host.retry_pending_purchase("acc-1")

@@ -1,6 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local UiKit = require("client.arena_panels.api")
+local ArenaViewApi = require("client.arena_view.api")
 local Spoke = require("common.packages.spoke.api")
 local LayoutUtil = UiKit.LayoutUtil
 local Tokens = UiKit.Tokens
@@ -125,6 +126,8 @@ local function waiting_snapshot()
       SPEED = { level = 2, max_level = 30, price_gold_beans = 15, at_max_level = false },
     }),
     revive = {
+      death_x_m = 4.5,
+      death_y_m = -3.25,
       remaining_ticks = 180,
       total_ticks = 240,
       available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
@@ -1131,5 +1134,78 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     panel:Relayout(2402, 1080)
     assert.are.equal(initial_count, factory.create_count)
     assert.are.equal(bg, factory.nodes.revive_modal_bg)
+  end)
+
+  it("经 ArenaView 投影与插值推进传递 shop.unavailable 并驱动商城按钮禁用与恢复", function()
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+
+    local unavailable_shop = make_shop()
+    unavailable_shop.SPEED.unavailable = true
+    assert.is_true(arena_view:receive_message(Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+      tick = 100,
+      snakes = {},
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 50,
+        paradise_coins = 0,
+        lifetime_revive_count = 0,
+        session_revive_count = 0,
+        upgrades = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
+        shop = unavailable_shop,
+        revive = {
+          death_x_m = 3,
+          death_y_m = -4,
+          remaining_ticks = 180,
+          total_ticks = 240,
+          available_modes = { Protocol.REVIVE_MODES.FREE },
+        },
+      },
+    })))
+    arena_view:advance(1 / Kernel.Config.TICK_RATE)
+    panel:Update(arena_view:view())
+    local speed_button = factory.nodes.revive_shop_SPEED_button
+    assert_button_state(speed_button, false, Tokens.COLOR.BTN_BLUE, "下架加速按钮")
+    assert.are.equal("不可用", button_label(speed_button).Text)
+    assert.is_false(panel:begin_purchase(Protocol.UPGRADES.SPEED, "req-speed-off"))
+
+    local restored_shop = make_shop()
+    restored_shop.SPEED.unavailable = false
+    assert.is_true(arena_view:receive_message(Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 2, {
+      tick = 103,
+      snakes = {},
+      pickups = {},
+      placed = {},
+      projectiles = {},
+      effects = {},
+      local_player = {
+        entity_id = 7,
+        account_id = "acc-1",
+        gold_beans = 50,
+        paradise_coins = 0,
+        lifetime_revive_count = 0,
+        session_revive_count = 0,
+        upgrades = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
+        shop = restored_shop,
+        revive = {
+          death_x_m = 3,
+          death_y_m = -4,
+          remaining_ticks = 177,
+          total_ticks = 240,
+          available_modes = { Protocol.REVIVE_MODES.FREE },
+        },
+      },
+    })))
+    arena_view:advance(1 / Kernel.Config.TICK_RATE)
+    panel:Update(arena_view:view())
+    assert_button_state(speed_button, true, Tokens.COLOR.BTN_BLUE, "恢复上架加速按钮")
+    assert.are.equal("购买", button_label(speed_button).Text)
   end)
 end)

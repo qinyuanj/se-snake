@@ -805,8 +805,9 @@ describe("宿主快照广播定标行为", function()
       sim:step()
     end
     local waiting_full = sim:snapshot("acc-local")
-    assert.are.equal(1, #waiting_full.revive_waiting)
     assert.is_not_nil(waiting_full.local_player.revive)
+    assert.is_number(waiting_full.local_player.revive.death_x_m)
+    assert.is_number(waiting_full.local_player.revive.death_y_m)
     assert.is_not_nil(find_snake_by_account(waiting_full, "acc-near"))
     assert.is_not_nil(find_snake_by_account(waiting_full, "acc-far"))
 

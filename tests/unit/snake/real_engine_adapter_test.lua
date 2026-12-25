@@ -296,7 +296,7 @@ local function drive_until_revive_waiting(fake)
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
     local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     local snap = assert(Protocol.decode(out[#out].payload))
-    if #snap.revive_waiting == 1 then
+    if snap.local_player ~= nil and snap.local_player.revive ~= nil then
       return snap
     end
   end
@@ -414,7 +414,8 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.are.equal("loaded", ServerApp.Host.get_account_status("acc-1"))
 
     local first = enter_and_select(fake, 2)
-    assert.are.equal(1, #first.revive_waiting + 1)
+    assert.is_not_nil(first.local_player)
+    assert.is_nil(first.local_player.revive)
 
     local out_before_leave = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
     local count_before_leave = #out_before_leave
@@ -701,7 +702,7 @@ describe("真实引擎宿主接入与入口启动", function()
       fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
-      if #snap.revive_waiting == 0 and snap.local_player ~= nil and snap.local_player.revive == nil then
+      if snap.local_player ~= nil and snap.local_player.revive == nil then
         alive_snap = snap
         break
       end
@@ -753,7 +754,6 @@ describe("真实引擎宿主接入与入口启动", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
       local_player = {
         entity_id = 7,
         account_id = "acc-1",
@@ -772,7 +772,13 @@ describe("真实引擎宿主接入与入口启动", function()
     })
     if state == "revive" then
       snapshot.snakes = {}
-      snapshot.local_player.revive = { remaining_ticks = 90, total_ticks = 180, available_modes = { "free" } }
+      snapshot.local_player.revive = {
+        remaining_ticks = 90,
+        total_ticks = 180,
+        death_x_m = x_m,
+        death_y_m = y_m,
+        available_modes = { "free" },
+      }
     elseif state == "left" then
       snapshot.snakes = {}
       snapshot.local_player = nil
@@ -1128,7 +1134,6 @@ describe("真实引擎宿主接入与入口启动", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
       local_player = {
         entity_id = 7,
         account_id = "acc-1",
@@ -1244,7 +1249,6 @@ describe("真实引擎宿主接入与入口启动", function()
         placed = {},
         projectiles = {},
         effects = {},
-        revive_waiting = {},
         local_player = {
           entity_id = 7,
           account_id = "acc-1",
@@ -2524,7 +2528,6 @@ describe("真实引擎宿主接入与入口启动", function()
           placed = {},
           projectiles = {},
           effects = {},
-          revive_waiting = {},
           local_player = {
             entity_id = 7,
             account_id = "acc-1",

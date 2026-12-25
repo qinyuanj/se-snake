@@ -1428,9 +1428,6 @@ local function init_session(session, builder)
     show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
     arena = runtime,
     is_session_alive = alive,
-    flush = function()
-      flush_control(session)
-    end,
     send_receipt = function(fields)
       local receipt, err = Protocol.new_message(
         fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,

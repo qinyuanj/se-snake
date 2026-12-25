@@ -12,9 +12,9 @@ status: accepted
 
 - **模拟节拍保持 30 Hz**：`common/arena_rules/` 的 `Config.TICK_RATE = 30` 不变，`server/arena/tick.lua` 作为固定十阶段主循环的单一调度入口；不通过降低模拟频率换取带宽。
 - **快照广播降至 10 Hz**：`common/arena_messages/constants.lua` 新增 `Protocol.SNAPSHOT` 配置，单一真源为该文件，由 `common/arena_messages/protocol.lua` 暴露并计算 `INTERVAL_TICKS = TICK_RATE / BROADCAST_HZ = 3`；`server/gate/runtime.lua` 按 `tick % INTERVAL_TICKS == 0` 触发快照，而不是每 tick 发送。
-- **按本地蛇头 50 m 裁剪**：`CLIP_ENABLED = true`、`CLIP_RADIUS_M = 50`。广播路径 `server/arena/snapshot.lua` 的 `Snapshot.write_wire` 以本地玩家 **SnakeHead / 蛇头** 为圆心筛选实体；本地蛇始终保留，非本地蛇只要蛇头或任一 **SnakeSegment / 蛇身节** 落入半径内即保留，拾取物按中心点、放置物/飞行物/特效按中心点加自身半径判定。复活等待期间本地蛇已移除，改用 `revive_waiting` 保留的死亡坐标继续裁剪，避免整场实体进入客户端。客户端尚未出生且没有死亡坐标时退化为全量快照。宿主 `server/gate/host.lua` 在存在真人玩家时逐玩家生成裁剪快照并 `FireClient`，无真人玩家时才广播全量快照。
+- **按本地蛇头 50 m 裁剪**：`CLIP_ENABLED = true`、`CLIP_RADIUS_M = 50`。广播路径 `server/arena/snapshot.lua` 的 `Snapshot.write_wire` 以本地玩家 **SnakeHead / 蛇头** 为圆心筛选实体；本地蛇始终保留，非本地蛇只要蛇头或任一 **SnakeSegment / 蛇身节** 落入半径内即保留，拾取物按中心点、放置物/飞行物/特效按中心点加自身半径判定。复活等待期间本地蛇已移除，改用服务端 `session.revive_waiting` 保留的死亡坐标继续裁剪，避免整场实体进入客户端；快照只向本地玩家发送 `local_player.revive`（含死亡坐标），不再广播全员 `revive_waiting` 列表。客户端尚未出生且没有死亡坐标时退化为全量快照。宿主 `server/gate/host.lua` 在存在真人玩家时逐玩家生成裁剪快照并 `FireClient`，无真人玩家时才广播全量快照。
 - **坐标统一保留 3 位小数**：`POSITION_DECIMALS = 3`，由 `common/arena_messages/snapshot_encoder.lua` 的流式线格式编码器按定点数写出，避免无意义的浮点尾数扩大网络负载。
-- **协议版本升级为 2**：`Protocol.VERSION = 2`。快照节拍、裁剪语义与线格式精度属于双端协议行为变更，旧版本客户端必须经版本校验被拒绝；相关单元测试与宿主适配测试同步更新。
+- **协议版本**：初版快照定标将 `Protocol.VERSION` 升级为 `2`；后续移除全员 `revive_waiting` 广播数组并将复活信息收敛到 `local_player.revive` 后，线格式再次发生不兼容变更，`Protocol.VERSION` 升级为 `3`，旧版本客户端仍必须经版本校验被拒绝。
 - **热路径零新增临时分配的实现基线**：`Protocol.SnapshotEncoder` 与 `Snapshot.write_wire` 复用输出 token 缓冲、行记录与蛇身节数组，不再为每个实体创建整棵快照树；`server/arena/spatial_grid.lua` 以 10 m 均匀网格和预分配链表/候选缓冲承接碰撞、吸附、技能范围查询与 NPC 决策，所有 `step_*` 热路径不随实体数量新建临时表、拼接字符串或调用 `string.format`。
 
 ## 离线满员压测依据

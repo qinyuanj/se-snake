@@ -104,7 +104,6 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     local waiting = latest_snapshot_for(fake, player).local_player.revive
     fake:advance_time(waiting.remaining_ticks * FIXED_STEP_S)
     fake:advance_time(SNAPSHOT_STEP_S)
-    assert.are.equal(0, #latest_snapshot_for(fake, player).revive_waiting)
     assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
 
     local retry_ok, retry_reason = ServerApp.Host.retry_pending_purchase("acc-1")

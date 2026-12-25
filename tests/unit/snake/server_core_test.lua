@@ -155,7 +155,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.same({}, snap.placed)
     assert.are.same({}, snap.projectiles)
     assert.are.same({}, snap.effects)
-    assert.are.same({}, snap.revive_waiting)
+    assert.is_nil(sim:snapshot("acc-1").local_player.revive)
 
     local events = sim:drain_events()
     assert.are.same({
@@ -471,13 +471,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
       assert.are.equal(tick, sim:step())
     end
     sim:drain_events()
-    local waiting_entry = nil
-    for _, entry in ipairs(sim:snapshot().revive_waiting) do
-      if entry.account_id == "acc-1" then
-        waiting_entry = entry
-        break
-      end
-    end
+    local waiting_entry = sim:snapshot("acc-1").local_player.revive
     assert.is_not_nil(waiting_entry)
     for _ = 1, waiting_entry.remaining_ticks do
       sim:step()
@@ -700,9 +694,9 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     assert.are.equal(original_x, fresh.snakes[1].x_m)
 
     local snapshot_fields, snapshot_count = assert_read_only_pairs(snapshot)
-    assert.are.equal(7, snapshot_count)
+    assert.are.equal(6, snapshot_count)
     for _, field in ipairs({
-      "tick", "snakes", "pickups", "placed", "projectiles", "effects", "revive_waiting",
+      "tick", "snakes", "pickups", "placed", "projectiles", "effects",
     }) do
       assert.is_not_nil(snapshot_fields[field], "pairs 缺少快照字段: " .. field)
       assert.are.equal(snapshot[field], snapshot_fields[field])

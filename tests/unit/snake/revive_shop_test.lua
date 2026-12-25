@@ -66,21 +66,17 @@ local function step_many(sim, count)
   end
 end
 
-local function find_revive_waiting(snapshot, account_id)
-  for _, entry in ipairs(snapshot.revive_waiting) do
-    if entry.account_id == account_id then
-      return entry
-    end
-  end
-  return nil
+local function get_local_revive(sim, account_id)
+  local player = sim:snapshot(account_id).local_player
+  return player ~= nil and player.revive or nil
 end
 
 local function step_until_revive_ready(sim, account_id)
-  local waiting = find_revive_waiting(sim:snapshot(), account_id)
+  local waiting = get_local_revive(sim, account_id)
   assert.is_not_nil(waiting)
   step_many(sim, waiting.remaining_ticks)
-  local snapshot = sim:snapshot()
-  assert.is_nil(find_revive_waiting(snapshot, account_id))
+  local snapshot = sim:snapshot(account_id)
+  assert.is_nil(snapshot.local_player.revive)
   return snapshot.tick
 end
 
@@ -90,7 +86,7 @@ local function die_at_wall(sim, account_id)
   local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
   step_until_tick(sim, death_tick)
   sim:drain_events()
-  local waiting = find_revive_waiting(sim:snapshot(), account_id)
+  local waiting = get_local_revive(sim, account_id)
   assert.is_not_nil(waiting)
   return death_tick, dead_entity_id, waiting
 end
@@ -115,7 +111,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, player.upgrades.SNAKE_BODY)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
-      find_revive_waiting(waiting_snapshot, "acc-1").remaining_ticks
+      player.revive.remaining_ticks
     )
 
     local events = sim:drain_events()
@@ -249,9 +245,6 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, player.upgrades.REVIVE_TIME_CARD)
     assert.are.equal(expected_total_ticks, player.revive.total_ticks)
     assert.are.equal(remaining_before_purchase - reduction_ticks, player.revive.remaining_ticks)
-    local waiting = find_revive_waiting(snapshot, "acc-1")
-    assert.are.equal(expected_total_ticks, waiting.total_ticks)
-    assert.are.equal(remaining_before_purchase - reduction_ticks, waiting.remaining_ticks)
     assert.are.same({
       {
         event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
@@ -271,7 +264,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local next_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
     step_until_tick(sim, next_death_tick)
-    local next_waiting = find_revive_waiting(sim:snapshot(), "acc-1")
+    local next_waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(next_waiting)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE
@@ -299,7 +292,6 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local snapshot = sim:snapshot("acc-1")
     assert.is_nil(snapshot.local_player.revive)
-    assert.is_nil(find_revive_waiting(snapshot, "acc-1"))
     assert.are.equal(1, #snapshot.snakes)
     assert.are.equal(1, snapshot.local_player.session_revive_count)
     local events = sim:drain_events()
@@ -484,7 +476,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, poor_snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(
       initial_waiting.remaining_ticks - 1,
-      find_revive_waiting(poor_snapshot, "acc-1").remaining_ticks
+      poor_snapshot.local_player.revive.remaining_ticks
     )
     assert.are.same({
       {
@@ -524,7 +516,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
-      find_revive_waiting(snapshot, "acc-1").remaining_ticks
+      snapshot.local_player.revive.remaining_ticks
     )
     assert.are.same({
       {

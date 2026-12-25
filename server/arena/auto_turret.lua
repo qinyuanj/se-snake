@@ -27,7 +27,6 @@ local ATTACK_INTERVAL_HALF_TICKS = assert(math.tointeger(
 -- 0.25 s 在 30 Hz 下折合 7.5 tick，以 8/7 tick 整数交替等价调度，避免浮点累加。
 local SHORT_INTERVAL_TICKS = ATTACK_INTERVAL_HALF_TICKS // 2
 local LONG_INTERVAL_TICKS = SHORT_INTERVAL_TICKS + (ATTACK_INTERVAL_HALF_TICKS % 2)
-local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local GRID_COLS = SpatialGrid.GRID_COLS
 local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 
@@ -200,14 +199,9 @@ local function apply_hit(state, entity, events, victim, hit_x_m, hit_y_m)
     return false
   end
   local previous_score = victim.score
-  local score = previous_score - SCORE_DAMAGE
+  local score = Formulas.clampLiveScore(previous_score - SCORE_DAMAGE)
   victim.score = score
   local segment_count = Formulas.segmentsFromScore(score)
-  if segment_count > MAX_SEGMENTS then
-    segment_count = MAX_SEGMENTS
-  elseif segment_count < 0 then
-    segment_count = 0
-  end
   victim.segment_count = segment_count
   Movement.sync_segments(victim, nil, state.tick)
 

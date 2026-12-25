@@ -31,7 +31,6 @@ local function snapshot_message(seq, tick)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
   })
 end
 
@@ -139,7 +138,7 @@ describe("client.gate Bootstrap 消息通道", function()
     assert.are.equal(2, #messages)
     assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, messages[2].type)
 
-    local mismatched_wire = assert(snapshot_wire:gsub('"version":2', '"version":3', 1))
+    local mismatched_wire = assert(snapshot_wire:gsub('"version":3', '"version":2', 1))
     assert.are_not.equal(snapshot_wire, mismatched_wire)
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(mismatched_wire)
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients("not-json")
@@ -373,7 +372,7 @@ describe("双端宿主适配经 FakeHost 的最小链路", function()
     assert.are.equal(7, received[3].snakes[1].color_index)
     assert.is_true(#leaderboard_received >= 2, "选色确认后应收到人屠榜与复活榜自动推送")
 
-    local mismatched_wire = assert(valid_wire:gsub('"version":2', '"version":3', 1))
+    local mismatched_wire = assert(valid_wire:gsub('"version":3', '"version":2', 1))
     assert.are_not.equal(valid_wire, mismatched_wire)
     fake:remote(Protocol.CHANNELS.COMMAND):FireServer(mismatched_wire)
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)

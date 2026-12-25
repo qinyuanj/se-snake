@@ -306,7 +306,6 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
         placed = next_snapshot.placed,
         projectiles = next_snapshot.projectiles,
         effects = next_snapshot.effects,
-        revive_waiting = next_snapshot.revive_waiting,
       }
     ))))
   end)
@@ -722,8 +721,8 @@ describe("server.arena 公开门面：AutoTurret 自动炮台", function()
     local caster = find_snake(snapshot, "acc-caster")
     assert.is_not_nil(caster)
     assert.is_nil(find_snake(snapshot, "acc-victim"))
-    assert.are.equal(1, #snapshot.revive_waiting)
-    assert.are.equal("acc-victim", snapshot.revive_waiting[1].account_id)
+    assert.is_nil(sim:snapshot("acc-caster").local_player.revive)
+    assert.is_not_nil(sim:snapshot("acc-victim").local_player.revive)
     local turret = snapshot.placed[1]
     assert.is_not_nil(turret)
 
@@ -1176,7 +1175,7 @@ describe("R1保级：技能扣减致死后的保级复活积分真源", function
     submit_cast(sim, "acc-caster", 3, Protocol.SKILLS.AUTO_TURRET, cast_tick)
     step_to(sim, cast_tick)
     assert.is_nil(find_snake(sim:snapshot(), "acc-victim"))
-    assert.are.equal(1, #sim:snapshot().revive_waiting)
+    assert.is_not_nil(sim:snapshot("acc-victim").local_player.revive)
     sim:drain_events()
 
     local revive_tick = cast_tick + 1

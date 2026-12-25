@@ -380,16 +380,6 @@ local EFFECT_SCHEMA = schema.variant("kind", {
   }),
 })
 
-local REVIVE_WAITING_SCHEMA = schema.object({
-  field("entity_id", entity_id_spec()),
-  field("account_id", account_id_spec(), true),
-  field("remaining_ticks", ticks_spec()),
-  field("total_ticks", ticks_spec()),
-  field("session_revive_count", count_spec()),
-  field("death_x_m", coordinate_spec()),
-  field("death_y_m", coordinate_spec()),
-})
-
 local UPGRADES_STATE_SCHEMA = schema.object({
   field("SNAKE_BODY", level_spec()),
   field("SPEED", level_spec()),
@@ -417,6 +407,8 @@ local UPGRADE_SHOP_SCHEMA = schema.object({
 local LOCAL_REVIVE_SCHEMA = schema.object({
   field("remaining_ticks", ticks_spec()),
   field("total_ticks", ticks_spec()),
+  field("death_x_m", coordinate_spec()),
+  field("death_y_m", coordinate_spec()),
   field("available_modes", schema.array(REVIVE_MODE_ENUM, { max_items = 3 })),
 })
 
@@ -439,7 +431,6 @@ local SNAPSHOT_SCHEMA = schema.object({
   field("placed", schema.array(PLACED_SCHEMA, { max_items = LIMITS.MAX_PLACED })),
   field("projectiles", schema.array(PROJECTILE_SCHEMA, { max_items = LIMITS.MAX_PROJECTILES })),
   field("effects", schema.array(EFFECT_SCHEMA, { max_items = LIMITS.MAX_EFFECTS })),
-  field("revive_waiting", schema.array(REVIVE_WAITING_SCHEMA, { max_items = LIMITS.MAX_REVIVE_WAITING })),
   field("local_player", LOCAL_PLAYER_SCHEMA, true),
 })
 

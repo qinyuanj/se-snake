@@ -52,7 +52,6 @@ local function make_snapshot(seq, tick, snakes, effects)
     placed = {},
     projectiles = {},
     effects = effects or {},
-    revive_waiting = {},
   })
 end
 
@@ -638,6 +637,8 @@ describe("client ArenaView 宿主集成", function()
         REVIVE_TIME_CARD = 0,
       },
       revive = {
+        death_x_m = 12,
+        death_y_m = -8,
         remaining_ticks = 120,
         total_ticks = 240,
         available_modes = { Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.KEEP_REVIVE },
@@ -647,7 +648,7 @@ describe("client ArenaView 宿主集成", function()
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wire)
     assert.are.equal(60, ClientApp.Bootstrap.view().latest_tick)
 
-    local wrong_version_wire = assert(wire:gsub('"version":2', '"version":3', 1))
+    local wrong_version_wire = assert(wire:gsub('"version":3', '"version":2', 1))
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(wrong_version_wire)
     fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients("not-json")
     assert.are.equal(60, ClientApp.Bootstrap.view().latest_tick)
@@ -689,6 +690,9 @@ describe("client ArenaView 宿主集成", function()
     assert.are.equal(60, view.latest_tick)
     assert.are.equal(10, view.snakes[1].score)
     -- 指令发出后未收到新快照或回执前，权威倒计时、余额与永久等级不得被本地乐观改写。
+    assert.is_nil(view.revive_waiting)
+    assert.are.equal(12, view.local_player.revive.death_x_m)
+    assert.are.equal(-8, view.local_player.revive.death_y_m)
     assert.are.equal(120, view.local_player.revive.remaining_ticks)
     assert.are.equal(100, view.local_player.gold_beans)
     assert.are.equal(50, view.local_player.paradise_coins)
