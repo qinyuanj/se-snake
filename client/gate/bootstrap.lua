@@ -1922,12 +1922,6 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
       effect:d(session.modal_revision)
       finish_panel_mode(session, panel_mode:now())
     end))
-    local function dispatch(message)
-      session.channel:dispatch(message)
-    end
-    for _, pulse in ipairs(session.channel.triggers) do
-      builder:use(pulse:subscribe(dispatch))
-    end
     for _, channel_name in ipairs(SERVER_TO_CLIENT_CHANNELS) do
       local remote = mount_remote(channel_name)
       mount_connection(remote.OnClientEvent, function(payload)
@@ -1993,7 +1987,7 @@ local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
           end
         end)
       end
-      session.channel:publish(message)
+      Spoke.batch(session.channel.dispatch, session.channel, message)
     end
   end,
 })

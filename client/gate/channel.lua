@@ -1,20 +1,25 @@
 -- 客户端消息通道：统一校验进出站协议并分发解码后的消息，不访问引擎全局。
 local Protocol = require("common.arena_messages.api").Protocol
-local Spoke = require("common.packages.spoke.api")
 
 local channels = Protocol.CHANNELS
+local CHANNEL_GROUPS = {
+  [channels.SNAPSHOT] = "snapshot",
+  [channels.EVENT] = "event",
+  [channels.LEADERBOARD] = "leaderboard",
+  [channels.REVIVE] = "receipt",
+  [channels.SHOP] = "receipt",
+}
 
 ---@class ClientMessageListener
 ---@field dispose fun()
 
 ---@class ClientMessageChannel
 ---@field _listeners table<integer, fun(message: table)>
+---@field _listener_groups table<integer, string|false>
 ---@field _listener_order integer[]
 ---@field _next_listener_id integer
 ---@field _active_count integer
 ---@field _disposed boolean
----@field _pulses table<string, SpokeTrigger>
----@field triggers SpokeTrigger[]
 ---@field _pending table[]
 ---@field _head integer
 ---@field _tail integer
@@ -26,9 +31,11 @@ local function remove_listener(channel, id)
     return
   end
   channel._listeners[id] = nil
+  channel._listener_groups[id] = nil
   channel._active_count = channel._active_count - 1
   if channel._active_count == 0 then
     channel._listeners = {}
+    channel._listener_groups = {}
     channel._listener_order = {}
     channel._next_listener_id = 0
   end
@@ -36,24 +43,13 @@ end
 
 ---@return ClientMessageChannel
 function Channel.new()
-  local snapshot = Spoke.Trigger.new("SnapshotAccepted")
-  local event = Spoke.Trigger.new("DomainEvent")
-  local leaderboard = Spoke.Trigger.new("Leaderboard")
-  local receipt = Spoke.Trigger.new("Receipt")
   return setmetatable({
     _listeners = {},
+    _listener_groups = {},
     _listener_order = {},
     _next_listener_id = 0,
     _active_count = 0,
     _disposed = false,
-    _pulses = {
-      [channels.SNAPSHOT] = snapshot,
-      [channels.EVENT] = event,
-      [channels.LEADERBOARD] = leaderboard,
-      [channels.REVIVE] = receipt,
-      [channels.SHOP] = receipt,
-    },
-    triggers = { snapshot, event, leaderboard, receipt },
     _pending = {},
     _head = 1,
     _tail = 0,
@@ -72,15 +68,9 @@ function Channel:on_message(listener, channel_name)
   end
   self._next_listener_id = self._next_listener_id + 1
   local id = self._next_listener_id
+  self._listeners[id] = listener
   if channel_name ~= nil then
-    local pulse = self._pulses[channel_name]
-    self._listeners[id] = function(message)
-      if self._pulses[message.channel] == pulse then
-        listener(message)
-      end
-    end
-  else
-    self._listeners[id] = listener
+    self._listener_groups[id] = CHANNEL_GROUPS[channel_name] or false
   end
   self._listener_order[#self._listener_order + 1] = id
   self._active_count = self._active_count + 1
@@ -118,14 +108,6 @@ function Channel:receive_wire(wire, expected_channel)
 end
 
 ---@param message table
-function Channel:publish(message)
-  if self._disposed then
-    return
-  end
-  self._pulses[message.channel]:invoke(message)
-end
-
----@param message table
 function Channel:enqueue(message)
   self._tail = self._tail + 1
   self._pending[self._tail] = message
@@ -151,18 +133,27 @@ end
 
 ---@param message table
 function Channel:dispatch(message)
+  if self._disposed then
+    return
+  end
+  local message_group = CHANNEL_GROUPS[message.channel]
   local listeners = self._listeners
+  local groups = self._listener_groups
   local order = self._listener_order
   local count = #order
   for i = 1, count do
     if self._disposed then
       return
     end
+    local id = order[i]
     ---@type fun(message: table)?
-    local listener = listeners[order[i]]
+    local listener = listeners[id]
     if listener ~= nil then
-      ---@cast listener fun(...: any)
-      pcall(listener, message)
+      local target_group = groups[id]
+      if target_group == nil or (message_group ~= nil and target_group == message_group) then
+        ---@cast listener fun(...: any)
+        pcall(listener, message)
+      end
     end
   end
 end
@@ -203,6 +194,7 @@ function Channel:dispose()
   end
   self._disposed = true
   self._listeners = {}
+  self._listener_groups = {}
   self._listener_order = {}
   self._next_listener_id = 0
   self._active_count = 0
