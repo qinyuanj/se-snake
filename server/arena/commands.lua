@@ -279,7 +279,7 @@ function Commands.advance_auto_revives(state, events, tick)
     local account_id = order[i]
     local session = state.sessions[account_id]
     if session ~= nil
-      and session.status == Revive.STATUS_REVIVE_WAITING
+      and session.entity_id ~= nil
       and session.revive_waiting ~= nil
       and Revive.remaining_ticks(state, session) == 0
     then

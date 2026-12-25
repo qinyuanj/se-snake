@@ -1,7 +1,13 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("tests.support.server_gate_harness")
 local Core = require("server.arena.api")
+local Host = require("server.gate.api").Host
+local FakeHost = require("tests.support.fake_host")
 local FakeServices = require("tests.support.fake_services")
+local HostTestHelpers = require("tests.support.host_test_helpers")
+local PersistenceHelpers = require("tests.support.persistence_helpers")
+
+local goods_raw_id = ServerApp.GoodsCatalog.get_raw_id
 
 local function make_account_port(store)
   return {
@@ -209,15 +215,64 @@ describe("server.gate Persistence 持久化端口与重试", function()
     account_store.data["acc-legacy"] = {
       gold_beans = 42,
       lifetime_kill_count = 5,
-      permanent_levels = { SPEED = 3 },
+      permanent_levels = {
+        SPEED = 3,
+        LEGACY_UNKNOWN = 7,
+        DEPRECATED_TAG = "old",
+      },
     }
     local legacy_ok, legacy_record = persistence:load_account("acc-legacy")
     assert.is_true(legacy_ok)
     assert.are.equal(2, legacy_record.schema_version)
     assert.are.equal(42, legacy_record.gold_beans)
     assert.are.equal(5, legacy_record.lifetime_kill_count)
-    assert.are.equal(3, legacy_record.permanent_levels.SPEED)
-    assert.are.equal(0, legacy_record.permanent_levels.SNAKE_BODY)
+    assert.are.same({
+      SNAKE_BODY = 0,
+      SPEED = 3,
+      SIZE = 0,
+      MAGNET = 0,
+      REVIVE_TIME_CARD = 0,
+    }, legacy_record.permanent_levels)
+    assert.is_nil(legacy_record.permanent_levels.LEGACY_UNKNOWN)
+    assert.is_nil(legacy_record.permanent_levels.DEPRECATED_TAG)
+
+    local legacy_ctx = persistence:get_account_context("acc-legacy")
+    assert.are.same({
+      gold_beans = 42,
+      paradise_coins = 0,
+      lifetime_revive_count = 0,
+      permanent_levels = {
+        SNAKE_BODY = 0,
+        SPEED = 3,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 0,
+      },
+    }, legacy_ctx)
+    local sim = Core.Simulation.new()
+    local inject_ok, inject_err = sim:set_account_context("acc-legacy", legacy_ctx)
+    assert.is_true(inject_ok, tostring(inject_err))
+
+    local invalid_level_cases = {
+      { key = "acc-bad-body-max", levels = { SNAKE_BODY = 100 } },
+      { key = "acc-bad-card-max", levels = { REVIVE_TIME_CARD = 13 } },
+      { key = "acc-bad-negative", levels = { SPEED = -1 } },
+      { key = "acc-bad-float", levels = { SIZE = 1.5 } },
+      { key = "acc-bad-string", levels = { MAGNET = "2" } },
+    }
+    for _, case in ipairs(invalid_level_cases) do
+      account_store.data[case.key] = {
+        schema_version = ServerApp.Persistence.SCHEMA_VERSION,
+        gold_beans = 10,
+        permanent_levels = case.levels,
+      }
+      local bad_ok, bad_record, bad_err = persistence:load_account(case.key)
+      assert.is_false(bad_ok, case.key)
+      assert.is_nil(bad_record)
+      assert.are.equal("invalid_field:permanent_levels", bad_err)
+      assert.are.equal("load_failed", persistence:get_status(case.key))
+      assert.are.equal(10, account_store.data[case.key].gold_beans)
+    end
   end)
 
   it("update_account 默认有限重试与冲突重入只提交一次增量且不泄露可变副本", function()
@@ -709,5 +764,76 @@ describe("server.gate Persistence 持久化端口与重试", function()
     }, snapshot.entries)
     local message = assert(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, snapshot))
     assert.is_string(assert(Protocol.encode(message)))
+  end)
+
+  it("经 Host 门面读取含缺失项与未知永久强化键的旧档并保持 v3 复活商城条目顺序与购买落盘", function()
+    local fake = FakeHost.new()
+    fake:install()
+    local ok, err = pcall(function()
+      local account_store = fake:account_store()
+      account_store.data["acc-host-legacy"] = {
+        gold_beans = 50,
+        lifetime_kill_count = 2,
+        permanent_levels = {
+          SPEED = 3,
+          REVIVE_TIME_CARD = 12,
+          LEGACY_UNKNOWN = 9,
+          OLD_META = "v0",
+        },
+      }
+      PersistenceHelpers.mount_with_gm()
+      local player = fake:make_player("acc-host-legacy")
+      PersistenceHelpers.spawn_board_player(fake, player)
+      assert.are.equal("loaded", Host.get_account_status("acc-host-legacy"))
+
+      PersistenceHelpers.wait_until_revive_waiting(fake, player)
+      local snapshot, raw_entry = HostTestHelpers.latest_snapshot_for(fake, player, { include_broadcast = true })
+      assert.is_not_nil(snapshot)
+      assert.is_not_nil(raw_entry)
+
+      local lp = snapshot.local_player
+      assert.is_not_nil(lp)
+      assert.are.same({
+        SNAKE_BODY = 0,
+        SPEED = 3,
+        SIZE = 0,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 12,
+      }, lp.upgrades)
+      assert.are.same({
+        SNAKE_BODY = { level = 0, max_level = 99, price_gold_beans = 5, at_max_level = false },
+        SPEED = { level = 3, max_level = 30, price_gold_beans = 15, at_max_level = false },
+        SIZE = { level = 0, max_level = 30, price_gold_beans = 10, at_max_level = false },
+        MAGNET = { level = 0, max_level = 30, price_gold_beans = 20, at_max_level = false },
+        REVIVE_TIME_CARD = { level = 12, max_level = 12, price_gold_beans = 5, at_max_level = true },
+      }, lp.shop)
+
+      assert.are.equal(Protocol.VERSION, raw_entry.payload.version)
+      local shop_segment = assert(raw_entry.payload.wire:match('"shop":%b{}'))
+      local expected_order = { "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }
+      local prev_pos = 0
+      for _, key in ipairs(expected_order) do
+        local pos = assert(shop_segment:find('"' .. key .. '":', 1, true), "缺少商城条目: " .. key)
+        assert.is_true(pos > prev_pos, "v3 复活商城条目顺序漂移: " .. key)
+        prev_pos = pos
+      end
+
+      HostTestHelpers.send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
+        request_id = "legacy-buy-size-1",
+        product = Protocol.UPGRADES.SIZE,
+      }))
+      fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
+
+      assert.are.same({
+        SNAKE_BODY = 0,
+        SPEED = 3,
+        SIZE = 1,
+        MAGNET = 0,
+        REVIVE_TIME_CARD = 12,
+      }, account_store.data["acc-host-legacy"].permanent_levels)
+    end)
+    Host.dispose()
+    fake:uninstall()
+    assert.is_true(ok, tostring(err))
   end)
 end)

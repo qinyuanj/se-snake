@@ -11,8 +11,6 @@ local Formulas = Kernel.Formulas
 local MIN_COLOR_INDEX = Protocol.LIMITS.MIN_COLOR_INDEX
 local MAX_COLOR_INDEX = Config.PALETTE.COLOR_COUNT
 local MAX_ACCOUNT_ID_BYTES = Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES
-local STATUS_WAITING = "waiting"
-local STATUS_ACTIVE = "active"
 
 local Session = {}
 
@@ -46,9 +44,7 @@ function Session.enter(state, account_id)
   end
   Accounts.ensure(state, account_id)
   local waiting_buf = {
-    entity_id = 0,
     total_ticks = 0,
-    ready_tick = 0,
     death_tick = 0,
     death_x_m = 0,
     death_y_m = 0,
@@ -62,7 +58,6 @@ function Session.enter(state, account_id)
     },
   }
   local session = {
-    status = STATUS_WAITING,
     color_index = nil,
     entity_id = nil,
     session_revive_count = 0,
@@ -80,7 +75,7 @@ end
 ---@return table?
 function Session.select_color(state, account_id, color_index)
   local session = state.sessions[account_id]
-  if session == nil or session.status ~= STATUS_WAITING then
+  if session == nil or session.entity_id ~= nil then
     return nil
   end
   local normalized = normalize_color_index(color_index)
@@ -96,7 +91,6 @@ function Session.select_color(state, account_id, color_index)
   end
   session.color_index = normalized
   session.entity_id = snake.entity_id
-  session.status = STATUS_ACTIVE
   return snake
 end
 
@@ -118,15 +112,12 @@ function Session.choose_revive(state, account_id, mode)
   if session == nil then
     return nil, nil, "玩家不在会话中"
   end
-  if session.status ~= Revive.STATUS_REVIVE_WAITING then
+  local waiting = session.revive_waiting
+  if session.entity_id == nil or waiting == nil then
     return nil, nil, "当前不在复活等待态"
   end
   if session.color_index == nil then
     return nil, nil, "尚未选择配色"
-  end
-  local waiting = session.revive_waiting
-  if waiting == nil then
-    return nil, nil, "当前不在复活等待态"
   end
   if state:find_snake_by_account(account_id) ~= nil then
     return nil, nil, "玩家仍存活"
@@ -162,7 +153,6 @@ function Session.choose_revive(state, account_id, mode)
   end
   session.session_revive_count = session.session_revive_count + 1
   account.lifetime_revive_count = account.lifetime_revive_count + 1
-  session.status = STATUS_ACTIVE
   session.entity_id = snake.entity_id
   session.revive_waiting = nil
   return snake, session

@@ -18,8 +18,10 @@ local MAX_X_M = HALF_WIDTH_M - SPAWN_MARGIN_M
 local MIN_Y_M = -HALF_HEIGHT_M + SPAWN_MARGIN_M
 local MAX_Y_M = HALF_HEIGHT_M - SPAWN_MARGIN_M
 local FOOD1_ROLL = 1
+local MAGNET_PICKUP_ROLL = 751
 local MUD_SWAMP_ROLL = 841
 local GOLDEN_BELL_ROLL = 901
+local VACUUM_ROLL = 921
 local SPEED_BOOTS_ROLL = 941
 local GIANTIZE_ROLL = 961
 local COLLISION_OFFSET_M = 0.3
@@ -686,6 +688,216 @@ describe("server.arena 公开门面：吸附拾取与 Food 积分成长", functi
       { events = events_a }
     ))
     assert.is_string(encoded_events, tostring(events_err))
+  end)
+
+  it("直接接触同拍拾取两件 MagnetPickup 后，紧随的吸附阶段立即感知新磁场并拾取接触外 Food1", function()
+    -- 全场初始无磁场（MAGNET=0，基础接触半径 0.5 m）。
+    -- 第 6/12/18 拍依次刷新 2 件 MagnetPickup 与 1 件 Food1：
+    -- 到第 19 拍，2 件 MagnetPickup 位于蛇头正前方 0.2 m（直接接触拾取，半径 0 -> 1.0 m），
+    -- Food1 位于蛇头正前方 0.85 m（在基础接触半径 0.5 m 外、在新磁吸半径 1.0 m 内）。
+    local start_x_m = -20.0
+    local start_y_m = 0.0
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    local target_tick = 19
+    local head_x_m, head_y_m = project_straight(start_x_m, start_y_m, 0.0, step_m, target_tick - 1)
+    local direct_magnet_x_m = head_x_m + 0.2
+    local food_x_m = head_x_m + 0.85
+    local sim = Core.Simulation.new({
+      rng = build_exact_rng(
+        {
+          0.0, start_x_m, start_y_m,
+          direct_magnet_x_m, head_y_m,
+          direct_magnet_x_m, head_y_m,
+          food_x_m, head_y_m,
+        },
+        { MAGNET_PICKUP_ROLL, MAGNET_PICKUP_ROLL, FOOD1_ROLL }
+      ),
+      npc_enabled = false,
+    })
+    spawn_snake(sim)
+
+    step_to(sim, target_tick - 1)
+    local before = sim:snapshot()
+    assert.are.equal(3, #before.pickups, "第 18 拍末应有 2 件 MagnetPickup 与 1 件 Food1 留场")
+    assert.are.equal(Config.SCORE.INITIAL, before.snakes[1].score)
+    assert.are.equal(0, before.snakes[1].stat_pickup_counts.magnet)
+    sim:drain_events()
+
+    assert.are.equal(target_tick, sim:step())
+    local after = sim:snapshot()
+    local snake = after.snakes[1]
+    assert.are.equal(2, snake.stat_pickup_counts.magnet)
+    assert.is_near(1.0, Formulas.effectiveMagnetRadiusM(0, snake.stat_pickup_counts.magnet, false), EPSILON)
+    assert.are.equal(Config.SCORE.INITIAL + Config.FOOD.Food1.SCORE, snake.score)
+    assert.are.same({}, after.pickups, "同拍直接接触产生 1.0 m 磁场后，0.85 m 处 Food1 应于当拍被吸附拾取")
+    local pickup_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    assert.are.equal(3, #pickup_events)
+  end)
+
+  it("Vacuum 到期后两件在途 MagnetPickup 同拍到达使半径从 0 升至 1.0 m，后续槽位 Food1 同拍被吸附得分 11", function()
+    -- 构造 Vacuum 到期后的零磁场同拍刷新反例（全程通过公开 Simulation 驱动）：
+    -- 1) tick 6 刷新 Vacuum，tick 7 贴脸拾取，tick 8 施放（expires_tick = 908）；
+    -- 2) tick 12/18 刷新 2 件 MagnetPickup 到槽位 1/2，落点位于 tick 907 蛇头前方 9.9 m；
+    -- 3) tick 24 刷新 GoldenBell 供蛇 tick 25 贴脸持有（不施放），阻止 Vacuum 远程吸附槽位 3 的 SpeedBoots；
+    -- 4) tick 30 刷新 SpeedBoots 到槽位 3，落点位于 tick 909 蛇头位置；槽位 4..100 填满远离区 Food1（tick 612 满池）；
+    -- 5) tick 26..865 走 7 圈 120 拍对称正方形闭环回到 (-32, -40)，tick 866..914 沿 +X 直线前进；
+    -- 6) tick 907（Vacuum 最后有效拍）2 件 MagnetPickup 进入在途归属；tick 908 Vacuum 到期；
+    -- 7) tick 909 贴脸拾取槽位 3 的 SpeedBoots 释放槽位 3，tick 912 刷新 Food1 入槽位 3，位于 tick 914 蛇头前方 0.85 m；
+    -- 8) tick 914 进入吸附阶段时全场无磁场（has_magnet=false），2 件在途 MagnetPickup 距蛇头 ~0.567 m（> 0.5 m 直接接触外），
+    --    在槽位 1/2 依次拾取后将磁吸半径由 0 升至 1.0 m，单调刷新后槽位 3 的 Food1 当拍被吸附拾取，积分由 10 升至 11。
+    local start_x_m = -40.0
+    local start_y_m = -40.0
+    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
+    local vacuum_cast_tick = 8
+    local vacuum_duration_ticks = assert(math.tointeger(Config.SKILLS.Vacuum.DURATION_S * Config.TICK_RATE))
+    local vacuum_expire_tick = vacuum_cast_tick + vacuum_duration_ticks
+    assert.are.equal(908, vacuum_expire_tick)
+
+    -- 25 拍直线（24 步 = 8 m）到 (-32, -40)；7 圈 120 拍对称闭环（tick 26..865）精确回到 (-32, -40)；
+    -- tick 866..907（42 步 = 14 m）到达 (-18, -40)。
+    local loop_start_tick = 26
+    local loop_end_tick = loop_start_tick + 7 * 120 - 1
+    assert.are.equal(865, loop_end_tick)
+    local h907_x_m = -32.0 + (907 - loop_end_tick) * step_m
+    local h909_x_m = -32.0 + (909 - loop_end_tick) * step_m
+    local h914_x_m = -32.0 + (914 - loop_end_tick) * step_m
+    local vacuum_x_m = start_x_m + 6 * step_m + 0.1
+    local bell_x_m = start_x_m + 24 * step_m + 0.1
+    local magnet_x_m = h907_x_m + 9.9
+    local food_x_m = h914_x_m + 0.85
+
+    local float_values = {
+      0.0, start_x_m, start_y_m,
+      vacuum_x_m, start_y_m, -- 第 1 次刷新（第 6 拍，槽位 1）：Vacuum
+      magnet_x_m, start_y_m, -- 第 2 次刷新（第 12 拍，槽位 1）：MagnetPickup #1
+      magnet_x_m, start_y_m, -- 第 3 次刷新（第 18 拍，槽位 2）：MagnetPickup #2
+      bell_x_m, start_y_m, -- 第 4 次刷新（第 24 拍，槽位 3）：GoldenBell
+      h909_x_m, start_y_m, -- 第 5 次刷新（第 30 拍，槽位 3）：SpeedBoots
+    }
+    local int_values = {
+      VACUUM_ROLL,
+      MAGNET_PICKUP_ROLL,
+      MAGNET_PICKUP_ROLL,
+      GOLDEN_BELL_ROLL,
+      SPEED_BOOTS_ROLL,
+    }
+    -- spawn 6..102（97 个，tick 36..612）填满槽位 4..100 至满池 100。
+    for _ = 1, 97 do
+      int_values[#int_values + 1] = FOOD1_ROLL
+      float_values[#float_values + 1] = 80.0
+      float_values[#float_values + 1] = 80.0
+    end
+    -- spawn 103（tick 912，槽位 3 被 SpeedBoots 释放后的唯一空位）：目标 Food1。
+    int_values[#int_values + 1] = FOOD1_ROLL
+    float_values[#float_values + 1] = food_x_m
+    float_values[#float_values + 1] = start_y_m
+
+    local sim = Core.Simulation.new({
+      rng = build_exact_rng(float_values, int_values),
+      npc_enabled = false,
+    })
+    spawn_snake(sim)
+
+    local loop_dirs = {
+      { 0, 1 },
+      { -1, 0 },
+      { 0, -1 },
+      { 1, 0 },
+    }
+    local seq = 10
+    local food_id = nil
+    local magnet_ids = {}
+
+    for tick = SPAWN_TICK + 1, 913 do
+      if tick == vacuum_cast_tick then
+        assert.are.equal(Protocol.SKILLS.VACUUM, sim:snapshot().snakes[1].held_skill)
+        seq = seq + 1
+        assert.is_true(Helpers.submit_cast(sim, "acc-1", seq, Protocol.SKILLS.VACUUM, tick))
+      elseif tick >= loop_start_tick and tick <= loop_end_tick then
+        local offset = tick - loop_start_tick
+        if offset % 30 == 0 then
+          local dir = loop_dirs[(math.floor(offset / 30) % 4) + 1]
+          seq = seq + 1
+          assert.is_true(sim:submit(
+            "acc-1",
+            Helpers.direction_message(seq, dir[1], dir[2]),
+            tick
+          ))
+        end
+      end
+      assert.are.equal(tick, sim:step())
+      sim:drain_events()
+
+      if tick == 906 then
+        local snap = sim:snapshot()
+        assert.is_near(h907_x_m - step_m, snap.snakes[1].x_m, 1e-6)
+        assert.is_near(start_y_m, snap.snakes[1].y_m, 1e-6)
+        assert.are.equal(100, #snap.pickups, "第 906 拍自然刷新池应满 100 个")
+        for _, pickup in ipairs(snap.pickups) do
+          if pickup.pickup_kind == Protocol.PICKUP_KINDS.MAGNET_PICKUP then
+            magnet_ids[#magnet_ids + 1] = pickup.entity_id
+            assert.is_near(magnet_x_m, pickup.x_m, EPSILON, "第 906 拍前 MagnetPickup 不得提前被吸")
+          end
+        end
+        assert.are.equal(2, #magnet_ids)
+      elseif tick == 907 then
+        local snap = sim:snapshot()
+        assert.are.equal(1, snap.snakes[1].buffs.vacuum_ticks)
+        for _, id in ipairs(magnet_ids) do
+          local item = find_pickup_by_id(snap.pickups, id)
+          assert.is_not_nil(item)
+          assert.is_near(magnet_x_m - 1.0, item.x_m, 1e-6, "Vacuum 最后一拍应牵引两件 MagnetPickup 入途")
+        end
+      elseif tick == 908 then
+        local snap = sim:snapshot()
+        assert.are.equal(0, snap.snakes[1].buffs.vacuum_ticks, "第 908 拍 Vacuum 应已到期")
+        for _, id in ipairs(magnet_ids) do
+          local item = find_pickup_by_id(snap.pickups, id)
+          assert.is_not_nil(item)
+          assert.is_near(magnet_x_m - 2.0, item.x_m, 1e-6, "Vacuum 到期后已在途 MagnetPickup 仍继续飞向原主")
+        end
+      elseif tick == 912 then
+        local snap = sim:snapshot()
+        for _, pickup in ipairs(snap.pickups) do
+          if pickup.pickup_kind == Protocol.PICKUP_KINDS.FOOD1
+            and math.abs(pickup.x_m - food_x_m) < 1e-6
+            and math.abs(pickup.y_m - start_y_m) < 1e-6
+          then
+            food_id = pickup.entity_id
+          end
+        end
+        assert.is_not_nil(food_id, "第 912 拍应在槽位 3 刷新目标 Food1")
+      elseif tick == 913 then
+        local snap = sim:snapshot()
+        local snake = snap.snakes[1]
+        assert.are.equal(Config.SCORE.INITIAL, snake.score, "第 913 拍末目标 Food1 不得提前拾取")
+        assert.are.equal(0, snake.stat_pickup_counts.magnet, "第 913 拍末两件 MagnetPickup 仍应在途")
+        local tracked_food = find_pickup_by_id(snap.pickups, food_id)
+        assert.is_not_nil(tracked_food)
+        assert.is_near(food_x_m, tracked_food.x_m, EPSILON, "无磁场时未在途 Food1 应保持静止")
+        for _, id in ipairs(magnet_ids) do
+          local item = find_pickup_by_id(snap.pickups, id)
+          assert.is_not_nil(item)
+          assert.is_true(item.x_m - h914_x_m > Config.SNAKE.BASE_COLLISION_RADIUS_M, "第 914 拍前须在直接接触半径外")
+        end
+      end
+    end
+
+    assert.are.equal(914, sim:step())
+    local final = sim:snapshot()
+    local snake = final.snakes[1]
+    assert.is_near(h914_x_m, snake.x_m, 1e-6)
+    assert.are.equal(2, snake.stat_pickup_counts.magnet, "两件在途 MagnetPickup 应于第 914 拍同拍拾取")
+    assert.is_near(1.0, Formulas.effectiveMagnetRadiusM(0, snake.stat_pickup_counts.magnet, false), EPSILON)
+    assert.are.equal(
+      Config.SCORE.INITIAL + Config.FOOD.Food1.SCORE,
+      snake.score,
+      "同拍刷新磁场后，后续槽位 Food1 应于第 914 拍被吸附拾取使积分达到 11"
+    )
+    assert.is_nil(find_pickup_by_id(final.pickups, food_id), "目标 Food1 不应留场")
+    for _, id in ipairs(magnet_ids) do
+      assert.is_nil(find_pickup_by_id(final.pickups, id))
+    end
   end)
 end)
 

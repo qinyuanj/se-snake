@@ -1084,4 +1084,94 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(3, events[1].lifetime_revive_count)
     assert.are.equal(Protocol.LEADERBOARD_BOARDS.REVIVES, events[2].board)
   end)
+
+  it("账号档案重载更新减时卡等级后实时重算倒计时，流式快照线格式与选色边界保持一致", function()
+    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
+    assert.is_true(sim:submit("acc-1", enter_message(1, "enter-1"), SPAWN_TICK))
+    assert.are.equal(SPAWN_TICK, sim:step())
+    -- 选色等待态重载档案不会伪造等待态，且不能在未选色时复活。
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { REVIVE_TIME_CARD = 0 } }))
+    assert.is_nil(sim:snapshot("acc-1").local_player)
+    assert.is_true(sim:submit("acc-1", choose_revive_message(2, "revive-before-color", Protocol.REVIVE_MODES.KEEP_REVIVE), 2))
+    assert.are.equal(2, sim:step())
+    local pre_color_results = sim:drain_command_results()
+    assert.are.equal(1, #pre_color_results)
+    assert.is_false(pre_color_results[1].ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, pre_color_results[1].reason)
+
+    -- 首次选色入场后，存活期重复选色必须被拒绝。
+    assert.is_true(sim:submit("acc-1", select_color_message(3, "color-1", 5), 3))
+    assert.are.equal(3, sim:step())
+    local spawned = sim:snapshot("acc-1").snakes[1]
+    assert.are.equal(5, spawned.color_index)
+    assert.is_true(sim:submit("acc-1", select_color_message(4, "color-alive-dup", 9), 4))
+    assert.are.equal(4, sim:step())
+    assert.are.equal(5, sim:snapshot("acc-1").snakes[1].color_index)
+    assert.are.equal(spawned.entity_id, sim:snapshot("acc-1").snakes[1].entity_id)
+
+    -- 阵亡进入第一次 ReviveWaiting（8 秒 = 240 拍），等待期重复选色同样被拒绝。
+    local death_tick = 3 + SPAWN_PROTECTION_TICKS
+    step_until_tick(sim, death_tick)
+    sim:drain_events()
+    local initial_waiting = get_local_revive(sim, "acc-1")
+    assert.is_not_nil(initial_waiting)
+    assert.are.equal(240, initial_waiting.total_ticks)
+    assert.are.equal(240, initial_waiting.remaining_ticks)
+
+    step_many(sim, 60)
+    assert.is_true(sim:submit("acc-1", select_color_message(5, "color-waiting-dup", 11), death_tick + 61))
+    assert.are.equal(death_tick + 61, sim:step())
+    assert.are.same({}, sim:snapshot("acc-1").snakes)
+    assert.are.equal(179, get_local_revive(sim, "acc-1").remaining_ticks)
+
+    -- 重载账号档案将减时卡提升至 1 张：总等待由 240 拍变为 90 拍，已过 61 拍，剩余 29 拍。
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { REVIVE_TIME_CARD = 1 } }))
+    local reloaded = sim:snapshot("acc-1")
+    assert.are.equal(90, reloaded.local_player.revive.total_ticks)
+    assert.are.equal(29, reloaded.local_player.revive.remaining_ticks)
+
+    -- 校验流式快照线格式与公开只读快照完全一致。
+    local encoder = Protocol.SnapshotEncoder.new()
+    local wire = sim:write_snapshot_wire(1, "acc-1", encoder)
+    local decoded = assert(Protocol.decode(wire))
+    assert.are.equal(spawned.entity_id, decoded.local_player.entity_id)
+    assert.are.equal(90, decoded.local_player.revive.total_ticks)
+    assert.are.equal(29, decoded.local_player.revive.remaining_ticks)
+    assert.are.same(reloaded.local_player.revive.available_modes, decoded.local_player.revive.available_modes)
+
+    -- 剩余 1 拍时提前免费复活被拒绝，归零拍自动免费复活。
+    step_many(sim, 27)
+    assert.is_true(sim:submit("acc-1", choose_revive_message(6, "free-early-after-reload", Protocol.REVIVE_MODES.FREE), death_tick + 89))
+    assert.are.equal(death_tick + 89, sim:step())
+    assert.are.equal(1, get_local_revive(sim, "acc-1").remaining_ticks)
+    assert.are.same({}, sim:snapshot("acc-1").snakes)
+    sim:drain_command_results()
+
+    assert.are.equal(death_tick + 90, sim:step())
+    local revived_first = sim:snapshot("acc-1")
+    assert.are.equal(1, #revived_first.snakes)
+    assert.are.equal(5, revived_first.snakes[1].color_index)
+    assert.is_nil(revived_first.local_player.revive)
+    assert.are.equal(1, revived_first.local_player.session_revive_count)
+    sim:drain_events()
+
+    -- 第二次阵亡（会话复活次数 1，1 张卡 → (8+2-5)*30 = 150 拍），过 30 拍后重载为 2 张卡（保底 30 拍）剩余立即归零，下拍自动复活。
+    local second_death_tick = death_tick + 90 + SPAWN_PROTECTION_TICKS
+    step_until_tick(sim, second_death_tick)
+    sim:drain_events()
+    assert.are.equal(150, get_local_revive(sim, "acc-1").total_ticks)
+    step_many(sim, 30)
+    assert.are.equal(120, get_local_revive(sim, "acc-1").remaining_ticks)
+
+    assert.is_true(sim:set_account_context("acc-1", { permanent_levels = { REVIVE_TIME_CARD = 2 } }))
+    local compressed = get_local_revive(sim, "acc-1")
+    assert.are.equal(30, compressed.total_ticks)
+    assert.are.equal(0, compressed.remaining_ticks)
+
+    assert.are.equal(second_death_tick + 31, sim:step())
+    local revived_second = sim:snapshot("acc-1")
+    assert.are.equal(1, #revived_second.snakes)
+    assert.is_nil(revived_second.local_player.revive)
+    assert.are.equal(2, revived_second.local_player.session_revive_count)
+  end)
 end)
