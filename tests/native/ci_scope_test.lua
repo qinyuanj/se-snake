@@ -2,6 +2,11 @@ local fs = require("tests.support.fs_fixture")
 local ci_scope = require("tools.ci_scope")
 
 local REPO = fs.repo_root()
+local repo_graph_cache = nil
+local function get_repo_graph()
+  if not repo_graph_cache then repo_graph_cache = ci_scope.new_graph(REPO) end
+  return repo_graph_cache
+end
 -- 进程级唯一沙箱标签：避免嵌套 test 子进程与外层并行分片同时跑本文件时互相清理沙箱。
 local PROC_TAG = tostring({}):gsub("[^%w]", "") .. "-" .. tostring(os.getenv("SE_TEST_PROCESS") or "solo"):gsub("[^%w%-]", "_")
 describe("ci_scope 四级 Fail-Closed 改动范围分类", function()
@@ -165,9 +170,10 @@ describe("ci_scope 静态依赖闭包与 matches_scope", function()
       for _, f in ipairs(list) do s[f:match("([^/]+)$")] = true end
       return s
     end
-    local cset = to_set(assert(ci_scope.filter_files(unit_files, "client", { root = REPO })))
-    local gset = to_set(assert(ci_scope.filter_files(unit_files, "gate", { root = REPO })))
-    local aset = to_set(assert(ci_scope.filter_files(unit_files, "arena", { root = REPO })))
+    local graph = get_repo_graph()
+    local cset = to_set(assert(ci_scope.filter_files(unit_files, "client", { root = REPO, graph = graph })))
+    local gset = to_set(assert(ci_scope.filter_files(unit_files, "gate", { root = REPO, graph = graph })))
+    local aset = to_set(assert(ci_scope.filter_files(unit_files, "arena", { root = REPO, graph = graph })))
 
     assert.is_true(cset["real_engine_adapter_test.lua"] == true, "client 漏选 real_engine_adapter_test")
     assert.is_true(cset["host_purchase_receipt_test.lua"] == true, "client 漏选 host_purchase_receipt_test")
@@ -301,7 +307,7 @@ describe("ci_scope 静态依赖闭包与 matches_scope", function()
       end
     end
     table.sort(files)
-    local scoped = assert(ci_scope.filter_files(files, "client", { root = REPO }))
+    local scoped = assert(ci_scope.filter_files(files, "client", { root = REPO, graph = get_repo_graph() }))
     assert.is_true(#scoped > 5 and #scoped < #files)
 
     local buckets = test_mod.plan_global_shards(REPO, scoped, 3)
@@ -543,6 +549,19 @@ describe("tools/ci_scope.lua 命令行入口", function()
     return seam.capture({ argv = argv, cwd = REPO, tmp_dir = SANDBOX })
   end
 
+  local function run_scope_inproc(args)
+    local chunks = {}
+    local sink = { write = function(self, s) chunks[#chunks + 1] = tostring(s); return self end }
+    local real_out, real_err = io.stdout, io.stderr
+    -- luacheck: push ignore 122
+    io.stdout, io.stderr = sink, sink
+    local ok, code = pcall(ci_scope.main, args)
+    io.stdout, io.stderr = real_out, real_err
+    -- luacheck: pop
+    if not ok then error(tostring(code), 0) end
+    return code, table.concat(chunks)
+  end
+
   it("读取文件列表输出 JSON 与 GITHUB_OUTPUT 全部约定键", function()
     local files_path = SANDBOX .. "/files.txt"
     local out_path = SANDBOX .. "/gh-out.txt"
@@ -591,12 +610,12 @@ describe("tools/ci_scope.lua 命令行入口", function()
       f = assert(io.open(nul_path, "wb"))
       f:write(bad_body)
       f:close()
-      code, out = run_scope_cli({ "--event", "pull_request", "--files-nul", nul_path })
+      code, out = run_scope_inproc({ "--event", "pull_request", "--files-nul", nul_path })
       assert.are.equal(0, code, out)
       assert.are.equal("T3", assert(json.decode(out)).tier)
     end
 
-    code, out = run_scope_cli({
+    code, out = run_scope_inproc({
       "--event", "pull_request", "--files-nul", nul_path,
       "--github-output", SANDBOX .. "/missing-dir/out.txt",
     })
@@ -605,8 +624,9 @@ describe("tools/ci_scope.lua 命令行入口", function()
 
   it("client 与 gate 闭包均选中拆分后的客户端购买回执测试", function()
     local files = { "tests/unit/snake/host_purchase_receipt_test.lua" }
-    assert.are.same(files, assert(ci_scope.filter_files(files, "client", { root = REPO })))
-    assert.are.same(files, assert(ci_scope.filter_files(files, "gate", { root = REPO })))
+    local graph = get_repo_graph()
+    assert.are.same(files, assert(ci_scope.filter_files(files, "client", { root = REPO, graph = graph })))
+    assert.are.same(files, assert(ci_scope.filter_files(files, "gate", { root = REPO, graph = graph })))
   end)
 
   it("空文件列表、非 PR 事件和缺失文件列表均 Fail-Closed 输出 T3 且退出 0；非法参数退 2", function()
@@ -617,7 +637,7 @@ describe("tools/ci_scope.lua 命令行入口", function()
       { "--event", "push", "--files-file", empty_path },
       { "--event", "pull_request", "--files-file", SANDBOX .. "/does-not-exist.txt" },
     }) do
-      local code, out = run_scope_cli(args)
+      local code, out = run_scope_inproc(args)
       assert.are.equal(0, code, out)
       local decoded = assert(json.decode(out))
       assert.are.equal("T3", decoded.tier)
@@ -629,10 +649,15 @@ describe("tools/ci_scope.lua 命令行入口", function()
     end
 
     for _, bad in ipairs({ { "--unknown" }, { "--event" }, {} }) do
-      local code, out = run_scope_cli(bad)
+      local code, out = run_scope_inproc(bad)
       assert.are.equal(2, code, out)
       assert.is_not_nil(out:find("[\228-\233][\128-\191][\128-\191]"), out)
     end
+
+    -- 保留真实 CLI 子进程冒烟验证参数转发与退出码 2。
+    local cli_code, cli_out = run_scope_cli({ "--unknown" })
+    assert.are.equal(2, cli_code, cli_out)
+    assert.is_not_nil(cli_out:find("[\228-\233][\128-\191][\128-\191]"), cli_out)
   end)
 end)
 
@@ -640,49 +665,47 @@ end)
 describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
   local SANDBOX = REPO .. "/tmp/ci-scope-ps1-test-" .. PROC_TAG
   local PS1 = REPO .. "/.github/scripts/ci-scope.ps1"
+  local cached_batch = nil
 
-  before_each(function()
-    fs.rmrf(SANDBOX)
-    fs.mkdirp(SANDBOX)
-  end)
-
-  after_each(function()
+  teardown(function()
+    cached_batch = nil
     fs.rmrf(SANDBOX)
   end)
 
   local T0 = { tier = "T0", scope = "docs", run_unit = "false", native_mode = "docs-contract", unit_shards = "[]", unit_shard_count = "0" }
   local T3 = { tier = "T3", scope = "full", run_unit = "true", native_mode = "native-with-slow", unit_shards = "[1,2,3,4]", unit_shard_count = "4" }
 
-  local function prepare_case(spec)
+  local function build_all_specs()
+    local doc = '[[{"filename":"docs/a.md","status":"modified"}]]'
+    return {
+      { id = "docs", real_proc = true, pages = '[[{"filename":"docs/a.md","status":"modified"},{"filename":"docs/ 新 文档.md","status":"added"}]]', changed_files = 2 },
+      { id = "multipage", pages = '[[{"filename":"docs/a.md","status":"modified"}],[{"filename":"evidence/b.txt","status":"modified"}]]', changed_files = 2 },
+      -- 新路径是文档但旧路径在 client：必须纳入旧路径，否则漏旧路径会误判 T0。
+      { id = "rename_from_client", pages = '[[{"filename":"docs/new.md","previous_filename":"client/old.lua","status":"renamed"}]]', changed_files = 1 },
+      -- 旧路径在文档而新路径在 client：必须纳入新路径升级，否则只按旧路径误判 T0。
+      { id = "rename_to_client", pages = '[[{"filename":"client/new.lua","previous_filename":"docs/old.md","status":"renamed"}]]', changed_files = 1 },
+      { id = "push", event = "push", pages = "[]", changed_files = 0, meta_exit = 1 },
+      { id = "meta_fail", pages = doc, meta_exit = 1 },
+      { id = "files_fail", real_proc = true, pages = doc, files_exit = 1 },
+      { id = "broken_json", pages = "not json", changed_files = 1 },
+      { id = "count_mismatch", pages = doc, changed_files = 2 },
+      { id = "over_3000", pages = "[]", changed_files = 3001 },
+      { id = "dup_filename", pages = '[[{"filename":"docs/a.md"},{"filename":"docs/a.md"}]]', changed_files = 2 },
+      { id = "rename_missing_old", pages = '[[{"filename":"docs/a.md","status":"renamed"}]]', changed_files = 1 },
+      { id = "newline_name", pages = '[[{"filename":"docs/a\\nb.md","status":"modified"}]]', changed_files = 1 },
+      { id = "escape_path", pages = '[[{"filename":"../docs/a.md","status":"modified"}]]', changed_files = 1 },
+      { id = "lua_fail", pages = doc, lua_mode = "fail" },
+      { id = "lua_empty", pages = doc, lua_mode = "empty" },
+      { id = "lua_partial", pages = doc, lua_mode = "partial" },
+      { id = "io_missing_gh_out", real_proc = true, pages = doc, gh_out_mode = "missing" },
+      { id = "io_dir_gh_out", pages = doc, gh_out_mode = "dir" },
+      { id = "io_bad_runner_temp", pages = doc, bad_temp = true },
+    }
+  end
+
+  local function prepare_case(shared_lua_bin, spec)
     local base = SANDBOX .. "/" .. spec.id
-    fs.mkdirp(base .. "/bin")
-    fs.write_file(base .. "/bin/gh.cmd", table.concat({
-      "@echo off",
-      'if "%*"=="api repos/test/repo/pulls/42" goto meta',
-      'if "%*"=="api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100" goto files',
-      "exit /b 97",
-      ":meta",
-      'if not "%STUB_META_EXIT%"=="0" exit /b %STUB_META_EXIT%',
-      'type "%STUB_META_FILE%"',
-      "if errorlevel 1 exit /b 96",
-      "exit /b 0",
-      ":files",
-      'if not "%STUB_FILES_EXIT%"=="0" exit /b %STUB_FILES_EXIT%',
-      'type "%STUB_FILES_FILE%"',
-      "if errorlevel 1 exit /b 96",
-      "exit /b 0",
-    }, "\r\n") .. "\r\n")
-    if spec.lua_mode then
-      local body
-      if spec.lua_mode == "fail" then
-        body = '@echo off\r\nif "%~1"=="-e" exit /b 0\r\nexit /b 7\r\n'
-      elseif spec.lua_mode == "empty" then
-        body = '@echo off\r\nif "%~1"=="-e" exit /b 0\r\nexit /b 0\r\n'
-      else
-        body = '@echo off\r\nif "%~1"=="-e" exit /b 0\r\necho tier=T0 > "%~9"\r\nexit /b 0\r\n'
-      end
-      fs.write_file(base .. "/bin/lua5.4.cmd", body)
-    end
+    local path_prefix = spec.lua_mode and (shared_lua_bin .. ";") or ""
     local meta_path = base .. "/meta.json"
     local files_path = base .. "/files.json"
     fs.write_file(meta_path, json.encode({ changed_files = spec.changed_files or 1 }))
@@ -702,9 +725,10 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
     end
     return {
       id = spec.id,
+      real_proc = spec.real_proc == true,
       out_path = out_path,
       env = {
-        PATH = base .. "/bin;" .. tostring(os.getenv("PATH") or ""),
+        PATH = path_prefix .. tostring(os.getenv("PATH") or ""),
         GH_TOKEN = "dummy",
         EVENT_NAME = spec.event or "pull_request",
         REPOSITORY = "test/repo",
@@ -715,15 +739,55 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
         STUB_FILES_FILE = files_path:gsub("/", "\\"),
         STUB_META_EXIT = tostring(spec.meta_exit or 0),
         STUB_FILES_EXIT = tostring(spec.files_exit or 0),
+        STUB_LUA_MODE = spec.lua_mode or "",
       },
     }
   end
 
-  -- 单个 pwsh 协调进程按最多 4 路并发拉起独立 ci-scope.ps1 进程（隐藏窗口、无 Start-Process），
-  -- 保留完整退出码与独立环境变量隔离，同时压缩进程冷启动总耗时。
-  local function run_batch(specs)
+  -- 共享 1 份 gh.cmd 与 1 份 lua5.4.cmd，单次启动主 pwsh 并直接并发拉起 3 个独立 pwsh 子进程
+  -- （共 4 个 pwsh，无中间 powershell.exe / cmd.exe 壳，无 Start-Process），主进程原地跑完其余 17 个用例。
+  local function ensure_ps1_batch()
+    if cached_batch then return cached_batch end
+    fs.rmrf(SANDBOX)
+    fs.mkdirp(SANDBOX)
+    local shared_bin = SANDBOX .. "/shared-bin"
+    local shared_lua_bin = SANDBOX .. "/shared-lua-bin"
+    fs.mkdirp(shared_bin)
+    fs.mkdirp(shared_lua_bin)
+    fs.write_file(shared_bin .. "/gh.cmd", table.concat({
+      "@echo off",
+      'if "%*"=="api repos/test/repo/pulls/42" goto meta',
+      'if "%*"=="api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100" goto files',
+      "exit /b 97",
+      ":meta",
+      'if not "%STUB_META_EXIT%"=="0" exit /b %STUB_META_EXIT%',
+      'type "%STUB_META_FILE%"',
+      "if errorlevel 1 exit /b 96",
+      "exit /b 0",
+      ":files",
+      'if not "%STUB_FILES_EXIT%"=="0" exit /b %STUB_FILES_EXIT%',
+      'type "%STUB_FILES_FILE%"',
+      "if errorlevel 1 exit /b 96",
+      "exit /b 0",
+    }, "\r\n") .. "\r\n")
+    fs.write_file(shared_lua_bin .. "/lua5.4.cmd", table.concat({
+      "@echo off",
+      'if "%~1"=="-e" exit /b 0',
+      'if "%STUB_LUA_MODE%"=="fail" exit /b 7',
+      'if "%STUB_LUA_MODE%"=="empty" exit /b 0',
+      'if "%STUB_LUA_MODE%"=="partial" echo tier=T0 > "%~9" & exit /b 0',
+      "exit /b 98",
+    }, "\r\n") .. "\r\n")
+
     local prepared = {}
-    for i, spec in ipairs(specs) do prepared[i] = prepare_case(spec) end
+    for _, spec in ipairs(build_all_specs()) do
+      local item = prepare_case(shared_lua_bin, spec)
+      if item.real_proc then
+        item.env.PATH = shared_bin .. ";" .. item.env.PATH
+      end
+      prepared[#prepared + 1] = item
+    end
+
     local manifest_path = SANDBOX .. "/batch-manifest.json"
     local result_path = SANDBOX .. "/batch-result.json"
     fs.write_file(manifest_path, json.encode({ ps1 = PS1, cwd = REPO, cases = prepared }))
@@ -733,14 +797,10 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
       "$ErrorActionPreference = 'Stop'",
       "$cfg = Get-Content -LiteralPath $ManifestPath -Raw -Encoding utf8 | ConvertFrom-Json",
       "$pwshExe = (Get-Process -Id $PID).Path",
-      "$queue = [System.Collections.Generic.Queue[object]]::new()",
-      "foreach ($c in $cfg.cases) { $queue.Enqueue($c) }",
-      "$running = [System.Collections.Generic.List[object]]::new()",
       "$results = @{}",
-      "$maxPar = 4",
-      "while ($queue.Count -gt 0 -or $running.Count -gt 0) {",
-      "  while ($queue.Count -gt 0 -and $running.Count -lt $maxPar) {",
-      "    $c = $queue.Dequeue()",
+      "$procs = [System.Collections.Generic.List[object]]::new()",
+      "foreach ($c in $cfg.cases) {",
+      "  if ($c.real_proc) {",
       "    $psi = [System.Diagnostics.ProcessStartInfo]::new()",
       "    $psi.FileName = $pwshExe",
       "    $psi.WorkingDirectory = $cfg.cwd",
@@ -756,25 +816,49 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
       "      $psi.Environment[$prop.Name] = [string]$prop.Value",
       "    }",
       "    $p = [System.Diagnostics.Process]::Start($psi)",
-      "    $outTask = $p.StandardOutput.ReadToEndAsync()",
-      "    $errTask = $p.StandardError.ReadToEndAsync()",
-      "    $running.Add([pscustomobject]@{ id = $c.id; proc = $p; outTask = $outTask; errTask = $errTask })",
+      "    $procs.Add([pscustomobject]@{ id = $c.id; proc = $p; outTask = $p.StandardOutput.ReadToEndAsync(); errTask = $p.StandardError.ReadToEndAsync() })",
       "  }",
-      "  $progressed = $false",
-      "  for ($i = $running.Count - 1; $i -ge 0; $i--) {",
-      "    $item = $running[$i]",
-      "    if ($item.proc.HasExited) {",
-      "      $item.proc.WaitForExit()",
-      "      $results[$item.id] = @{ code = $item.proc.ExitCode; out = ($item.outTask.GetAwaiter().GetResult() + $item.errTask.GetAwaiter().GetResult()) }",
-      "      $item.proc.Dispose()",
-      "      $running.RemoveAt($i)",
-      "      $progressed = $true",
+      "}",
+      "function global:gh {",
+      "  $joined = $args -join ' '",
+      "  if ($joined -eq 'api repos/test/repo/pulls/42') {",
+      "    if ($env:STUB_META_EXIT -ne '0') { $global:LASTEXITCODE = [int]$env:STUB_META_EXIT; return }",
+      "    [System.IO.File]::ReadAllText($env:STUB_META_FILE)",
+      "    $global:LASTEXITCODE = 0; return",
+      "  }",
+      "  if ($joined -eq 'api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100') {",
+      "    if ($env:STUB_FILES_EXIT -ne '0') { $global:LASTEXITCODE = [int]$env:STUB_FILES_EXIT; return }",
+      "    [System.IO.File]::ReadAllText($env:STUB_FILES_FILE)",
+      "    $global:LASTEXITCODE = 0; return",
+      "  }",
+      "  $global:LASTEXITCODE = 97",
+      "}",
+      "$keys = @('PATH','GH_TOKEN','EVENT_NAME','REPOSITORY','PR_NUMBER','RUNNER_TEMP','GITHUB_OUTPUT','STUB_META_FILE','STUB_FILES_FILE','STUB_META_EXIT','STUB_FILES_EXIT','STUB_LUA_MODE')",
+      "$saved = @{}",
+      "foreach ($k in $keys) { $saved[$k] = [System.Environment]::GetEnvironmentVariable($k) }",
+      "try {",
+      "  foreach ($c in $cfg.cases) {",
+      "    if ($c.real_proc) { continue }",
+      "    foreach ($prop in $c.env.PSObject.Properties) {",
+      "      [System.Environment]::SetEnvironmentVariable($prop.Name, [string]$prop.Value)",
       "    }",
+      "    $global:LASTEXITCODE = 0",
+      "    $out = (& ([string]$cfg.ps1) *>&1 | Out-String)",
+      "    $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }",
+      "    $results[$c.id] = @{ code = $code; out = $out }",
       "  }",
-      "  if (-not $progressed -and $running.Count -gt 0) { Start-Sleep -Milliseconds 25 }",
+      "} finally {",
+      "  Remove-Item Function:\\global:gh -ErrorAction SilentlyContinue",
+      "  foreach ($k in $keys) { [System.Environment]::SetEnvironmentVariable($k, $saved[$k]) }",
+      "}",
+      "foreach ($item in $procs) {",
+      "  $item.proc.WaitForExit()",
+      "  $results[$item.id] = @{ code = $item.proc.ExitCode; out = ($item.outTask.GetAwaiter().GetResult() + $item.errTask.GetAwaiter().GetResult()) }",
+      "  $item.proc.Dispose()",
       "}",
       "$results | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -NoNewline",
     }, "\n") .. "\n")
+
     local code, out = seam.capture({
       argv = { "pwsh", "-NoProfile", "-NonInteractive", "-File", runner_path, manifest_path, result_path },
       cwd = REPO, tmp_dir = SANDBOX,
@@ -790,6 +874,7 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
         gh = (item.out_path ~= "" and fs.slurp(item.out_path)) or nil,
       }
     end
+    cached_batch = by_id
     return by_id
   end
 
@@ -814,15 +899,7 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
   end
 
   it("纯文档多页 T0、双向跨目录重命名升 T3、非 PR 退 0 写 T3，输出恰好 7 键", function()
-    local res = run_batch({
-      { id = "docs", pages = '[[{"filename":"docs/a.md","status":"modified"},{"filename":"docs/ 新 文档.md","status":"added"}]]', changed_files = 2 },
-      { id = "multipage", pages = '[[{"filename":"docs/a.md","status":"modified"}],[{"filename":"evidence/b.txt","status":"modified"}]]', changed_files = 2 },
-      -- 新路径是文档但旧路径在 client：必须纳入旧路径，否则漏旧路径会误判 T0。
-      { id = "rename_from_client", pages = '[[{"filename":"docs/new.md","previous_filename":"client/old.lua","status":"renamed"}]]', changed_files = 1 },
-      -- 旧路径在文档而新路径在 client：必须纳入新路径升级，否则只按旧路径误判 T0。
-      { id = "rename_to_client", pages = '[[{"filename":"client/new.lua","previous_filename":"docs/old.md","status":"renamed"}]]', changed_files = 1 },
-      { id = "push", event = "push", pages = "[]", changed_files = 0, meta_exit = 1 },
-    })
+    local res = ensure_ps1_batch()
     for _, pair in ipairs({ { "docs", T0 }, { "multipage", T0 }, { "rename_from_client", T3 }, { "rename_to_client", T3 }, { "push", T3 } }) do
       local r = res[pair[1]]
       assert.are.equal(0, r.code, pair[1] .. ": " .. r.out)
@@ -831,38 +908,21 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
   end)
 
   it("API/分页/重命名/路径奇异损坏与 Lua 异常一律写 T3 退 0，而内部文件写入失败非零退出", function()
-    local doc = '[[{"filename":"docs/a.md","status":"modified"}]]'
-    local t3_cases = {
-      { id = "meta_fail", pages = doc, meta_exit = 1 },
-      { id = "files_fail", pages = doc, files_exit = 1 },
-      { id = "broken_json", pages = "not json", changed_files = 1 },
-      { id = "count_mismatch", pages = doc, changed_files = 2 },
-      { id = "over_3000", pages = "[]", changed_files = 3001 },
-      { id = "dup_filename", pages = '[[{"filename":"docs/a.md"},{"filename":"docs/a.md"}]]', changed_files = 2 },
-      { id = "rename_missing_old", pages = '[[{"filename":"docs/a.md","status":"renamed"}]]', changed_files = 1 },
-      { id = "newline_name", pages = '[[{"filename":"docs/a\\nb.md","status":"modified"}]]', changed_files = 1 },
-      { id = "escape_path", pages = '[[{"filename":"../docs/a.md","status":"modified"}]]', changed_files = 1 },
-      { id = "lua_fail", pages = doc, lua_mode = "fail" },
-      { id = "lua_empty", pages = doc, lua_mode = "empty" },
-      { id = "lua_partial", pages = doc, lua_mode = "partial" },
+    local t3_ids = {
+      "meta_fail", "files_fail", "broken_json", "count_mismatch", "over_3000",
+      "dup_filename", "rename_missing_old", "newline_name", "escape_path",
+      "lua_fail", "lua_empty", "lua_partial",
     }
-    local io_cases = {
-      { id = "io_missing_gh_out", pages = doc, gh_out_mode = "missing" },
-      { id = "io_dir_gh_out", pages = doc, gh_out_mode = "dir" },
-      { id = "io_bad_runner_temp", pages = doc, bad_temp = true },
-    }
-    local all = {}
-    for _, s in ipairs(t3_cases) do all[#all + 1] = s end
-    for _, s in ipairs(io_cases) do all[#all + 1] = s end
-    local res = run_batch(all)
-    for _, spec in ipairs(t3_cases) do
-      local r = res[spec.id]
-      assert.are.equal(0, r.code, spec.id .. " 应兜底 T3 退 0: " .. r.out)
+    local io_ids = { "io_missing_gh_out", "io_dir_gh_out", "io_bad_runner_temp" }
+    local res = ensure_ps1_batch()
+    for _, id in ipairs(t3_ids) do
+      local r = res[id]
+      assert.are.equal(0, r.code, id .. " 应兜底 T3 退 0: " .. r.out)
       check_valid_tuple(r.gh, T3)
     end
-    for _, spec in ipairs(io_cases) do
-      local r = res[spec.id]
-      assert.are_not.equal(0, r.code, spec.id .. " 内部写入失败必须非零退出: " .. r.out)
+    for _, id in ipairs(io_ids) do
+      local r = res[id]
+      assert.are_not.equal(0, r.code, id .. " 内部写入失败必须非零退出: " .. r.out)
     end
   end)
 end)

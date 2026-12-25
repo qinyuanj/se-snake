@@ -3,9 +3,9 @@
 return {
   ["tests/native/cli_test.lua"] = 1018,
   ["tests/native/lint_test.lua"] = 647,
-  ["tests/native/ci_scope_test.lua"] = 10830,
+  ["tests/native/ci_scope_test.lua"] = 7177,
   ["tests/native/repo_contracts_test.lua"] = 939,
-  ["tests/native/shard_runner_test.lua"] = 9800,
+  ["tests/native/shard_runner_test.lua"] = 7994,
   ["tests/native/slow/deploy_transport_test.lua"] = 1906,
   ["tests/native/slow/sync_transport_test.lua"] = 3107,
   ["tests/unit/snake/absorption_test.lua"] = 810,

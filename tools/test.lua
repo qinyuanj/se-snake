@@ -440,6 +440,11 @@ end
 
 local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
   local timeout = shard_timeout or M.DEFAULT_SHARD_TIMEOUT
+  local specs = {}
+  for i, plan in ipairs(plans) do
+    specs[i] = { argv = plan.argv, cwd = root, tmp_dir = tmp_dir, env = plan.env }
+  end
+  local handles = seam.spawn_bg_batch(specs)
   local items = {}
   for i, plan in ipairs(plans) do
     items[i] = {
@@ -447,7 +452,7 @@ local function run_shards(root, tmp_dir, plans, compact, shard_timeout)
       count = #plan.files,
       files = plan.files,
       report_path = plan.report_path,
-      handle = seam.spawn_bg({ argv = plan.argv, cwd = root, tmp_dir = tmp_dir, env = plan.env }),
+      handle = handles[i],
     }
   end
 
@@ -769,8 +774,14 @@ local function run_busted_global_shard(root, opts, bucket_files, jobs, base_argv
     for _, f in ipairs(files) do argv[#argv + 1] = f end
     return argv
   end
+  local totals = new_totals()
+  local failed = false
   if seg_jobs <= 1 then
-    plans[1] = { argv = make_argv(bucket_files), files = bucket_files, env = child_env("1") }
+    local code, output = seam.capture({ argv = make_argv(bucket_files), cwd = root, tmp_dir = tmp_dir, env = child_env("1") })
+    if not opts.compact or not is_clean_pass(code, output) then
+      print_block("", output)
+    end
+    if account_shard(totals, code, output) then failed = true end
   else
     local cache = test_cache.load(root)
     for idx, bucket in ipairs(shard_files(root, bucket_files, seg_jobs, cache)) do
@@ -780,12 +791,9 @@ local function run_busted_global_shard(root, opts, bucket_files, jobs, base_argv
         env = child_env(tostring(idx)),
       }
     end
-  end
-
-  local totals = new_totals()
-  local failed = false
-  for _, item in ipairs(run_shards(root, tmp_dir, plans, opts.compact, opts.shard_timeout)) do
-    if account_shard(totals, item.code, item.output) then failed = true end
+    for _, item in ipairs(run_shards(root, tmp_dir, plans, opts.compact, opts.shard_timeout)) do
+      if account_shard(totals, item.code, item.output) then failed = true end
+    end
   end
   print_crashed_note(totals)
   if not failed and no_cases_ran(totals) then
