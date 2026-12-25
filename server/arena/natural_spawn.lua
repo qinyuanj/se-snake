@@ -1,4 +1,5 @@
--- 自然刷新池：按固定 tick 累加刷新额度，经注入随机源选择拾取物类型与坐标。
+-- 自然刷新池：在权威拍刷新阶段按拍号取模直驱，直接消费权威状态随机数流。
+-- 前提：当前权威拍驱动与自然刷新同拍推进，无暂停自然刷新的独立状态机。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 
@@ -6,13 +7,32 @@ local Config = Kernel.Config
 
 local POOL_CONFIG = Config.NATURAL_SPAWN_POOL
 ---@type integer
-local TICK_RATE = assert(math.tointeger(Config.TICK_RATE))
+local TICK_RATE = assert(math.tointeger(Config.TICK_RATE), "NaturalSpawnPool 权威拍频必须为正整数")
+assert(TICK_RATE > 0, "NaturalSpawnPool 权威拍频必须为正整数")
 ---@type integer
-local RATE_PER_S = assert(math.tointeger(POOL_CONFIG.RATE_PER_S))
+local RATE_PER_S = assert(math.tointeger(POOL_CONFIG.RATE_PER_S), "NaturalSpawnPool 每秒刷新速率必须为正整数")
+assert(RATE_PER_S > 0, "NaturalSpawnPool 每秒刷新速率必须为正整数")
+assert(TICK_RATE % RATE_PER_S == 0, "NaturalSpawnPool 每秒刷新速率必须整除权威拍频")
+---@type integer
+local TICKS_PER_SPAWN = assert(math.tointeger(TICK_RATE // RATE_PER_S))
 ---@type integer
 local MAX_COUNT = assert(math.tointeger(POOL_CONFIG.MAX_COUNT))
 ---@type integer
 local TOTAL_WEIGHT = assert(math.tointeger(POOL_CONFIG.TOTAL_WEIGHT))
+---@type number
+local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
+---@type number
+local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
+---@type number
+local BOUNDARY_MARGIN_M = POOL_CONFIG.BOUNDARY_MARGIN_M
+---@type number
+local MIN_X_M = -HALF_WIDTH_M + BOUNDARY_MARGIN_M
+---@type number
+local MAX_X_M = HALF_WIDTH_M - BOUNDARY_MARGIN_M
+---@type number
+local MIN_Y_M = -HALF_HEIGHT_M + BOUNDARY_MARGIN_M
+---@type number
+local MAX_Y_M = HALF_HEIGHT_M - BOUNDARY_MARGIN_M
 ---@type string
 local NATURAL_POOL = Protocol.PICKUP_POOLS.NATURAL
 -- 固定抽取顺序，避免依赖无序哈希遍历，保证同一随机序列跨运行可复现。
@@ -54,24 +74,12 @@ do
   end
 end
 
----@class NaturalSpawnState
----@field _rng SnakeRng
----@field _accumulator integer
 local NaturalSpawn = {}
-NaturalSpawn.__index = NaturalSpawn
 
----@param options { rng: SnakeRng }
----@return NaturalSpawnState
-function NaturalSpawn.new(options)
-  return setmetatable({
-    _rng = options.rng,
-    _accumulator = 0,
-  }, NaturalSpawn)
-end
-
+---@param rng SnakeRng
 ---@return string
-function NaturalSpawn:_pick_kind()
-  local roll = self._rng:range_int(1, TOTAL_WEIGHT)
+local function pick_kind(rng)
+  local roll = rng:range_int(1, TOTAL_WEIGHT)
   for i = 1, #CUMULATIVE_WEIGHTS do
     local kind = ITEM_ORDER[i]
     if kind ~= nil and roll <= CUMULATIVE_WEIGHTS[i] then
@@ -82,20 +90,18 @@ function NaturalSpawn:_pick_kind()
 end
 
 ---@param state SimulationState
-function NaturalSpawn:step(state)
-  self._accumulator = self._accumulator + RATE_PER_S
-  while self._accumulator >= TICK_RATE do
-    self._accumulator = self._accumulator - TICK_RATE
-    if state.pickups.natural_count < MAX_COUNT then
-      local half_width_m = Config.ARENA.WIDTH_M / 2
-      local half_height_m = Config.ARENA.HEIGHT_M / 2
-      local margin_m = POOL_CONFIG.BOUNDARY_MARGIN_M
-      local pickup_kind = self:_pick_kind()
-      local x_m = self._rng:range_float(-half_width_m + margin_m, half_width_m - margin_m)
-      local y_m = self._rng:range_float(-half_height_m + margin_m, half_height_m - margin_m)
-      state.pickups:add(state, pickup_kind, x_m, y_m, NATURAL_POOL)
-    end
+function NaturalSpawn.step(state)
+  if state.tick % TICKS_PER_SPAWN ~= 0 then
+    return
   end
+  if state.pickups.natural_count >= MAX_COUNT then
+    return
+  end
+  local rng = state.rng
+  local pickup_kind = pick_kind(rng)
+  local x_m = rng:range_float(MIN_X_M, MAX_X_M)
+  local y_m = rng:range_float(MIN_Y_M, MAX_Y_M)
+  state.pickups:add(state, pickup_kind, x_m, y_m, NATURAL_POOL)
 end
 
 return NaturalSpawn

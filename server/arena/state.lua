@@ -2,7 +2,6 @@
 local Protocol = require("common.arena_messages.api").Protocol
 local Rng = require("server.arena.rng")
 local Pickups = require("server.arena.pickups")
-local NaturalSpawn = require("server.arena.natural_spawn")
 local AreaSkills = require("server.arena.area_skills")
 local SpatialGrid = require("server.arena.spatial_grid")
 
@@ -27,7 +26,6 @@ local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 ---@field account_contexts table<string, SnakeAccountContext>
 ---@field unavailable_products table<string, boolean>
 ---@field pickups PickupState
----@field natural_spawn NaturalSpawnState
 ---@field projectiles ProjectilePool
 ---@field effects EffectPool
 ---@field placed table?
@@ -186,7 +184,6 @@ function State.new(options)
     account_contexts = {},
     unavailable_products = {},
     pickups = pickups,
-    natural_spawn = NaturalSpawn.new({ rng = rng }),
     placed = {},
     projectiles = AreaSkills.new_projectile_pool(),
     effects = AreaSkills.new_effect_pool(),

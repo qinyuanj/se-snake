@@ -5,6 +5,7 @@ local Spawn = require("server.arena.spawn")
 local Movement = require("server.arena.movement")
 local Absorption = require("server.arena.absorption")
 local Collision = require("server.arena.collision")
+local NaturalSpawn = require("server.arena.natural_spawn")
 local Skills = require("server.arena.skills")
 local DropPool = require("server.arena.drop_pool")
 local MudSwamp = require("server.arena.mud_swamp")
@@ -41,7 +42,7 @@ local function step_death_drop(state, _commands, events, _tick)
 end
 
 local function step_refresh(state, _commands, _events, _tick)
-  state.natural_spawn:step(state)
+  NaturalSpawn.step(state)
 end
 
 local function step_npc(state, _commands, events, _tick)
