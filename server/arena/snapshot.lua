@@ -7,6 +7,10 @@ local Attributes = require("server.arena.attributes")
 local Config = Kernel.Config
 
 local READ_ONLY_ERROR_PREFIX = "快照为只读副本，禁止修改字段: "
+local CLIP_RADIUS_M = Protocol.SNAPSHOT.CLIP_RADIUS_M
+local EXTENT_NONE = 0
+local EXTENT_RADIUS = 1
+local EXTENT_EFFECT = 2
 
 local Snapshot = {}
 
@@ -35,9 +39,75 @@ local function freeze_copy(value)
   })
 end
 
+local function fill_snake_scalars(target, snake)
+  target.entity_id = snake.entity_id
+  target.kind = snake.kind
+  target.account_id = snake.account_id
+  target.color_index = snake.color_index
+  target.x_m = snake.x_m
+  target.y_m = snake.y_m
+  target.heading_rad = snake.heading_rad
+  target.score = snake.score
+  target.held_skill = snake.held_skill
+  target.leaving = snake.leaving
+end
+
+local function fill_snake_stats(target, snake)
+  local attributes = target.attributes
+  attributes.speed_tier = Attributes.speed_tier(snake)
+  attributes.size_tier = Attributes.size_tier(snake)
+  attributes.magnet_tier = Attributes.magnet_tier(snake)
+  local counts = target.stat_pickup_counts
+  counts.speed = snake.speed_pickup_count
+  counts.size = snake.size_pickup_count
+  counts.magnet = snake.magnet_pickup_count
+  local buffs = target.buffs
+  buffs.speed_boots_ticks = snake.speed_boots_ticks
+  buffs.giantize_ticks = snake.giantize_ticks
+  buffs.vacuum_ticks = snake.vacuum_ticks
+  buffs.golden_bell_ticks = snake.golden_bell_ticks
+  buffs.protection_ticks = snake.protection_ticks
+  buffs.mud_slowed = snake.mud_slowed
+end
+
+local function fill_placed_fields(target, entity)
+  target.entity_id = entity.entity_id
+  target.kind = entity.kind
+  target.owner_id = entity.owner_id
+  target.color_index = entity.color_index
+  target.x_m = entity.x_m
+  target.y_m = entity.y_m
+  target.radius_m = entity.radius_m
+  target.remaining_ticks = entity.remaining_ticks
+  target.activation_ticks = entity.activation_ticks
+  target.cooldown_ticks = entity.cooldown_ticks
+  target.disguise_as = entity.disguise_as
+end
+
 ---@param state SimulationState
 function Snapshot.finalize(state)
   state.snapshot_tick = state.tick
+end
+
+local function build_snake_entry(snake)
+  local segments = {}
+  local segment_x_m = snake.segment_x_m or {}
+  local segment_y_m = snake.segment_y_m or {}
+  for segment_index = 1, snake.segment_count do
+    segments[segment_index] = {
+      x_m = segment_x_m[segment_index],
+      y_m = segment_y_m[segment_index],
+    }
+  end
+  local entry = {
+    segments = segments,
+    attributes = {},
+    stat_pickup_counts = {},
+    buffs = {},
+  }
+  fill_snake_scalars(entry, snake)
+  fill_snake_stats(entry, snake)
+  return entry
 end
 
 ---@param state SimulationState
@@ -50,46 +120,7 @@ function Snapshot.create(state, local_account_id)
     local snake = state.snakes[i]
     if snake ~= nil and snake.in_use then
       snake_count = snake_count + 1
-      local segments = {}
-      local segment_x_m = snake.segment_x_m or {}
-      local segment_y_m = snake.segment_y_m or {}
-      for segment_index = 1, snake.segment_count do
-        segments[segment_index] = {
-          x_m = segment_x_m[segment_index],
-          y_m = segment_y_m[segment_index],
-        }
-      end
-      snakes[snake_count] = {
-        entity_id = snake.entity_id,
-        kind = snake.kind,
-        account_id = snake.account_id,
-        color_index = snake.color_index,
-        x_m = snake.x_m,
-        y_m = snake.y_m,
-        heading_rad = snake.heading_rad,
-        score = snake.score,
-        segments = segments,
-        attributes = {
-          speed_tier = Attributes.speed_tier(snake),
-          size_tier = Attributes.size_tier(snake),
-          magnet_tier = Attributes.magnet_tier(snake),
-        },
-        stat_pickup_counts = {
-          speed = snake.speed_pickup_count,
-          size = snake.size_pickup_count,
-          magnet = snake.magnet_pickup_count,
-        },
-        buffs = {
-          speed_boots_ticks = snake.speed_boots_ticks,
-          giantize_ticks = snake.giantize_ticks,
-          vacuum_ticks = snake.vacuum_ticks,
-          golden_bell_ticks = snake.golden_bell_ticks,
-          protection_ticks = snake.protection_ticks,
-          mud_slowed = snake.mud_slowed,
-        },
-        held_skill = snake.held_skill,
-        leaving = snake.leaving,
-      }
+      snakes[snake_count] = build_snake_entry(snake)
     end
   end
 
@@ -100,24 +131,9 @@ function Snapshot.create(state, local_account_id)
     for i = 1, #source_placed do
       local entity = source_placed[i]
       if entity ~= nil then
+        local placed_entry = {}
+        fill_placed_fields(placed_entry, entity)
         placed_count = placed_count + 1
-        local placed_entry = {
-          entity_id = entity.entity_id,
-          kind = entity.kind,
-          owner_id = entity.owner_id,
-          color_index = entity.color_index,
-          x_m = entity.x_m,
-          y_m = entity.y_m,
-          radius_m = entity.radius_m,
-          remaining_ticks = entity.remaining_ticks,
-          activation_ticks = entity.activation_ticks,
-        }
-        if entity.cooldown_ticks ~= nil then
-          placed_entry.cooldown_ticks = entity.cooldown_ticks
-        end
-        if entity.disguise_as ~= nil then
-          placed_entry.disguise_as = entity.disguise_as
-        end
         placed[placed_count] = placed_entry
       end
     end
@@ -141,10 +157,14 @@ function Snapshot.create(state, local_account_id)
   return freeze_copy(snapshot)
 end
 
+local function within_clip(x_m, y_m, center_x_m, center_y_m, range_sq)
+  local dx_m = x_m - center_x_m
+  local dy_m = y_m - center_y_m
+  return dx_m * dx_m + dy_m * dy_m <= range_sq
+end
+
 local function snake_within_radius(snake, center_x_m, center_y_m, radius_sq)
-  local dx_m = snake.x_m - center_x_m
-  local dy_m = snake.y_m - center_y_m
-  if dx_m * dx_m + dy_m * dy_m <= radius_sq then
+  if within_clip(snake.x_m, snake.y_m, center_x_m, center_y_m, radius_sq) then
     return true
   end
   local segment_count = snake.segment_count or 0
@@ -154,9 +174,7 @@ local function snake_within_radius(snake, center_x_m, center_y_m, radius_sq)
     return false
   end
   for i = 1, segment_count do
-    local sx_m = segment_x_m[i] - center_x_m
-    local sy_m = segment_y_m[i] - center_y_m
-    if sx_m * sx_m + sy_m * sy_m <= radius_sq then
+    if within_clip(segment_x_m[i], segment_y_m[i], center_x_m, center_y_m, radius_sq) then
       return true
     end
   end
@@ -178,16 +196,24 @@ local function find_local_snake(state, local_account_id)
   return nil
 end
 
+local function resolve_clip_center(state, local_account_id, local_snake)
+  local clip_enabled = Protocol.SNAPSHOT.CLIP_ENABLED and local_account_id ~= nil
+  if local_snake ~= nil then
+    return clip_enabled, local_snake.x_m, local_snake.y_m
+  end
+  if clip_enabled then
+    local session = state.sessions[local_account_id]
+    local waiting = session ~= nil and session.revive_waiting or nil
+    if waiting ~= nil and waiting.death_x_m ~= nil and waiting.death_y_m ~= nil then
+      return true, waiting.death_x_m, waiting.death_y_m
+    end
+  end
+  return false, 0, 0
+end
+
 local function fill_snake_row(encoder, snake)
   local row = encoder.snake_row
-  row.entity_id = snake.entity_id
-  row.kind = snake.kind
-  row.account_id = snake.account_id
-  row.color_index = snake.color_index
-  row.x_m = snake.x_m
-  row.y_m = snake.y_m
-  row.heading_rad = snake.heading_rad
-  row.score = snake.score
+  fill_snake_scalars(row, snake)
   local segment_count = snake.segment_count or 0
   local segments = row.segments
   for i = segment_count + 1, encoder.snake_segment_count do
@@ -205,23 +231,7 @@ local function fill_snake_row(encoder, snake)
     segment.y_m = segment_y_m[i]
   end
   encoder.snake_segment_count = segment_count
-  local attributes = row.attributes
-  attributes.speed_tier = Attributes.speed_tier(snake)
-  attributes.size_tier = Attributes.size_tier(snake)
-  attributes.magnet_tier = Attributes.magnet_tier(snake)
-  local counts = row.stat_pickup_counts
-  counts.speed = snake.speed_pickup_count
-  counts.size = snake.size_pickup_count
-  counts.magnet = snake.magnet_pickup_count
-  local buffs = row.buffs
-  buffs.speed_boots_ticks = snake.speed_boots_ticks
-  buffs.giantize_ticks = snake.giantize_ticks
-  buffs.vacuum_ticks = snake.vacuum_ticks
-  buffs.golden_bell_ticks = snake.golden_bell_ticks
-  buffs.protection_ticks = snake.protection_ticks
-  buffs.mud_slowed = snake.mud_slowed
-  row.held_skill = snake.held_skill
-  row.leaving = snake.leaving
+  fill_snake_stats(row, snake)
 end
 
 local function fill_pickup_row(row, slot)
@@ -244,26 +254,16 @@ local function fill_pickup_row(row, slot)
   end
 end
 
-local function fill_placed_row(row, entity)
+local function fill_entity_pos_fields(row, entity)
   row.entity_id = entity.entity_id
   row.kind = entity.kind
   row.owner_id = entity.owner_id
-  row.color_index = entity.color_index
   row.x_m = entity.x_m
   row.y_m = entity.y_m
-  row.radius_m = entity.radius_m
-  row.remaining_ticks = entity.remaining_ticks
-  row.activation_ticks = entity.activation_ticks
-  row.cooldown_ticks = entity.cooldown_ticks
-  row.disguise_as = entity.disguise_as
 end
 
 local function fill_projectile_row(row, slot)
-  row.entity_id = slot.entity_id
-  row.kind = slot.kind
-  row.owner_id = slot.owner_id
-  row.x_m = slot.x_m
-  row.y_m = slot.y_m
+  fill_entity_pos_fields(row, slot)
   row.target_x_m = slot.target_x_m
   row.target_y_m = slot.target_y_m
   row.radius_m = slot.radius_m
@@ -271,16 +271,69 @@ local function fill_projectile_row(row, slot)
 end
 
 local function fill_effect_row(row, slot)
-  row.entity_id = slot.entity_id
-  row.kind = slot.kind
-  row.owner_id = slot.owner_id
-  row.x_m = slot.x_m
-  row.y_m = slot.y_m
+  fill_entity_pos_fields(row, slot)
   row.radius_m = slot.radius_m
   row.heading_rad = slot.heading_rad
   row.length_m = slot.length_m
   row.width_m = slot.width_m
   row.remaining_ticks = slot.remaining_ticks
+end
+
+local function write_pickup_entry(encoder, slot)
+  fill_pickup_row(encoder.pickup_row, slot)
+  encoder:add_pickup()
+end
+
+local function write_placed_entry(encoder, entity)
+  fill_placed_fields(encoder.placed_row, entity)
+  encoder:add_placed()
+end
+
+local function write_projectile_entry(encoder, slot)
+  fill_projectile_row(encoder.projectile_row, slot)
+  encoder:add_projectile()
+end
+
+local function write_effect_entry(encoder, slot)
+  fill_effect_row(encoder.effect_row, slot)
+  encoder:add_effect()
+end
+
+local function entity_range_sq(entity, extent_mode, base_range_sq, base_range_m)
+  if extent_mode == EXTENT_RADIUS then
+    local range_m = base_range_m + (entity.radius_m or 0)
+    return range_m * range_m
+  end
+  if extent_mode == EXTENT_EFFECT then
+    local range_m = base_range_m + (entity.radius_m or entity.length_m or 0)
+    return range_m * range_m
+  end
+  return base_range_sq
+end
+
+-- 只传标量与模块级函数引用，避免为每个实体或每次快照创建闭包、临时表。
+local function write_entities(
+  list, count, require_in_use, extent_mode, write_entry,
+  encoder, clip_enabled, center_x_m, center_y_m, base_range_m
+)
+  if list == nil then
+    return
+  end
+  local base_range_sq = base_range_m * base_range_m
+  for i = 1, count do
+    local entity = list[i]
+    if entity ~= nil and (not require_in_use or entity.in_use) then
+      if not clip_enabled or within_clip(
+        entity.x_m,
+        entity.y_m,
+        center_x_m,
+        center_y_m,
+        entity_range_sq(entity, extent_mode, base_range_sq, base_range_m)
+      ) then
+        write_entry(encoder, entity)
+      end
+    end
+  end
 end
 
 local function fill_shop_item(item_row, level, max_level, price_gold_beans)
@@ -343,32 +396,10 @@ end
 ---@return string
 function Snapshot.write_wire(state, seq, local_account_id, encoder)
   encoder:begin(seq, state.snapshot_tick)
-  local clip_enabled = Protocol.SNAPSHOT.CLIP_ENABLED and local_account_id ~= nil
-  local local_snake = nil
-  if local_account_id ~= nil then
-    local_snake = find_local_snake(state, local_account_id)
-  end
-  local center_x_m = 0
-  local center_y_m = 0
-  ---@type number
-  local radius_sq = 0
-  if local_snake ~= nil then
-    center_x_m = local_snake.x_m
-    center_y_m = local_snake.y_m
-  elseif clip_enabled then
-    local session = state.sessions[local_account_id]
-    local waiting = session ~= nil and session.revive_waiting or nil
-    if waiting ~= nil and waiting.death_x_m ~= nil and waiting.death_y_m ~= nil then
-      center_x_m = waiting.death_x_m
-      center_y_m = waiting.death_y_m
-    else
-      clip_enabled = false
-    end
-  end
-  if clip_enabled then
-    local radius_m = Protocol.SNAPSHOT.CLIP_RADIUS_M
-    radius_sq = radius_m * radius_m
-  end
+  local local_snake = local_account_id ~= nil and find_local_snake(state, local_account_id) or nil
+  local clip_enabled, center_x_m, center_y_m =
+    resolve_clip_center(state, local_account_id, local_snake)
+  local radius_sq = CLIP_RADIUS_M * CLIP_RADIUS_M
 
   local snakes = state.snakes
   for i = 1, state.snake_capacity do
@@ -385,85 +416,37 @@ function Snapshot.write_wire(state, seq, local_account_id, encoder)
   encoder:end_snakes()
 
   local pickups = state.pickups
-  for i = 1, pickups.capacity do
-    local slot = pickups.slots[i]
-    if slot ~= nil and slot.in_use then
-      local include = true
-      if clip_enabled then
-        local dx_m = slot.x_m - center_x_m
-        local dy_m = slot.y_m - center_y_m
-        include = dx_m * dx_m + dy_m * dy_m <= radius_sq
-      end
-      if include then
-        fill_pickup_row(encoder.pickup_row, slot)
-        encoder:add_pickup()
-      end
-    end
-  end
+  local pickup_slots = pickups ~= nil and pickups.slots or nil
+  local pickup_count = pickups ~= nil and pickups.capacity or 0
+  write_entities(
+    pickup_slots, pickup_count, true, EXTENT_NONE, write_pickup_entry,
+    encoder, clip_enabled, center_x_m, center_y_m, CLIP_RADIUS_M
+  )
   encoder:end_pickups()
 
   local placed = state.placed
-  if placed ~= nil then
-    for i = 1, #placed do
-      local entity = placed[i]
-      if entity ~= nil then
-        local include = true
-        if clip_enabled then
-          local range_m = Protocol.SNAPSHOT.CLIP_RADIUS_M + (entity.radius_m or 0)
-          local dx_m = entity.x_m - center_x_m
-          local dy_m = entity.y_m - center_y_m
-          include = dx_m * dx_m + dy_m * dy_m <= range_m * range_m
-        end
-        if include then
-          fill_placed_row(encoder.placed_row, entity)
-          encoder:add_placed()
-        end
-      end
-    end
-  end
+  write_entities(
+    placed, placed ~= nil and #placed or 0, false, EXTENT_RADIUS, write_placed_entry,
+    encoder, clip_enabled, center_x_m, center_y_m, CLIP_RADIUS_M
+  )
   encoder:end_placed()
 
   local projectiles = state.projectiles
-  if projectiles ~= nil then
-    for i = 1, projectiles.capacity do
-      local slot = projectiles.slots[i]
-      if slot ~= nil and slot.in_use then
-        local include = true
-        if clip_enabled then
-          local range_m = Protocol.SNAPSHOT.CLIP_RADIUS_M + (slot.radius_m or 0)
-          local dx_m = slot.x_m - center_x_m
-          local dy_m = slot.y_m - center_y_m
-          include = dx_m * dx_m + dy_m * dy_m <= range_m * range_m
-        end
-        if include then
-          fill_projectile_row(encoder.projectile_row, slot)
-          encoder:add_projectile()
-        end
-      end
-    end
-  end
+  local projectile_slots = projectiles ~= nil and projectiles.slots or nil
+  local projectile_count = projectiles ~= nil and projectiles.capacity or 0
+  write_entities(
+    projectile_slots, projectile_count, true, EXTENT_RADIUS, write_projectile_entry,
+    encoder, clip_enabled, center_x_m, center_y_m, CLIP_RADIUS_M
+  )
   encoder:end_projectiles()
 
   local effects = state.effects
-  if effects ~= nil then
-    for i = 1, effects.capacity do
-      local slot = effects.slots[i]
-      if slot ~= nil and slot.in_use then
-        local include = true
-        if clip_enabled then
-          local extent_m = slot.radius_m or slot.length_m or 0
-          local range_m = Protocol.SNAPSHOT.CLIP_RADIUS_M + extent_m
-          local dx_m = slot.x_m - center_x_m
-          local dy_m = slot.y_m - center_y_m
-          include = dx_m * dx_m + dy_m * dy_m <= range_m * range_m
-        end
-        if include then
-          fill_effect_row(encoder.effect_row, slot)
-          encoder:add_effect()
-        end
-      end
-    end
-  end
+  local effect_slots = effects ~= nil and effects.slots or nil
+  local effect_count = effects ~= nil and effects.capacity or 0
+  write_entities(
+    effect_slots, effect_count, true, EXTENT_EFFECT, write_effect_entry,
+    encoder, clip_enabled, center_x_m, center_y_m, CLIP_RADIUS_M
+  )
   encoder:end_effects()
 
   if local_account_id ~= nil then

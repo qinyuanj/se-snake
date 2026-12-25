@@ -1,4 +1,7 @@
 local Spoke = require("common.packages.spoke.api")
+local LayoutUtil = require("client.arena_panels.layout_util")
+
+local valid_resolution = LayoutUtil.valid_resolution
 
 ---@class ClientPanelWriteSlot
 ---@field node table
@@ -21,6 +24,9 @@ local Spoke = require("common.packages.spoke.api")
 ---@field _projection { by_node: table, slots: ClientPanelWriteSlot[] }
 ---@field _height SpokeState
 ---@field _layout_height number?
+---@field _layout_width number?
+---@field _width SpokeState
+---@field _initialized boolean?
 ---@field _retry_state SpokeState
 ---@field _retry_revision integer?
 ---@field _retry_ports ClientPanelTickPorts?
@@ -120,6 +126,91 @@ end
 
 function PanelRuntime.init_text(panel, node, text)
   PanelRuntime.init_field(panel, node, "set_text", text)
+end
+
+---@param node any
+---@param name string
+---@return any
+function PanelRuntime.require_node(node, name)
+  if node == nil then
+    error("UI 工厂创建节点失败: " .. name, 3)
+  end
+  return node
+end
+
+-- 原地几何投影：仅按非空参数写入对应字段，不构造临时表。
+function PanelRuntime.place(panel, node, x, y, w, h, font_size, root_height)
+  if node == nil then return end
+  if x ~= nil and y ~= nil then
+    PanelRuntime.expect(panel, node, "set_position", x, y, root_height)
+  end
+  if w ~= nil and h ~= nil then
+    PanelRuntime.expect(panel, node, "set_size", w, h)
+  end
+  if font_size ~= nil then
+    PanelRuntime.expect(panel, node, "set_font_size", font_size)
+  end
+end
+
+local function init_projected_node(panel, node, text)
+  if text ~= nil then
+    PanelRuntime.init_text(panel, node, text)
+  end
+  PanelRuntime.init_field(panel, node, "set_visible", false)
+end
+
+function PanelRuntime.label(panel, name, options, text)
+  local node = PanelRuntime.require_node(panel._factory:create_label(name, options), name)
+  init_projected_node(panel, node, text)
+  return node
+end
+
+function PanelRuntime.button(panel, name, options, text)
+  local node = PanelRuntime.require_node(panel._factory:create_button(name, options), name)
+  init_projected_node(panel, node, text)
+  return node
+end
+
+local function write_resolution(panel, width, height)
+  panel._width:set(width)
+  panel._height:set(height)
+end
+
+function PanelRuntime.set_resolution(panel, width, height)
+  Spoke.batch(write_resolution, panel, width, height)
+end
+
+-- disposed_first 区分两组既有边界契约：选色/HUD 释放后不检查初始化直接校验画幅，其余先检查初始化。
+function PanelRuntime.relayout(panel, sw, sh, fallback, message, disposed_first)
+  if disposed_first and panel._disposed then
+    return valid_resolution(sw) and valid_resolution(sh)
+  end
+  if not panel._initialized then
+    error(message, 3)
+  end
+  if not valid_resolution(sw) or not valid_resolution(sh) then
+    return false
+  end
+  if panel._disposed then
+    return true
+  end
+  PanelRuntime.set_resolution(panel, sw, sh)
+  return PanelRuntime.sync(panel, fallback)
+end
+
+function PanelRuntime.apply_layout(panel, width, height, layout_fn, extra)
+  if not valid_resolution(width) or not valid_resolution(height) then
+    return false
+  end
+  if width == panel._layout_width and height == panel._layout_height then
+    return false
+  end
+  if panel._factory.set_layout_size ~= nil then
+    panel._factory:set_layout_size(width, height)
+  end
+  layout_fn(panel, width, height, extra)
+  panel._layout_width, panel._layout_height = width, height
+  return true
 end
 
 local function reconcile(panel, retry)

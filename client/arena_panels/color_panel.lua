@@ -74,33 +74,25 @@ local ColorPanel = {}
 ColorPanel.__index = ColorPanel
 
 local round4 = LayoutUtil.round4
-local valid_resolution = LayoutUtil.valid_resolution
 local scaled_font = LayoutUtil.scaled_font
-
----@param node ClientColorNodeAdapter?
----@param name string
----@return ClientColorNodeAdapter
-local function require_node(node, name)
-  if node == nil then
-    error("UI 工厂创建节点失败: " .. name, 3)
-  end
-  return node
-end
+local expect = PanelRuntime.expect
+local place = PanelRuntime.place
+local require_node = PanelRuntime.require_node
 
 ---@param panel ClientColorPanel
 ---@param visible boolean
 local function project_visibility(panel, visible)
-  PanelRuntime.expect(panel, panel._modal_mask, "set_visible", visible)
-  PanelRuntime.expect(panel, panel._modal_bg, "set_visible", visible)
-  PanelRuntime.expect(panel, panel._title, "set_visible", visible)
-  PanelRuntime.expect(panel, panel._hint, "set_visible", visible)
-  PanelRuntime.expect(panel, panel._status, "set_visible", visible)
+  expect(panel, panel._modal_mask, "set_visible", visible)
+  expect(panel, panel._modal_bg, "set_visible", visible)
+  expect(panel, panel._title, "set_visible", visible)
+  expect(panel, panel._hint, "set_visible", visible)
+  expect(panel, panel._status, "set_visible", visible)
   local options = panel._options
   for i = 1, #options do
     local option = options[i]
-    PanelRuntime.expect(panel, option.card, "set_visible", visible)
-    PanelRuntime.expect(panel, option.swatch, "set_visible", visible)
-    PanelRuntime.expect(panel, option.button, "set_visible", visible)
+    expect(panel, option.card, "set_visible", visible)
+    expect(panel, option.swatch, "set_visible", visible)
+    expect(panel, option.button, "set_visible", visible)
   end
 end
 
@@ -143,54 +135,33 @@ function ColorPanel:Init()
   PanelRuntime.init(self)
   local factory = self._factory
   local modal_mask = require_node(factory:create_image("color_modal_mask", {
-    image = Tokens.ASSET.MODAL_MASK,
-    color = Tokens.COLOR.TINT_WHITE,
-    opacity = Tokens.OPACITY.MODAL_MASK,
-    touch_enabled = true,
-    swallow_touch = true,
-    z_order = Tokens.Z.MODAL_MASK,
+    image = Tokens.ASSET.MODAL_MASK, color = Tokens.COLOR.TINT_WHITE,
+    opacity = Tokens.OPACITY.MODAL_MASK, touch_enabled = true, swallow_touch = true, z_order = Tokens.Z.MODAL_MASK,
   }), "color_modal_mask")
   modal_mask:set_visible(false)
   local modal_bg = require_node(factory:create_image("color_modal_bg", {
-    image = Tokens.ASSET.MODAL_PANEL,
-    color = Tokens.COLOR.TINT_WHITE,
-    opacity = Tokens.OPACITY.SOLID,
-    stretch = Tokens.STRETCH.MODAL_PANEL,
-    z_order = Tokens.Z.MODAL_PANEL,
+    image = Tokens.ASSET.MODAL_PANEL, color = Tokens.COLOR.TINT_WHITE, opacity = Tokens.OPACITY.SOLID,
+    stretch = Tokens.STRETCH.MODAL_PANEL, z_order = Tokens.Z.MODAL_PANEL,
   }), "color_modal_bg")
   modal_bg:set_visible(false)
   self._modal_mask = modal_mask
   self._modal_bg = modal_bg
 
   local title = require_node(factory:create_label("color_title", {
-    parent = modal_bg,
-    color = Tokens.COLOR.TEXT_DARK,
-    bold = true,
-    font_size = Tokens.FONT_SIZE.TITLE,
-    align_h = "center",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
+    parent = modal_bg, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.TITLE,
+    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
   }), "color_title")
   PanelRuntime.init_text(self, title, ColorConfig.TITLE)
   title:set_visible(false)
   local hint = require_node(factory:create_label("color_hint", {
-    parent = modal_bg,
-    color = Tokens.COLOR.TEXT_SUB,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = "center",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
+    parent = modal_bg, color = Tokens.COLOR.TEXT_SUB, font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
   }), "color_hint")
   PanelRuntime.init_text(self, hint, ColorConfig.HINT)
   hint:set_visible(false)
   local status = require_node(factory:create_label("color_status", {
-    parent = modal_bg,
-    color = Tokens.COLOR.TEXT_GOLD,
-    bold = true,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = "center",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
+    parent = modal_bg, color = Tokens.COLOR.TEXT_GOLD, bold = true, font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
   }), "color_status")
   status:set_text(EMPTY_TEXT)
   status:set_visible(false)
@@ -204,19 +175,13 @@ function ColorPanel:Init()
     ---@cast def ClientColorPaletteDef
     local prefix = "color_" .. tostring(i)
     local card = require_node(factory:create_image(prefix .. "_card", {
-      parent = modal_bg,
-      image = Tokens.ASSET.ROUND_RECT,
-      color = Tokens.COLOR.CARD_CREAM,
-      stretch = Tokens.STRETCH.SUB_CARD,
-      z_order = Tokens.Z.MODAL_CARD,
+      parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_CREAM,
+      stretch = Tokens.STRETCH.SUB_CARD, z_order = Tokens.Z.MODAL_CARD,
     }), prefix .. "_card")
     card:set_visible(false)
     local swatch = require_node(factory:create_image(prefix .. "_swatch", {
-      parent = card,
-      image = Tokens.ASSET.CIRCLE,
-      touch_enabled = true,
-      swallow_touch = true,
-      z_order = Tokens.Z.MODAL_CONTENT,
+      parent = card, image = Tokens.ASSET.CIRCLE, touch_enabled = true,
+      swallow_touch = true, z_order = Tokens.Z.MODAL_CONTENT,
     }), prefix .. "_swatch")
     swatch:set_visible(false)
     if swatch.set_color ~= nil then
@@ -226,18 +191,11 @@ function ColorPanel:Init()
       swatch:set_disabled(true)
     end
     local button = require_node(factory:create_button(prefix .. "_button", {
-      parent = card,
-      image = Tokens.ASSET.ROUND_RECT,
-      color = Tokens.COLOR.BTN_BLUE,
-      press_color = Tokens.COLOR.BTN_BLUE_PRESS,
-      disable_color = Tokens.COLOR.BTN_DISABLED,
-      text = def.label,
-      text_color = Tokens.COLOR.BTN_BLUE_TEXT,
-      bold = true,
-      font_size = Tokens.FONT_SIZE.BUTTON,
-      stretch = Tokens.STRETCH.BUTTON,
-      z_order = Tokens.Z.MODAL_CONTENT,
-      disabled = true,
+      parent = card, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.BTN_BLUE,
+      press_color = Tokens.COLOR.BTN_BLUE_PRESS, disable_color = Tokens.COLOR.BTN_DISABLED,
+      text = def.label, text_color = Tokens.COLOR.BTN_BLUE_TEXT, bold = true,
+      font_size = Tokens.FONT_SIZE.BUTTON, stretch = Tokens.STRETCH.BUTTON,
+      z_order = Tokens.Z.MODAL_CONTENT, disabled = true,
     }), prefix .. "_button")
     PanelRuntime.init_text(self, button, def.label)
     button:set_visible(false)
@@ -321,29 +279,14 @@ ColorPanel._projection_clean = PanelRuntime.clean
 ColorPanel._projection_hidden = PanelRuntime.hidden
 ColorPanel._request_projection_retry = PanelRuntime.request_retry
 
-local function set_resolution(panel, width, height)
-  panel._width:set(width)
-  panel._height:set(height)
-end
-
 ---@param sw number
 ---@param sh number
 ---@return boolean
 function ColorPanel:Relayout(sw, sh)
-  if self._disposed then
-    return valid_resolution(sw) and valid_resolution(sh)
-  end
-  if not self._initialized then
-    error("ColorPanel 需先调用 Init", 2)
-  end
-  if not valid_resolution(sw) or not valid_resolution(sh) then
-    return false
-  end
-  Spoke.batch(set_resolution, self, sw, sh)
-  return PanelRuntime.sync(self, project)
+  return PanelRuntime.relayout(self, sw, sh, project, "ColorPanel 需先调用 Init", true)
 end
 
-local function relayout(self, sw, sh)
+local function layout_nodes(self, sw, sh)
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
@@ -385,22 +328,17 @@ local function relayout(self, sw, sh)
   if frame.modal_avail_height > panel_height then
     panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
   end
-  PanelRuntime.expect(self, self._modal_mask, "set_size", sw, sh)
-  PanelRuntime.expect(self, self._modal_mask, "set_position", 0, 0, sh)
-  PanelRuntime.expect(self, self._modal_bg, "set_position", panel_x, panel_y, sh)
-  PanelRuntime.expect(self, self._modal_bg, "set_size", panel_width, panel_height)
+  expect(self, self._modal_mask, "set_size", sw, sh)
+  expect(self, self._modal_mask, "set_position", 0, 0, sh)
+  place(self, self._modal_bg, panel_x, panel_y, panel_width, panel_height, nil, sh)
 
   local inner_width = math.max(1, panel_width - padding * 2)
   local title_y = padding
   local title_node = self._title
-  PanelRuntime.expect(self, title_node, "set_position", padding, title_y)
-  PanelRuntime.expect(self, title_node, "set_size", inner_width, title_height)
-  PanelRuntime.expect(self, title_node, "set_font_size", title_font)
+  place(self, title_node, padding, title_y, inner_width, title_height, title_font)
   local hint_y = title_y + title_height
   local hint_node = self._hint
-  PanelRuntime.expect(self, hint_node, "set_position", padding, hint_y)
-  PanelRuntime.expect(self, hint_node, "set_size", inner_width, hint_height)
-  PanelRuntime.expect(self, hint_node, "set_font_size", hint_font)
+  place(self, hint_node, padding, hint_y, inner_width, hint_height, hint_font)
 
   local grid_y = hint_y + hint_height + section_gap
   local cell_width = math.floor((inner_width - cell_gap * (columns - 1)) / columns)
@@ -417,22 +355,16 @@ local function relayout(self, sw, sh)
     local row = math.floor(zero_based / columns)
     local cell_x = padding + column * (cell_width + cell_gap)
     local cell_y = grid_y + row * (cell_height + cell_gap)
-    PanelRuntime.expect(self, option.card, "set_position", cell_x, cell_y)
-    PanelRuntime.expect(self, option.card, "set_size", cell_width, cell_height)
+    place(self, option.card, cell_x, cell_y, cell_width, cell_height)
     local swatch_y = math.floor((cell_height - swatch_size) * 0.5)
     local button_y = math.floor((cell_height - button_height) * 0.5)
-    PanelRuntime.expect(self, option.swatch, "set_position", card_pad, swatch_y)
-    PanelRuntime.expect(self, option.swatch, "set_size", swatch_size, swatch_size)
-    PanelRuntime.expect(self, option.button, "set_position", card_pad + swatch_size + swatch_gap, button_y)
-    PanelRuntime.expect(self, option.button, "set_size", button_width, button_height)
-    PanelRuntime.expect(self, option.button, "set_font_size", button_font)
+    place(self, option.swatch, card_pad, swatch_y, swatch_size, swatch_size)
+    place(self, option.button, card_pad + swatch_size + swatch_gap, button_y, button_width, button_height, button_font)
   end
 
   local status_y = panel_height - padding - status_height
   local status_node = self._status
-  PanelRuntime.expect(self, status_node, "set_position", padding, status_y)
-  PanelRuntime.expect(self, status_node, "set_size", inner_width, status_height)
-  PanelRuntime.expect(self, status_node, "set_font_size", status_font)
+  place(self, status_node, padding, status_y, inner_width, status_height, status_font)
 end
 
 local function modal_visible(visible, confirmed)
@@ -440,29 +372,24 @@ local function modal_visible(visible, confirmed)
 end
 
 local function project_layout(self, width, height)
-  if (self._layout_width ~= width or self._layout_height ~= height) and valid_resolution(width) and valid_resolution(height) then
-    if self._factory.set_layout_size ~= nil then self._factory:set_layout_size(width, height) end
-    self._layout_height = height
-    relayout(self, width, height)
-    self._layout_width = width
-  end
+  PanelRuntime.apply_layout(self, width, height, layout_nodes)
 end
 
 local function project_content(self, visible, disabled, selected, text)
   project_visibility(self, visible)
   for index, option in ipairs(self._options) do
     if option.swatch.set_disabled ~= nil then
-      PanelRuntime.expect(self, option.swatch, "set_disabled", disabled)
+      expect(self, option.swatch, "set_disabled", disabled)
     end
     if option.button.set_disabled ~= nil then
-      PanelRuntime.expect(self, option.button, "set_disabled", disabled)
+      expect(self, option.button, "set_disabled", disabled)
     end
     if option.card.set_rgba ~= nil then
       local rgba = index == selected and Tokens.COLOR.CARD_SELECTED or Tokens.COLOR.CARD_CREAM
-      PanelRuntime.expect(self, option.card, "set_rgba", rgba)
+      expect(self, option.card, "set_rgba", rgba)
     end
   end
-  PanelRuntime.expect(self, self._status, "set_text", text)
+  expect(self, self._status, "set_text", text)
 end
 
 local function project_view(self, width, height, panel_visible, view)
