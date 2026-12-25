@@ -30,7 +30,6 @@ local function snapshot_message(seq, tick, fields)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
   }
   if fields ~= nil then
     for key, value in pairs(fields) do

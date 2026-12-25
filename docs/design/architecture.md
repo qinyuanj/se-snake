@@ -24,7 +24,7 @@
 
 高频数据面（服务端 30 Hz 权威模拟、NPC、空间网格与 10 Hz 流式快照编码；客户端 60 Hz 插值、实体渲染同步与相机更新）保持预分配缓冲与标量直通，禁止导入 Spoke 或逐实体建 `State`。低频控制面（宿主会话生命周期、`Dock` 托管、面板派生与低频购买/档案/榜单事务）采用手动 `SpokeTree.spawn_manual`，只在回调出口 `tree:has_pending()` 为真时经宿主重入守卫冲刷一次。对外 `*/api.lua` 门面不暴露 Spoke 类型或原语。
 
-Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白名单精确到文件与直接子级面板模块：服务端 `server/gate/host.lua`、`runtime.lua`、`purchase.lua`、`persistence.lua`、`transactions.lua`；客户端 `client/gate/bootstrap.lua`、`client/gate/channel.lua`；`client/arena_panels/` 直接子级单个 `.lua` 文件（不含 `init.lua` 与子目录）；以及 `tests/`。`common/arena_rules/`、`common/arena_messages/`、`server/arena/`、`client/arena_view/`、`client/gate/input.lua`、两个 `gate/api.lua` 与所有白名单外文件继续禁止导入，任何模块都不得深层引用 `common.packages.spoke.*` 内部模块。SE 引擎全局白名单严格保持仅 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个宿主适配入口，不因面板或事务协作者获准导入 Spoke 而扩大。面板使用 Spoke 时仍须遵守 ADR-0004 的 `UiFactory` 注入、原地重排与隐藏不销毁契约。上游 `0538aeb` 的 builder 非嵌套 Tick 复用与封存、单 `Dock` 256 槽位溢出告警、`SpokeTree` 的 `rollback_on_error` 事务回滚及 `Reaction` 静态触发器契约见 ADR-0005。
+Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白名单精确到文件与直接子级面板模块：服务端 `server/gate/host.lua`、`runtime.lua`、`purchase.lua`、`persistence.lua`、`transactions.lua`；客户端 `client/gate/bootstrap.lua`（`client/gate/channel.lua` 已退出 Spoke 轨道，改为在 `bootstrap.lua` 经 `Spoke.batch` 直接批处理分发）；`client/arena_panels/` 直接子级单个 `.lua` 文件（不含 `init.lua` 与子目录）；以及 `tests/`。`common/arena_rules/`、`common/arena_messages/`、`server/arena/`、`client/arena_view/`、`client/gate/channel.lua`、`client/gate/input.lua`、两个 `gate/api.lua` 与所有白名单外文件继续禁止导入，任何模块都不得深层引用 `common.packages.spoke.*` 内部模块。SE 引擎全局白名单严格保持仅 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个宿主适配入口，不因面板或事务协作者获准导入 Spoke 而扩大。面板使用 Spoke 时仍须遵守 ADR-0004 的 `UiFactory` 注入、原地重排与隐藏不销毁契约。上游 `0538aeb` 的 builder 非嵌套 Tick 复用与封存、单 `Dock` 256 槽位溢出告警、`SpokeTree` 的 `rollback_on_error` 事务回滚及 `Reaction` 静态触发器契约见 ADR-0005。
 
 `server/gate/api.lua` 只公开 `Host`。损坏档案与存储冲突的底层异常测试经 `tests/support/server_gate_harness.lua` 注入存储替身，购买编排与补偿经公开 `Host` 门面与宿主端口验证，覆盖不减少，且测试专用构造器不进入生产门面。
 
@@ -46,7 +46,7 @@ Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白
 
 - 服务端接入从宿主玩家确定账号，解码并校验通道，拒绝远程 GM，在普通指令入队前分流购买。`Arena` 继续持有指令的目标拍、限频与序列规则。普通指令和宿主 GM 使用各自的闸口，离场清理不变。不要为了集中接入而让购买占用普通指令的序列。现行入口见 [`Runtime:receive_wire`](../../server/gate/runtime.lua#L231)。
 - 一次宿主回调可以补多拍。每拍推进后仍取走事件、定向交付指令回执，并在到期时发送快照，不能补完多拍才排空事件。事件仅在有内容时发送，不承诺固定 30 Hz 报文。出站序号的分配和路由留在接入一侧。见 [`Runtime:_step_once`](../../server/gate/runtime.lua#L203)。
-- 保持 [ADR-0002](../adr/0002-snapshot-cadence-and-clipping.md) 的 30 Hz 模拟、10 Hz 快照、50 m 裁剪、三位小数及协议 v2。有真人时仍按账号生成并单播快照，不能把含 `local_player` 的包发给其他账号。复活等待期间按死亡坐标裁剪；尚未出生且没有死亡坐标时才退化为全量。保持流式编码和预分配缓冲，不为迁移增加逐实体临时表。
+- 保持 [ADR-0002](../adr/0002-snapshot-cadence-and-clipping.md) 的 30 Hz 模拟、10 Hz 快照、50 m 裁剪、三位小数及现行协议 v3（首批迁移基线曾为 v2，演进记录见 ADR-0002）。有真人时仍按账号生成并单播快照，不能把含 `local_player` 的包发给其他账号。复活等待期间按死亡坐标裁剪；尚未出生且没有死亡坐标时才退化为全量。保持流式编码和预分配缓冲，不为迁移增加逐实体临时表。
 
 ### 复活商城与玩家档案
 

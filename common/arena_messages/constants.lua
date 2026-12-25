@@ -1,7 +1,9 @@
+local RulesConfig = require("common.arena_rules.api").Config
+
 -- 协议层共享常量：版本、通道、边界与错误码单一真源。
 local M = {}
 
-M.VERSION = 2
+M.VERSION = 3
 
 -- 满员性能定标协议配置（ADR-0002）：模拟保持 30 Hz，快照按 10 Hz 广播并按本地蛇头裁剪。
 M.SNAPSHOT = {
@@ -67,13 +69,12 @@ M.LIMITS = {
   MIN_COLOR_INDEX = 1,
   MAX_COLOR_INDEX = 12,
   MAX_UPGRADE_LEVEL = 1000,
-  MAX_SEGMENTS = 512,
+  MAX_SEGMENTS = RulesConfig.SCORE.MAX_SEGMENTS,
   MAX_SNAKES = 256,
   MAX_PICKUPS = 512,
   MAX_PLACED = 1024,
   MAX_PROJECTILES = 256,
   MAX_EFFECTS = 256,
-  MAX_REVIVE_WAITING = 128,
   MAX_EVENTS = 128,
   MAX_LEADERBOARD_ENTRIES = 200,
   MAX_TRACKED_REQUESTS = 4096,

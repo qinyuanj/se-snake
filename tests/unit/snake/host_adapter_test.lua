@@ -262,7 +262,7 @@ describe("server.gate Host 宿主适配", function()
       request_id = "enter-version",
     })
     local wire = assert(Protocol.encode(request))
-    local mismatched_wire = assert(wire:gsub('"version":2', '"version":3', 1))
+    local mismatched_wire = assert(wire:gsub('"version":3', '"version":2', 1))
     assert.are_not.equal(wire, mismatched_wire)
 
     local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
@@ -279,8 +279,7 @@ describe("server.gate Host 宿主适配", function()
         placed = {},
         projectiles = {},
         effects = {},
-        revive_waiting = {},
-      }
+        }
     ))))
     fake:set_player({})
     command_remote:FireServer(wire)
@@ -321,7 +320,6 @@ describe("server.gate Host 宿主适配", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
     })
     assert.are.same({ true, n = 1 }, table.pack(ServerApp.Host.broadcast(message)))
     assert.are.equal(1, #received)
@@ -340,7 +338,6 @@ describe("server.gate Host 宿主适配", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
     })
     mismatched.version = Protocol.VERSION + 1
     local ok, err = ServerApp.Host.broadcast(mismatched)
@@ -732,7 +729,7 @@ describe("server.gate Host 宿主适配", function()
     assert.are.equal(0, fake.heartbeat:listener_count())
   end)
 
-  it("宿主全通道出站保持协议 v2、全局递增出站序号与重编码字节一致", function()
+  it("宿主全通道出站保持协议 v3、全局递增出站序号与重编码字节一致", function()
     local outbound_channels = {
       Protocol.CHANNELS.EVENT,
       Protocol.CHANNELS.REVIVE,
@@ -751,7 +748,7 @@ describe("server.gate Host 宿主适配", function()
         local channel = outbound_channels[i]
         host_fake:remote(channel).OnClientEvent:Connect(function(envelope)
           assert.is_table(envelope)
-          assert.are.equal(2, envelope.version)
+          assert.are.equal(Protocol.VERSION, envelope.version)
           assert.is_string(envelope.wire)
           local decoded = assert(Protocol.decode_payload(envelope))
           captured[#captured + 1] = {
@@ -797,7 +794,7 @@ describe("server.gate Host 宿主适配", function()
     local snapshot_decimal_fields = { "x_m", "y_m", "heading_rad" }
     for i = 1, #stream do
       local item = stream[i]
-      assert.are.equal(2, item.message.version)
+      assert.are.equal(Protocol.VERSION, item.message.version)
       assert.are.equal(item.channel, item.message.channel)
       assert.are.equal(i, item.message.seq)
       if item.channel == Protocol.CHANNELS.SNAPSHOT then

@@ -100,7 +100,6 @@ describe("server.arena 固定 tick 第⑨阶段计时", function()
         "entity_settlement",
         "collision_kill",
         "death_drop",
-        "death_drop",
         "refresh",
         "npc",
         "timers:buffs",
@@ -242,16 +241,17 @@ describe("server.arena 固定 tick 第⑨阶段计时", function()
     local death_tick = 1 + PROTECTION_FULL_TICKS
     Helpers.step_to(sim, death_tick)
 
-    local on_death = sim:snapshot()
+    local on_death = sim:snapshot("acc-revive")
     assert.are.equal(0, #on_death.snakes)
-    assert.are.equal(1, #on_death.revive_waiting)
-    local total_ticks = on_death.revive_waiting[1].remaining_ticks
+    assert.is_not_nil(on_death.local_player)
+    assert.is_not_nil(on_death.local_player.revive)
+    local total_ticks = on_death.local_player.revive.remaining_ticks
     assert.are.equal(assert(math.tointeger(Config.REVIVE.WAIT_BASE_S * TICK_RATE)), total_ticks)
     assert.are.equal("integer", math.type(total_ticks))
 
     assert.are.equal(death_tick + 1, sim:step())
-    local next_snap = sim:snapshot()
-    assert.are.equal(1, #next_snap.revive_waiting)
-    assert.are.equal(total_ticks - 1, next_snap.revive_waiting[1].remaining_ticks)
+    local next_snap = sim:snapshot("acc-revive")
+    assert.is_not_nil(next_snap.local_player.revive)
+    assert.are.equal(total_ticks - 1, next_snap.local_player.revive.remaining_ticks)
   end)
 end)

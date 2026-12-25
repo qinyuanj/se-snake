@@ -75,19 +75,6 @@ function DropPool.is_in_cooldown(pickup, entity_id)
   return cooldown_ticks ~= nil and cooldown_ticks > 0
 end
 
--- 写入指定拾取物对某受害者的拾取冷却；冷却 tick 为整数，0 表示清除。
----@param state SimulationState
----@param pickup_id integer
----@param entity_id integer
----@param cooldown_ticks integer
----@return boolean
-function DropPool.set_pickup_cooldown(state, pickup_id, entity_id, cooldown_ticks)
-  if state == nil or state.pickups == nil then
-    return false
-  end
-  return state.pickups:apply_cooldown(pickup_id, entity_id, cooldown_ticks, state.tick)
-end
-
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
 ---@param pickup_kind string
@@ -173,35 +160,29 @@ function DropPool.spawn_food10(
   )
 end
 
--- 在第⑨阶段推进过期与冷却；同 tick 新建或刷新的计时跳过首拍，保证完整生命周期。
+-- 在第⑨阶段推进过期与冷却；同 tick 新建的拾取物（spawn_tick == tick）跳过首拍，保证完整生命周期。
 ---@param state SimulationState
 ---@param tick integer?
 function DropPool.advance_timers(state, tick)
   local pickups = state.pickups
   for i = 1, pickups.capacity do
     local slot = pickups.slots[i]
-    if slot ~= nil and slot.in_use then
+    if slot ~= nil and slot.in_use and (tick == nil or slot.spawn_tick ~= tick) then
       local removed = false
       if slot.pool == DROP_POOL then
-        if tick == nil or slot.expires_start_tick ~= tick then
-          local remaining = slot.expires_in_ticks - 1
-          if remaining <= 0 then
-            pickups:remove_at(i)
-            removed = true
-          else
-            slot.expires_in_ticks = remaining
-          end
+        local remaining = slot.expires_in_ticks - 1
+        if remaining <= 0 then
+          pickups:remove_at(i)
+          removed = true
+        else
+          slot.expires_in_ticks = remaining
         end
       end
-      if not removed
-        and slot.cooldown_ticks > 0
-        and (tick == nil or slot.cooldown_start_tick ~= tick)
-      then
+      if not removed and slot.cooldown_ticks > 0 then
         local cooldown = slot.cooldown_ticks - 1
         slot.cooldown_ticks = cooldown
         if cooldown <= 0 then
           slot.cooldown_entity_id = 0
-          slot.cooldown_start_tick = 0
         end
       end
     end

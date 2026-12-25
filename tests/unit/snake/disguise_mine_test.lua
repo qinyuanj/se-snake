@@ -265,11 +265,12 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
     sim:drain_events()
 
     step_to(sim, 96)
-    local after_hit = sim:snapshot()
+    local after_hit = sim:snapshot("acc-enemy")
     assert.is_nil(find_snake(after_hit, "acc-enemy"))
     assert.are.equal(0, #after_hit.placed)
-    assert.are.equal(1, #after_hit.revive_waiting)
-    assert.are.equal("acc-enemy", after_hit.revive_waiting[1].account_id)
+    assert.is_not_nil(after_hit.local_player)
+    assert.are.equal("acc-enemy", after_hit.local_player.account_id)
+    assert.is_not_nil(after_hit.local_player.revive)
 
     local drops = {}
     for i = 1, #after_hit.pickups do

@@ -533,10 +533,129 @@ describe("满员性能与热路径契约", function()
     collectgarbage("restart")
     room:drain_events()
     assert.are.same({}, room:drain_events())
-    assert.is_true(
-      delta_kb <= 0.5,
+    assert.is_true(delta_kb <= 0.5,
       "NPC 决策稳态堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
     )
+  end)
+
+  it("NPC AI 常规与新生批次仅在遇到首条候选时按需重建空间网格且不跨批次复用", function()
+    local original_rebuild_snakes = SpatialGrid.rebuild_snakes
+    local original_rebuild_pickups = SpatialGrid.rebuild_pickups
+    local ops = {}
+    local snakes_count = 0
+    local pickups_count = 0
+
+    local function reset_counts()
+      ops = {}
+      snakes_count = 0
+      pickups_count = 0
+    end
+
+    local function count_npcs(snapshot)
+      local total = 0
+      for i = 1, #snapshot.snakes do
+        if snapshot.snakes[i].kind == Protocol.ENTITY_KINDS.NPC then
+          total = total + 1
+        end
+      end
+      return total
+    end
+
+    SpatialGrid.rebuild_snakes = function(grid, state)
+      snakes_count = snakes_count + 1
+      ops[#ops + 1] = "snakes"
+      return original_rebuild_snakes(grid, state)
+    end
+    SpatialGrid.rebuild_pickups = function(grid, state)
+      pickups_count = pickups_count + 1
+      ops[#ops + 1] = "pickups"
+      return original_rebuild_pickups(grid, state)
+    end
+
+    local ok, err = pcall(function()
+      -- 先以关闭 NPC 的空场确定非 NPC 阶段的蛇网格重建基数（避免耦合其他阶段是否跳过空放置物）。
+      local no_npc_sim = Core.Simulation.new({ seed = 20261220, npc_enabled = false })
+      reset_counts()
+      assert.are.equal(1, no_npc_sim:step())
+      assert.are.equal(0, pickups_count, "关闭 NPC 时不应执行拾取物网格重建")
+      local base_snakes_count = snakes_count
+
+      -- 1. 空场无真人无 NPC：常规批次与新生批次均跳过网格重建。
+      local sim = Core.Simulation.new({ seed = 20261220 })
+      reset_counts()
+      assert.are.equal(1, sim:step())
+      assert.are.equal(0, count_npcs(sim:snapshot()))
+      assert.are.equal(0, pickups_count, "空场拍不应执行 NPC 拾取物网格重建")
+      assert.are.equal(base_snakes_count, snakes_count, "空场拍 NPC 阶段不应额外重建蛇网格")
+
+      -- 2. 首位真人选色入场并首次补位 50 条 NPC：常规批次跳过，新生批次仅重建一次。
+      assert.is_true(sim:submit("solo-lazy-1", enter_room_message(1, "lazy-enter-1"), 2))
+      assert.is_true(sim:submit("solo-lazy-1", select_color_message(2, "lazy-color-1", 1), 2))
+      reset_counts()
+      assert.are.equal(2, sim:step())
+      assert.are.equal(50, count_npcs(sim:snapshot()))
+      assert.are.equal(1, pickups_count, "首次补位拍应仅在新生批次首条候选处重建一次拾取物网格")
+      assert.are.equal(base_snakes_count + 1, snakes_count, "首次补位拍 NPC 阶段应仅额外重建一次蛇网格")
+      assert.are.equal("snakes", ops[#ops - 1])
+      assert.are.equal("pickups", ops[#ops])
+
+      -- 3. 稳态 50 条 NPC 存活、无新补位：常规批次重建一次，新生批次跳过。
+      reset_counts()
+      assert.are.equal(3, sim:step())
+      assert.are.equal(50, count_npcs(sim:snapshot()))
+      assert.are.equal(1, pickups_count, "稳态无新生拍应仅在常规批次首条候选处重建一次拾取物网格")
+      assert.are.equal(base_snakes_count + 1, snakes_count, "稳态无新生拍 NPC 阶段应仅额外重建一次蛇网格")
+      assert.are.equal("snakes", ops[#ops - 1])
+      assert.are.equal("pickups", ops[#ops])
+
+      -- 4. 保护期后发生 NPC 阵亡且同拍补位：常规批次与新生批次各自独立重建一次（不跨批次复用）。
+      sim:drain_events()
+      local saw_refill_tick = false
+      for tick = 4, SPAWN_PROTECTION_TICKS + 40 do
+        reset_counts()
+        assert.are.equal(tick, sim:step())
+        local saw_npc_death = false
+        for _, event in ipairs(sim:drain_events()) do
+          if event.event_type == Protocol.EVENT_TYPES.DEATH and event.account_id == nil then
+            saw_npc_death = true
+            break
+          end
+        end
+        if saw_npc_death then
+          saw_refill_tick = true
+          assert.are.equal(50, count_npcs(sim:snapshot()))
+          assert.are.equal(2, pickups_count, "原有 NPC 行动并同拍阵亡回补时，两批次应各独立重建一次网格")
+          local paired_pickups = 0
+          for idx = 2, #ops do
+            if ops[idx] == "pickups" and ops[idx - 1] == "snakes" then
+              paired_pickups = paired_pickups + 1
+            end
+          end
+          assert.are.equal(2, paired_pickups, "每次 NPC 批次重建都应独立成对执行 snakes 与 pickups 重建")
+          break
+        end
+      end
+      assert.is_true(saw_refill_tick, "固定种子在保护期后窗口内应观测到 NPC 阵亡回补拍")
+
+      -- 5. 100 真人满房无 NPC（开启 npc_enabled）：常规与新生批次均无候选，零次 NPC 网格重建。
+      local full_sim = Core.Simulation.new({ seed = 20261220 })
+      for i = 1, 100 do
+        local account_id = "full-lazy-" .. tostring(i)
+        assert.is_true(full_sim:submit(account_id, enter_room_message(1, account_id .. ":enter"), 1))
+        assert.is_true(full_sim:submit(account_id, select_color_message(2, account_id .. ":color", (i % 12) + 1), 1))
+      end
+      reset_counts()
+      assert.are.equal(1, full_sim:step())
+      assert.are.equal(0, count_npcs(full_sim:snapshot()))
+      assert.are.equal(0, pickups_count, "满房无 NPC 拍不应执行 NPC 拾取物网格重建")
+      assert.are.equal(base_snakes_count, snakes_count, "满房无 NPC 拍 NPC 阶段不应额外重建蛇网格")
+    end)
+
+    SpatialGrid.rebuild_snakes = original_rebuild_snakes
+    SpatialGrid.rebuild_pickups = original_rebuild_pickups
+    if not ok then
+      error(err, 0)
+    end
   end)
 
   it("初始化阶段预分配空间网格、候选缓冲与蛇节网格索引，首拍复用同一网格", function()
@@ -805,8 +924,9 @@ describe("宿主快照广播定标行为", function()
       sim:step()
     end
     local waiting_full = sim:snapshot("acc-local")
-    assert.are.equal(1, #waiting_full.revive_waiting)
     assert.is_not_nil(waiting_full.local_player.revive)
+    assert.is_number(waiting_full.local_player.revive.death_x_m)
+    assert.is_number(waiting_full.local_player.revive.death_y_m)
     assert.is_not_nil(find_snake_by_account(waiting_full, "acc-near"))
     assert.is_not_nil(find_snake_by_account(waiting_full, "acc-far"))
 

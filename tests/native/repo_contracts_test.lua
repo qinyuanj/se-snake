@@ -723,7 +723,6 @@ local SPOKE_IMPORTER_FILES = {
   ["server/gate/persistence.lua"] = true,
   ["server/gate/transactions.lua"] = true,
   ["client/gate/bootstrap.lua"] = true,
-  ["client/gate/channel.lua"] = true,
 }
 
 local function is_spoke_panel_module(path)
@@ -785,7 +784,7 @@ local UNIT_FACADE_WHITELIST = {
     },
   },
   ["tests/unit/snake/performance_test.lua"] = {
-    invariant = "空间网格与候选缓冲预分配容量及首拍身份复用无法由公开业务输出等价证明。",
+    invariant = "空间网格与候选缓冲预分配容量及首拍身份复用，以及 NPC AI 惰性网格重建触发次数均无法由公开业务输出等价证明。",
     modules = {
       ["server.arena.spatial_grid"] = true,
     },
@@ -1476,7 +1475,6 @@ describe("repo mechanical contracts", function()
       "server/gate/persistence.lua",
       "server/gate/transactions.lua",
       "client/gate/bootstrap.lua",
-      "client/gate/channel.lua",
       "client/arena_panels/api.lua",
       "client/arena_panels/hud_model.lua",
       "client/arena_panels/leaderboard_model.lua",
@@ -1498,6 +1496,7 @@ describe("repo mechanical contracts", function()
       "server/arena/snapshot.lua",
       "server/gate/api.lua",
       "client/gate/api.lua",
+      "client/gate/channel.lua",
       "client/gate/input.lua",
       "client/arena_view/api.lua",
       "client/arena_view/interpolation.lua",
@@ -1519,7 +1518,6 @@ describe("repo mechanical contracts", function()
       "server/gate/runtime.lua",
       "server/gate/transactions.lua",
       "client/gate/bootstrap.lua",
-      "client/gate/channel.lua",
       "client/arena_panels/hud_model.lua",
       "tests/unit/snake/probe_test.lua",
     }) do
@@ -1630,10 +1628,29 @@ describe("repo mechanical contracts", function()
     assert.is_nil(require("server.arena.events").build)
     assert.is_nil(require("server.arena.attributes").segment_collision_radius_m)
     assert.is_nil(require("server.arena.collision").head_on_body_contact)
-    assert.is_nil(require("server.arena.drop_pool").lifetime_ticks)
+    local drop_pool = require("server.arena.drop_pool")
+    assert.is_nil(drop_pool.lifetime_ticks)
+    assert.is_nil(drop_pool.set_pickup_cooldown)
+    assert.is_nil(require("server.arena.pickups").apply_cooldown)
     local accounts = require("server.arena.accounts")
     assert.is_nil(accounts.from_permanent_upgrades)
     assert.is_nil(accounts.set_permanent_levels)
+    local absorption = require("server.arena.absorption")
+    for _, removed in ipairs({
+      "can_absorb",
+      "effective_radius_m",
+      "is_in_forward_semicircle",
+      "attraction_speed_mps",
+      "advance_absorbed_pickup",
+    }) do
+      assert.is_nil(absorption[removed], removed)
+    end
+    local absorption_exports = {}
+    for key in pairs(absorption) do
+      absorption_exports[#absorption_exports + 1] = key
+    end
+    table.sort(absorption_exports)
+    assert.are.same({ "step" }, absorption_exports)
     local ai_exports = {}
     for key in pairs(require("server.arena.npc_ai")) do
       ai_exports[#ai_exports + 1] = key

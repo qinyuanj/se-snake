@@ -32,7 +32,7 @@ end
 
 local function direction_golden_wire(seq)
   return string.format(
-    '{"version":2,"channel":"snake:command","type":"direction_input","seq":%d,"direction_x":0.25,"direction_y":-0.75}',
+    '{"version":3,"channel":"snake:command","type":"direction_input","seq":%d,"direction_x":0.25,"direction_y":-0.75}',
     seq
   )
 end
@@ -50,14 +50,14 @@ end
 
 local function leaderboard_golden_wire(seq)
   return string.format(
-    '{"version":2,"channel":"snake:leaderboard","type":"leaderboard","seq":%d,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
+    '{"version":3,"channel":"snake:leaderboard","type":"leaderboard","seq":%d,"board":"revives","data_version":3,"entries":[{"rank":1,"account_id":"acc-1","value":9},{"rank":2,"account_id":"acc-2","value":4}]}',
     seq
   )
 end
 
 describe("双端协议与安全编解码", function()
   it("协议版本与通道契约向双端公开", function()
-    assert.are.equal(2, Protocol.VERSION)
+    assert.are.equal(3, Protocol.VERSION)
     assert.are.equal("snake:command", Protocol.CHANNELS.COMMAND)
     assert.are.equal("snake:snapshot", Protocol.CHANNELS.SNAPSHOT)
     assert.are.equal("snake:event", Protocol.CHANNELS.EVENT)
@@ -84,12 +84,12 @@ describe("双端协议与安全编解码", function()
       {
         key = "ENTER_ROOM", wire_type = "enter_room", seq = 1,
         fields = { request_id = "lit-enter" },
-        expected = '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"lit-enter"}',
+        expected = '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"lit-enter"}',
       },
       {
         key = "SELECT_COLOR", wire_type = "select_color", seq = 2,
         fields = { request_id = "lit-color", color_index = 3 },
-        expected = '{"version":2,"channel":"snake:command","type":"select_color","seq":2,"request_id":"lit-color","color_index":3}',
+        expected = '{"version":3,"channel":"snake:command","type":"select_color","seq":2,"request_id":"lit-color","color_index":3}',
       },
       {
         key = "DIRECTION_INPUT", wire_type = "direction_input", seq = 3,
@@ -99,30 +99,30 @@ describe("双端协议与安全编解码", function()
       {
         key = "CAST_SKILL", wire_type = "cast_skill", seq = 4,
         fields = { request_id = "lit-cast", skill = "InkBomb" },
-        expected = '{"version":2,"channel":"snake:command","type":"cast_skill","seq":4,"request_id":"lit-cast","skill":"InkBomb"}',
+        expected = '{"version":3,"channel":"snake:command","type":"cast_skill","seq":4,"request_id":"lit-cast","skill":"InkBomb"}',
       },
       {
         key = "CHOOSE_REVIVE", wire_type = "choose_revive", seq = 5,
         fields = { request_id = "lit-revive", mode = "free" },
-        expected = '{"version":2,"channel":"snake:command","type":"choose_revive","seq":5,"request_id":"lit-revive","mode":"free"}',
+        expected = '{"version":3,"channel":"snake:command","type":"choose_revive","seq":5,"request_id":"lit-revive","mode":"free"}',
       },
       {
         key = "PURCHASE_REQUEST", wire_type = "purchase_request", seq = 6,
         fields = { request_id = "lit-buy", product = "SNAKE_BODY" },
-        expected = '{"version":2,"channel":"snake:command","type":"purchase_request","seq":6,"request_id":"lit-buy","product":"SNAKE_BODY"}',
+        expected = '{"version":3,"channel":"snake:command","type":"purchase_request","seq":6,"request_id":"lit-buy","product":"SNAKE_BODY"}',
       },
       {
         key = "GM_COMMAND", wire_type = "gm_command", seq = 7,
         fields = { request_id = "lit-gm", action = "notify" },
-        expected = '{"version":2,"channel":"snake:command","type":"gm_command","seq":7,"request_id":"lit-gm","action":"notify"}',
+        expected = '{"version":3,"channel":"snake:command","type":"gm_command","seq":7,"request_id":"lit-gm","action":"notify"}',
       },
       {
         key = "SNAPSHOT", wire_type = "snapshot", seq = 8,
         fields = {
           tick = 7, snakes = {}, pickups = {}, placed = {},
-          projectiles = {}, effects = {}, revive_waiting = {},
+          projectiles = {}, effects = {},
         },
-        expected = '{"version":2,"channel":"snake:snapshot","type":"snapshot","seq":8,"tick":7,"snakes":[],"pickups":[],"placed":[],"projectiles":[],"effects":[],"revive_waiting":[]}',
+        expected = '{"version":3,"channel":"snake:snapshot","type":"snapshot","seq":8,"tick":7,"snakes":[],"pickups":[],"placed":[],"projectiles":[],"effects":[]}',
       },
       {
         key = "EVENT", wire_type = "event", seq = 9,
@@ -131,7 +131,7 @@ describe("双端协议与安全编解码", function()
             { event_type = "kill", tick = 9, killer_id = 1, victim_id = 2, cause = "wall" },
           },
         },
-        expected = '{"version":2,"channel":"snake:event","type":"event","seq":9,"events":[{"event_type":"kill","tick":9,"killer_id":1,"victim_id":2,"cause":"wall"}]}',
+        expected = '{"version":3,"channel":"snake:event","type":"event","seq":9,"events":[{"event_type":"kill","tick":9,"killer_id":1,"victim_id":2,"cause":"wall"}]}',
       },
       {
         key = "REVIVE_COUNTDOWN", wire_type = "revive_countdown", seq = 10,
@@ -139,12 +139,12 @@ describe("双端协议与安全编解码", function()
           entity_id = 5, remaining_ticks = 10, total_ticks = 30, session_revive_count = 1,
           available_modes = { "free" }, death_x_m = 0, death_y_m = 0,
         },
-        expected = '{"version":2,"channel":"snake:revive","type":"revive_countdown","seq":10,"entity_id":5,"remaining_ticks":10,"total_ticks":30,"session_revive_count":1,"available_modes":["free"],"death_x_m":0,"death_y_m":0}',
+        expected = '{"version":3,"channel":"snake:revive","type":"revive_countdown","seq":10,"entity_id":5,"remaining_ticks":10,"total_ticks":30,"session_revive_count":1,"available_modes":["free"],"death_x_m":0,"death_y_m":0}',
       },
       {
         key = "REVIVE_RESULT", wire_type = "revive_result", seq = 11,
         fields = { request_id = "lit-rev-res", entity_id = 5, mode = "free", ok = true },
-        expected = '{"version":2,"channel":"snake:revive","type":"revive_result","seq":11,"request_id":"lit-rev-res","entity_id":5,"mode":"free","ok":true}',
+        expected = '{"version":3,"channel":"snake:revive","type":"revive_result","seq":11,"request_id":"lit-rev-res","entity_id":5,"mode":"free","ok":true}',
       },
       {
         key = "PURCHASE_RESULT", wire_type = "purchase_result", seq = 12,
@@ -152,7 +152,7 @@ describe("双端协议与安全编解码", function()
           request_id = "lit-buy-res", entity_id = 5, product = "SPEED", ok = true,
           level = 1, max_level = 10, cost = 20, currency = "gold_beans", balance = 80,
         },
-        expected = '{"version":2,"channel":"snake:shop","type":"purchase_result","seq":12,"request_id":"lit-buy-res","entity_id":5,"product":"SPEED","ok":true,"level":1,"max_level":10,"cost":20,"currency":"gold_beans","balance":80}',
+        expected = '{"version":3,"channel":"snake:shop","type":"purchase_result","seq":12,"request_id":"lit-buy-res","entity_id":5,"product":"SPEED","ok":true,"level":1,"max_level":10,"cost":20,"currency":"gold_beans","balance":80}',
       },
       {
         key = "LEADERBOARD", wire_type = "leaderboard", seq = 13,
@@ -469,17 +469,6 @@ describe("双端协议与安全编解码", function()
           remaining_ticks = 1,
         },
       },
-      revive_waiting = {
-        {
-          entity_id = 50,
-          account_id = "acc-50",
-          remaining_ticks = 240,
-          total_ticks = 300,
-          session_revive_count = 2,
-          death_x_m = 1,
-          death_y_m = 2,
-        },
-      },
       local_player = {
         entity_id = 50,
         account_id = "acc-50",
@@ -491,6 +480,8 @@ describe("双端协议与安全编解码", function()
         revive = {
           remaining_ticks = 240,
           total_ticks = 300,
+          death_x_m = 1,
+          death_y_m = 2,
           available_modes = { "free", "paradise_coin", "keep_revive" },
         },
       },
@@ -528,7 +519,6 @@ describe("双端协议与安全编解码", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
     })
     assert.are.same(snapshot, round_trip(snapshot))
 
@@ -806,34 +796,34 @@ describe("双端协议与安全编解码", function()
     local enter_wire = encode_ok(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
       request_id = "r1",
     }))
-    local wrong_version = enter_wire:gsub('"version":2', '"version":3', 1)
+    local wrong_version = enter_wire:gsub('"version":3', '"version":2', 1)
     local decoded, err = Protocol.decode(wrong_version)
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.VERSION_MISMATCH, err)
 
     local cases = {
       {
-        '{"version":2,"channel":"snake:unknown","type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":3,"channel":"snake:unknown","type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.UNKNOWN_CHANNEL,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"not_a_message","seq":1}',
+        '{"version":3,"channel":"snake:command","type":"not_a_message","seq":1}',
         Protocol.ERRORS.UNKNOWN_TYPE,
       },
       {
-        '{"version":2,"channel":"snake:snapshot","type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":3,"channel":"snake:snapshot","type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.CHANNEL_MISMATCH,
       },
       {
-        '{"version":2,"channel":"snake:command","seq":1,"request_id":"r"}',
+        '{"version":3,"channel":"snake:command","seq":1,"request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":2,"type":"enter_room","seq":1,"request_id":"r"}',
+        '{"version":3,"type":"enter_room","seq":1,"request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"enter_room","request_id":"r"}',
+        '{"version":3,"channel":"snake:command","type":"enter_room","request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
@@ -855,27 +845,27 @@ describe("双端协议与安全编解码", function()
   it("解码拒绝缺字段、未知字段、错误类型与显式 null", function()
     local cases = {
       {
-        '{"version":2,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r"}',
+        '{"version":3,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r"}',
         Protocol.ERRORS.MISSING_FIELD,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r","extra":1}',
+        '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r","extra":1}',
         Protocol.ERRORS.UNKNOWN_FIELD,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":123}',
+        '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":123}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":null}',
+        '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":null}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r","color_index":"3"}',
+        '{"version":3,"channel":"snake:command","type":"select_color","seq":1,"request_id":"r","color_index":"3"}',
         Protocol.ERRORS.INVALID_FIELD,
       },
       {
-        '{"version":2,"channel":"snake:command","type":"direction_input","seq":1,"direction_x":1}',
+        '{"version":3,"channel":"snake:command","type":"direction_input","seq":1,"direction_x":1}',
         Protocol.ERRORS.MISSING_FIELD,
       },
     }
@@ -887,7 +877,7 @@ describe("双端协议与安全编解码", function()
   end)
 
   it("解码在原始线格式上钳制坐标、归一化角度并拒绝非有限数值", function()
-    local raw = '{"version":2,"channel":"snake:command","type":"gm_command","seq":1,'
+    local raw = '{"version":3,"channel":"snake:command","type":"gm_command","seq":1,'
       .. '"request_id":"gm","action":"spawn","x_m":250.5,"y_m":-250.5}'
     local decoded, err = Protocol.decode(raw)
     assert.is_nil(err, tostring(err))
@@ -911,11 +901,11 @@ describe("双端协议与安全编解码", function()
     assert.is_number(normalized.events[1].heading_rad)
     assert.is_near(-math.pi + 0.5, normalized.events[1].heading_rad, 1e-12)
     assert.are.equal(
-      '{"version":2,"channel":"snake:event","type":"event","seq":1,"events":[{"event_type":"skill_cast","tick":1,"entity_id":1,"skill":"Scalpel","x_m":0,"y_m":0,"heading_rad":-2.641592653589793}]}',
+      '{"version":3,"channel":"snake:event","type":"event","seq":1,"events":[{"event_type":"skill_cast","tick":1,"entity_id":1,"skill":"Scalpel","x_m":0,"y_m":0,"heading_rad":-2.641592653589793}]}',
       encode_ok(event)
     )
 
-    local raw_skill_cast = '{"version":2,"channel":"snake:event","type":"event","seq":2,'
+    local raw_skill_cast = '{"version":3,"channel":"snake:event","type":"event","seq":2,'
       .. '"events":[{"event_type":"skill_cast","tick":3,"entity_id":1,"skill":"Scalpel",'
       .. '"x_m":0,"y_m":0,"heading_rad":4}]}'
     local raw_decoded = decode_ok(raw_skill_cast)
@@ -945,10 +935,10 @@ describe("双端协议与安全编解码", function()
       "",
       "not json",
       "{",
-      '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}x',
-      '{"version":2,"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
-      '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"bad\nraw"}',
-      '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"\\u12"}',
+      '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}x',
+      '{"version":3,"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"r"}',
+      '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"bad\nraw"}',
+      '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"\\u12"}',
       '{"version":NaN}',
       "[",
     }
@@ -971,12 +961,12 @@ describe("双端协议与安全编解码", function()
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.MESSAGE_TOO_LARGE, err)
 
-    decoded, err = Protocol.decode('{"version":2e999}')
+    decoded, err = Protocol.decode('{"version":3e999}')
     assert.is_nil(decoded)
     assert.are.equal(Protocol.ERRORS.MALFORMED_WIRE, err)
 
     local function depth_envelope(nesting)
-      return '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,'
+      return '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,'
         .. '"request_id":"depth-ctrl","extra":'
         .. string.rep("[", nesting) .. string.rep("]", nesting) .. "}"
     end
@@ -1018,7 +1008,7 @@ describe("双端协议与安全编解码", function()
       assert.is_nil(encoded)
       assert.are.equal(Protocol.ERRORS.INVALID_FIELD, encode_err)
 
-      local raw = '{"version":2,"channel":"snake:command","type":"gm_command","seq":1,'
+      local raw = '{"version":3,"channel":"snake:command","type":"gm_command","seq":1,'
         .. '"request_id":"gm-text-limit","action":"notify","text":"'
         .. string.rep("a", length) .. '"}'
       local decoded, decode_err = Protocol.decode(raw)
@@ -1036,7 +1026,7 @@ describe("双端协议与安全编解码", function()
     })
     assert.are.same(message, round_trip(message))
 
-    local raw = '{"version":2,"channel":"snake:command","type":"gm_command","seq":1,'
+    local raw = '{"version":3,"channel":"snake:command","type":"gm_command","seq":1,'
       .. '"request_id":"gm-unicode","action":"notify","text":"\\u4e2d\\u6587\\ud83d\\ude00"}'
     local decoded, err = Protocol.decode(raw)
     assert.is_nil(err, tostring(err))
@@ -1156,7 +1146,6 @@ describe("双端协议与安全编解码", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
     })
     local missing_request = Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 1, {
       product = "SIZE",
@@ -1229,7 +1218,6 @@ describe("双端协议与安全编解码", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
     })
     encoded, err = Protocol.encode(too_many_segments)
     assert.is_nil(encoded)
@@ -1242,7 +1230,6 @@ describe("双端协议与安全编解码", function()
       placed = {},
       projectiles = {},
       effects = {},
-      revive_waiting = {},
       internal_entity_pool = {},
     })
     encoded, err = Protocol.encode(leaked)
@@ -1305,8 +1292,8 @@ describe("双端协议与安全编解码", function()
     assert.are.equal(Kernel.Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, Protocol.LIMITS.MAX_TIER)
   end)
 
-  it("协议 v2 编码字节基线与传输信封版本校验保持不变", function()
-    assert.are.equal(2, Protocol.VERSION)
+  it("协议 v3 编码字节基线与传输信封版本校验保持不变", function()
+    assert.are.equal(3, Protocol.VERSION)
     assert.are.equal(10, Protocol.SNAPSHOT.BROADCAST_HZ)
     assert.are.equal(3, Protocol.SNAPSHOT.INTERVAL_TICKS)
     assert.is_true(Protocol.SNAPSHOT.CLIP_ENABLED)
@@ -1318,7 +1305,7 @@ describe("双端协议与安全编解码", function()
         message = Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
           request_id = "golden-enter-1",
         }),
-        expected = '{"version":2,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"golden-enter-1"}',
+        expected = '{"version":3,"channel":"snake:command","type":"enter_room","seq":1,"request_id":"golden-enter-1"}',
       },
       {
         message = Protocol.new_message(
@@ -1341,7 +1328,7 @@ describe("双端协议与安全编解码", function()
           request_id = "golden-buy-1",
           product = Protocol.UPGRADES.SNAKE_BODY,
         }),
-        expected = '{"version":2,"channel":"snake:command","type":"purchase_request","seq":2,"request_id":"golden-buy-1","product":"SNAKE_BODY"}',
+        expected = '{"version":3,"channel":"snake:command","type":"purchase_request","seq":2,"request_id":"golden-buy-1","product":"SNAKE_BODY"}',
       },
       {
         message = Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, 3, {
@@ -1352,7 +1339,7 @@ describe("双端协议与安全编解码", function()
           ok = false,
           reason = Protocol.REJECTION_REASONS.INVALID_STATE,
         }),
-        expected = '{"version":2,"channel":"snake:revive","type":"revive_result","seq":3,"request_id":"golden-revive-1","entity_id":7,"account_id":"acc-1","mode":"free","ok":false,"reason":"invalid_state"}',
+        expected = '{"version":3,"channel":"snake:revive","type":"revive_result","seq":3,"request_id":"golden-revive-1","entity_id":7,"account_id":"acc-1","mode":"free","ok":false,"reason":"invalid_state"}',
       },
       {
         message = Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, 4, {
@@ -1365,7 +1352,7 @@ describe("双端协议与安全编解码", function()
             },
           },
         }),
-        expected = '{"version":2,"channel":"snake:event","type":"event","seq":4,"events":[{"event_type":"gm_inject","tick":12,"action":"ping","text":"ok"}]}',
+        expected = '{"version":3,"channel":"snake:event","type":"event","seq":4,"events":[{"event_type":"gm_inject","tick":12,"action":"ping","text":"ok"}]}',
       },
     }
 
@@ -1375,7 +1362,7 @@ describe("双端协议与安全编解码", function()
       assert.are.equal(wire, encode_ok(entry.message))
       local envelope, wrap_err = Protocol.wrap_wire(wire)
       assert.is_nil(wrap_err)
-      assert.are.same({ version = 2, wire = wire }, envelope)
+      assert.are.same({ version = 3, wire = wire }, envelope)
       local direct_envelope, env_err = Protocol.encode_envelope(entry.message)
       assert.is_nil(env_err)
       assert.are.same(envelope, direct_envelope)
@@ -1449,7 +1436,6 @@ describe("双端协议与安全编解码", function()
     encoder:end_placed()
     encoder:end_projectiles()
     encoder:end_effects()
-    encoder:end_revive_waiting()
 
     local local_row = encoder.local_player_row
     local_row.entity_id = 1
@@ -1470,7 +1456,7 @@ describe("双端协议与安全编解码", function()
     local first_wire = encoder:finish()
 
     local first_decoded = decode_ok(first_wire)
-    assert.are.equal(2, first_decoded.version)
+    assert.are.equal(3, first_decoded.version)
     assert.are.equal(11, first_decoded.seq)
     assert.are.equal(6, first_decoded.tick)
     assert.are.equal(12.346, first_decoded.snakes[1].x_m)
@@ -1485,11 +1471,10 @@ describe("双端协议与安全编解码", function()
     encoder:end_placed()
     encoder:end_projectiles()
     encoder:end_effects()
-    encoder:end_revive_waiting()
     local second_wire = encoder:finish()
 
     assert.are.equal(
-      '{"version":2,"channel":"snake:snapshot","type":"snapshot","seq":12,"tick":9,"snakes":[],"pickups":[],"placed":[],"projectiles":[],"effects":[],"revive_waiting":[]}',
+      '{"version":3,"channel":"snake:snapshot","type":"snapshot","seq":12,"tick":9,"snakes":[],"pickups":[],"placed":[],"projectiles":[],"effects":[]}',
       second_wire
     )
     local second_decoded = decode_ok(second_wire)

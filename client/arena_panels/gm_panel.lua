@@ -15,9 +15,11 @@ local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Spoke = require("common.packages.spoke.api")
 
 local expect = PanelRuntime.expect
+local place = PanelRuntime.place
+local require_node = PanelRuntime.require_node
+local Colors = Tokens.COLOR
 
 local round4 = LayoutUtil.round4
-local valid_resolution = LayoutUtil.valid_resolution
 local scaled_font = LayoutUtil.scaled_font
 
 local MIN_FONT_SIZE = 12
@@ -91,22 +93,13 @@ local MIN_FONT_SIZE = 12
 local GmPanel = {}
 GmPanel.__index = GmPanel
 
----@param node ClientGmNodeAdapter?
----@param name string
----@return ClientGmNodeAdapter
-local function require_node(node, name)
-  if node == nil then
-    error("UI 工厂创建节点失败: " .. name, 3)
-  end
-  return node
-end
-
 ---@param panel ClientGmPanel
 ---@param tab_id string
 ---@param fields table
 local function emit(panel, tab_id, fields)
   local handler = panel._on_command
-  if handler == nil or panel._disposed or not panel._model.open:now() or panel._model.tab:now() ~= tab_id then
+  local view = panel._model:view()
+  if handler == nil or panel._disposed or not view.open or view.tab ~= tab_id then
     return
   end
   handler(fields)
@@ -116,53 +109,154 @@ end
 ---@param name string
 ---@param parent ClientGmNodeAdapter?
 ---@param text string
----@param color table
 ---@param text_color table
+---@param color table?
 ---@return ClientGmNodeAdapter
-local function make_button(panel, name, parent, text, color, text_color)
-  local button = require_node(panel._factory:create_button(name, {
-    parent = parent,
-    image = Tokens.ASSET.BLOCK,
-    color = color,
-    text = text,
-    text_color = text_color,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    stretch = Tokens.STRETCH.GM_BLOCK,
+local function make_button(panel, name, parent, text, text_color, color)
+  return PanelRuntime.button(panel, name, {
+    parent = parent, image = Tokens.ASSET.BLOCK, color = color or Colors.GM_BTN, text = text,
+    text_color = text_color, font_size = Tokens.FONT_SIZE.CAPTION, stretch = Tokens.STRETCH.GM_BLOCK,
     z_order = Tokens.Z.PANEL_CONTENT,
-  }), name)
-  PanelRuntime.init_text(panel, button, text)
-  PanelRuntime.init_field(panel, button, "set_visible", false)
-  return button
+  }, text)
 end
 
 ---@param panel ClientGmPanel
 ---@param name string
 ---@param parent ClientGmNodeAdapter
 ---@param text string
----@param color table
 ---@param bold boolean
+---@param color table?
 ---@return ClientGmNodeAdapter
-local function make_label(panel, name, parent, text, color, bold)
-  local label = require_node(panel._factory:create_label(name, {
-    parent = parent,
-    text = text,
-    color = color,
-    bold = bold,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    z_order = Tokens.Z.PANEL_LABEL,
-  }), name)
-  PanelRuntime.init_text(panel, label, text)
-  PanelRuntime.init_field(panel, label, "set_visible", false)
-  return label
+local function make_label(panel, name, parent, text, bold, color)
+  return PanelRuntime.label(panel, name, {
+    parent = parent, text = text, color = color or Colors.GM_TEXT, bold = bold,
+    font_size = Tokens.FONT_SIZE.CAPTION, z_order = Tokens.Z.PANEL_LABEL,
+  }, text)
 end
 
----@param controls ClientGmNodeAdapter[]
+---@param list ClientGmNodeAdapter[]
 ---@param node ClientGmNodeAdapter
----@return ClientGmNodeAdapter
-local function track(controls, node)
-  controls[#controls + 1] = node
-  return node
+local function track(list, node)
+  list[#list + 1] = node
 end
+
+local function build_attr_page(panel, page, controls, actions)
+  local attrs_cfg = GmConfig.ATTRIBUTES
+  local attr_rows = {}
+  for j = 1, #attrs_cfg do
+    local attr_def = attrs_cfg[j]
+    ---@cast attr_def ClientGmAttrDef
+    local prefix = "gm_attr_" .. attr_def.id
+    local label = make_label(panel, prefix .. "_label", page, attr_def.label, false)
+    local value = make_label(panel, prefix .. "_value", page, "0", true)
+    local minus = make_button(panel, prefix .. "_minus", page, "-1", Colors.GM_NEG)
+    local plus = make_button(panel, prefix .. "_plus", page, "+1", Colors.GM_POS)
+    local action = attr_def.action
+    minus:on_click(function() emit(panel, "attr", { action = action, value = -1 }) end)
+    plus:on_click(function() emit(panel, "attr", { action = action, value = 1 }) end)
+    attr_rows[j] = { label = label, value = value, minus = minus, plus = plus }
+    track(controls, label)
+    track(controls, value)
+    track(actions, minus)
+    track(actions, plus)
+  end
+  local attr_max = make_button(panel, "gm_attr_max", page, GmConfig.ATTR_MAX_TEXT, Colors.GM_POS)
+  attr_max:on_click(function()
+    for k = 1, #attrs_cfg do
+      local item = attrs_cfg[k]
+      ---@cast item ClientGmAttrDef
+      emit(panel, "attr", { action = item.max_action })
+    end
+  end)
+  panel._attr_rows = attr_rows
+  panel._attr_max = attr_max
+  track(actions, attr_max)
+end
+
+local function build_body_page(panel, page, controls, actions)
+  local score_label = make_label(panel, "gm_body_score_label", page, GmConfig.BODY_SCORE_LABEL, false)
+  local score_value = make_label(panel, "gm_body_score_value", page, "0", true)
+  local score_minus = make_button(panel, "gm_body_score_minus", page, GmConfig.BODY_SCORE_MINUS_TEXT, Colors.GM_NEG)
+  local score_plus = make_button(panel, "gm_body_score_plus", page, GmConfig.BODY_SCORE_PLUS_TEXT, Colors.GM_POS)
+  local score_set = make_button(panel, "gm_body_score_set", page, GmConfig.BODY_SCORE_SET_TEXT, Colors.GM_TEXT)
+  score_minus:on_click(function() emit(panel, "body", { action = "score.delta", value = -100 }) end)
+  score_plus:on_click(function() emit(panel, "body", { action = "score.delta", value = 100 }) end)
+  score_set:on_click(function() emit(panel, "body", { action = "score.set", value = 9999 }) end)
+  local segment_label = make_label(panel, "gm_body_segment_label", page, GmConfig.BODY_SEGMENT_LABEL, false)
+  local segment_value = make_label(panel, "gm_body_segment_value", page, "0", false, Colors.GM_SUB)
+  panel._body_score_label = score_label
+  panel._body_score_value = score_value
+  panel._body_score_minus = score_minus
+  panel._body_score_plus = score_plus
+  panel._body_score_set = score_set
+  panel._body_segment_label = segment_label
+  panel._body_segment_value = segment_value
+  track(controls, score_label)
+  track(controls, score_value)
+  track(actions, score_minus)
+  track(actions, score_plus)
+  track(actions, score_set)
+  track(controls, segment_label)
+  track(controls, segment_value)
+end
+
+local function build_skill_page(panel, page, _controls, actions)
+  local skills_cfg = GmConfig.SKILLS
+  local skill_buttons = {}
+  for j = 1, #skills_cfg do
+    local skill_def = skills_cfg[j]
+    ---@cast skill_def ClientGmSkillDef
+    local button = make_button(panel, "gm_skill_" .. skill_def.id, page, skill_def.label, Colors.GM_TEXT)
+    local skill_id = skill_def.id
+    button:on_click(function() emit(panel, "skill", { action = "skill.grant", skill = skill_id }) end)
+    skill_buttons[j] = button
+    track(actions, button)
+  end
+  local skill_clear = make_button(panel, "gm_skill_clear", page, GmConfig.SKILL_CLEAR_TEXT, Colors.GM_NEG)
+  skill_clear:on_click(function() emit(panel, "skill", { action = "skill.clear" }) end)
+  panel._skill_buttons = skill_buttons
+  panel._skill_clear = skill_clear
+  track(actions, skill_clear)
+end
+
+local function build_immortal_page(panel, page, controls, actions)
+  local label = make_label(panel, "gm_immortal_label", page, GmConfig.IMMORTAL_LABEL, false)
+  local on = make_button(panel, "gm_immortal_on", page, GmConfig.IMMORTAL_ON_TEXT, Colors.GM_POS)
+  local off = make_button(panel, "gm_immortal_off", page, GmConfig.IMMORTAL_OFF_TEXT, Colors.GM_NEG)
+  on:on_click(function() emit(panel, "immortal", { action = "immortal.on", value = 10 }) end)
+  off:on_click(function() emit(panel, "immortal", { action = "immortal.off" }) end)
+  panel._immortal_label = label
+  panel._immortal_on = on
+  panel._immortal_off = off
+  track(controls, label)
+  track(actions, on)
+  track(actions, off)
+end
+
+local function build_quick_page(panel, page, _controls, actions)
+  local quick_cfg = GmConfig.QUICK
+  local quick_buttons = {}
+  for j = 1, #quick_cfg do
+    local quick_def = quick_cfg[j]
+    ---@cast quick_def ClientGmQuickDef
+    local text_color = (quick_def.id == "kill" or quick_def.id == "clear") and Colors.GM_NEG or Colors.GM_TEXT
+    local button = make_button(panel, "gm_quick_" .. quick_def.id, page, quick_def.label, text_color)
+    local action = quick_def.action
+    button:on_click(function() emit(panel, "quick", { action = action }) end)
+    quick_buttons[j] = button
+    track(actions, button)
+  end
+  panel._quick_buttons = quick_buttons
+end
+
+---@type table<string, fun(panel: ClientGmPanel, page: ClientGmNodeAdapter, controls: ClientGmNodeAdapter[], actions: ClientGmNodeAdapter[])>
+local PAGE_BUILDERS = {
+  attr = build_attr_page,
+  body = build_body_page,
+  skill = build_skill_page,
+  immortal = build_immortal_page,
+  quick = build_quick_page,
+}
 
 ---@param factory ClientGmUiFactory
 ---@param options table?
@@ -210,24 +304,15 @@ function GmPanel:Init()
   end
   PanelRuntime.init(self)
   local factory = self._factory
-  local tabs_cfg = GmConfig.TABS
-  local attrs_cfg = GmConfig.ATTRIBUTES
-  local skills_cfg = GmConfig.SKILLS
-  local quick_cfg = GmConfig.QUICK
-
   local toggle = require_node(factory:create_button("gm_toggle", {
-    image = Tokens.ASSET.BLOCK,
-    color = Tokens.COLOR.GM_BTN,
-    text = GmConfig.TOGGLE_TEXT,
-    text_color = Tokens.COLOR.GM_TEXT,
-    font_size = Tokens.FONT_SIZE.BUTTON,
-    stretch = Tokens.STRETCH.GM_BLOCK,
-    z_order = Tokens.Z.PANEL_CONTENT,
+    image = Tokens.ASSET.BLOCK, color = Colors.GM_BTN, text = GmConfig.TOGGLE_TEXT,
+    text_color = Colors.GM_TEXT, font_size = Tokens.FONT_SIZE.BUTTON,
+    stretch = Tokens.STRETCH.GM_BLOCK, z_order = Tokens.Z.PANEL_CONTENT,
   }), "gm_toggle")
   PanelRuntime.init_text(self, toggle, GmConfig.TOGGLE_TEXT)
   PanelRuntime.init_field(self, toggle, "set_visible", self._entry_visible:now())
   toggle:on_click(function()
-    if self._disposed or not self._entry_visible:now() or self._model.open:now() then
+    if self._disposed or not self._entry_visible:now() or self._model:view().open then
       return
     end
     if self._on_open ~= nil then
@@ -246,38 +331,21 @@ function GmPanel:Init()
   self._drawer = drawer
 
   local drawer_bg = require_node(factory:create_image("gm_drawer_bg", {
-    parent = drawer,
-    image = Tokens.ASSET.BLOCK,
-    color = Tokens.COLOR.GM_SURFACE,
-    opacity = Tokens.OPACITY.GM_SURFACE,
-    stretch = Tokens.STRETCH.GM_BLOCK,
-    z_order = Tokens.Z.PANEL_BG,
+    parent = drawer, image = Tokens.ASSET.BLOCK, color = Colors.GM_SURFACE,
+    opacity = Tokens.OPACITY.GM_SURFACE, stretch = Tokens.STRETCH.GM_BLOCK, z_order = Tokens.Z.PANEL_BG,
   }), "gm_drawer_bg")
   PanelRuntime.init_field(self, drawer_bg, "set_visible", false)
   self._drawer_bg = drawer_bg
 
-  local title = require_node(factory:create_label("gm_title", {
-    parent = drawer,
-    text = GmConfig.TITLE,
-    color = Tokens.COLOR.GM_TEXT,
-    bold = true,
-    font_size = Tokens.FONT_SIZE.SUBTITLE,
-    z_order = Tokens.Z.PANEL_LABEL,
-  }), "gm_title")
-  PanelRuntime.init_text(self, title, GmConfig.TITLE)
-  PanelRuntime.init_field(self, title, "set_visible", false)
+  local title = PanelRuntime.label(self, "gm_title", {
+    parent = drawer, text = GmConfig.TITLE, color = Colors.GM_TEXT, bold = true,
+    font_size = Tokens.FONT_SIZE.SUBTITLE, z_order = Tokens.Z.PANEL_LABEL,
+  }, GmConfig.TITLE)
   self._title = title
 
-  local collapse = make_button(
-    self,
-    "gm_collapse",
-    drawer,
-    GmConfig.COLLAPSE_TEXT,
-    Tokens.COLOR.GM_BTN,
-    Tokens.COLOR.GM_SUB
-  )
+  local collapse = make_button(self, "gm_collapse", drawer, GmConfig.COLLAPSE_TEXT, Colors.GM_SUB)
   collapse:on_click(function()
-    if self._disposed or not self._model.open:now() then return end
+    if self._disposed or not self._model:view().open then return end
     if self._on_open ~= nil then
       self._on_open(false)
       return
@@ -286,308 +354,33 @@ function GmPanel:Init()
     PanelRuntime.sync(self)
   end)
   self._collapse = collapse
-
-  local status = make_label(
-    self,
-    "gm_status",
-    drawer,
-    GmConfig.IDLE_STATUS,
-    Tokens.COLOR.GM_SUB,
-    false
-  )
-  self._status = status
-  self._drawer_parts = { drawer_bg, title, collapse, status }
+  self._status = make_label(self, "gm_status", drawer, GmConfig.IDLE_STATUS, false, Colors.GM_SUB)
+  self._drawer_parts = { drawer_bg, title, collapse, self._status }
 
   local tab_views = {}
+  local tabs_cfg = GmConfig.TABS
   for i = 1, #tabs_cfg do
     local def = tabs_cfg[i]
-    ---@cast def ClientGmTabDef
-    local tab_name = "gm_tab_" .. def.id
-    local tab_button = make_button(
-      self,
-      tab_name,
-      drawer,
-      def.label,
-      Tokens.COLOR.GM_TAB_INACTIVE,
-      Tokens.COLOR.GM_SUB
-    )
     local tab_id = def.id
+    local tab_button = make_button(self, "gm_tab_" .. tab_id, drawer, def.label, Colors.GM_SUB, Colors.GM_TAB_INACTIVE)
     tab_button:on_click(function()
-      if self._disposed or not self._model.open:now() then return end
+      if self._disposed or not self._model:view().open then return end
       self._model:set_tab(tab_id)
       PanelRuntime.sync(self)
       local flush = factory._flush_panel
       if flush ~= nil then flush(factory) end
     end)
-    local page_name = "gm_page_" .. tab_id
-    local page = require_node(factory:create_container(page_name, {
-      parent = drawer,
-      z_order = Tokens.Z.PANEL_BG,
-    }), page_name)
+    local page = require_node(factory:create_container("gm_page_" .. tab_id, {
+      parent = drawer, z_order = Tokens.Z.PANEL_BG,
+    }), "gm_page_" .. tab_id)
     PanelRuntime.init_field(self, page, "set_visible", false)
     local controls, actions = {}, {}
-    local view = {
-      id = tab_id,
-      button = tab_button,
-      page = page,
-      controls = controls,
-      actions = actions,
-    }
-
-    if tab_id == "attr" then
-      local attr_rows = {}
-      for j = 1, #attrs_cfg do
-        local attr_def = attrs_cfg[j]
-        ---@cast attr_def ClientGmAttrDef
-        local prefix = "gm_attr_" .. attr_def.id
-        local label = make_label(
-          self,
-          prefix .. "_label",
-          page,
-          attr_def.label,
-          Tokens.COLOR.GM_TEXT,
-          false
-        )
-        local value = make_label(
-          self,
-          prefix .. "_value",
-          page,
-          "0",
-          Tokens.COLOR.GM_TEXT,
-          true
-        )
-        local minus = make_button(
-          self,
-          prefix .. "_minus",
-          page,
-          "-1",
-          Tokens.COLOR.GM_BTN,
-          Tokens.COLOR.GM_NEG
-        )
-        local plus = make_button(
-          self,
-          prefix .. "_plus",
-          page,
-          "+1",
-          Tokens.COLOR.GM_BTN,
-          Tokens.COLOR.GM_POS
-        )
-        local action = attr_def.action
-        minus:on_click(function()
-          emit(self, tab_id, { action = action, value = -1 })
-        end)
-        plus:on_click(function()
-          emit(self, tab_id, { action = action, value = 1 })
-        end)
-        attr_rows[#attr_rows + 1] = {
-          label = label,
-          value = value,
-          minus = minus,
-          plus = plus,
-        }
-        track(controls, label)
-        track(controls, value)
-        track(actions, minus)
-        track(actions, plus)
-      end
-      local attr_max = make_button(
-        self,
-        "gm_attr_max",
-        page,
-        GmConfig.ATTR_MAX_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_POS
-      )
-      attr_max:on_click(function()
-        for k = 1, #attrs_cfg do
-          local item = attrs_cfg[k]
-          ---@cast item ClientGmAttrDef
-          emit(self, tab_id, { action = item.max_action })
-        end
-      end)
-      self._attr_rows = attr_rows
-      self._attr_max = attr_max
-      track(actions, attr_max)
-    elseif tab_id == "body" then
-      local score_label = make_label(
-        self,
-        "gm_body_score_label",
-        page,
-        GmConfig.BODY_SCORE_LABEL,
-        Tokens.COLOR.GM_TEXT,
-        false
-      )
-      local score_value = make_label(
-        self,
-        "gm_body_score_value",
-        page,
-        "0",
-        Tokens.COLOR.GM_TEXT,
-        true
-      )
-      local score_minus = make_button(
-        self,
-        "gm_body_score_minus",
-        page,
-        GmConfig.BODY_SCORE_MINUS_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_NEG
-      )
-      local score_plus = make_button(
-        self,
-        "gm_body_score_plus",
-        page,
-        GmConfig.BODY_SCORE_PLUS_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_POS
-      )
-      local score_set = make_button(
-        self,
-        "gm_body_score_set",
-        page,
-        GmConfig.BODY_SCORE_SET_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_TEXT
-      )
-      score_minus:on_click(function()
-        emit(self, tab_id, { action = "score.delta", value = -100 })
-      end)
-      score_plus:on_click(function()
-        emit(self, tab_id, { action = "score.delta", value = 100 })
-      end)
-      score_set:on_click(function()
-        emit(self, tab_id, { action = "score.set", value = 9999 })
-      end)
-      local segment_label = make_label(
-        self,
-        "gm_body_segment_label",
-        page,
-        GmConfig.BODY_SEGMENT_LABEL,
-        Tokens.COLOR.GM_TEXT,
-        false
-      )
-      local segment_value = make_label(
-        self,
-        "gm_body_segment_value",
-        page,
-        "0",
-        Tokens.COLOR.GM_SUB,
-        false
-      )
-      self._body_score_label = score_label
-      self._body_score_value = score_value
-      self._body_score_minus = score_minus
-      self._body_score_plus = score_plus
-      self._body_score_set = score_set
-      self._body_segment_label = segment_label
-      self._body_segment_value = segment_value
-      track(controls, score_label)
-      track(controls, score_value)
-      track(actions, score_minus)
-      track(actions, score_plus)
-      track(actions, score_set)
-      track(controls, segment_label)
-      track(controls, segment_value)
-    elseif tab_id == "skill" then
-      local skill_buttons = {}
-      for j = 1, #skills_cfg do
-        local skill_def = skills_cfg[j]
-        ---@cast skill_def ClientGmSkillDef
-        local button = make_button(
-          self,
-          "gm_skill_" .. skill_def.id,
-          page,
-          skill_def.label,
-          Tokens.COLOR.GM_BTN,
-          Tokens.COLOR.GM_TEXT
-        )
-        local skill_id = skill_def.id
-        button:on_click(function()
-          emit(self, tab_id, { action = "skill.grant", skill = skill_id })
-        end)
-        skill_buttons[#skill_buttons + 1] = button
-        track(actions, button)
-      end
-      local skill_clear = make_button(
-        self,
-        "gm_skill_clear",
-        page,
-        GmConfig.SKILL_CLEAR_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_NEG
-      )
-      skill_clear:on_click(function()
-        emit(self, tab_id, { action = "skill.clear" })
-      end)
-      self._skill_buttons = skill_buttons
-      self._skill_clear = skill_clear
-      track(actions, skill_clear)
-    elseif tab_id == "immortal" then
-      local immortal_label = make_label(
-        self,
-        "gm_immortal_label",
-        page,
-        GmConfig.IMMORTAL_LABEL,
-        Tokens.COLOR.GM_TEXT,
-        false
-      )
-      local immortal_on = make_button(
-        self,
-        "gm_immortal_on",
-        page,
-        GmConfig.IMMORTAL_ON_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_POS
-      )
-      local immortal_off = make_button(
-        self,
-        "gm_immortal_off",
-        page,
-        GmConfig.IMMORTAL_OFF_TEXT,
-        Tokens.COLOR.GM_BTN,
-        Tokens.COLOR.GM_NEG
-      )
-      immortal_on:on_click(function()
-        emit(self, tab_id, { action = "immortal.on", value = 10 })
-      end)
-      immortal_off:on_click(function()
-        emit(self, tab_id, { action = "immortal.off" })
-      end)
-      self._immortal_label = immortal_label
-      self._immortal_on = immortal_on
-      self._immortal_off = immortal_off
-      track(controls, immortal_label)
-      track(actions, immortal_on)
-      track(actions, immortal_off)
-    elseif tab_id == "quick" then
-      local quick_buttons = {}
-      for j = 1, #quick_cfg do
-        local quick_def = quick_cfg[j]
-        ---@cast quick_def ClientGmQuickDef
-        local text_color = Tokens.COLOR.GM_TEXT
-        if quick_def.id == "kill" or quick_def.id == "clear" then
-          text_color = Tokens.COLOR.GM_NEG
-        end
-        local button = make_button(
-          self,
-          "gm_quick_" .. quick_def.id,
-          page,
-          quick_def.label,
-          Tokens.COLOR.GM_BTN,
-          text_color
-        )
-        local action = quick_def.action
-        button:on_click(function()
-          emit(self, tab_id, { action = action })
-        end)
-        quick_buttons[#quick_buttons + 1] = button
-        track(actions, button)
-      end
-      self._quick_buttons = quick_buttons
+    local build_page = PAGE_BUILDERS[tab_id]
+    build_page(self, page, controls, actions)
+    for _, button in ipairs(actions) do
+      PanelRuntime.init_field(self, button, "set_disabled", true)
     end
-
-    for _, button in ipairs(actions) do PanelRuntime.init_field(self, button, "set_disabled", true) end
-    tab_views[#tab_views + 1] = view
+    tab_views[i] = { id = tab_id, button = tab_button, page = page, controls = controls, actions = actions }
   end
   self._tab_views = tab_views
 
@@ -625,215 +418,90 @@ function GmPanel:set_status(status)
   if self._initialized then PanelRuntime.sync(self) end
 end
 
----@param panel ClientGmPanel
----@param inner_width number
----@param scale number
----@param caption_font integer
----@param gap number
----@param row_height number
 local function layout_attr_page(panel, inner_width, scale, caption_font, gap, row_height)
-  local label_width = round4(GmConfig.ATTR_LABEL_WIDTH * scale)
-  if label_width < 1 then
-    label_width = 1
-  end
-  local value_width = round4(GmConfig.ATTR_VALUE_WIDTH * scale)
-  if value_width < 1 then
-    value_width = 1
-  end
+  local label_width = math.max(1, round4(GmConfig.ATTR_LABEL_WIDTH * scale))
+  local value_width = math.max(1, round4(GmConfig.ATTR_VALUE_WIDTH * scale))
   local button_width = round4(GmConfig.ATTR_BUTTON_WIDTH * scale)
-  local max_button_width = math.floor((inner_width - label_width - value_width - gap * 3) / 2)
-  if max_button_width < 1 then
-    max_button_width = 1
-  end
-  if button_width > max_button_width then
-    button_width = max_button_width
-  end
+  local max_button_width = math.max(1, math.floor((inner_width - label_width - value_width - gap * 3) / 2))
+  if button_width > max_button_width then button_width = max_button_width end
   local rows = panel._attr_rows
   for i = 1, #rows do
     local row = rows[i]
     local row_y = (i - 1) * (row_height + gap)
-    expect(panel, row.label, "set_position", 0, row_y)
-    expect(panel, row.label, "set_size", label_width, row_height)
-    expect(panel, row.label, "set_font_size", caption_font)
+    place(panel, row.label, 0, row_y, label_width, row_height, caption_font)
     local value_x = label_width + gap
-    expect(panel, row.value, "set_position", value_x, row_y)
-    expect(panel, row.value, "set_size", value_width, row_height)
-    expect(panel, row.value, "set_font_size", caption_font)
+    place(panel, row.value, value_x, row_y, value_width, row_height, caption_font)
     local minus_x = value_x + value_width + gap
-    expect(panel, row.minus, "set_position", minus_x, row_y)
-    expect(panel, row.minus, "set_size", button_width, row_height)
-    expect(panel, row.minus, "set_font_size", caption_font)
-    local plus_x = minus_x + button_width + gap
-    expect(panel, row.plus, "set_position", plus_x, row_y)
-    expect(panel, row.plus, "set_size", button_width, row_height)
-    expect(panel, row.plus, "set_font_size", caption_font)
+    place(panel, row.minus, minus_x, row_y, button_width, row_height, caption_font)
+    place(panel, row.plus, minus_x + button_width + gap, row_y, button_width, row_height, caption_font)
   end
   local max_y = #rows * (row_height + gap)
-  expect(panel, panel._attr_max, "set_position", 0, max_y)
-  expect(panel, panel._attr_max, "set_size", inner_width, row_height)
-  expect(panel, panel._attr_max, "set_font_size", caption_font)
+  place(panel, panel._attr_max, 0, max_y, inner_width, row_height, caption_font)
 end
 
----@param panel ClientGmPanel
----@param inner_width number
----@param scale number
----@param caption_font integer
----@param gap number
----@param row_height number
 local function layout_body_page(panel, inner_width, scale, caption_font, gap, row_height)
-  ---@type number
-  local label_width = round4(GmConfig.BODY_LABEL_WIDTH * scale)
-  if label_width < 1 then
-    label_width = 1
-  end
-  if label_width > inner_width then
-    label_width = inner_width
-  end
-  local value_width = inner_width - label_width - gap
-  if value_width < 1 then
-    value_width = 1
-  end
+  local label_width = math.min(inner_width, math.max(1, round4(GmConfig.BODY_LABEL_WIDTH * scale)))
+  local value_width = math.max(1, inner_width - label_width - gap)
   local value_x = label_width + gap
-  local score_label = panel._body_score_label
-  expect(panel, score_label, "set_position", 0, 0)
-  expect(panel, score_label, "set_size", label_width, row_height)
-  expect(panel, score_label, "set_font_size", caption_font)
-  local score_value = panel._body_score_value
-  expect(panel, score_value, "set_position", value_x, 0)
-  expect(panel, score_value, "set_size", value_width, row_height)
-  expect(panel, score_value, "set_font_size", caption_font)
+  place(panel, panel._body_score_label, 0, 0, label_width, row_height, caption_font)
+  place(panel, panel._body_score_value, value_x, 0, value_width, row_height, caption_font)
   local action_y = row_height + gap
-  local button_width = math.floor((inner_width - gap * 2) / 3)
-  if button_width < 1 then
-    button_width = 1
-  end
-  local score_minus = panel._body_score_minus
-  expect(panel, score_minus, "set_position", 0, action_y)
-  expect(panel, score_minus, "set_size", button_width, row_height)
-  expect(panel, score_minus, "set_font_size", caption_font)
-  local second_x = button_width + gap
-  local score_plus = panel._body_score_plus
-  expect(panel, score_plus, "set_position", second_x, action_y)
-  expect(panel, score_plus, "set_size", button_width, row_height)
-  expect(panel, score_plus, "set_font_size", caption_font)
-  local third_x = second_x + button_width + gap
-  local score_set = panel._body_score_set
-  expect(panel, score_set, "set_position", third_x, action_y)
-  expect(panel, score_set, "set_size", button_width, row_height)
-  expect(panel, score_set, "set_font_size", caption_font)
+  local button_width = math.max(1, math.floor((inner_width - gap * 2) / 3))
+  local step_x = button_width + gap
+  place(panel, panel._body_score_minus, 0, action_y, button_width, row_height, caption_font)
+  place(panel, panel._body_score_plus, step_x, action_y, button_width, row_height, caption_font)
+  place(panel, panel._body_score_set, step_x * 2, action_y, button_width, row_height, caption_font)
   local second_row_y = action_y + row_height + gap
-  local segment_label = panel._body_segment_label
-  expect(panel, segment_label, "set_position", 0, second_row_y)
-  expect(panel, segment_label, "set_size", label_width, row_height)
-  expect(panel, segment_label, "set_font_size", caption_font)
-  local segment_value = panel._body_segment_value
-  expect(panel, segment_value, "set_position", value_x, second_row_y)
-  expect(panel, segment_value, "set_size", value_width, row_height)
-  expect(panel, segment_value, "set_font_size", caption_font)
+  place(panel, panel._body_segment_label, 0, second_row_y, label_width, row_height, caption_font)
+  place(panel, panel._body_segment_value, value_x, second_row_y, value_width, row_height, caption_font)
 end
 
----@param panel ClientGmPanel
----@param inner_width number
----@param caption_font integer
----@param gap number
----@param row_height number
 local function layout_skill_page(panel, inner_width, caption_font, gap, row_height)
   local columns = GmConfig.SKILL_COLUMNS
   local buttons = panel._skill_buttons
   local rows = math.ceil(#buttons / columns)
-  local button_width = math.floor((inner_width - gap * (columns - 1)) / columns)
-  if button_width < 1 then
-    button_width = 1
-  end
+  local button_width = math.max(1, math.floor((inner_width - gap * (columns - 1)) / columns))
   for i = 1, #buttons do
-    local zero_based = i - 1
-    local column = zero_based % columns
-    local row = math.floor(zero_based / columns)
-    local button = buttons[i]
-    expect(panel, button, "set_position", column * (button_width + gap), row * (row_height + gap))
-    expect(panel, button, "set_size", button_width, row_height)
-    expect(panel, button, "set_font_size", caption_font)
+    local column = (i - 1) % columns
+    local row = math.floor((i - 1) / columns)
+    place(panel, buttons[i], column * (button_width + gap), row * (row_height + gap),
+      button_width, row_height, caption_font)
   end
-  local clear_y = rows * (row_height + gap)
-  local skill_clear = panel._skill_clear
-  expect(panel, skill_clear, "set_position", 0, clear_y)
-  expect(panel, skill_clear, "set_size", inner_width, row_height)
-  expect(panel, skill_clear, "set_font_size", caption_font)
+  place(panel, panel._skill_clear, 0, rows * (row_height + gap), inner_width, row_height, caption_font)
 end
 
----@param panel ClientGmPanel
----@param inner_width number
----@param caption_font integer
----@param gap number
----@param row_height number
 local function layout_immortal_page(panel, inner_width, caption_font, gap, row_height)
-  local label = panel._immortal_label
-  expect(panel, label, "set_position", 0, 0)
-  expect(panel, label, "set_size", inner_width, row_height)
-  expect(panel, label, "set_font_size", caption_font)
-  local button_width = math.floor((inner_width - gap) / 2)
-  if button_width < 1 then
-    button_width = 1
-  end
+  place(panel, panel._immortal_label, 0, 0, inner_width, row_height, caption_font)
+  local button_width = math.max(1, math.floor((inner_width - gap) / 2))
   local button_y = row_height + gap
-  local immortal_on = panel._immortal_on
-  expect(panel, immortal_on, "set_position", 0, button_y)
-  expect(panel, immortal_on, "set_size", button_width, row_height)
-  expect(panel, immortal_on, "set_font_size", caption_font)
-  local immortal_off = panel._immortal_off
-  expect(panel, immortal_off, "set_position", button_width + gap, button_y)
-  expect(panel, immortal_off, "set_size", button_width, row_height)
-  expect(panel, immortal_off, "set_font_size", caption_font)
+  place(panel, panel._immortal_on, 0, button_y, button_width, row_height, caption_font)
+  place(panel, panel._immortal_off, button_width + gap, button_y, button_width, row_height, caption_font)
 end
 
----@param panel ClientGmPanel
----@param inner_width number
----@param caption_font integer
----@param gap number
----@param row_height number
 local function layout_quick_page(panel, inner_width, caption_font, gap, row_height)
   local buttons = panel._quick_buttons
   for i = 1, #buttons do
-    local button = buttons[i]
-    expect(panel, button, "set_position", 0, (i - 1) * (row_height + gap))
-    expect(panel, button, "set_size", inner_width, row_height)
-    expect(panel, button, "set_font_size", caption_font)
+    place(panel, buttons[i], 0, (i - 1) * (row_height + gap), inner_width, row_height, caption_font)
   end
-end
-
-local function set_resolution(panel, width, height)
-  panel._width:set(width)
-  panel._height:set(height)
 end
 
 ---@param sw number
 ---@param sh number
 ---@return boolean
 function GmPanel:Relayout(sw, sh)
-  if not self._initialized then error("GmPanel 需先调用 Init", 2) end
-  if not valid_resolution(sw) or not valid_resolution(sh) then return false end
-  if self._disposed then return true end
-  Spoke.batch(set_resolution, self, sw, sh)
-  return PanelRuntime.sync(self)
+  return PanelRuntime.relayout(self, sw, sh, nil, "GmPanel 需先调用 Init", false)
 end
 
-local function relayout(self, sw, sh)
-  if self._factory.set_layout_size ~= nil then
-    self._factory:set_layout_size(sw, sh)
-  end
+local function layout_nodes(self, sw, sh)
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
   local toggle_rect = frame.gm_toggle
   local drawer_rect = frame.gm_drawer
-  expect(self, self._toggle, "set_position", toggle_rect.x, toggle_rect.y, sh)
-  expect(self, self._toggle, "set_size", toggle_rect.w, toggle_rect.h)
-  expect(self, self._toggle, "set_font_size", scaled_font(Tokens.FONT_SIZE.BUTTON, scale, MIN_FONT_SIZE))
-  expect(self, self._drawer, "set_position", drawer_rect.x, drawer_rect.y, sh)
-  expect(self, self._drawer, "set_size", drawer_rect.w, drawer_rect.h)
-  local drawer_bg = self._drawer_bg
-  expect(self, drawer_bg, "set_position", 0, 0)
-  expect(self, drawer_bg, "set_size", drawer_rect.w, drawer_rect.h)
+  local toggle_font = scaled_font(Tokens.FONT_SIZE.BUTTON, scale, MIN_FONT_SIZE)
+  place(self, self._toggle, toggle_rect.x, toggle_rect.y, toggle_rect.w, toggle_rect.h, toggle_font, sh)
+  place(self, self._drawer, drawer_rect.x, drawer_rect.y, drawer_rect.w, drawer_rect.h, nil, sh)
+  place(self, self._drawer_bg, 0, 0, drawer_rect.w, drawer_rect.h)
   local pad = math.max(4, round4(GmConfig.PANEL_PAD * scale))
   local gap = math.max(4, round4(GmConfig.GAP * scale))
   local section_gap = math.max(4, round4(GmConfig.SECTION_GAP * scale))
@@ -841,52 +509,30 @@ local function relayout(self, sw, sh)
   local status_height = math.max(12, round4(GmConfig.STATUS_HEIGHT * scale))
   local tab_height = math.max(16, round4(GmConfig.TAB_HEIGHT * scale))
   local row_height = math.max(16, round4(GmConfig.ROW_HEIGHT * scale))
+  ---@type number
   local inner_width = drawer_rect.w - pad * 2
-  if inner_width < 1 then
-    inner_width = 1
-  end
+  if inner_width < 1 then inner_width = 1 end
   local caption_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
   local subtitle_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
   local collapse_width = math.max(24, round4(GmConfig.COLLAPSE_WIDTH * scale))
-  local title_width = inner_width - collapse_width - gap
-  if title_width < 1 then
-    title_width = 1
-  end
-  local title = self._title
-  expect(self, title, "set_position", pad, pad)
-  expect(self, title, "set_size", title_width, header_height)
-  expect(self, title, "set_font_size", subtitle_font)
-  local collapse = self._collapse
-  expect(self, collapse, "set_position", drawer_rect.w - pad - collapse_width, pad)
-  expect(self, collapse, "set_size", collapse_width, header_height)
-  expect(self, collapse, "set_font_size", caption_font)
+  ---@type number
+  local title_width = math.max(1, inner_width - collapse_width - gap)
+  place(self, self._title, pad, pad, title_width, header_height, subtitle_font)
+  place(self, self._collapse, drawer_rect.w - pad - collapse_width, pad, collapse_width, header_height, caption_font)
   local status_y = pad + header_height + section_gap
-  local status = self._status
-  expect(self, status, "set_position", pad, status_y)
-  expect(self, status, "set_size", inner_width, status_height)
-  expect(self, status, "set_font_size", caption_font)
+  place(self, self._status, pad, status_y, inner_width, status_height, caption_font)
   local tab_y = status_y + status_height + section_gap
   local views = self._tab_views
   local tab_count = #views
-  local tab_width = math.floor((inner_width - gap * (tab_count - 1)) / tab_count)
-  if tab_width < 1 then
-    tab_width = 1
-  end
+  local tab_width = math.max(1, math.floor((inner_width - gap * (tab_count - 1)) / tab_count))
   for i = 1, #views do
-    local view = views[i]
-    expect(self, view.button, "set_position", pad + (i - 1) * (tab_width + gap), tab_y)
-    expect(self, view.button, "set_size", tab_width, tab_height)
-    expect(self, view.button, "set_font_size", caption_font)
+    place(self, views[i].button, pad + (i - 1) * (tab_width + gap), tab_y, tab_width, tab_height, caption_font)
   end
   local body_y = tab_y + tab_height + section_gap
   local page_height = drawer_rect.h - body_y - pad
-  if page_height < 1 then
-    page_height = 1
-  end
+  if page_height < 1 then page_height = 1 end
   for i = 1, #views do
-    local page = views[i].page
-    expect(self, page, "set_position", pad, body_y)
-    expect(self, page, "set_size", inner_width, page_height)
+    place(self, views[i].page, pad, body_y, inner_width, page_height)
   end
   layout_attr_page(self, inner_width, scale, caption_font, gap, row_height)
   layout_body_page(self, inner_width, scale, caption_font, gap, row_height)
@@ -910,52 +556,42 @@ function GmPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("GM 面板必须已初始化、未挂接且未释放", 2)
   end
-  local open, tab, status = self._model.open, self._model.tab, self._model.status
+  local model, hud_model = self._model, self._hud_model
   local entry = builder:call(Spoke.Memo.new(function(read)
-    return not read:d(open) and read:d(self._entry_visible)
+    read:d(model._revision)
+    return not model:view().open and read:d(self._entry_visible)
   end))
-  local tabs, pages, stats = {}, {}, {}
-  for i, view in ipairs(self._tab_views) do
-    local active = builder:call(Spoke.Memo.new(function(read) return read:d(tab) == view.id end))
-    tabs[i] = active
-    pages[i] = builder:call(Spoke.Memo.new(function(read) return read:d(open) and read:d(active) end))
-  end
-  for index, state in ipairs(self._hud_model._stats) do
-    stats[index] = builder:call(Spoke.Memo.new(function(read)
-      return HudModel.stat_text(index, read:d(state))
-    end))
-  end
   PanelRuntime.effect(self, builder, function(panel, effect)
+    effect:d(model._revision)
+    effect:d(hud_model._revision)
     local width, height = effect:d(panel._width), effect:d(panel._height)
-    if valid_resolution(width) and valid_resolution(height)
-      and (width ~= panel._layout_width or height ~= panel._layout_height) then
-      relayout(panel, width, height)
-      panel._layout_width, panel._layout_height = width, height
-    end
-    local expanded = effect:d(open)
+    PanelRuntime.apply_layout(panel, width, height, layout_nodes)
+    local view = model:view()
+    local hud_view = hud_model:view()
+    local expanded = view.open
     expect(panel, panel._toggle, "set_visible", effect:d(entry))
     expect(panel, panel._drawer, "set_visible", expanded)
     for _, node in ipairs(panel._drawer_parts) do expect(panel, node, "set_visible", expanded) end
-    for i, view in ipairs(panel._tab_views) do
-      local active, visible = effect:d(tabs[i]), effect:d(pages[i])
-      expect(panel, view.button, "set_visible", expanded)
-      expect(panel, view.button, "set_rgba", active and Tokens.COLOR.GM_TAB_ACTIVE or Tokens.COLOR.GM_TAB_INACTIVE)
-      expect(panel, view.button, "set_text_color", active and Tokens.COLOR.GM_TEXT or Tokens.COLOR.GM_SUB)
-      expect(panel, view.page, "set_visible", visible)
-      for _, node in ipairs(view.controls) do expect(panel, node, "set_visible", visible) end
-      for _, button in ipairs(view.actions) do
+    for _, tab_view in ipairs(panel._tab_views) do
+      local active = view.tab == tab_view.id
+      local visible = expanded and active
+      expect(panel, tab_view.button, "set_visible", expanded)
+      expect(panel, tab_view.button, "set_rgba", active and Colors.GM_TAB_ACTIVE or Colors.GM_TAB_INACTIVE)
+      expect(panel, tab_view.button, "set_text_color", active and Colors.GM_TEXT or Colors.GM_SUB)
+      expect(panel, tab_view.page, "set_visible", visible)
+      for _, node in ipairs(tab_view.controls) do expect(panel, node, "set_visible", visible) end
+      for _, button in ipairs(tab_view.actions) do
         expect(panel, button, "set_visible", visible)
         expect(panel, button, "set_disabled", not visible)
       end
     end
-    expect(panel, panel._status, "set_text", effect:d(status))
-    expect(panel, panel._body_score_value, "set_text", effect:d(stats[1]))
-    expect(panel, panel._body_segment_value, "set_text", effect:d(stats[2]))
-    for i, row in ipairs(panel._attr_rows) do
-      expect(panel, row.value, "set_text", effect:d(stats[i + 2]))
-    end
+    expect(panel, panel._status, "set_text", view.status)
+    expect(panel, panel._body_score_value, "set_text", hud_view.score_text)
+    expect(panel, panel._body_segment_value, "set_text", hud_view.segment_count_text)
+    expect(panel, panel._attr_rows[1].value, "set_text", hud_view.attributes.speed_tier_text)
+    expect(panel, panel._attr_rows[2].value, "set_text", hud_view.attributes.size_tier_text)
+    expect(panel, panel._attr_rows[3].value, "set_text", hud_view.attributes.magnet_tier_text)
   end)
 end
 
 return GmPanel
-

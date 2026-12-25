@@ -435,7 +435,7 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     while #sim:snapshot().snakes > 0 do
       sim:step()
     end
-    local waiting = sim:snapshot().revive_waiting[1]
+    local waiting = sim:snapshot("acc-1").local_player.revive
     assert.is_not_nil(waiting)
     for _ = 1, waiting.remaining_ticks do
       sim:step()

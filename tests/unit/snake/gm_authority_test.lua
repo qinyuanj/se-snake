@@ -97,6 +97,78 @@ describe("开发期 GM 权威操作", function()
     assert.is_not_nil(event.text)
   end)
 
+  it("开发态：GM 写入积分夹紧到上限 5129 且蛇身封顶 512 节，边界内值不被误夹", function()
+    local sim = Core.Simulation.new({ seed = FIXED_SEED })
+    spawn_player(sim)
+
+    -- 超上限写入：积分停在 5129 分（512 节 × 10 分 + 9 分未满一节余数），蛇身恰为 512 节。
+    local over_events = apply_gm(sim, 3, "score.set", { value = 6000 })
+    local over = sim:snapshot().snakes[1]
+    assert.are.equal(5129, over.score)
+    assert.are.equal(512, #over.segments)
+    local over_event = find_gm_event(over_events)
+    assert.is_not_nil(over_event)
+    assert.are.equal("积分 → 5129", over_event.text)
+
+    -- 边界内写入：上限本身、上限 - 1、满第 512 节的最小积分、旧文档误写的 5119 与出生基线均原样保留。
+    local in_range = {
+      { value = 5129, score = 5129, segments = 512 },
+      { value = 5128, score = 5128, segments = 512 },
+      { value = 5120, score = 5120, segments = 512 },
+      { value = 5119, score = 5119, segments = 511 },
+      { value = 10, score = 10, segments = 1 },
+    }
+    for index = 1, #in_range do
+      local sample = in_range[index]
+      apply_gm(sim, 3 + index, "score.set", { value = sample.value })
+      local snake = sim:snapshot().snakes[1]
+      assert.are.equal(sample.score, snake.score)
+      assert.are.equal(sample.segments, #snake.segments)
+    end
+
+    -- 加分通道同样夹紧：已到上限再加 1000 分仍停在 5129 分，再减 5 分回到 5124 分。
+    apply_gm(sim, 3 + #in_range + 1, "score.set", { value = 5129 })
+    apply_gm(sim, 3 + #in_range + 2, "score.delta", { value = 1000 })
+    local after_delta = sim:snapshot().snakes[1]
+    assert.are.equal(5129, after_delta.score)
+    assert.are.equal(512, #after_delta.segments)
+    apply_gm(sim, 3 + #in_range + 3, "score.delta", { value = -5 })
+    local after_minus = sim:snapshot().snakes[1]
+    assert.are.equal(5124, after_minus.score)
+    assert.are.equal(512, #after_minus.segments)
+  end)
+
+  it("开发态：积分已到上限 5129 时拾取 Food 不再加分，蛇身保持 512 节", function()
+    local spawns = { { account_id = "acc-1", x_m = 0, y_m = 0, heading_rad = 0 } }
+    -- 首个自然刷新物（Food1）生成在该蛇刷新拍的蛇头位置，随即被拾取；第二拍刷新前结束观察。
+    local sim = Core.Simulation.new({
+      rng = Helpers.build_rng(spawns, { { roll = Helpers.FOOD1_ROLL, at_spawn = spawns[1] } }),
+    })
+    spawn_player(sim)
+    apply_gm(sim, 3, "score.set", { value = 5129 })
+    assert.are.equal(5129, sim:snapshot().snakes[1].score)
+
+    local tick = sim:snapshot().tick
+    while tick < 11 do
+      tick = sim:step()
+    end
+    local pickup_event = nil
+    local events = sim:drain_events()
+    for i = 1, #events do
+      local event = events[i]
+      if event ~= nil and event.event_type == Protocol.EVENT_TYPES.PICKUP then
+        pickup_event = event
+      end
+    end
+    assert.is_not_nil(pickup_event)
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickup_event.pickup_kind)
+
+    local snapshot = sim:snapshot()
+    assert.are.equal(0, #snapshot.pickups)
+    assert.are.equal(5129, snapshot.snakes[1].score)
+    assert.are.equal(512, #snapshot.snakes[1].segments)
+  end)
+
   it("开发态：局内属性档位可增减与拉满且绝不污染永久商城等级", function()
     local sim = Core.Simulation.new({
       seed = FIXED_SEED,
@@ -351,7 +423,15 @@ describe("R1事件：权威事件队列与广播分包不丢事件", function()
       assert.are.equal(3, sim:step())
       local events = sim:drain_events()
       local snapshot = sim:snapshot()
-      assert.are.equal(count, #snapshot.revive_waiting)
+      assert.are.same({}, snapshot.snakes)
+      local waiting_count = 0
+      for i = 1, count do
+        local player = sim:snapshot("acc-burst-" .. tostring(i)).local_player
+        if player ~= nil and player.revive ~= nil then
+          waiting_count = waiting_count + 1
+        end
+      end
+      assert.are.equal(count, waiting_count)
 
       local deaths, gm_events, drops = 0, 0, 0
       for i = 1, #events do

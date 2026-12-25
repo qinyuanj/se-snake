@@ -7,7 +7,11 @@ local Formulas = Kernel.Formulas
 
 local Revive = {}
 
-Revive.STATUS_REVIVE_WAITING = "revive_waiting"
+---@param session table?
+---@return boolean
+function Revive.is_waiting(session)
+  return session ~= nil and session.entity_id ~= nil and session.revive_waiting ~= nil
+end
 
 ---@param state SimulationState
 ---@param snake table
@@ -33,18 +37,9 @@ function Revive.begin_waiting(state, snake)
     session.session_revive_count or 0,
     time_card_count
   )))
-  session.status = Revive.STATUS_REVIVE_WAITING
   session.entity_id = snake.entity_id
   local waiting = session.revive_waiting_buf
-  if waiting == nil then
-    waiting = {
-      preserved = {},
-    }
-    session.revive_waiting_buf = waiting
-  end
-  waiting.entity_id = snake.entity_id
   waiting.total_ticks = total_ticks
-  waiting.ready_tick = state.tick + total_ticks
   waiting.death_tick = state.tick
   waiting.death_x_m = snake.x_m
   waiting.death_y_m = snake.y_m
@@ -64,9 +59,7 @@ end
 ---@return integer?
 function Revive.refresh_waiting(state, account_id)
   local session = state.sessions[account_id]
-  if session == nil
-    or session.status ~= Revive.STATUS_REVIVE_WAITING
-    or session.revive_waiting == nil
+  if not Revive.is_waiting(session)
     or state:find_snake_by_account(account_id) ~= nil
   then
     return nil
@@ -78,9 +71,7 @@ function Revive.refresh_waiting(state, account_id)
     session.session_revive_count or 0,
     card_count
   )))
-  local waiting = session.revive_waiting
-  waiting.total_ticks = next_total
-  waiting.ready_tick = (waiting.death_tick or state.tick) + next_total
+  session.revive_waiting.total_ticks = next_total
   return Revive.remaining_ticks(state, session)
 end
 
@@ -105,10 +96,7 @@ end
 ---@return string[]
 function Revive.available_modes(state)
   local modes = {}
-  local count = Revive.fill_modes(state, modes)
-  for i = count + 1, #modes do
-    modes[i] = nil
-  end
+  Revive.fill_modes(state, modes)
   return modes
 end
 
@@ -120,36 +108,11 @@ function Revive.remaining_ticks(state, session)
   if waiting == nil then
     return 0
   end
-  local remaining = waiting.ready_tick - state.tick
+  local remaining = waiting.death_tick + waiting.total_ticks - state.tick
   if remaining <= 0 then
     return 0
   end
   return assert(math.tointeger(remaining))
-end
-
----@param state SimulationState
----@return table[]
-function Revive.collect_waiting(state)
-  local result = {}
-  local count = 0
-  local order = state.session_order
-  for i = 1, #order do
-    local session = state.sessions[order[i]]
-    local waiting = session ~= nil and session.revive_waiting or nil
-    if waiting ~= nil then
-      count = count + 1
-      result[count] = {
-        entity_id = waiting.entity_id,
-        account_id = order[i],
-        remaining_ticks = Revive.remaining_ticks(state, session),
-        total_ticks = waiting.total_ticks,
-        session_revive_count = session.session_revive_count,
-        death_x_m = waiting.death_x_m,
-        death_y_m = waiting.death_y_m,
-      }
-    end
-  end
-  return result
 end
 
 ---@param state SimulationState
@@ -186,6 +149,8 @@ function Revive.build_local_player(state, account_id, session)
     player.revive = {
       remaining_ticks = Revive.remaining_ticks(state, session),
       total_ticks = waiting.total_ticks,
+      death_x_m = waiting.death_x_m,
+      death_y_m = waiting.death_y_m,
       available_modes = Revive.available_modes(state),
     }
   end

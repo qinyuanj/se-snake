@@ -12,6 +12,45 @@ describe("common.arena_rules 公开门面：Formulas 共享纯公式", function(
     assert.are.equal(100, Formulas.segmentsFromScore(1000))
   end)
 
+  it("蛇身节数在 512 节封顶：5129 分刚好满 512 节，5119 分只有 511 节，超限积分不再加节", function()
+    -- 512 节 × 10 分 = 5120 分；5129 分是第 512 节加上 9 分未满一节余数。
+    assert.are.equal(512, Formulas.segmentsFromScore(5129))
+    assert.are.equal(512, Formulas.segmentsFromScore(5120))
+    -- 5119 分只有 511 节：若积分上限取 5119，第 512 节永远达不到。
+    assert.are.equal(511, Formulas.segmentsFromScore(5119))
+    -- 5128 分（上限 - 1）已满第 512 节，仍在 512 节封顶之内。
+    assert.are.equal(512, Formulas.segmentsFromScore(5128))
+    -- 超出上限的积分不再换算成第 513 节及以后。
+    assert.are.equal(512, Formulas.segmentsFromScore(5130))
+    assert.are.equal(512, Formulas.segmentsFromScore(6000))
+    assert.are.equal(512, Formulas.segmentsFromScore(1000000))
+  end)
+
+  it("活体积分夹紧到 0 ~ 5129：上限与上限-1 原样保留，超限与负值被夹到边界", function()
+    -- 上限本身与上限 - 1 不被误夹。
+    assert.are.equal(5129, Formulas.clampLiveScore(5129))
+    assert.are.equal(5128, Formulas.clampLiveScore(5128))
+    assert.are.equal(5119, Formulas.clampLiveScore(5119))
+    assert.are.equal(10, Formulas.clampLiveScore(10))
+    -- 超限值夹到 5129，且不产生无蛇身节对应的隐形积分。
+    assert.are.equal(5129, Formulas.clampLiveScore(5130))
+    assert.are.equal(5129, Formulas.clampLiveScore(6000))
+    assert.are.equal(5129, Formulas.clampLiveScore(5129.9))
+    assert.are.equal(5129, Formulas.clampLiveScore(1000000))
+    -- 下限与非法输入夹到 0。
+    assert.are.equal(0, Formulas.clampLiveScore(0))
+    assert.are.equal(0, Formulas.clampLiveScore(-1))
+    assert.are.equal(0, Formulas.clampLiveScore(0 / 0))
+    assert.are.equal(0, Formulas.clampLiveScore(nil))
+  end)
+
+  it("活体积分上限 5129 恰对应协议蛇身槽位上限 512 节", function()
+    -- 超限输入夹紧后的积分必须正好换算成满槽 512 节，不多不少。
+    assert.are.equal(512, Formulas.segmentsFromScore(Formulas.clampLiveScore(6000)))
+    assert.are.equal(512, Formulas.segmentsFromScore(Formulas.clampLiveScore(5129)))
+    assert.are.equal(511, Formulas.segmentsFromScore(Formulas.clampLiveScore(5119)))
+  end)
+
   it("初始积分基线为 10，永久蛇身每级额外 +10，满级为 1000", function()
     assert.are.equal(10, Formulas.initialScore(0))
     assert.are.equal(20, Formulas.initialScore(1))

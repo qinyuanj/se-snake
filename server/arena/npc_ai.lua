@@ -110,6 +110,16 @@ local function visible_pickup_kind(snake, target)
   return nil
 end
 
+local function relative_offset(origin_x_m, origin_y_m, target_x_m, target_y_m)
+  return target_x_m - origin_x_m, target_y_m - origin_y_m
+end
+
+local function forward_lateral(dx_m, dy_m, heading_rad)
+  local dir_x_m = math.cos(heading_rad)
+  local dir_y_m = math.sin(heading_rad)
+  return dx_m * dir_x_m + dy_m * dir_y_m, dy_m * dir_x_m - dx_m * dir_y_m
+end
+
 local function is_in_forward_sector(
   origin_x_m,
   origin_y_m,
@@ -120,31 +130,18 @@ local function is_in_forward_sector(
   max_range_m,
   half_angle_cos
 )
-  local dx_m = target_x_m - origin_x_m
-  local dy_m = target_y_m - origin_y_m
+  local dx_m, dy_m = relative_offset(origin_x_m, origin_y_m, target_x_m, target_y_m)
   local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
   if distance_m < min_range_m - GEOMETRY_EPSILON_M
     or distance_m > max_range_m + GEOMETRY_EPSILON_M
   then
     return false
   end
-  local forward_m = dx_m * math.cos(heading_rad) + dy_m * math.sin(heading_rad)
+  local forward_m = forward_lateral(dx_m, dy_m, heading_rad)
   return forward_m + GEOMETRY_EPSILON_M >= distance_m * half_angle_cos
 end
 
----@param origin_x_m number
----@param origin_y_m number
----@param heading_rad number
----@param target_x_m number
----@param target_y_m number
----@return boolean
-local function is_in_ink_bomb_range(
-  origin_x_m,
-  origin_y_m,
-  heading_rad,
-  target_x_m,
-  target_y_m
-)
+local function is_in_ink_bomb_range(origin_x_m, origin_y_m, heading_rad, target_x_m, target_y_m)
   return is_in_forward_sector(
     origin_x_m,
     origin_y_m,
@@ -157,19 +154,7 @@ local function is_in_ink_bomb_range(
   )
 end
 
----@param origin_x_m number
----@param origin_y_m number
----@param heading_rad number
----@param target_x_m number
----@param target_y_m number
----@return boolean
-local function is_in_mud_swamp_range(
-  origin_x_m,
-  origin_y_m,
-  heading_rad,
-  target_x_m,
-  target_y_m
-)
+local function is_in_mud_swamp_range(origin_x_m, origin_y_m, heading_rad, target_x_m, target_y_m)
   return is_in_forward_sector(
     origin_x_m,
     origin_y_m,
@@ -182,49 +167,20 @@ local function is_in_mud_swamp_range(
   )
 end
 
----@param origin_x_m number
----@param origin_y_m number
----@param _heading_rad number
----@param target_x_m number
----@param target_y_m number
----@return boolean
-local function is_in_fire_ring_range(
-  origin_x_m,
-  origin_y_m,
-  _heading_rad,
-  target_x_m,
-  target_y_m
-)
-  local dx_m = target_x_m - origin_x_m
-  local dy_m = target_y_m - origin_y_m
+local function is_in_fire_ring_range(origin_x_m, origin_y_m, _heading_rad, target_x_m, target_y_m)
+  local dx_m, dy_m = relative_offset(origin_x_m, origin_y_m, target_x_m, target_y_m)
   local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
   return distance_m <= FIRE_RING_RADIUS_M + GEOMETRY_EPSILON_M
 end
 
----@param origin_x_m number
----@param origin_y_m number
----@param heading_rad number
----@param target_x_m number
----@param target_y_m number
----@return boolean
-local function is_in_scalpel_slash(
-  origin_x_m,
-  origin_y_m,
-  heading_rad,
-  target_x_m,
-  target_y_m
-)
-  local dx_m = target_x_m - origin_x_m
-  local dy_m = target_y_m - origin_y_m
-  local dir_x_m = math.cos(heading_rad)
-  local dir_y_m = math.sin(heading_rad)
-  local forward_m = dx_m * dir_x_m + dy_m * dir_y_m
+local function is_in_scalpel_slash(origin_x_m, origin_y_m, heading_rad, target_x_m, target_y_m)
+  local dx_m, dy_m = relative_offset(origin_x_m, origin_y_m, target_x_m, target_y_m)
+  local forward_m, lateral_m = forward_lateral(dx_m, dy_m, heading_rad)
   if forward_m < -GEOMETRY_EPSILON_M
     or forward_m > SCALPEL_LENGTH_M + GEOMETRY_EPSILON_M
   then
     return false
   end
-  local lateral_m = dy_m * dir_x_m - dx_m * dir_y_m
   return math.abs(lateral_m) <= SCALPEL_HALF_WIDTH_M + GEOMETRY_EPSILON_M
 end
 
@@ -251,6 +207,13 @@ local SKILL_DETECTORS = {
     checks_segments = true,
   },
 }
+
+local function is_valid_enemy(enemy, self_id)
+  return enemy ~= nil
+    and enemy.in_use ~= false
+    and (self_id == nil or enemy.entity_id ~= self_id)
+    and enemy.pending_death_cause == nil
+end
 
 ---@param state SimulationState
 ---@param snake table
@@ -287,9 +250,7 @@ local function grid_should_cast(state, snake, skill, grid)
       while enemy_slot ~= 0 do
         local enemy = snakes[enemy_slot]
         if enemy ~= nil
-          and enemy.in_use ~= false
-          and (self_id == nil or enemy.entity_id ~= self_id)
-          and enemy.pending_death_cause == nil
+          and is_valid_enemy(enemy, self_id)
           and detect(origin_x_m, origin_y_m, heading_rad, enemy.x_m, enemy.y_m)
         then
           return true
@@ -312,11 +273,7 @@ local function grid_should_cast(state, snake, skill, grid)
         local enemy = snakes[enemy_slot]
         local enemy_next = enemy ~= nil and enemy.segment_grid_next or nil
         local next_entry = enemy_next ~= nil and (enemy_next[segment_index] or 0) or 0
-        if enemy ~= nil
-          and enemy.in_use ~= false
-          and (self_id == nil or enemy.entity_id ~= self_id)
-          and enemy.pending_death_cause == nil
-        then
+        if enemy ~= nil and is_valid_enemy(enemy, self_id) then
           local segment_count = math.tointeger(enemy.segment_count) or 0
           if segment_index <= segment_count then
             local segment_x_m = enemy.segment_x_m
@@ -337,34 +294,13 @@ local function grid_should_cast(state, snake, skill, grid)
   return false
 end
 
----@param state SimulationState
----@param entity_id integer
----@return table?
-local function find_pickup_by_id(state, entity_id)
-  local pickups = state.pickups
-  if pickups == nil then
+local function find_entity_by_id(list, count, require_in_use, entity_id)
+  if list == nil then
     return nil
   end
-  for i = 1, pickups.capacity do
-    local pickup = pickups.slots[i]
-    if pickup ~= nil and pickup.in_use and pickup.entity_id == entity_id then
-      return pickup
-    end
-  end
-  return nil
-end
-
----@param state SimulationState
----@param entity_id integer
----@return table?
-local function find_placed_by_id(state, entity_id)
-  local placed = state.placed
-  if placed == nil then
-    return nil
-  end
-  for i = 1, #placed do
-    local entity = placed[i]
-    if entity ~= nil and entity.entity_id == entity_id then
+  for i = 1, count do
+    local entity = list[i]
+    if entity ~= nil and (not require_in_use or entity.in_use) and entity.entity_id == entity_id then
       return entity
     end
   end
@@ -381,14 +317,97 @@ local function resolve_target(state, snake)
   end
   local target
   if snake.ai_target_is_placed then
-    target = find_placed_by_id(state, target_id)
+    local placed = state.placed
+    target = find_entity_by_id(placed, placed ~= nil and #placed or 0, false, target_id)
   else
-    target = find_pickup_by_id(state, target_id)
+    local pickups = state.pickups
+    local slots = pickups ~= nil and pickups.slots or nil
+    target = find_entity_by_id(slots, pickups ~= nil and pickups.capacity or 0, true, target_id)
   end
   if target == nil or visible_pickup_kind(snake, target) == nil then
     return nil
   end
   return target
+end
+
+local function scan_bucket(
+  list,
+  head,
+  next_links,
+  cell,
+  is_placed,
+  snake,
+  snake_x_m,
+  snake_y_m,
+  best_target,
+  best_id,
+  best_distance_sq,
+  best_placed
+)
+  if list == nil then
+    return best_target, best_id, best_distance_sq, best_placed
+  end
+  local index = head[cell] or 0
+  while index ~= 0 do
+    local entity = list[index]
+    if entity ~= nil
+      and (is_placed or entity.in_use)
+      and (not is_placed or entity.kind == DISGUISE_MINE_KIND)
+      and visible_pickup_kind(snake, entity) ~= nil
+    then
+      local dx_m, dy_m = relative_offset(snake_x_m, snake_y_m, entity.x_m, entity.y_m)
+      local distance_sq = dx_m * dx_m + dy_m * dy_m
+      if distance_sq < best_distance_sq
+        or (distance_sq == best_distance_sq and entity.entity_id < best_id)
+      then
+        best_distance_sq = distance_sq
+        best_id = entity.entity_id
+        best_target = entity
+        best_placed = is_placed
+      end
+    end
+    index = next_links[index] or 0
+  end
+  return best_target, best_id, best_distance_sq, best_placed
+end
+
+local function collect_ring_cells(perimeter_cells, snake_cell, center_column, center_row, ring)
+  if ring == 0 then
+    perimeter_cells[1] = snake_cell
+    return 1
+  end
+  local cell_count = 0
+  local top_row = center_row - ring
+  local bottom_row = center_row + ring
+  for dx = -ring, ring do
+    local column = center_column + dx
+    if column >= 1 and column <= GRID_COLS then
+      if top_row >= 1 then
+        cell_count = cell_count + 1
+        perimeter_cells[cell_count] = (top_row - 1) * GRID_COLS + column
+      end
+      if bottom_row <= GRID_ROWS and bottom_row ~= top_row then
+        cell_count = cell_count + 1
+        perimeter_cells[cell_count] = (bottom_row - 1) * GRID_COLS + column
+      end
+    end
+  end
+  local left_column = center_column - ring
+  local right_column = center_column + ring
+  for dy = -ring + 1, ring - 1 do
+    local row = center_row + dy
+    if row >= 1 and row <= GRID_ROWS then
+      if left_column >= 1 then
+        cell_count = cell_count + 1
+        perimeter_cells[cell_count] = (row - 1) * GRID_COLS + left_column
+      end
+      if right_column <= GRID_COLS and right_column ~= left_column then
+        cell_count = cell_count + 1
+        perimeter_cells[cell_count] = (row - 1) * GRID_COLS + right_column
+      end
+    end
+  end
+  return cell_count
 end
 
 local function select_target(state, snake, grid)
@@ -398,8 +417,7 @@ local function select_target(state, snake, grid)
   local best_id = 0
   local best_distance_sq = math.huge
   local best_placed = false
-  local pickups = state.pickups
-  local pickup_slots = pickups ~= nil and pickups.slots or nil
+  local pickup_slots = state.pickups ~= nil and state.pickups.slots or nil
   local pickup_head = grid.pickup_head
   local pickup_next = grid.pickup_next
   local placed = state.placed
@@ -423,90 +441,19 @@ local function select_target(state, snake, grid)
         break
       end
     end
-    local cell_count = 0
-    if ring == 0 then
-      cell_count = 1
-      perimeter_cells[1] = snake_cell
-    else
-      local top_row = center_row - ring
-      local bottom_row = center_row + ring
-      for dx = -ring, ring do
-        local column = center_column + dx
-        if column >= 1 and column <= GRID_COLS then
-          if top_row >= 1 then
-            cell_count = cell_count + 1
-            perimeter_cells[cell_count] = (top_row - 1) * GRID_COLS + column
-          end
-          if bottom_row <= GRID_ROWS and bottom_row ~= top_row then
-            cell_count = cell_count + 1
-            perimeter_cells[cell_count] = (bottom_row - 1) * GRID_COLS + column
-          end
-        end
-      end
-      local left_column = center_column - ring
-      local right_column = center_column + ring
-      for dy = -ring + 1, ring - 1 do
-        local row = center_row + dy
-        if row >= 1 and row <= GRID_ROWS then
-          if left_column >= 1 then
-            cell_count = cell_count + 1
-            perimeter_cells[cell_count] = (row - 1) * GRID_COLS + left_column
-          end
-          if right_column <= GRID_COLS and right_column ~= left_column then
-            cell_count = cell_count + 1
-            perimeter_cells[cell_count] = (row - 1) * GRID_COLS + right_column
-          end
-        end
-      end
-    end
+    local cell_count = collect_ring_cells(
+      perimeter_cells, snake_cell, center_column, center_row, ring
+    )
     for cell_index = 1, cell_count do
       local cell = perimeter_cells[cell_index]
-      if pickup_slots ~= nil then
-        local pickup_slot = pickup_head[cell] or 0
-        while pickup_slot ~= 0 do
-          local pickup = pickup_slots[pickup_slot]
-          if pickup ~= nil
-            and pickup.in_use
-            and visible_pickup_kind(snake, pickup) ~= nil
-          then
-            local dx_m = pickup.x_m - snake_x_m
-            local dy_m = pickup.y_m - snake_y_m
-            local distance_sq = dx_m * dx_m + dy_m * dy_m
-            if distance_sq < best_distance_sq
-              or (distance_sq == best_distance_sq and pickup.entity_id < best_id)
-            then
-              best_distance_sq = distance_sq
-              best_id = pickup.entity_id
-              best_target = pickup
-              best_placed = false
-            end
-          end
-          pickup_slot = pickup_next[pickup_slot] or 0
-        end
-      end
-      if placed ~= nil then
-        local placed_index = placed_head[cell] or 0
-        while placed_index ~= 0 do
-          local entity = placed[placed_index]
-          if entity ~= nil
-            and entity.kind == DISGUISE_MINE_KIND
-            and visible_pickup_kind(snake, entity) ~= nil
-          then
-            local dx_m = entity.x_m - snake_x_m
-            local dy_m = entity.y_m - snake_y_m
-            local distance_sq = dx_m * dx_m + dy_m * dy_m
-            if distance_sq < best_distance_sq
-              or (distance_sq == best_distance_sq and entity.entity_id < best_id)
-            then
-              best_distance_sq = distance_sq
-              best_id = entity.entity_id
-              best_target = entity
-              best_placed = true
-            end
-          end
-          placed_index = placed_next[placed_index] or 0
-        end
-      end
+      best_target, best_id, best_distance_sq, best_placed = scan_bucket(
+        pickup_slots, pickup_head, pickup_next, cell, false, snake, snake_x_m, snake_y_m,
+        best_target, best_id, best_distance_sq, best_placed
+      )
+      best_target, best_id, best_distance_sq, best_placed = scan_bucket(
+        placed, placed_head, placed_next, cell, true, snake, snake_x_m, snake_y_m,
+        best_target, best_id, best_distance_sq, best_placed
+      )
     end
   end
   snake.ai_target_id = best_id
@@ -515,8 +462,7 @@ local function select_target(state, snake, grid)
 end
 
 local function steer_toward(snake, target)
-  local dx_m = target.x_m - snake.x_m
-  local dy_m = target.y_m - snake.y_m
+  local dx_m, dy_m = relative_offset(snake.x_m, snake.y_m, target.x_m, target.y_m)
   if dx_m == 0 and dy_m == 0 then
     return false
   end
@@ -525,9 +471,6 @@ local function steer_toward(snake, target)
 end
 
 local function step_snake(state, snake, events, tick, grid)
-  if snake == nil or not snake.in_use or snake.kind ~= NPC_KIND then
-    return
-  end
   local held_skill = snake.held_skill
   if held_skill ~= nil and IMMEDIATE_SKILLS[held_skill] then
     Skills.cast(state, snake, held_skill, events, tick + 1)
@@ -565,6 +508,27 @@ local function step_snake(state, snake, events, tick, grid)
   end
 end
 
+local function run_npcs(state, events, only_pending)
+  local snakes = state.snakes
+  local tick = state.tick
+  local grid = nil
+  for i = 1, state.snake_capacity do
+    local snake = snakes[i]
+    if snake ~= nil
+      and snake.in_use
+      and snake.kind == NPC_KIND
+      and (not only_pending or (snake.ai_next_decision_tick or 0) == 0)
+    then
+      if grid == nil then
+        grid = SpatialGrid.ensure(state)
+        SpatialGrid.rebuild_snakes(grid, state)
+        SpatialGrid.rebuild_pickups(grid, state)
+      end
+      step_snake(state, snake, events, tick, grid)
+    end
+  end
+end
+
 -- NPC 阶段入口：对当前存活 NPC 执行一次决策、转向与技能释放。
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
@@ -572,17 +536,7 @@ function NpcAi.step(state, events)
   if state == nil then
     return
   end
-  local snakes = state.snakes
-  local tick = state.tick
-  local grid = SpatialGrid.ensure(state)
-  SpatialGrid.rebuild_snakes(grid, state)
-  SpatialGrid.rebuild_pickups(grid, state)
-  for i = 1, state.snake_capacity do
-    local snake = snakes[i]
-    if snake ~= nil and snake.in_use and snake.kind == NPC_KIND then
-      step_snake(state, snake, events, tick, grid)
-    end
-  end
+  run_npcs(state, events, false)
 end
 
 -- 本 tick 新补位 NPC 的即时初始化：全部生成完成后再消费随机流，避免扰动后续出生序列。
@@ -592,21 +546,7 @@ function NpcAi.initialize_pending(state, events)
   if state == nil then
     return
   end
-  local snakes = state.snakes
-  local tick = state.tick
-  local grid = SpatialGrid.ensure(state)
-  SpatialGrid.rebuild_snakes(grid, state)
-  SpatialGrid.rebuild_pickups(grid, state)
-  for i = 1, state.snake_capacity do
-    local snake = snakes[i]
-    if snake ~= nil
-      and snake.in_use
-      and snake.kind == NPC_KIND
-      and (snake.ai_next_decision_tick or 0) == 0
-    then
-      step_snake(state, snake, events, tick, grid)
-    end
-  end
+  run_npcs(state, events, true)
 end
 
 return NpcAi

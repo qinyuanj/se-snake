@@ -2,6 +2,7 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ReadOnly = require("client.arena_panels.read_only")
 local ReviveConfig = require("client.arena_panels.revive_config")
+local Spoke = require("common.packages.spoke.api")
 
 local Config = Kernel.Config
 local TICK_RATE = Config.TICK_RATE
@@ -118,10 +119,8 @@ end
 ---@class ClientReviveModel
 ---@field _backing table
 ---@field _mode_backings table<string, table>
----@field _mode_list table[]
 ---@field _mode_server_allowed table
 ---@field _shop_backings table<string, table>
----@field _shop_list table[]
 ---@field _pending_purchases table<string, ClientReviveRequest>
 ---@field _pending_revive ClientReviveRequest?
 ---@field _deferred_requests ClientReviveRequest[]
@@ -135,42 +134,50 @@ end
 ---@field _remaining_confirmed_tick number?
 ---@field _shop_confirmed_tick table
 ---@field _view table
+---@field _revision SpokeState
+---@field _before_summary any[]
+---@field _after_summary any[]
 local ReviveModel = {}
 ReviveModel.__index = ReviveModel
 
-ReviveModel.countdown_text = countdown_text
-ReviveModel.price_text = price_text_of
-ReviveModel.level_text = level_text_of
-
-function ReviveModel.mode_available(_id, allowed, _remaining_ticks)
-  return allowed == true
+local function touch(model)
+  model._revision:set(model._revision:now() + 1)
 end
 
-function ReviveModel.mode_status(_id, _allowed, available, pending, _remaining_ticks)
-  if pending then return ReviveConfig.STATUS_PENDING end
-  if available then return ReviveConfig.STATUS_READY end
-  return ReviveConfig.STATUS_UNAVAILABLE
+local function write_summary(model, out)
+  local backing = model._backing
+  out[1], out[2], out[3] = backing.visible, backing.countdown_text, backing.feedback_text
+  out[4], out[5], out[6] = backing.remaining_ticks, backing.total_ticks, backing.session_revive_count
+  local n = 6
+  for i = 1, #MODE_ROWS do
+    local entry = model._mode_backings[MODE_ROWS[i].id]
+    out[n + 1], out[n + 2], out[n + 3] = entry.available, entry.enabled, entry.status_text
+    n = n + 3
+  end
+  for i = 1, #SHOP_ROWS do
+    local entry = model._shop_backings[SHOP_ROWS[i].id]
+    out[n + 1], out[n + 2], out[n + 3] = entry.level, entry.price_text, entry.level_text
+    out[n + 4], out[n + 5], out[n + 6] = entry.status_text, entry.enabled, entry.unavailable
+    n = n + 6
+  end
+  out.count = n
 end
 
-function ReviveModel.shop_status(visible, at_max, pending, unavailable)
-  if at_max then return ReviveConfig.STATUS_MAX_LEVEL end
-  if pending then return ReviveConfig.STATUS_PENDING end
-  if visible and not unavailable then return ReviveConfig.STATUS_BUY end
-  return ReviveConfig.STATUS_UNAVAILABLE
-end
-
-function ReviveModel.shop_enabled(visible, at_max, pending, unavailable)
-  return visible and not at_max and not pending and not unavailable
-end
-
-function ReviveModel:allows_mode(id)
-  return self._mode_server_allowed[id] == true
+local function finish_update(model, before)
+  local after = model._after_summary
+  write_summary(model, after)
+  local count = before.count or 0
+  for i = 1, count do
+    if before[i] ~= after[i] then
+      touch(model)
+      return
+    end
+  end
 end
 
 local function refresh_mode_entries(model)
   local backing = model._backing
   local visible = backing.visible
-  local remaining_ticks = backing.remaining_ticks
   local pending_mode = model._pending_revive and model._pending_revive.key
   local any_pending = pending_mode ~= nil
   local server_allowed = model._mode_server_allowed
@@ -179,13 +186,12 @@ local function refresh_mode_entries(model)
     local id = row.id
     local entry = model._mode_backings[id]
     local allowed = visible and server_allowed[id] == true
-    local available = ReviveModel.mode_available(id, allowed, remaining_ticks)
     local pending = pending_mode == id
-    local enabled = available and not any_pending
-    entry.available = available
+    entry.available = allowed
     entry.pending = pending
-    entry.enabled = enabled
-    entry.status_text = ReviveModel.mode_status(id, allowed, available, pending, remaining_ticks)
+    entry.enabled = allowed and not any_pending
+    entry.status_text = pending and ReviveConfig.STATUS_PENDING
+      or (allowed and ReviveConfig.STATUS_READY or ReviveConfig.STATUS_UNAVAILABLE)
   end
 end
 
@@ -193,11 +199,16 @@ local function refresh_shop_entry(model, id)
   local entry = model._shop_backings[id]
   local visible = model._backing.visible
   local pending = model._pending_purchases[id] ~= nil
-  local at_max_level = entry.at_max_level
+  local at_max = entry.at_max_level
   entry.pending = pending
-  entry.grayed = at_max_level
-  entry.enabled = ReviveModel.shop_enabled(visible, at_max_level, pending, entry.unavailable)
-  entry.status_text = ReviveModel.shop_status(visible, at_max_level, pending, entry.unavailable)
+  entry.grayed = at_max
+  entry.enabled = visible and not at_max and not pending and not entry.unavailable
+  local status
+  if at_max then status = ReviveConfig.STATUS_MAX_LEVEL
+  elseif pending then status = ReviveConfig.STATUS_PENDING
+  elseif entry.enabled then status = ReviveConfig.STATUS_BUY
+  else status = ReviveConfig.STATUS_UNAVAILABLE end
+  entry.status_text = status
 end
 
 local function refresh_all_shop_entries(model)
@@ -342,10 +353,8 @@ function ReviveModel.new()
   return setmetatable({
     _backing = backing,
     _mode_backings = mode_backings,
-    _mode_list = mode_list,
     _mode_server_allowed = mode_server_allowed,
     _shop_backings = shop_backings,
-    _shop_list = shop_list,
     _pending_purchases = {},
     _deferred_requests = {},
     _episode = 0,
@@ -357,12 +366,17 @@ function ReviveModel.new()
     _remaining_confirmed_tick = nil,
     _shop_confirmed_tick = {},
     _view = ReadOnly.wrap(backing),
+    _revision = Spoke.State.new(0),
+    _before_summary = {},
+    _after_summary = {},
   }, ReviveModel)
 end
 
 ---@param source table?
 ---@return table
 function ReviveModel:update(source)
+  local before = self._before_summary
+  write_summary(self, before)
   local backing = self._backing
   local source_tick = snapshot_tick_of(source)
   if source_tick ~= nil then
@@ -383,6 +397,7 @@ function ReviveModel:update(source)
       end
       refresh_mode_entries(self)
       refresh_all_shop_entries(self)
+      finish_update(self, before)
     end
     return self._view
   end
@@ -462,6 +477,7 @@ function ReviveModel:update(source)
   if was_visible and not backing.visible then
     backing.feedback_text = ReviveConfig.STATUS_EMPTY
   end
+  finish_update(self, before)
   return self._view
 end
 
@@ -478,6 +494,7 @@ function ReviveModel:begin_purchase(product, request_id)
   end
   self._pending_purchases[product] = new_request(self, product, request_id)
   refresh_shop_entry(self, product)
+  touch(self)
   return true
 end
 
@@ -497,6 +514,7 @@ function ReviveModel:begin_revive(mode, request_id)
   end
   self._pending_revive = new_request(self, mode, request_id)
   refresh_mode_entries(self)
+  touch(self)
   return true
 end
 
@@ -533,6 +551,7 @@ function ReviveModel:apply_purchase_result(receipt)
       update_feedback(self, request, ReviveConfig.PURCHASE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_PURCHASE_FAILED)
     end
     refresh_shop_entry(self, product)
+    touch(self)
     return true
   end
 
@@ -556,6 +575,7 @@ function ReviveModel:apply_purchase_result(receipt)
     update_feedback(self, request, ReviveConfig.STATUS_PURCHASE_OK)
   end
   refresh_shop_entry(self, product)
+  touch(self)
   return true
 end
 
@@ -586,12 +606,14 @@ function ReviveModel:apply_revive_result(receipt)
     end
   end
   if not self._waiting or request.episode ~= self._episode then
+    touch(self)
     return true
   end
   local backing = self._backing
   if receipt.ok ~= true then
     update_feedback(self, request, ReviveConfig.REVIVE_FAIL_TEXT[receipt.reason] or ReviveConfig.STATUS_REVIVE_FAILED)
     refresh_mode_entries(self)
+    touch(self)
     return true
   end
   self._revive_confirmed_tick = self._last_snapshot_tick or -1
@@ -607,6 +629,7 @@ function ReviveModel:apply_revive_result(receipt)
   end
   refresh_mode_entries(self)
   refresh_all_shop_entries(self)
+  touch(self)
   return true
 end
 

@@ -66,21 +66,17 @@ local function step_many(sim, count)
   end
 end
 
-local function find_revive_waiting(snapshot, account_id)
-  for _, entry in ipairs(snapshot.revive_waiting) do
-    if entry.account_id == account_id then
-      return entry
-    end
-  end
-  return nil
+local function get_local_revive(sim, account_id)
+  local player = sim:snapshot(account_id).local_player
+  return player ~= nil and player.revive or nil
 end
 
 local function step_until_revive_ready(sim, account_id)
-  local waiting = find_revive_waiting(sim:snapshot(), account_id)
+  local waiting = get_local_revive(sim, account_id)
   assert.is_not_nil(waiting)
   step_many(sim, waiting.remaining_ticks)
-  local snapshot = sim:snapshot()
-  assert.is_nil(find_revive_waiting(snapshot, account_id))
+  local snapshot = sim:snapshot(account_id)
+  assert.is_nil(snapshot.local_player.revive)
   return snapshot.tick
 end
 
@@ -90,7 +86,7 @@ local function die_at_wall(sim, account_id)
   local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
   step_until_tick(sim, death_tick)
   sim:drain_events()
-  local waiting = find_revive_waiting(sim:snapshot(), account_id)
+  local waiting = get_local_revive(sim, account_id)
   assert.is_not_nil(waiting)
   return death_tick, dead_entity_id, waiting
 end
@@ -115,7 +111,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, player.upgrades.SNAKE_BODY)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
-      find_revive_waiting(waiting_snapshot, "acc-1").remaining_ticks
+      player.revive.remaining_ticks
     )
 
     local events = sim:drain_events()
@@ -249,9 +245,6 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, player.upgrades.REVIVE_TIME_CARD)
     assert.are.equal(expected_total_ticks, player.revive.total_ticks)
     assert.are.equal(remaining_before_purchase - reduction_ticks, player.revive.remaining_ticks)
-    local waiting = find_revive_waiting(snapshot, "acc-1")
-    assert.are.equal(expected_total_ticks, waiting.total_ticks)
-    assert.are.equal(remaining_before_purchase - reduction_ticks, waiting.remaining_ticks)
     assert.are.same({
       {
         event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
@@ -271,7 +264,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local next_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
     step_until_tick(sim, next_death_tick)
-    local next_waiting = find_revive_waiting(sim:snapshot(), "acc-1")
+    local next_waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(next_waiting)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE
@@ -299,7 +292,6 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local snapshot = sim:snapshot("acc-1")
     assert.is_nil(snapshot.local_player.revive)
-    assert.is_nil(find_revive_waiting(snapshot, "acc-1"))
     assert.are.equal(1, #snapshot.snakes)
     assert.are.equal(1, snapshot.local_player.session_revive_count)
     local events = sim:drain_events()
@@ -484,7 +476,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, poor_snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(
       initial_waiting.remaining_ticks - 1,
-      find_revive_waiting(poor_snapshot, "acc-1").remaining_ticks
+      poor_snapshot.local_player.revive.remaining_ticks
     )
     assert.are.same({
       {
@@ -524,7 +516,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(1, snapshot.local_player.upgrades.SNAKE_BODY)
     assert.are.equal(
       Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
-      find_revive_waiting(snapshot, "acc-1").remaining_ticks
+      snapshot.local_player.revive.remaining_ticks
     )
     assert.are.same({
       {
@@ -798,5 +790,92 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       }
     ))
     assert.is_string(receipt, tostring(encode_err))
+  end)
+
+  it("内核账号上下文校验严格拒绝未知永久等级键，未知商品预检返回 NOT_FOUND", function()
+    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
+    assert.is_true(sim:set_account_context("acc-strict", {
+      gold_beans = 30,
+      permanent_levels = { SPEED = 2 },
+    }))
+
+    local rejected_cases = {
+      { UNKNOWN_UPGRADE = 1 },
+      { SPEED = 3, LEGACY_UNKNOWN = 0 },
+      { SNAKE_BODY = 100 },
+      { REVIVE_TIME_CARD = 13 },
+    }
+    for _, levels in ipairs(rejected_cases) do
+      local ok, err = sim:set_account_context("acc-strict", { permanent_levels = levels })
+      assert.is_false(ok)
+      assert.is_string(err)
+    end
+
+    die_at_wall(sim, "acc-strict")
+    local lp = sim:snapshot("acc-strict").local_player
+    assert.are.same({
+      SNAKE_BODY = 0,
+      SPEED = 2,
+      SIZE = 0,
+      MAGNET = 0,
+      REVIVE_TIME_CARD = 0,
+    }, lp.upgrades)
+
+    local unknown_products = { "UNKNOWN_UPGRADE", "", 123, false }
+    for _, product in ipairs(unknown_products) do
+      local quote = sim:validate_purchase("acc-strict", product)
+      assert.is_false(quote.ok)
+      assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, quote.reason)
+      assert.are.equal(0, quote.cost)
+    end
+    local nil_quote = sim:validate_purchase("acc-strict", nil)
+    assert.is_false(nil_quote.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, nil_quote.reason)
+  end)
+
+  it("v3 流式快照保持 5 项 ReviveShop 固定输出顺序并与只读快照投影一致", function()
+    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
+    assert.is_true(sim:set_account_context("acc-order", {
+      gold_beans = 60,
+      permanent_levels = {
+        SNAKE_BODY = 4,
+        SPEED = 30,
+        SIZE = 7,
+        MAGNET = 1,
+        REVIVE_TIME_CARD = 12,
+      },
+    }))
+    die_at_wall(sim, "acc-order")
+
+    local snap = sim:snapshot("acc-order")
+    local encoder = Protocol.SnapshotEncoder.new()
+    local wire = sim:write_snapshot_wire(1, "acc-order", encoder)
+    assert.is_string(wire)
+
+    local upgrades_segment = assert(wire:match('"upgrades":%b{}'))
+    local shop_segment = assert(wire:match('"shop":%b{}'))
+    local expected_order = { "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }
+    local prev_upgrade_pos = 0
+    local prev_shop_pos = 0
+    for _, key in ipairs(expected_order) do
+      local upgrade_pos = assert(upgrades_segment:find('"' .. key .. '":', 1, true), "upgrades 缺少键: " .. key)
+      assert.is_true(upgrade_pos > prev_upgrade_pos, "v3 upgrades 顺序漂移: " .. key)
+      prev_upgrade_pos = upgrade_pos
+
+      local shop_pos = assert(shop_segment:find('"' .. key .. '":', 1, true), "shop 缺少键: " .. key)
+      assert.is_true(shop_pos > prev_shop_pos, "v3 shop 顺序漂移: " .. key)
+      prev_shop_pos = shop_pos
+    end
+
+    local decoded = assert(Protocol.decode(wire))
+    assert.are.same(snap.local_player.upgrades, decoded.local_player.upgrades)
+    assert.are.same(snap.local_player.shop, decoded.local_player.shop)
+    assert.are.same({
+      SNAKE_BODY = { level = 4, max_level = 99, price_gold_beans = 5, at_max_level = false },
+      SPEED = { level = 30, max_level = 30, price_gold_beans = 15, at_max_level = true },
+      SIZE = { level = 7, max_level = 30, price_gold_beans = 10, at_max_level = false },
+      MAGNET = { level = 1, max_level = 30, price_gold_beans = 20, at_max_level = false },
+      REVIVE_TIME_CARD = { level = 12, max_level = 12, price_gold_beans = 5, at_max_level = true },
+    }, decoded.local_player.shop)
   end)
 end)

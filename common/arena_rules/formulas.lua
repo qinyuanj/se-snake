@@ -48,7 +48,15 @@ local function sizePercentFor(permanentSizeLevels, sizePickupCount, hasGiantize)
 end
 
 function Formulas.segmentsFromScore(score)
-  return math.floor(score / Config.SCORE.PER_SEGMENT)
+  local segments = math.floor(score / Config.SCORE.PER_SEGMENT)
+  return clamp(segments, 0, Config.SCORE.MAX_SEGMENTS)
+end
+
+function Formulas.clampLiveScore(score)
+  if type(score) ~= "number" or score ~= score then
+    return 0
+  end
+  return clamp(math.floor(score), 0, Config.SCORE.MAX_LIVE_SCORE)
 end
 
 function Formulas.initialScore(permanentBodyLevels)

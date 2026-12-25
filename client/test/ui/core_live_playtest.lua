@@ -837,16 +837,12 @@ local function measure_death_clipping(view, context)
     if id_match or acc_match then in_snakes = true end
   end
   local death_x, death_y = nil, nil
-  if type(view) == "table" and type(view.revive_waiting) == "table" then
-    for _, entry in ipairs(view.revive_waiting) do
-      local eid_ok = target_eid ~= nil and entry.entity_id == target_eid
-      local acc_ok = target_aid ~= nil and entry.account_id == target_aid
-      if eid_ok or acc_ok then
-        if type(entry.death_x_m) == "number" and type(entry.death_y_m) == "number" then
-          death_x, death_y = entry.death_x_m, entry.death_y_m
-        end
-      end
-    end
+  local revive = type(lp) == "table" and lp.revive or nil
+  if type(revive) == "table"
+    and type(revive.death_x_m) == "number"
+    and type(revive.death_y_m) == "number"
+  then
+    death_x, death_y = revive.death_x_m, revive.death_y_m
   end
   local limit = Protocol.SNAPSHOT.CLIP_RADIUS_M + CLIP_BOUNDARY_TOLERANCE_M
   local limit_sq = limit * limit

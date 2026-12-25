@@ -1,4 +1,5 @@
 local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 
 local SKILL_IDS = {
   "InkBomb",
@@ -38,6 +39,31 @@ describe("common.arena_rules 公开门面：Config 只读与基础战场配置",
     assert.is_false(metaOk)
   end)
 
+  it("Config 的 pairs 迭代 state 不泄漏底表引用且不可篡改", function()
+    local pairs_ok, iter_fn, state, first_key = pcall(pairs, Kernel.Config.EVENTS)
+    assert.is_true(pairs_ok)
+    assert.is_function(iter_fn)
+    assert.is_nil(state)
+
+    local key, value = iter_fn(nil, first_key)
+    assert.are.equal("GM", key)
+    assert.are.equal("Snake_GM", value)
+
+    local write_ok = pcall(function()
+      state.GM = "Hacked"
+    end)
+    assert.is_false(write_ok)
+    assert.are.equal("Snake_GM", Kernel.Config.EVENTS.GM)
+
+    local count = 0
+    for key_name, item in pairs(Kernel.Config.SCORE) do
+      count = count + 1
+      assert.is_truthy(type(key_name) == "string")
+      assert.is_number(item)
+    end
+    assert.are.equal(5, count)
+  end)
+
   it("Arena / 战场尺寸为 200 m × 200 m", function()
     assert.are.equal(200, Kernel.Config.ARENA.WIDTH_M)
     assert.are.equal(200, Kernel.Config.ARENA.HEIGHT_M)
@@ -64,6 +90,14 @@ describe("common.arena_rules 公开门面：Config 只读与基础战场配置",
     assert.are.equal(3, Kernel.Config.FOOD.Food3.SCORE)
     assert.are.equal(5, Kernel.Config.FOOD.Food5.SCORE)
     assert.are.equal(10, Kernel.Config.FOOD.Food10.SCORE)
+  end)
+
+  it("蛇身槽位上限 512 节与活体积分上限 5129 分同源，协议槽位上限与规则配置一致", function()
+    -- 协议蛇身槽位上限：一条蛇最多 512 节。
+    assert.are.equal(512, Kernel.Config.SCORE.MAX_SEGMENTS)
+    assert.are.equal(512, Protocol.LIMITS.MAX_SEGMENTS)
+    -- 活体积分上限：512 节 × 10 分 + 最多 9 分未满一节余数 = 5129 分。
+    assert.are.equal(5129, Kernel.Config.SCORE.MAX_LIVE_SCORE)
   end)
 
   it("PermanentUpgrade 售价、限购与满级效果符合 v1.00", function()

@@ -9,7 +9,7 @@ status: accepted
 ## 双轨架构：高频数据面直通，低频控制面手动响应式
 
 - **高频数据面保持零分配直通**：服务端 30 Hz 固定十阶段权威模拟、NPC 决策、空间网格与 10 Hz 流式裁剪快照编码，以及客户端 60 Hz 快照插值、逐实体渲染描述同步与相机目标更新，继续直接操作预分配缓冲与标量，不为逐实体建立 `State` / `Effect` / `Dock`，不在每拍或每帧无条件冲刷树。ADR-0002 的节拍、裁剪与热路径零新增分配基线不变。
-- **低频控制面使用手动驱动的 `SpokeTree`**：宿主会话生命周期、按账号或 UI 槽位托管的 `Dock`、面板模型派生的互斥显隐与低频购买/档案/榜单事务状态机，使用手动树（`SpokeTree.spawn_manual`）与响应式原语编排；宿主回调先完成数据面推进，仅在 `tree:has_pending()` 为真时于回调出口经宿主自有重入守卫收口一次冲刷，`fault` 由宿主显式观察并转为既有失败码或错误记录。
+- **低频控制面使用手动驱动的 `SpokeTree` 或显式串行队列**：宿主会话生命周期、按账号或 UI 槽位托管的 `Dock`、面板模型派生的互斥显隐与档案/榜单事务状态机，使用手动树（`SpokeTree.spawn_manual`）与响应式原语编排；宿主回调先完成数据面推进，仅在 `tree:has_pending()` 为真时于回调出口经宿主自有重入守卫收口一次冲刷，`fault` 由宿主显式观察并转为既有失败码或错误记录。低频购买事务（`server/gate/purchase.lua`）因同一账号严格串行且状态机由 `_pending`/`_processing`/`_retry` 表显式承载，改用每账号显式 FIFO 工作队列（`draining` 重入守卫 + 宿主会话卸载时 `on_cleanup` 清空）替代每账号一棵 `Epoch`/`Dock`/`Trigger` 子树，玩家会话归属仍由 `PurchasePlayerSession` `Epoch` 托管；若后续给 `purchase.lua` 引入新的响应式状态依赖，须重新评估恢复手动 `SpokeTree`。
 - **对外深模块接口不泄漏 Spoke**：`server/gate/api.lua` 与 `client/gate/api.lua` 等公开门面继续不导出 `SpokeTree`、`Epoch`、`State`、`Signal`、`Trigger` 或插件钩子；调用方与公开行为测试仍零 Spoke 认知。两端既有 `StaticScope` 公开导出已拆除，不随本 ADR 恢复。
 
 ## Spoke 导入白名单
@@ -17,11 +17,11 @@ status: accepted
 仅下列位置可经唯一公开门面 `require("common.packages.spoke.api")` 导入响应式原语，引擎全局访问白名单严格保持不变：
 
 - **服务端低频控制面与事务协作者**：`server/gate/host.lua`、`runtime.lua`、`purchase.lua`、`persistence.lua`、`transactions.lua`。它们承担心跳控制面、会话与玩家托管、购买待决、档案加载态与榜单增量事务，均为零引擎全局的纯 Lua 文件。
-- **客户端引导层**：`client/gate/bootstrap.lua`（宿主适配入口）与 `client/gate/channel.lua`（下行协议分类与脉冲分发控制面）。
+- **客户端引导层**：`client/gate/bootstrap.lua`（宿主适配入口）。`client/gate/channel.lua` 已退出 Spoke 轨道（下行分发已改由 `bootstrap.lua` 内经 `Spoke.batch` 直接批处理触发），并从导入白名单收紧移出。
 - **客户端面板深模块**：`client/arena_panels/` 直接子级的单个 `.lua` 文件（不含 `init.lua`，不含子目录），面板模型与面板单测可直接感知并驱动 Spoke 原语。
 - **测试**：`tests/` 下文件可经公开门面导入并以公开原语验证行为。
 
-- **继续禁止的目录与文件**：`common/arena_rules/`、`common/arena_messages/` 等共享规则与共享消息模块；`server/arena/` 战场权威模拟核心；`client/arena_view/` 60 Hz 视图数据面；`client/gate/input.lua` 输入节流数据面；`server/gate/api.lua` 与 `client/gate/api.lua` 纯转发门面。白名单纯粹是导入许可，不代表这些文件必须使用 Spoke。
+- **继续禁止的目录与文件**：`common/arena_rules/`、`common/arena_messages/` 等共享规则与共享消息模块；`server/arena/` 战场权威模拟核心；`client/arena_view/` 60 Hz 视图数据面；`client/gate/channel.lua` 下行通道分发与 `client/gate/input.lua` 输入节流数据面；`server/gate/api.lua` 与 `client/gate/api.lua` 纯转发门面。白名单纯粹是导入许可，不代表这些文件必须使用 Spoke。
 - **严禁深层穿透**：任何模块（含白名单内文件与测试）都不得绕过 `api.lua` 直接 `require("common.packages.spoke.<内部模块>")`，也不得导入镜像外的 `spoke_eggy` 等宿主扩展包。
 - **SE 引擎全局白名单不变**：`.luacheckrc` 中的引擎全局访问仍只属于 `server/gate/host.lua` 与 `client/gate/bootstrap.lua` 两个宿主适配入口，不因 Spoke 导入授权扩展到整个 `gate` 目录或任何面板文件。
 
@@ -30,7 +30,7 @@ status: accepted
 - **对 ADR-0001 的修订**：其“`common/packages/spoke/` 的 a665942 只读镜像”中上游提交升级为 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`，仍为 35 个文件，只取纯核心包），`docs/spoke_vendor_manifest.json` 记录新提交的逐文件字节数与 SHA-256；“仅宿主入口与 `tests/` 可导入 `spoke.api`”修订为本 ADR 的导入白名单。三端分层、深模块门面、部署安全契约与质量门禁分工全部不变。
 - **对 ADR-0003 的修订**：其“宿主授权边界”中 `is_spoke_importer` 白名单部分由本 ADR 取代；SE 引擎全局白名单仍仅限两个宿主适配入口文件，模块目录归属、依赖方向、无环约束与旧路径过渡结论不变。
 - **对 ADR-0004 的承接**：界面视觉主调、`ui_layout.lua` 几何单一真源与原地重排/隐藏不销毁契约不变。面板经 Spoke 编排时，节点仍只在 `Init` 一次性创建并由 `UiFactory` 注入，`Update` / `Relayout` 路径仅原地更新位置、尺寸、字号、文案、显隐与触控状态，零 `CreateUnit`、零查找、零声明式适配字段、零热路径临时表。
-- **范围边界**：ADR-0005 不授权 Tier 3 全栈实体响应式化，不改变玩法数值、协议 v2 线格式、10 Hz 快照节拍、50 m 裁剪或 3 位小数坐标；后续若要给新的目录或文件开放 Spoke 导入，须修订本 ADR 并同步机械门禁与正负例。
+- **范围边界**：ADR-0005 不授权 Tier 3 全栈实体响应式化，不改变玩法数值、现行协议 v3 线格式（初版定标曾为 v2，演进记录见 [ADR-0002](0002-snapshot-cadence-and-clipping.md)）、10 Hz 快照节拍、50 m 裁剪或 3 位小数坐标；后续若要给新的目录或文件开放 Spoke 导入，须修订本 ADR 并同步机械门禁与正负例。
 
 ## 上游 `0538aeb` 契约要点
 

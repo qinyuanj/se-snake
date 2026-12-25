@@ -8,6 +8,7 @@ local BASE_FOLLOW_SPACING_M = 1.0
 local BASE_SPEED_MPS = 10
 local SCORE_INITIAL = 10
 local SCORE_PER_SEGMENT = 10
+local SCORE_MAX_SEGMENTS = 512
 local SNAKE_BODY_MAX_LEVELS = 99
 local REVIVE_TIME_CARD_MAX_LEVELS = 12
 local REVIVE_TIME_CARD_REDUCTION_S = 5
@@ -47,7 +48,9 @@ local function protectReadOnly(backing)
       return #backing
     end,
     __pairs = function()
-      return next, backing, nil
+      return function(_, key)
+        return next(backing, key)
+      end, nil, nil
     end,
     __metatable = false,
   })
@@ -97,6 +100,8 @@ local Config = buildReadOnly({
     INITIAL = SCORE_INITIAL,
     PER_SEGMENT = SCORE_PER_SEGMENT,
     MIN_ALIVE = 10,
+    MAX_SEGMENTS = SCORE_MAX_SEGMENTS,
+    MAX_LIVE_SCORE = SCORE_MAX_SEGMENTS * SCORE_PER_SEGMENT + (SCORE_PER_SEGMENT - 1),
   },
   FOOD = {
     Food1 = { SCORE = 1 },

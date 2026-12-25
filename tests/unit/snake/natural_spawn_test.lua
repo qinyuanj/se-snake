@@ -408,4 +408,69 @@ describe("server.arena 公开门面：NaturalSpawnPool / 自然刷新池", funct
     assert.are.equal(original.x_m, fresh.x_m)
     assert.are.equal(original.pool, Protocol.PICKUP_POOLS.NATURAL)
   end)
+
+  it("满池（100）封顶期间不消费随机数流，消耗空位后仅在下一个刷新相位重新消费", function()
+    local pool = Config.NATURAL_SPAWN_POOL
+    local Helpers = require("tests.support.arena_test_helpers")
+    local unit_values = { 0.5, 0.5 }
+    for _ = 2, pool.MAX_COUNT do
+      unit_values[#unit_values + 1] = 0.0
+      unit_values[#unit_values + 1] = 0.0
+    end
+    -- 玩家蛇出生：heading_unit=0.5, x_unit=0.5(0m), y_unit=0.5(0m) 精准吃掉第 1 个自然物。
+    unit_values[#unit_values + 1] = 0.5
+    unit_values[#unit_values + 1] = 0.5
+    unit_values[#unit_values + 1] = 0.5
+    local rng = FakeRng.new({
+      int_default = 1,
+      unit_values = unit_values,
+      unit_default = 0.0,
+    })
+    local sim = Core.Simulation.new({ rng = rng, npc_enabled = false })
+
+    stepFor(sim, TICKS_PER_SPAWN * pool.MAX_COUNT)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    assert.are.equal(pool.MAX_COUNT, #rng.int_calls)
+    assert.are.equal(pool.MAX_COUNT * 2, #rng.float_calls)
+
+    -- 满池下继续推进 5 个刷新周期（30 tick），不产生新拾取物且严格不消费随机数流。
+    stepFor(sim, TICKS_PER_SPAWN * 5)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    assert.are.equal(pool.MAX_COUNT, #rng.int_calls)
+    assert.are.equal(pool.MAX_COUNT * 2, #rng.float_calls)
+    sim:drain_events()
+
+    -- 第 631 拍（非 6 倍数拍）进房吃掉 1 个自然物后离房，产生 1 个空位。
+    local eat_tick = sim:snapshot().tick + 1
+    assert.are.equal(631, eat_tick)
+    Helpers.submit_spawns(sim, { { account_id = "acc-cap-rng", color_index = 1 } }, nil, eat_tick)
+    assert.are.equal(eat_tick, sim:step())
+    local pickup_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
+    assert.are.equal(1, #pickup_events)
+    assert.is_true(sim:leave("acc-cap-rng"))
+    assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+
+    local int_after_leave = #rng.int_calls
+    local float_after_leave = #rng.float_calls
+
+    -- 非刷新相位（632..635）不补位也不消费随机数流。
+    for tick = 632, 635 do
+      assert.are.equal(tick, sim:step())
+      assert.are.equal(pool.MAX_COUNT - 1, #sim:snapshot().pickups)
+      assert.are.equal(int_after_leave, #rng.int_calls)
+      assert.are.equal(float_after_leave, #rng.float_calls)
+    end
+
+    -- 到达下一个 6 拍相位（636）精确补回 1 个并消费 1 次类型随机 + 2 次坐标随机。
+    assert.are.equal(636, sim:step())
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    assert.are.equal(int_after_leave + 1, #rng.int_calls)
+    assert.are.equal(float_after_leave + 2, #rng.float_calls)
+
+    -- 再次满池后推进 2 个刷新周期（637..648），随机数消费计数继续保持不变。
+    stepFor(sim, TICKS_PER_SPAWN * 2)
+    assert.are.equal(pool.MAX_COUNT, #sim:snapshot().pickups)
+    assert.are.equal(int_after_leave + 1, #rng.int_calls)
+    assert.are.equal(float_after_leave + 2, #rng.float_calls)
+  end)
 end)

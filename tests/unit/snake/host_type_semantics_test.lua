@@ -36,7 +36,6 @@ local function make_snapshot(seq, x_m, y_m)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
     local_player = {
       entity_id = 7,
       account_id = "acc-1",

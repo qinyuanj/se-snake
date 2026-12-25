@@ -246,7 +246,6 @@ function Helpers.round_trip_snapshot(snapshot, seq)
     placed = snapshot.placed,
     projectiles = snapshot.projectiles,
     effects = snapshot.effects,
-    revive_waiting = snapshot.revive_waiting,
     local_player = snapshot.local_player,
   })
   local encoded, encode_err = Protocol.encode(message)

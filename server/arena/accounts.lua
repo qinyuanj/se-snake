@@ -14,22 +14,18 @@ local Accounts = {}
 ---@field lifetime_revive_count integer
 ---@field permanent_levels table<string, integer>
 
-local UPGRADE_LIMITS = {
-  { key = Protocol.UPGRADES.SNAKE_BODY, max = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS },
-  { key = Protocol.UPGRADES.SPEED, max = Config.PERMANENT_UPGRADES.SPEED.MAX_LEVELS },
-  { key = Protocol.UPGRADES.SIZE, max = Config.PERMANENT_UPGRADES.SIZE.MAX_LEVELS },
-  { key = Protocol.UPGRADES.MAGNET, max = Config.PERMANENT_UPGRADES.MAGNET.MAX_LEVELS },
-  {
-    key = Protocol.UPGRADES.REVIVE_TIME_CARD,
-    max = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.MAX_LEVELS,
-  },
-}
-
-local UPGRADE_MAX_BY_KEY = {}
-for i = 1, #UPGRADE_LIMITS do
-  local item = UPGRADE_LIMITS[i]
-  UPGRADE_MAX_BY_KEY[item.key] = item.max
+---@type string[]
+local UPGRADE_KEYS = {}
+---@type table<string, { max_levels: integer, price_gold_beans: integer }>
+local UPGRADE_SPECS = {}
+for key, spec in pairs(Config.PERMANENT_UPGRADES) do
+  UPGRADE_KEYS[#UPGRADE_KEYS + 1] = key
+  UPGRADE_SPECS[key] = {
+    max_levels = spec.MAX_LEVELS,
+    price_gold_beans = spec.PRICE_GOLD_BEANS,
+  }
 end
+table.sort(UPGRADE_KEYS)
 
 local CONTEXT_KEYS = {
   gold_beans = true,
@@ -48,22 +44,23 @@ end
 ---@return table<string, integer>
 local function normalize_permanent_levels(source)
   local levels = {}
-  for i = 1, #UPGRADE_LIMITS do
-    local item = UPGRADE_LIMITS[i]
+  for i = 1, #UPGRADE_KEYS do
+    local key = UPGRADE_KEYS[i]
+    local max_levels = UPGRADE_SPECS[key].max_levels
     local level = 0
-    local raw = source ~= nil and source[item.key] or nil
+    local raw = source ~= nil and source[key] or nil
     if type(raw) == "number" then
       local integer = math.tointeger(raw)
       if integer ~= nil then
         if integer < 0 then
           integer = 0
-        elseif integer > item.max then
-          integer = item.max
+        elseif integer > max_levels then
+          integer = max_levels
         end
         level = integer
       end
     end
-    levels[item.key] = level
+    levels[key] = level
   end
   return levels
 end
@@ -75,14 +72,14 @@ local function validate_permanent_levels(levels)
     return false, "永久等级必须是表"
   end
   for key, value in pairs(levels) do
-    local max_levels = UPGRADE_MAX_BY_KEY[key]
-    if max_levels == nil then
+    local spec = UPGRADE_SPECS[key]
+    if spec == nil then
       return false, "未知永久等级字段: " .. tostring(key)
     end
     if type(value) ~= "number"
       or math.tointeger(value) == nil
       or value < 0
-      or value > max_levels
+      or value > spec.max_levels
     then
       return false, "永久等级非法: " .. tostring(key)
     end
@@ -185,61 +182,33 @@ end
 ---@param product any
 ---@return integer?, integer?
 function Accounts.product_spec(product)
-  local upgrades = Config.PERMANENT_UPGRADES
-  if product == Protocol.UPGRADES.SNAKE_BODY then
-    return upgrades.SNAKE_BODY.MAX_LEVELS, upgrades.SNAKE_BODY.PRICE_GOLD_BEANS
-  elseif product == Protocol.UPGRADES.SPEED then
-    return upgrades.SPEED.MAX_LEVELS, upgrades.SPEED.PRICE_GOLD_BEANS
-  elseif product == Protocol.UPGRADES.SIZE then
-    return upgrades.SIZE.MAX_LEVELS, upgrades.SIZE.PRICE_GOLD_BEANS
-  elseif product == Protocol.UPGRADES.MAGNET then
-    return upgrades.MAGNET.MAX_LEVELS, upgrades.MAGNET.PRICE_GOLD_BEANS
-  elseif product == Protocol.UPGRADES.REVIVE_TIME_CARD then
-    return upgrades.REVIVE_TIME_CARD.MAX_LEVELS, upgrades.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+  if type(product) ~= "string" then
+    return nil, nil
   end
-  return nil, nil
+  local spec = UPGRADE_SPECS[product]
+  if spec == nil then
+    return nil, nil
+  end
+  return spec.max_levels, spec.price_gold_beans
 end
 
 -- 复活商城只读目录状态：从配置真源投影售价、当前等级、限购与已满级标记。
 ---@param account SnakeAccountContext
 ---@return table<string, table>
 function Accounts.shop_state(account)
-  local function item_state(level, max_level, price_gold_beans)
-    return {
+  local levels = account.permanent_levels
+  local states = {}
+  for i = 1, #UPGRADE_KEYS do
+    local key = UPGRADE_KEYS[i]
+    local spec = UPGRADE_SPECS[key]
+    local level = levels[key] or 0
+    states[key] = {
       level = level,
-      max_level = max_level,
-      price_gold_beans = price_gold_beans,
-      at_max_level = level >= max_level,
+      max_level = spec.max_levels,
+      price_gold_beans = spec.price_gold_beans,
+      at_max_level = level >= spec.max_levels,
     }
   end
-  local levels = account.permanent_levels
-  local upgrades = Config.PERMANENT_UPGRADES
-  local states = {}
-  states.SNAKE_BODY = item_state(
-    levels.SNAKE_BODY or 0,
-    upgrades.SNAKE_BODY.MAX_LEVELS,
-    upgrades.SNAKE_BODY.PRICE_GOLD_BEANS
-  )
-  states.SPEED = item_state(
-    levels.SPEED or 0,
-    upgrades.SPEED.MAX_LEVELS,
-    upgrades.SPEED.PRICE_GOLD_BEANS
-  )
-  states.SIZE = item_state(
-    levels.SIZE or 0,
-    upgrades.SIZE.MAX_LEVELS,
-    upgrades.SIZE.PRICE_GOLD_BEANS
-  )
-  states.MAGNET = item_state(
-    levels.MAGNET or 0,
-    upgrades.MAGNET.MAX_LEVELS,
-    upgrades.MAGNET.PRICE_GOLD_BEANS
-  )
-  states.REVIVE_TIME_CARD = item_state(
-    levels.REVIVE_TIME_CARD or 0,
-    upgrades.REVIVE_TIME_CARD.MAX_LEVELS,
-    upgrades.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
-  )
   return states
 end
 

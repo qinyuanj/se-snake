@@ -164,14 +164,18 @@ local function tap_engine_node(ui, node)
   return tap_engine_point(ui, x + node.Size.x * 0.5, y + node.Size.y * 0.5)
 end
 
-local function make_shop_item(product, level)
+local function make_shop_item(product, level, unavailable)
   local spec = Config.PERMANENT_UPGRADES[product]
-  return {
+  local item = {
     level = level,
     max_level = spec.MAX_LEVELS,
     price_gold_beans = spec.PRICE_GOLD_BEANS,
     at_max_level = level >= spec.MAX_LEVELS,
   }
+  if unavailable ~= nil then
+    item.unavailable = unavailable
+  end
+  return item
 end
 
 local function make_alive_snapshot(seq, tick, options)
@@ -206,7 +210,6 @@ local function make_alive_snapshot(seq, tick, options)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
     local_player = {
       entity_id = 7,
       account_id = "acc-1",
@@ -240,6 +243,7 @@ local function make_waiting_snapshot(seq, tick, options)
   end
   local total_ticks = options.total_ticks or 240
   local snake_body_level = options.snake_body_level or 0
+  local shop_unavailable = options.shop_unavailable or {}
   return Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, {
     tick = tick,
     snakes = {},
@@ -247,17 +251,6 @@ local function make_waiting_snapshot(seq, tick, options)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {
-      {
-        entity_id = 7,
-        account_id = "acc-1",
-        remaining_ticks = remaining_ticks,
-        total_ticks = total_ticks,
-        session_revive_count = options.session_revive_count or 0,
-        death_x_m = 0,
-        death_y_m = 0,
-      },
-    },
     local_player = {
       entity_id = 7,
       account_id = "acc-1",
@@ -273,13 +266,15 @@ local function make_waiting_snapshot(seq, tick, options)
         REVIVE_TIME_CARD = 0,
       },
       shop = {
-        SNAKE_BODY = make_shop_item("SNAKE_BODY", snake_body_level),
-        SPEED = make_shop_item("SPEED", 0),
-        SIZE = make_shop_item("SIZE", 0),
-        MAGNET = make_shop_item("MAGNET", 0),
-        REVIVE_TIME_CARD = make_shop_item("REVIVE_TIME_CARD", 0),
+        SNAKE_BODY = make_shop_item("SNAKE_BODY", snake_body_level, shop_unavailable.SNAKE_BODY),
+        SPEED = make_shop_item("SPEED", 0, shop_unavailable.SPEED),
+        SIZE = make_shop_item("SIZE", 0, shop_unavailable.SIZE),
+        MAGNET = make_shop_item("MAGNET", 0, shop_unavailable.MAGNET),
+        REVIVE_TIME_CARD = make_shop_item("REVIVE_TIME_CARD", 0, shop_unavailable.REVIVE_TIME_CARD),
       },
       revive = {
+        death_x_m = options.death_x_m or 0,
+        death_y_m = options.death_y_m or 0,
         remaining_ticks = remaining_ticks,
         total_ticks = total_ticks,
         available_modes = {
@@ -787,5 +782,58 @@ describe("client.gate Bootstrap 复活与商城面板宿主适配", function()
     assert.are.equal("3.0s", ui.by_name.status_protection_time.Text)
     assert.is_false(effective_visible(assert(ui.by_name.status_vacuum_name)))
     assert.are.equal(created_count, #ui.created, "入场投影不应新建节点")
+  end)
+
+  it("服务端快照 shop.SPEED.unavailable 经真实 Bootstrap 下行链路驱动按钮禁用与恢复可用", function()
+    local ui
+    ui, restore = install_fake_ui(fake, { x = 1280, y = 720 })
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
+
+    local snapshot_remote = fake:remote(Protocol.CHANNELS.SNAPSHOT)
+    local command_remote = fake:remote(Protocol.CHANNELS.COMMAND)
+    local sent_to_server = {}
+    command_remote.OnServerEvent:Connect(function(_, payload)
+      sent_to_server[#sent_to_server + 1] = assert(Protocol.decode(payload))
+    end)
+
+    local speed_button = assert(ui.by_name.revive_shop_SPEED_button)
+    local speed_button_text = assert(ui.by_name.revive_shop_SPEED_button_text)
+    local body_button = assert(ui.by_name.revive_shop_SNAKE_BODY_button)
+    local body_button_text = assert(ui.by_name.revive_shop_SNAKE_BODY_button_text)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(1, 100, {
+      death_x_m = 6.5,
+      death_y_m = -4.25,
+      shop_unavailable = { SPEED = true },
+    }))))
+    fake:advance_frame(1 / 60)
+
+    local view = assert(ClientApp.Bootstrap.view())
+    assert.is_nil(view.revive_waiting)
+    assert.are.equal(6.5, view.local_player.revive.death_x_m)
+    assert.are.equal(-4.25, view.local_player.revive.death_y_m)
+    assert.is_true(view.local_player.shop.SPEED.unavailable)
+    assert.is_false(speed_button.TouchEnabled, "下架商品按钮必须禁用触控")
+    assert.are.equal("不可用", speed_button_text.Text)
+    assert.is_true(body_button.TouchEnabled)
+    assert.are.equal("购买", body_button_text.Text)
+    speed_button.fire_click()
+    assert.are.equal(0, #sent_to_server)
+
+    snapshot_remote.OnClientEvent:Fire(assert(Protocol.encode(make_waiting_snapshot(2, 103, {
+      death_x_m = 6.5,
+      death_y_m = -4.25,
+      shop_unavailable = { SPEED = false },
+    }))))
+    fake:advance_frame(1 / 60)
+
+    view = assert(ClientApp.Bootstrap.view())
+    assert.is_false(view.local_player.shop.SPEED.unavailable)
+    assert.is_true(speed_button.TouchEnabled, "商品恢复上架后按钮应恢复可触控")
+    assert.are.equal("购买", speed_button_text.Text)
+    speed_button.fire_click()
+    assert.are.equal(1, #sent_to_server)
+    assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, sent_to_server[1].type)
+    assert.are.equal(Protocol.UPGRADES.SPEED, sent_to_server[1].product)
   end)
 end)

@@ -30,97 +30,21 @@ local function clamp(value, lower, upper)
   return value
 end
 
----@class ProjectileSlot
----@field in_use boolean
----@field entity_id integer
----@field kind string?
----@field owner_id integer
----@field owner_kind string?
----@field owner_account_id string?
----@field x_m number
----@field y_m number
----@field start_x_m number
----@field start_y_m number
----@field target_x_m number
----@field target_y_m number
----@field radius_m number
----@field remaining_ticks integer
----@field total_ticks integer
----@field created_tick integer
-
----@class ProjectilePool
----@field slots ProjectileSlot[]
+---@class SlotPool
+---@field slots table[]
 ---@field capacity integer
 ---@field free_top integer
 ---@field free_slots integer[]
-local ProjectilePool = {}
-ProjectilePool.__index = ProjectilePool
+---@field reset_slot fun(slot: table)
+---@field build_entry fun(slot: table): table
+local SlotPool = {}
+SlotPool.__index = SlotPool
 
----@return ProjectileSlot
-local function new_projectile_slot()
-  return {
-    in_use = false,
-    entity_id = 0,
-    kind = nil,
-    owner_id = 0,
-    owner_kind = nil,
-    owner_account_id = nil,
-    x_m = 0,
-    y_m = 0,
-    start_x_m = 0,
-    start_y_m = 0,
-    target_x_m = 0,
-    target_y_m = 0,
-    radius_m = 0,
-    remaining_ticks = 0,
-    total_ticks = 0,
-    created_tick = 0,
-  }
-end
+---@alias ProjectilePool SlotPool
+---@alias EffectPool SlotPool
 
----@return ProjectilePool
-function AreaSkills.new_projectile_pool()
-  local slots = {}
-  local free_slots = {}
-  for i = 1, MAX_PROJECTILES do
-    slots[i] = new_projectile_slot()
-    free_slots[i] = MAX_PROJECTILES - i + 1
-  end
-  return setmetatable({
-    slots = slots,
-    capacity = MAX_PROJECTILES,
-    free_top = MAX_PROJECTILES,
-    free_slots = free_slots,
-  }, ProjectilePool)
-end
-
----@param state SimulationState
----@return ProjectileSlot?
-function ProjectilePool:allocate(state)
-  if self.free_top < 1 or state.next_entity_id > MAX_ENTITY_ID then
-    return nil
-  end
-  local slot_index = self.free_slots[self.free_top]
-  if slot_index == nil then
-    return nil
-  end
-  local slot = self.slots[slot_index]
-  if slot == nil then
-    return nil
-  end
-  self.free_top = self.free_top - 1
-  slot.in_use = true
-  slot.entity_id = state.next_entity_id
-  state.next_entity_id = state.next_entity_id + 1
-  return slot
-end
-
----@param slot_index integer
-function ProjectilePool:release_at(slot_index)
-  local slot = self.slots[slot_index]
-  if slot == nil or not slot.in_use then
-    return
-  end
+---@param slot table
+local function reset_projectile_slot(slot)
   slot.in_use = false
   slot.entity_id = 0
   slot.kind = nil
@@ -137,93 +61,103 @@ function ProjectilePool:release_at(slot_index)
   slot.remaining_ticks = 0
   slot.total_ticks = 0
   slot.created_tick = 0
-  self.free_top = self.free_top + 1
-  self.free_slots[self.free_top] = slot_index
 end
 
----@return table[]
-function ProjectilePool:snapshot()
-  local result = {}
-  local result_count = 0
-  for i = 1, self.capacity do
-    local slot = self.slots[i]
-    if slot ~= nil and slot.in_use then
-      result_count = result_count + 1
-      result[result_count] = {
-        entity_id = slot.entity_id,
-        kind = slot.kind,
-        owner_id = slot.owner_id,
-        x_m = slot.x_m,
-        y_m = slot.y_m,
-        target_x_m = slot.target_x_m,
-        target_y_m = slot.target_y_m,
-        radius_m = slot.radius_m,
-        remaining_ticks = slot.remaining_ticks,
-      }
-    end
-  end
-  return result
+---@param slot table
+local function reset_effect_slot(slot)
+  slot.in_use = false
+  slot.entity_id = 0
+  slot.kind = nil
+  slot.owner_id = 0
+  slot.x_m = 0
+  slot.y_m = 0
+  slot.radius_m = 0
+  slot.heading_rad = 0
+  slot.length_m = 0
+  slot.width_m = 0
+  slot.remaining_ticks = 0
+  slot.created_tick = 0
 end
 
----@class EffectSlot
----@field in_use boolean
----@field entity_id integer
----@field kind string?
----@field owner_id integer
----@field x_m number
----@field y_m number
----@field radius_m number
----@field heading_rad number
----@field length_m number
----@field width_m number
----@field remaining_ticks integer
----@field created_tick integer
-
----@class EffectPool
----@field slots EffectSlot[]
----@field capacity integer
----@field free_top integer
----@field free_slots integer[]
-local EffectPool = {}
-EffectPool.__index = EffectPool
-
----@return EffectSlot
-local function new_effect_slot()
+---@param slot table
+---@return table
+local function projectile_snapshot_entry(slot)
   return {
-    in_use = false,
-    entity_id = 0,
-    kind = nil,
-    owner_id = 0,
-    x_m = 0,
-    y_m = 0,
-    radius_m = 0,
-    heading_rad = 0,
-    length_m = 0,
-    width_m = 0,
-    remaining_ticks = 0,
-    created_tick = 0,
+    entity_id = slot.entity_id,
+    kind = slot.kind,
+    owner_id = slot.owner_id,
+    x_m = slot.x_m,
+    y_m = slot.y_m,
+    target_x_m = slot.target_x_m,
+    target_y_m = slot.target_y_m,
+    radius_m = slot.radius_m,
+    remaining_ticks = slot.remaining_ticks,
   }
+end
+
+---@param slot table
+---@return table
+local function effect_snapshot_entry(slot)
+  if slot.kind == Protocol.EFFECT_KINDS.SCALPEL_SLASH then
+    return {
+      entity_id = slot.entity_id,
+      kind = slot.kind,
+      owner_id = slot.owner_id,
+      x_m = slot.x_m,
+      y_m = slot.y_m,
+      heading_rad = slot.heading_rad,
+      length_m = slot.length_m,
+      width_m = slot.width_m,
+      remaining_ticks = slot.remaining_ticks,
+    }
+  end
+  return {
+    entity_id = slot.entity_id,
+    kind = slot.kind,
+    owner_id = slot.owner_id,
+    x_m = slot.x_m,
+    y_m = slot.y_m,
+    radius_m = slot.radius_m,
+    remaining_ticks = slot.remaining_ticks,
+  }
+end
+
+---@param capacity integer
+---@param reset_slot fun(slot: table)
+---@param build_entry fun(slot: table): table
+---@return SlotPool
+local function new_slot_pool(capacity, reset_slot, build_entry)
+  local slots = {}
+  local free_slots = {}
+  for i = 1, capacity do
+    local slot = {}
+    reset_slot(slot)
+    slots[i] = slot
+    free_slots[i] = capacity - i + 1
+  end
+  return setmetatable({
+    slots = slots,
+    capacity = capacity,
+    free_top = capacity,
+    free_slots = free_slots,
+    reset_slot = reset_slot,
+    build_entry = build_entry,
+  }, SlotPool)
+end
+
+---@return ProjectilePool
+function AreaSkills.new_projectile_pool()
+  return new_slot_pool(MAX_PROJECTILES, reset_projectile_slot, projectile_snapshot_entry)
 end
 
 ---@return EffectPool
 function AreaSkills.new_effect_pool()
-  local slots = {}
-  local free_slots = {}
-  for i = 1, MAX_EFFECTS do
-    slots[i] = new_effect_slot()
-    free_slots[i] = MAX_EFFECTS - i + 1
-  end
-  return setmetatable({
-    slots = slots,
-    capacity = MAX_EFFECTS,
-    free_top = MAX_EFFECTS,
-    free_slots = free_slots,
-  }, EffectPool)
+  return new_slot_pool(MAX_EFFECTS, reset_effect_slot, effect_snapshot_entry)
 end
 
 ---@param state SimulationState
----@return EffectSlot?
-function EffectPool:allocate(state)
+---@return table?
+function SlotPool:allocate(state)
   if self.free_top < 1 or state.next_entity_id > MAX_ENTITY_ID then
     return nil
   end
@@ -243,61 +177,50 @@ function EffectPool:allocate(state)
 end
 
 ---@param slot_index integer
-function EffectPool:release_at(slot_index)
+function SlotPool:release_at(slot_index)
   local slot = self.slots[slot_index]
   if slot == nil or not slot.in_use then
     return
   end
-  slot.in_use = false
-  slot.entity_id = 0
-  slot.kind = nil
-  slot.owner_id = 0
-  slot.x_m = 0
-  slot.y_m = 0
-  slot.radius_m = 0
-  slot.heading_rad = 0
-  slot.length_m = 0
-  slot.width_m = 0
-  slot.remaining_ticks = 0
-  slot.created_tick = 0
+  self.reset_slot(slot)
   self.free_top = self.free_top + 1
   self.free_slots[self.free_top] = slot_index
 end
 
 ---@return table[]
-function EffectPool:snapshot()
+function SlotPool:snapshot()
   local result = {}
   local result_count = 0
+  local slots = self.slots
+  local build_entry = self.build_entry
   for i = 1, self.capacity do
-    local slot = self.slots[i]
+    local slot = slots[i]
     if slot ~= nil and slot.in_use then
       result_count = result_count + 1
-      if slot.kind == Protocol.EFFECT_KINDS.SCALPEL_SLASH then
-        result[result_count] = {
-          entity_id = slot.entity_id,
-          kind = slot.kind,
-          owner_id = slot.owner_id,
-          x_m = slot.x_m,
-          y_m = slot.y_m,
-          heading_rad = slot.heading_rad,
-          length_m = slot.length_m,
-          width_m = slot.width_m,
-          remaining_ticks = slot.remaining_ticks,
-        }
-      else
-        result[result_count] = {
-          entity_id = slot.entity_id,
-          kind = slot.kind,
-          owner_id = slot.owner_id,
-          x_m = slot.x_m,
-          y_m = slot.y_m,
-          radius_m = slot.radius_m,
-          remaining_ticks = slot.remaining_ticks,
-        }
-      end
+      result[result_count] = build_entry(slot)
     end
   end
   return result
+end
+
+local function push_cast_event(events, tick, snake, skill, radius_m, duration_ticks, target_x_m, target_y_m)
+  if events == nil then
+    return
+  end
+  local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, tick)
+  if event ~= nil then
+    event.entity_id = snake.entity_id
+    event.skill = skill
+    event.x_m = snake.x_m
+    event.y_m = snake.y_m
+    event.heading_rad = snake.heading_rad
+    event.radius_m = radius_m
+    event.duration_ticks = duration_ticks
+    if target_x_m ~= nil then
+      event.target_x_m = target_x_m
+      event.target_y_m = target_y_m
+    end
+  end
 end
 
 ---@param state SimulationState
@@ -337,20 +260,16 @@ function AreaSkills.cast_ink_bomb(state, snake, events)
   slot.total_ticks = INK_BOMB_FLIGHT_TICKS
   slot.created_tick = state.tick
   snake.held_skill = nil
-  if events ~= nil then
-    local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
-    if event ~= nil then
-      event.entity_id = snake.entity_id
-      event.skill = Protocol.SKILLS.INK_BOMB
-      event.x_m = launch_x_m
-      event.y_m = launch_y_m
-      event.heading_rad = snake.heading_rad
-      event.target_x_m = target_x_m
-      event.target_y_m = target_y_m
-      event.radius_m = skill_config.RADIUS_M
-      event.duration_ticks = INK_BOMB_FLIGHT_TICKS
-    end
-  end
+  push_cast_event(
+    events,
+    state.tick,
+    snake,
+    Protocol.SKILLS.INK_BOMB,
+    skill_config.RADIUS_M,
+    INK_BOMB_FLIGHT_TICKS,
+    target_x_m,
+    target_y_m
+  )
   return true
 end
 
@@ -431,18 +350,14 @@ function AreaSkills.cast_fire_ring(state, snake, events)
   slot.remaining_ticks = FIRE_RING_EFFECT_TICKS
   slot.created_tick = state.tick
   snake.held_skill = nil
-  if events ~= nil then
-    local event = Events.push(events, Protocol.EVENT_TYPES.SKILL_CAST, state.tick)
-    if event ~= nil then
-      event.entity_id = snake.entity_id
-      event.skill = Protocol.SKILLS.FIRE_RING
-      event.x_m = center_x_m
-      event.y_m = center_y_m
-      event.heading_rad = snake.heading_rad
-      event.radius_m = skill_config.RADIUS_M
-      event.duration_ticks = FIRE_RING_EFFECT_TICKS
-    end
-  end
+  push_cast_event(
+    events,
+    state.tick,
+    snake,
+    Protocol.SKILLS.FIRE_RING,
+    skill_config.RADIUS_M,
+    FIRE_RING_EFFECT_TICKS
+  )
   kill_snakes_in_radius(
     state,
     events,
@@ -457,32 +372,30 @@ function AreaSkills.cast_fire_ring(state, snake, events)
   return true
 end
 
----@param state SimulationState
----@param events SnakeEventQueue?
----@param tick integer?
-function AreaSkills.advance(state, events, tick)
-  local pool = state.projectiles
+local function advance_pool(state, events, pool, tick, is_projectile)
   if pool == nil then
     return
   end
   for i = 1, pool.capacity do
     local slot = pool.slots[i]
-    if slot ~= nil and slot.in_use then
-      if tick == nil or slot.created_tick ~= tick then
-        local remaining = slot.remaining_ticks - 1
-        if remaining > 0 then
-          slot.remaining_ticks = remaining
+    if slot ~= nil and slot.in_use and (tick == nil or slot.created_tick ~= tick) then
+      local remaining = slot.remaining_ticks - 1
+      if remaining > 0 then
+        slot.remaining_ticks = remaining
+        if is_projectile then
           local ratio = (slot.total_ticks - remaining) / slot.total_ticks
           slot.x_m = slot.start_x_m + (slot.target_x_m - slot.start_x_m) * ratio
           slot.y_m = slot.start_y_m + (slot.target_y_m - slot.start_y_m) * ratio
-        else
-          local owner_id = slot.owner_id
-          local owner_kind = slot.owner_kind
-          local owner_account_id = slot.owner_account_id
-          local target_x_m = slot.target_x_m
-          local target_y_m = slot.target_y_m
-          local radius_m = slot.radius_m
-          pool:release_at(i)
+        end
+      else
+        local owner_id = slot.owner_id
+        local owner_kind = slot.owner_kind
+        local owner_account_id = slot.owner_account_id
+        local target_x_m = slot.target_x_m
+        local target_y_m = slot.target_y_m
+        local radius_m = slot.radius_m
+        pool:release_at(i)
+        if is_projectile then
           kill_snakes_in_radius(
             state,
             events,
@@ -498,23 +411,17 @@ function AreaSkills.advance(state, events, tick)
       end
     end
   end
-  local effects = state.effects
-  if effects == nil then
+end
+
+---@param state SimulationState
+---@param events SnakeEventQueue?
+---@param tick integer?
+function AreaSkills.advance(state, events, tick)
+  if state.projectiles == nil then
     return
   end
-  for i = 1, effects.capacity do
-    local slot = effects.slots[i]
-    if slot ~= nil and slot.in_use then
-      if tick == nil or slot.created_tick ~= tick then
-        local remaining = slot.remaining_ticks - 1
-        if remaining > 0 then
-          slot.remaining_ticks = remaining
-        else
-          effects:release_at(i)
-        end
-      end
-    end
-  end
+  advance_pool(state, events, state.projectiles, tick, true)
+  advance_pool(state, events, state.effects, tick, false)
 end
 
 return AreaSkills

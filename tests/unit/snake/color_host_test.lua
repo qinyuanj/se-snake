@@ -127,7 +127,6 @@ local function make_snapshot(seq, tick, color_index)
     placed = {},
     projectiles = {},
     effects = {},
-    revive_waiting = {},
   })
 end
 

@@ -11,7 +11,6 @@ local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
 local Formulas = Kernel.Formulas
-local MAX_SEGMENTS = Protocol.LIMITS.MAX_SEGMENTS
 local FORWARD_ARC_COS = math.cos(math.rad(Config.ABSORPTION.FORWARD_ARC_DEG / 2))
 local MAX_HEAD_RADIUS_M = Config.ATTRIBUTES.SIZE.TEMP_MAX_DIAMETER_M / 2
 local MAX_MAGNET_RADIUS_M = Config.ATTRIBUTES.MAGNET.TEMP_MAX_RADIUS_M
@@ -28,7 +27,7 @@ end
 ---@param snake table?
 ---@param pickup table?
 ---@return boolean
-function Absorption.can_absorb(snake, pickup)
+local function can_absorb(snake, pickup)
   if snake == nil or pickup == nil then
     return false
   end
@@ -51,7 +50,7 @@ end
 ---@param snake table?
 ---@param tick integer?
 ---@return number
-function Absorption.effective_radius_m(snake, tick)
+local function effective_radius_m(snake, tick)
   if snake == nil then
     return 0
   end
@@ -61,20 +60,16 @@ end
 ---@param snake table
 ---@param target_x_m number
 ---@param target_y_m number
----@param tick integer?
+---@param radius_m number
 ---@return boolean
-function Absorption.is_in_forward_semicircle(snake, target_x_m, target_y_m, tick)
-  if snake == nil then
-    return false
-  end
-  local effective_radius_m = Absorption.effective_radius_m(snake, tick)
-  if effective_radius_m <= 0 then
+local function is_in_forward_semicircle(snake, target_x_m, target_y_m, radius_m)
+  if snake == nil or radius_m <= 0 then
     return false
   end
   local dx_m = target_x_m - snake.x_m
   local dy_m = target_y_m - snake.y_m
   local distance_sq = dx_m * dx_m + dy_m * dy_m
-  if distance_sq > effective_radius_m * effective_radius_m then
+  if distance_sq > radius_m * radius_m then
     return false
   end
   local distance_m = math.sqrt(distance_sq)
@@ -85,7 +80,7 @@ end
 ---@param snake table
 ---@param tick integer?
 ---@return number
-function Absorption.attraction_speed_mps(snake, tick)
+local function attraction_speed_mps(snake, tick)
   return Formulas.absorptionSpeedMps(Attributes.speed_mps(snake, tick))
 end
 
@@ -94,7 +89,7 @@ end
 ---@param pickup_y_m number
 ---@param tick integer?
 ---@return number, number, boolean
-function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m, tick)
+local function advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m, tick)
   if snake == nil then
     return pickup_x_m, pickup_y_m, false
   end
@@ -102,7 +97,7 @@ function Absorption.advance_absorbed_pickup(snake, pickup_x_m, pickup_y_m, tick)
   local dy_m = snake.y_m - pickup_y_m
   local distance_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
   local contact_radius_m = Collision.effective_radius_m(snake, tick)
-  local step_m = Absorption.attraction_speed_mps(snake, tick) / Config.TICK_RATE
+  local step_m = attraction_speed_mps(snake, tick) / Config.TICK_RATE
   if distance_m <= step_m + contact_radius_m then
     return snake.x_m, snake.y_m, true
   end
@@ -126,11 +121,8 @@ local function apply_pickup(snake, pickup_kind, tick)
     return 0, nil
   end
   local score_delta = food.SCORE
-  snake.score = snake.score + score_delta
+  snake.score = Formulas.clampLiveScore(snake.score + score_delta)
   local segment_count = Formulas.segmentsFromScore(snake.score)
-  if segment_count > MAX_SEGMENTS then
-    segment_count = MAX_SEGMENTS
-  end
   snake.segment_count = segment_count
   if snake.segment_x_m == nil or snake.segment_y_m == nil then
     snake.segment_x_m = snake.segment_x_m or {}
@@ -219,14 +211,28 @@ local function find_snake_by_entity_id(state, entity_id)
   return nil
 end
 
-local function find_absorbing_snake(state, pickup, grid)
+local function has_any_magnet(state, tick)
+  local snakes = state.snakes
+  for snake_index = 1, state.snake_capacity do
+    local snake = snakes[snake_index]
+    if is_active_snake(snake) and effective_radius_m(snake, tick) > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function find_absorbing_snake(state, pickup, grid, has_magnet, tick)
   local owner_id = pickup.absorbed_by_entity_id or 0
   if owner_id ~= 0 then
     local owner = find_snake_by_entity_id(state, owner_id)
-    if is_active_snake(owner) and Absorption.can_absorb(owner, pickup) then
+    if is_active_snake(owner) and can_absorb(owner, pickup) then
       return owner
     end
     pickup.absorbed_by_entity_id = 0
+  end
+  if not has_magnet then
+    return nil
   end
   local snakes = state.snakes
   local head_head = grid.head_head
@@ -246,12 +252,15 @@ local function find_absorbing_snake(state, pickup, grid)
       while snake_slot ~= 0 do
         if best_slot == 0 or snake_slot < best_slot then
           local snake = snakes[snake_slot]
-          if is_active_snake(snake)
-            and Absorption.can_absorb(snake, pickup)
-            and Absorption.is_in_forward_semicircle(snake, pickup.x_m, pickup.y_m, state.tick)
-          then
-            best_slot = snake_slot
-            best_snake = snake
+          if is_active_snake(snake) then
+            local radius_m = effective_radius_m(snake, tick)
+            if radius_m > 0
+              and can_absorb(snake, pickup)
+              and is_in_forward_semicircle(snake, pickup.x_m, pickup.y_m, radius_m)
+            then
+              best_slot = snake_slot
+              best_snake = snake
+            end
           end
         end
         snake_slot = head_next[snake_slot]
@@ -265,22 +274,27 @@ local function find_absorbing_snake(state, pickup, grid)
 end
 
 local function step_absorption(state, events, grid)
+  local tick = state.tick
+  -- 仅在直接接触拾取结算完成后初始化阶段局部提示，避免漏判刚经直接接触获得磁场的蛇。
+  local has_magnet = has_any_magnet(state, tick)
   local pickups = state.pickups
   for pickup_index = 1, pickups.capacity do
     local pickup = pickups.slots[pickup_index]
     if pickup ~= nil and pickup.in_use then
-      local snake = find_absorbing_snake(state, pickup, grid)
+      local snake = find_absorbing_snake(state, pickup, grid, has_magnet, tick)
       if snake ~= nil then
-        local x_m, y_m, picked = Absorption.advance_absorbed_pickup(
+        local x_m, y_m, picked = advance_absorbed_pickup(
           snake,
           pickup.x_m,
           pickup.y_m,
-          state.tick
+          tick
         )
         pickup.x_m = x_m
         pickup.y_m = y_m
-        if picked then
-          pick_pickup(state, events, snake, pickup)
+        if picked and pick_pickup(state, events, snake, pickup) then
+          if not has_magnet and effective_radius_m(snake, tick) > 0 then
+            has_magnet = true
+          end
         end
       end
     end

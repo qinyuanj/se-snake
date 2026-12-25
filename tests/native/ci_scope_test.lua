@@ -505,7 +505,8 @@ io.stdout:write(json.encode(r))
     assert.are_not.equal(0, res.empty_scope_shard.code, "空 scope + shard 也必须 Fail-Closed: " .. res.empty_scope_shard.out)
     assert.are.equal(0, res.empty_bucket.code, res.empty_bucket.out)
     assert.is_not_nil(res.empty_bucket.out:find("0 successes / 0 failures / 0 errors / 0 pending", 1, true), res.empty_bucket.out)
-    assert.are.equal(0, res.filter_miss.code, res.filter_miss.out)
+    assert.are_not.equal(0, res.filter_miss.code, "不匹配 --filter 的 0 用例不得退 0: " .. res.filter_miss.out)
+    assert.is_not_nil(res.filter_miss.out:find("一条用例都没有跑到", 1, true), res.filter_miss.out)
     assert.is_false(fs.exists(rt .. "/.toolcache/test-cache.lua"), "部分过滤跑不得写沙箱缓存")
 
     local expect_map = {

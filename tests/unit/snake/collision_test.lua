@@ -64,13 +64,8 @@ local function direction_message(seq, direction_x, direction_y)
 end
 
 local function free_revive(sim, account_id)
-  local waiting = nil
-  for _, entry in ipairs(sim:snapshot().revive_waiting) do
-    if entry.account_id == account_id then
-      waiting = entry
-      break
-    end
-  end
+  local player = sim:snapshot(account_id).local_player
+  local waiting = player ~= nil and player.revive or nil
   assert.is_not_nil(waiting)
   for _ = 1, waiting.remaining_ticks do
     sim:step()
@@ -972,7 +967,8 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
         assert.are.equal(1, #deltas)
         assert.are.equal(Protocol.LEADERBOARD_BOARDS.KILLS, deltas[1].board)
         assert.are.equal("acc-b", deltas[1].account_id)
-        assert.are.equal(1, #snap.revive_waiting)
+        assert.is_not_nil(sim:snapshot("acc-a").local_player.revive)
+        assert.is_nil(sim:snapshot("acc-b").local_player.revive)
         return
       end
     end
@@ -1087,7 +1083,13 @@ describe("R1碰撞：无敌蛇身穿透与多候选双头判定回归", function
       assert.are.same({ ["acc-a"] = 2, ["acc-c"] = 1 }, delta_by_account)
     end
     local expected_deaths = immortal_account == nil and 3 or 2
-    assert.are.equal(expected_deaths, #snap.revive_waiting)
+    local waiting_count = 0
+    for _, account_id in ipairs({ "acc-a", "acc-b", "acc-c" }) do
+      if sim:snapshot(account_id).local_player.revive ~= nil then
+        waiting_count = waiting_count + 1
+      end
+    end
+    assert.are.equal(expected_deaths, waiting_count)
     assert_no_repeat_settlement(sim)
   end
 

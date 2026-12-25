@@ -8,6 +8,8 @@ local PanelRuntime = require("client.arena_panels.panel_runtime")
 local Spoke = require("common.packages.spoke.api")
 
 local expect = PanelRuntime.expect
+local place = PanelRuntime.place
+local require_node = PanelRuntime.require_node
 
 local BOARDS = LeaderboardConfig.BOARDS
 local PLATFORM_BOARDS = LeaderboardConfig.PLATFORM_BOARDS
@@ -98,20 +100,17 @@ local round4 = LayoutUtil.round4
 local valid_resolution = LayoutUtil.valid_resolution
 local scaled_font = LayoutUtil.scaled_font
 
----@param node ClientLeaderboardNodeAdapter?
----@param name string
----@return ClientLeaderboardNodeAdapter
-local function require_node(node, name)
-  if node == nil then
-    error("UI 工厂创建节点失败: " .. name, 3)
-  end
-  return node
-end
-
 ---@param panel ClientLeaderboardPanel
 ---@param node ClientLeaderboardNodeAdapter?
 local function visibility(panel, node, visible)
   if node ~= nil then expect(panel, node, "set_visible", visible) end
+end
+
+local function content_label(panel, parent, name, color, bold, align_h, text)
+  return PanelRuntime.label(panel, name, {
+    parent = parent, color = color, bold = bold, font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = align_h, align_v = "center", z_order = Tokens.Z.MODAL_CONTENT,
+  }, text)
 end
 
 ---@param factory ClientLeaderboardUiFactory
@@ -149,60 +148,33 @@ function LeaderboardPanel:Init()
   local modal_bg = nil
   if factory.create_image ~= nil then
     local modal_mask = require_node(factory:create_image("leaderboard_modal_mask", {
-      image = Tokens.ASSET.MODAL_MASK,
-      color = Tokens.COLOR.TINT_WHITE,
-      opacity = Tokens.OPACITY.MODAL_MASK,
-      touch_enabled = true,
-      swallow_touch = true,
-      z_order = Tokens.Z.MODAL_MASK,
+      image = Tokens.ASSET.MODAL_MASK, color = Tokens.COLOR.TINT_WHITE, opacity = Tokens.OPACITY.MODAL_MASK,
+      touch_enabled = true, swallow_touch = true, z_order = Tokens.Z.MODAL_MASK,
     }), "leaderboard_modal_mask")
     PanelRuntime.init_field(self, modal_mask, "set_visible", false)
     self._modal_mask = modal_mask
     modal_bg = require_node(factory:create_image("leaderboard_modal_bg", {
-      image = Tokens.ASSET.MODAL_PANEL,
-      color = Tokens.COLOR.TINT_WHITE,
-      opacity = Tokens.OPACITY.SOLID,
-      stretch = Tokens.STRETCH.MODAL_PANEL,
-      z_order = Tokens.Z.MODAL_PANEL,
+      image = Tokens.ASSET.MODAL_PANEL, color = Tokens.COLOR.TINT_WHITE, opacity = Tokens.OPACITY.SOLID,
+      stretch = Tokens.STRETCH.MODAL_PANEL, z_order = Tokens.Z.MODAL_PANEL,
     }), "leaderboard_modal_bg")
     PanelRuntime.init_field(self, modal_bg, "set_visible", false)
     self._modal_bg = modal_bg
   end
-  local title = require_node(factory:create_label("leaderboard_title", {
-    parent = modal_bg,
-    color = Tokens.COLOR.TEXT_DARK,
-    bold = true,
-    font_size = Tokens.FONT_SIZE.TITLE,
-    align_h = "center",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
-  }), "leaderboard_title")
-  PanelRuntime.init_text(self, title, LeaderboardConfig.TITLE)
-  PanelRuntime.init_field(self, title, "set_visible", false)
-  local subtitle = require_node(factory:create_label("leaderboard_subtitle", {
-    parent = modal_bg,
-    color = Tokens.COLOR.TEXT_SUB,
-    font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = "center",
-    align_v = "center",
-    z_order = Tokens.Z.MODAL_LABEL,
-  }), "leaderboard_subtitle")
-  PanelRuntime.init_text(self, subtitle, LeaderboardConfig.SUBTITLE)
-  PanelRuntime.init_field(self, subtitle, "set_visible", false)
-  self._title = title
-  self._subtitle = subtitle
+  self._title = PanelRuntime.label(self, "leaderboard_title", {
+    parent = modal_bg, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.TITLE,
+    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
+  }, LeaderboardConfig.TITLE)
+  self._subtitle = PanelRuntime.label(self, "leaderboard_subtitle", {
+    parent = modal_bg, color = Tokens.COLOR.TEXT_SUB, font_size = Tokens.FONT_SIZE.CAPTION,
+    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
+  }, LeaderboardConfig.SUBTITLE)
 
   local function add_tab(id, text)
     local name = "leaderboard_tab_" .. id
-    local button = require_node(factory:create_button(name, {
-      parent = modal_bg,
-      image = Tokens.ASSET.ROUND_RECT,
-      color = Tokens.COLOR.CARD_WHITE,
-      text_color = Tokens.COLOR.TEXT_DARK,
-      z_order = Tokens.Z.MODAL_CONTENT,
-    }), name)
-    PanelRuntime.init_text(self, button, text)
-    PanelRuntime.init_field(self, button, "set_visible", false)
+    local button = PanelRuntime.button(self, name, {
+      parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_WHITE,
+      text_color = Tokens.COLOR.TEXT_DARK, z_order = Tokens.Z.MODAL_CONTENT,
+    }, text)
     if not button:on_click(function()
       if self._disposed or not self._visible:now() then return end
       self._selected:set(id)
@@ -218,123 +190,42 @@ function LeaderboardPanel:Init()
   for _, definition in ipairs(BOARDS) do add_tab(definition.id, definition.title) end
   for _, definition in ipairs(PLATFORM_BOARDS) do add_tab(definition.meta.id, definition.title) end
 
-  local board_nodes = self._boards
   for i = 1, #BOARDS do
     local definition = BOARDS[i]
     local prefix = "leaderboard_" .. definition.id
     local card = nil
     if factory.create_image ~= nil then
       card = require_node(factory:create_image(prefix .. "_card", {
-        parent = modal_bg,
-        image = Tokens.ASSET.ROUND_RECT,
-        color = Tokens.COLOR.CARD_CREAM,
-        stretch = Tokens.STRETCH.SUB_CARD,
-        z_order = Tokens.Z.MODAL_CARD,
+        parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_CREAM,
+        stretch = Tokens.STRETCH.SUB_CARD, z_order = Tokens.Z.MODAL_CARD,
       }), prefix .. "_card")
       PanelRuntime.init_field(self, card, "set_visible", false)
     end
     local board_parent = card or modal_bg
-    local board_title = require_node(factory:create_label(prefix .. "_title", {
-      parent = board_parent,
-      color = Tokens.COLOR.TEXT_DARK,
-      bold = true,
-      font_size = Tokens.FONT_SIZE.SUBTITLE,
-      align_h = "left",
-      align_v = "center",
-      z_order = Tokens.Z.MODAL_LABEL,
-    }), prefix .. "_title")
-    PanelRuntime.init_text(self, board_title, definition.title)
-    PanelRuntime.init_field(self, board_title, "set_visible", false)
-    local rank_caption = require_node(
-      factory:create_label(prefix .. "_rank_caption", {
-        parent = board_parent,
-        color = Tokens.COLOR.TEXT_SUB,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "left",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }),
-      prefix .. "_rank_caption"
-    )
-    PanelRuntime.init_text(self, rank_caption, LeaderboardConfig.RANK_CAPTION)
-    PanelRuntime.init_field(self, rank_caption, "set_visible", false)
-    local player_caption = require_node(
-      factory:create_label(prefix .. "_player_caption", {
-        parent = board_parent,
-        color = Tokens.COLOR.TEXT_SUB,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "left",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }),
-      prefix .. "_player_caption"
-    )
-    PanelRuntime.init_text(self, player_caption, LeaderboardConfig.PLAYER_CAPTION)
-    PanelRuntime.init_field(self, player_caption, "set_visible", false)
-    local value_caption = require_node(
-      factory:create_label(prefix .. "_value_caption", {
-        parent = board_parent,
-        color = Tokens.COLOR.TEXT_SUB,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "right",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }),
-      prefix .. "_value_caption"
-    )
-    PanelRuntime.init_text(self, value_caption, definition.value_caption)
-    PanelRuntime.init_field(self, value_caption, "set_visible", false)
-    local empty = require_node(factory:create_label(prefix .. "_empty", {
-      parent = board_parent,
-      color = Tokens.COLOR.TEXT_SUB,
-      font_size = Tokens.FONT_SIZE.CAPTION,
-      align_h = "center",
-      align_v = "center",
-      z_order = Tokens.Z.MODAL_CONTENT,
-    }), prefix .. "_empty")
-    PanelRuntime.init_text(self, empty, LeaderboardConfig.EMPTY_TEXT)
-    PanelRuntime.init_field(self, empty, "set_visible", false)
+    local board_title = PanelRuntime.label(self, prefix .. "_title", {
+      parent = board_parent, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.SUBTITLE,
+      align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
+    }, definition.title)
+    local rank_caption = content_label(self, board_parent, prefix .. "_rank_caption",
+      Tokens.COLOR.TEXT_SUB, false, "left", LeaderboardConfig.RANK_CAPTION)
+    local player_caption = content_label(self, board_parent, prefix .. "_player_caption",
+      Tokens.COLOR.TEXT_SUB, false, "left", LeaderboardConfig.PLAYER_CAPTION)
+    local value_caption = content_label(self, board_parent, prefix .. "_value_caption",
+      Tokens.COLOR.TEXT_SUB, false, "right", definition.value_caption)
+    local empty = content_label(self, board_parent, prefix .. "_empty",
+      Tokens.COLOR.TEXT_SUB, false, "center", LeaderboardConfig.EMPTY_TEXT)
     local rows = {}
     for r = 1, MAX_VISIBLE_ENTRIES do
       local row_prefix = prefix .. "_row_" .. tostring(r)
-      local rank = require_node(factory:create_label(row_prefix .. "_rank", {
-        parent = board_parent,
-        color = Tokens.COLOR.TEXT_DARK,
-        bold = true,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "left",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }), row_prefix .. "_rank")
-      PanelRuntime.init_text(self, rank, EMPTY_TEXT)
-      PanelRuntime.init_field(self, rank, "set_visible", false)
-      local player = require_node(
-        factory:create_label(row_prefix .. "_player", {
-          parent = board_parent,
-          color = Tokens.COLOR.TEXT_DARK,
-          font_size = Tokens.FONT_SIZE.CAPTION,
-          align_h = "left",
-          align_v = "center",
-          z_order = Tokens.Z.MODAL_CONTENT,
-        }),
-        row_prefix .. "_player"
-      )
-      PanelRuntime.init_text(self, player, EMPTY_TEXT)
-      PanelRuntime.init_field(self, player, "set_visible", false)
-      local value = require_node(factory:create_label(row_prefix .. "_value", {
-        parent = board_parent,
-        color = Tokens.COLOR.TEXT_GOLD,
-        bold = true,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "right",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }), row_prefix .. "_value")
-      PanelRuntime.init_text(self, value, EMPTY_TEXT)
-      PanelRuntime.init_field(self, value, "set_visible", false)
+      local rank = content_label(self, board_parent, row_prefix .. "_rank",
+        Tokens.COLOR.TEXT_DARK, true, "left", EMPTY_TEXT)
+      local player = content_label(self, board_parent, row_prefix .. "_player",
+        Tokens.COLOR.TEXT_DARK, false, "left", EMPTY_TEXT)
+      local value = content_label(self, board_parent, row_prefix .. "_value",
+        Tokens.COLOR.TEXT_GOLD, true, "right", EMPTY_TEXT)
       rows[r] = { rank = rank, player = player, value = value }
     end
-    board_nodes[i] = {
+    self._boards[i] = {
       card = card,
       title = board_title,
       rank_caption = rank_caption,
@@ -345,70 +236,27 @@ function LeaderboardPanel:Init()
     }
   end
 
-  local platform_title = require_node(
-    factory:create_label("leaderboard_platform_title", {
-      parent = modal_bg,
-      color = Tokens.COLOR.TEXT_DARK,
-      bold = true,
-      font_size = Tokens.FONT_SIZE.BODY,
-      align_h = "left",
-      align_v = "center",
-      z_order = Tokens.Z.MODAL_LABEL,
-    }),
-    "leaderboard_platform_title"
-  )
-  PanelRuntime.init_text(self, platform_title, LeaderboardConfig.PLATFORM_TITLE)
-  PanelRuntime.init_field(self, platform_title, "set_visible", false)
-  self._platform_title = platform_title
-  local platform_nodes = self._platform
+  self._platform_title = PanelRuntime.label(self, "leaderboard_platform_title", {
+    parent = modal_bg, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.BODY,
+    align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
+  }, LeaderboardConfig.PLATFORM_TITLE)
   for i = 1, #PLATFORM_BOARDS do
     local definition = PLATFORM_BOARDS[i]
-    local meta = definition.meta
-    local prefix = "leaderboard_platform_" .. meta.id
+    local prefix = "leaderboard_platform_" .. definition.meta.id
     local card = nil
     if factory.create_image ~= nil then
       card = require_node(factory:create_image(prefix .. "_card", {
-        parent = modal_bg,
-        image = Tokens.ASSET.ROUND_RECT,
-        color = Tokens.COLOR.CARD_WHITE,
-        stretch = Tokens.STRETCH.SUB_CARD,
-        z_order = Tokens.Z.MODAL_CARD,
+        parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_WHITE,
+        stretch = Tokens.STRETCH.SUB_CARD, z_order = Tokens.Z.MODAL_CARD,
       }), prefix .. "_card")
       PanelRuntime.init_field(self, card, "set_visible", false)
     end
     local card_parent = card or modal_bg
-    local platform_name = require_node(
-      factory:create_label(prefix .. "_title", {
-        parent = card_parent,
-        color = Tokens.COLOR.TEXT_DARK,
-        bold = true,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "left",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }),
-      prefix .. "_title"
-    )
-    PanelRuntime.init_text(self, platform_name, definition.title)
-    PanelRuntime.init_field(self, platform_name, "set_visible", false)
-    local platform_source = require_node(
-      factory:create_label(prefix .. "_source", {
-        parent = card_parent,
-        color = Tokens.COLOR.TEXT_SUB,
-        font_size = Tokens.FONT_SIZE.CAPTION,
-        align_h = "right",
-        align_v = "center",
-        z_order = Tokens.Z.MODAL_CONTENT,
-      }),
-      prefix .. "_source"
-    )
-    PanelRuntime.init_text(self, platform_source, definition.capability_text)
-    PanelRuntime.init_field(self, platform_source, "set_visible", false)
-    platform_nodes[i] = {
-      card = card,
-      title = platform_name,
-      source = platform_source,
-    }
+    local platform_name = content_label(self, card_parent, prefix .. "_title",
+      Tokens.COLOR.TEXT_DARK, true, "left", definition.title)
+    local platform_source = content_label(self, card_parent, prefix .. "_source",
+      Tokens.COLOR.TEXT_SUB, false, "right", definition.capability_text)
+    self._platform[i] = { card = card, title = platform_name, source = platform_source }
   end
 
   self._initialized = true
@@ -454,20 +302,11 @@ function LeaderboardPanel:apply_message(message)
   return ok, err
 end
 
-local function set_resolution(panel, width, height)
-  panel._width:set(width)
-  panel._height:set(height)
-end
-
 ---@param sw number
 ---@param sh number
 ---@return boolean
 function LeaderboardPanel:Relayout(sw, sh)
-  assert_initialized(self)
-  if not valid_resolution(sw) or not valid_resolution(sh) then return false end
-  if self._disposed then return true end
-  Spoke.batch(set_resolution, self, sw, sh)
-  return PanelRuntime.sync(self)
+  return PanelRuntime.relayout(self, sw, sh, nil, "LeaderboardPanel 需先调用 Init", false)
 end
 
 ---@param frame ClientUiLayoutFrame
@@ -532,10 +371,7 @@ end
 ---@param sw number
 ---@param sh number
 ---@param fitting_rows integer
-local function relayout(self, sw, sh, fitting_rows)
-  if self._factory.set_layout_size ~= nil then
-    self._factory:set_layout_size(sw, sh)
-  end
+local function layout_nodes(self, sw, sh, fitting_rows)
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
@@ -552,7 +388,6 @@ local function relayout(self, sw, sh, fitting_rows)
   local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
   local subtitle_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
   local board_title_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
-  local header_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
   local row_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
   local platform_title_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
   local platform_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
@@ -561,7 +396,7 @@ local function relayout(self, sw, sh, fitting_rows)
   local subtitle_height = math.max(round4(SUBTITLE_HEIGHT * scale), subtitle_font + 4)
   local section_gap = math.max(8, round4(SECTION_GAP * scale))
   local board_title_height = math.max(round4(BOARD_TITLE_HEIGHT * scale), board_title_font + 4)
-  local header_height = math.max(round4(HEADER_HEIGHT * scale), header_font + 4)
+  local header_height = math.max(round4(HEADER_HEIGHT * scale), row_font + 4)
   local board_gap = math.max(8, round4(BOARD_GAP * scale))
   local board_padding = math.max(8, round4(BOARD_PADDING * scale))
   local rank_width = math.max(36, round4(RANK_WIDTH * scale))
@@ -573,8 +408,7 @@ local function relayout(self, sw, sh, fitting_rows)
   local platform_gap = math.max(8, round4(PLATFORM_GAP * scale))
 
   local _, row_height, row_chrome, row_gap, non_board_height = row_metrics(frame)
-  local row_block_height = fitting_rows * row_height + (fitting_rows - 1) * row_gap
-  local board_height = row_chrome + row_block_height
+  local board_height = row_chrome + fitting_rows * row_height + (fitting_rows - 1) * row_gap
   local boards_height = portrait and (board_height * 2 + board_gap) or board_height
   local panel_height = non_board_height + boards_height
 
@@ -583,37 +417,24 @@ local function relayout(self, sw, sh, fitting_rows)
   if frame.modal_avail_height > panel_height then
     panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
   end
-  if self._modal_mask ~= nil then
-    expect(self, self._modal_mask, "set_position", 0, 0, sh)
-    expect(self, self._modal_mask, "set_size", sw, sh)
-  end
-  if self._modal_bg ~= nil then
-    expect(self, self._modal_bg, "set_position", panel_x, panel_y, sh)
-    expect(self, self._modal_bg, "set_size", panel_width, panel_height)
-  end
+  place(self, self._modal_mask, 0, 0, sw, sh, nil, sh)
+  place(self, self._modal_bg, panel_x, panel_y, panel_width, panel_height, nil, sh)
 
   local has_bg = self._modal_bg ~= nil
   local origin_x = has_bg and 0 or panel_x
   local origin_y = has_bg and 0 or panel_y
   local content_x = origin_x + inset_x
   local title_y = origin_y + inset_top
-  local title_node = self._title
-  expect(self, title_node, "set_position", content_x, title_y)
   local title_width = math.floor(inner_width / 4)
-  expect(self, title_node, "set_size", title_width, title_height)
+  place(self, self._title, content_x, title_y, title_width, title_height, title_font)
   local tab_width = math.floor((inner_width - title_width - column_gap * #self._tabs) / #self._tabs)
   local first_tab_x = content_x + title_width + column_gap
   for index, tab in ipairs(self._tabs) do
-    expect(self, tab.button, "set_position", first_tab_x + (index - 1) * (tab_width + column_gap), title_y)
-    expect(self, tab.button, "set_size", tab_width, title_height)
-    expect(self, tab.button, "set_font_size", subtitle_font)
+    place(self, tab.button, first_tab_x + (index - 1) * (tab_width + column_gap), title_y,
+      tab_width, title_height, subtitle_font)
   end
-  expect(self, title_node, "set_font_size", title_font)
   local subtitle_y = title_y + title_height
-  local subtitle_node = self._subtitle
-  expect(self, subtitle_node, "set_position", content_x, subtitle_y)
-  expect(self, subtitle_node, "set_size", inner_width, subtitle_height)
-  expect(self, subtitle_node, "set_font_size", subtitle_font)
+  place(self, self._subtitle, content_x, subtitle_y, inner_width, subtitle_height, subtitle_font)
 
   local board_width = portrait and inner_width or math.max(1, math.floor((inner_width - board_gap) * 0.5))
   local board_inner_width = math.max(1, board_width - board_padding * 2)
@@ -632,66 +453,38 @@ local function relayout(self, sw, sh, fitting_rows)
         board_x = content_x + board_width + board_gap
       end
     end
-    local local_x = board_x
-    local local_y = board_y
+    local local_x, local_y = board_x, board_y
     if nodes.card ~= nil then
-      expect(self, nodes.card, "set_position", board_x, board_y)
-      expect(self, nodes.card, "set_size", board_width, board_height)
-      local_x = 0
-      local_y = 0
+      place(self, nodes.card, board_x, board_y, board_width, board_height)
+      local_x, local_y = 0, 0
     end
-    local board_title_node = nodes.title
-    expect(self, board_title_node, "set_position", local_x + board_padding, local_y + board_padding)
-    expect(self, board_title_node, "set_size", board_inner_width, board_title_height)
-    expect(self, board_title_node, "set_font_size", board_title_font)
+    place(self, nodes.title, local_x + board_padding, local_y + board_padding,
+      board_inner_width, board_title_height, board_title_font)
     local header_y = local_y + board_padding + board_title_height
     local rank_x = local_x + board_padding
     local player_x = rank_x + rank_width + column_gap
     local value_x = local_x + board_width - board_padding - value_width
-    local rank_caption = nodes.rank_caption
-    expect(self, rank_caption, "set_position", rank_x, header_y)
-    expect(self, rank_caption, "set_size", rank_width, header_height)
-    expect(self, rank_caption, "set_font_size", header_font)
-    local player_caption = nodes.player_caption
-    expect(self, player_caption, "set_position", player_x, header_y)
-    expect(self, player_caption, "set_size", player_width, header_height)
-    expect(self, player_caption, "set_font_size", header_font)
-    local value_caption = nodes.value_caption
-    expect(self, value_caption, "set_position", value_x, header_y)
-    expect(self, value_caption, "set_size", value_width, header_height)
-    expect(self, value_caption, "set_font_size", header_font)
+    place(self, nodes.rank_caption, rank_x, header_y, rank_width, header_height, row_font)
+    place(self, nodes.player_caption, player_x, header_y, player_width, header_height, row_font)
+    place(self, nodes.value_caption, value_x, header_y, value_width, header_height, row_font)
     local rows_y = header_y + header_height
-    local empty_node = nodes.empty
-    expect(self, empty_node, "set_position", rank_x, rows_y)
-    expect(self, empty_node, "set_size", board_inner_width, row_height)
-    expect(self, empty_node, "set_font_size", row_font)
+    place(self, nodes.empty, rank_x, rows_y, board_inner_width, row_height, row_font)
     local rows = nodes.rows
     for r = 1, #rows do
       local row = rows[r]
-      -- 超出可见行数的名次不再向下排布，统一停在最后一行位置，
-      -- 避免隐藏节点仍挂在子卡之外，破坏"任何节点都不越界"的契约。
+      -- 超出可见行数的名次停在最后一行位置，避免隐藏节点挂出子卡边界。
       local row_slot = r
-      if row_slot > fitting_rows then
-        row_slot = fitting_rows
-      end
+      if row_slot > fitting_rows then row_slot = fitting_rows end
       local slot_y = rows_y + (row_slot - 1) * (row_height + row_gap)
-      expect(self, row.rank, "set_position", rank_x, slot_y)
-      expect(self, row.rank, "set_size", rank_width, row_height)
-      expect(self, row.rank, "set_font_size", row_font)
-      expect(self, row.player, "set_position", player_x, slot_y)
-      expect(self, row.player, "set_size", player_width, row_height)
-      expect(self, row.player, "set_font_size", row_font)
-      expect(self, row.value, "set_position", value_x, slot_y)
-      expect(self, row.value, "set_size", value_width, row_height)
-      expect(self, row.value, "set_font_size", row_font)
+      place(self, row.rank, rank_x, slot_y, rank_width, row_height, row_font)
+      place(self, row.player, player_x, slot_y, player_width, row_height, row_font)
+      place(self, row.value, value_x, slot_y, value_width, row_height, row_font)
     end
   end
 
   local platform_title_y = boards_y + boards_height + section_gap
-  local platform_title_node = self._platform_title
-  expect(self, platform_title_node, "set_position", content_x, platform_title_y)
-  expect(self, platform_title_node, "set_size", inner_width, platform_title_height)
-  expect(self, platform_title_node, "set_font_size", platform_title_font)
+  place(self, self._platform_title, content_x, platform_title_y,
+    inner_width, platform_title_height, platform_title_font)
   local platform_cards_y = platform_title_y + platform_title_height + platform_card_gap
   local platform_card_width = portrait
     and inner_width
@@ -707,8 +500,7 @@ local function relayout(self, sw, sh, fitting_rows)
   local platform_nodes = self._platform
   for i = 1, #platform_nodes do
     local nodes = platform_nodes[i]
-    local card_x = content_x
-    local card_y = platform_cards_y
+    local card_x, card_y = content_x, platform_cards_y
     if i == 2 then
       if portrait then
         card_y = platform_cards_y + platform_card_height + platform_gap
@@ -717,21 +509,15 @@ local function relayout(self, sw, sh, fitting_rows)
       end
     end
     local local_x = card_x
-    local local_y = card_y
     if nodes.card ~= nil then
-      expect(self, nodes.card, "set_position", card_x, card_y)
-      expect(self, nodes.card, "set_size", platform_card_width, platform_card_height)
+      place(self, nodes.card, card_x, card_y, platform_card_width, platform_card_height)
       local_x = 0
-      local_y = 0
     end
-    local platform_name = nodes.title
-    expect(self, platform_name, "set_position", local_x + card_pad, local_y)
-    expect(self, platform_name, "set_size", platform_name_width, platform_card_height)
-    expect(self, platform_name, "set_font_size", platform_font)
-    local platform_source = nodes.source
-    expect(self, platform_source, "set_position", local_x + card_pad + platform_name_width + platform_source_gap, local_y)
-    expect(self, platform_source, "set_size", platform_source_width, platform_card_height)
-    expect(self, platform_source, "set_font_size", platform_font)
+    local name_x = local_x + card_pad
+    local row_y = nodes.card ~= nil and 0 or card_y
+    place(self, nodes.title, name_x, row_y, platform_name_width, platform_card_height, platform_font)
+    place(self, nodes.source, name_x + platform_name_width + platform_source_gap, row_y,
+      platform_source_width, platform_card_height, platform_font)
   end
 end
 
@@ -789,18 +575,14 @@ function LeaderboardPanel:attach_spoke(builder)
   PanelRuntime.effect(self, builder, function(panel, effect)
     local width, height = effect:d(panel._width), effect:d(panel._height)
     local count = effect:d(fitting)
-    if valid_resolution(width) and valid_resolution(height)
-      and (width ~= panel._layout_width or height ~= panel._layout_height) then
-      relayout(panel, width, height, count)
-      panel._layout_width, panel._layout_height = width, height
-    end
+    PanelRuntime.apply_layout(panel, width, height, layout_nodes, count)
     local visible = effect:d(panel._visible)
     visibility(panel, panel._modal_mask, visible)
     visibility(panel, panel._modal_bg, visible)
     visibility(panel, panel._title, visible)
     visibility(panel, panel._subtitle, visible)
     for i, tab in ipairs(panel._tabs) do
-      expect(panel, tab.button, "set_visible", visible)
+      visibility(panel, tab.button, visible)
       expect(panel, tab.button, "set_rgba", effect:d(tabs[i]) and Tokens.COLOR.CARD_SELECTED or Tokens.COLOR.CARD_WHITE)
     end
     local view = panel._model:view()
@@ -817,10 +599,10 @@ function LeaderboardPanel:attach_spoke(builder)
       if active then effect:d(assert(panel._revisions[i])) end
       for r, row in ipairs(nodes.rows) do
         local entry = r <= count and view.boards[i].entries[r] or nil
+        local shown = r <= rows
         expect(panel, row.rank, "set_text", entry and entry.rank_text or EMPTY_TEXT)
         expect(panel, row.player, "set_text", entry and entry.display_text or EMPTY_TEXT)
         expect(panel, row.value, "set_text", entry and entry.value_text or EMPTY_TEXT)
-        local shown = r <= rows
         visibility(panel, row.rank, shown)
         visibility(panel, row.player, shown)
         visibility(panel, row.value, shown)

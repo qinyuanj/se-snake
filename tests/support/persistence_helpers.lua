@@ -136,7 +136,6 @@ function M.wait_until_revive_waiting(fake, players)
       assert.is_not_nil(snap)
       assert.is_not_nil(snap.local_player)
       assert.is_not_nil(snap.local_player.revive)
-      assert.are.equal(#targets, #snap.revive_waiting)
     end
   end)
 end
