@@ -2,7 +2,7 @@
 
 ## 环境与执行记录
 
-- 仓库/分支：`D:\dev\github\se-snake-wt\ticket-31`，`ticket/31`，起点 `5198b9aec8fc45b63a4f49b2997e1b0c9fe685ec`。
+- 仓库/分支：`D:\dev\github\se-snake100-wt\ticket-31`，`ticket/31`，起点 `5198b9aec8fc45b63a4f49b2997e1b0c9fe685ec`。
 - 编辑器实例：`--editor-instance 41060`（`百人贪吃蛇大战`，`map_id = 6b25ec3e50507692e8741006`）。
 - 部署命令（显式传入宿主工作区，不提交本机路径）：
   - `lua tools/cli.lua deploy`：`0 新增, 4 修改, 0 删除, 110 未变`，无删除风险。

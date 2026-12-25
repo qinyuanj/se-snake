@@ -1,6 +1,6 @@
 # 百人贪吃蛇大战的模块架构
 
-状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake/pull/33) 合并提交 `d0a1074`）；客户端视图已在 #57、#58 完成深视图演进与公开接口收口；Spoke 只读镜像已按 [ADR-0005](../adr/0005-spoke-dual-track-and-import-whitelist.md) 升级至上游 `0538aeb`。
+状态：首批路径迁移已按 [ADR-0003](../adr/0003-module-directory-layout.md) 完成（迁移基线为 [PR #33](https://github.com/qinyuanj/se-snake100/pull/33) 合并提交 `d0a1074`）；客户端视图已在 #57、#58 完成深视图演进与公开接口收口；Spoke 只读镜像已按 [ADR-0005](../adr/0005-spoke-dual-track-and-import-whitelist.md) 升级至上游 `0538aeb`。
 
 目录先告诉读者去哪找战场判定、复活商城和榜单，再说明代码怎么运行。借鉴 Skynet 的[薄启动脚本](https://github.com/cloudwu/skynet/blob/master/examples/login/main.lua)和[按职责命名的接入模块](https://github.com/cloudwu/skynet/blob/master/service/gate.lua)。不引入 Actor、邮箱、消息总线或 Skynet 运行环境。`gate` 指本端的 SE 接入和接线，不代表战场规则或玩家数据归接入层所有。
 

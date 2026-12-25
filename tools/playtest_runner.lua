@@ -944,7 +944,7 @@ function M.run(deps, opts, env)
   end
   deps.ensure_dir(evidence_dir)
   local report = {
-    schema = "se-snake.smoke-report/v1",
+    schema = "se-snake100.smoke-report/v1",
     tier = opts.tier or "quick",
     release_check = opts.release_check == true,
     expect_mode = opts.expect_mode,

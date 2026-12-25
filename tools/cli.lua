@@ -69,7 +69,7 @@ local ROOT = repo_root()
 package.path = ROOT .. "/?.lua;" .. ROOT .. "/?/init.lua;" .. package.path
 
 local function usage()
-  local lines = { "用法: lua tools/cli.lua <子命令> [args...]", "", "必须在 se-snake 仓库根运行。子命令：" }
+  local lines = { "用法: lua tools/cli.lua <子命令> [args...]", "", "必须在 se-snake100 仓库根运行。子命令：" }
   for _, c in ipairs(M.commands) do
     lines[#lines + 1] = string.format("  %-15s %s", c.name, c.summary)
   end

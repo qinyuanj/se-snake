@@ -28,6 +28,9 @@ describe("CLI", function()
       local code, out = run_cli(args)
       assert.are.equal(0, code, out)
       assert.matches("用法", out)
+      assert.is_not_nil(out:find("se-snake100", 1, true), "顶层帮助必须提示在 se-snake100 仓库根运行")
+      local stripped = out:gsub("se%-snake100", "")
+      assert.is_nil(stripped:find("se%-snake"), "顶层帮助不得残留旧工程代号")
       local names = {}
       local command_lines = {}
       local in_commands = false

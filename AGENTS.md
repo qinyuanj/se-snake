@@ -1,4 +1,4 @@
-# se-snake
+# se-snake100
 
 蛋仔派对世界版百人贪吃蛇大战地图 Lua 源码。
 
@@ -23,7 +23,7 @@
 
 ### Issue tracker
 
-GitHub Issues on `qinyuanj/se-snake` (via `gh` CLI). See `docs/agents/issue-tracker.md`.
+GitHub Issues on `qinyuanj/se-snake100` (via `gh` CLI). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
