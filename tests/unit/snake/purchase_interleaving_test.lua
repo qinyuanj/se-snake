@@ -798,4 +798,99 @@ describe("购买交错时序", function()
     assert.are.equal("active-2", second_ok.request_id)
     assert.is_true(second_ok.ok)
   end)
+
+  it("同一次阵亡发起的付费复活付款正常生效并更新活跃实体", function()
+    local player = join()
+    local first_waiting = assert(snapshot(player))
+    assert.is_not_nil(first_waiting.local_player.revive)
+    local first_entity_id = first_waiting.local_player.entity_id
+    assert.are.equal(0, first_waiting.local_player.session_revive_count)
+
+    send(player, Message.CHOOSE_REVIVE, "same-death-keep", { mode = Mode.KEEP_REVIVE })
+    assert.are.equal(1, #commodity.prompt_calls)
+    pay(player, goods_raw_id(Mode.KEEP_REVIVE))
+
+    assert.are.equal(1, #fake:outbound(Channel.REVIVE))
+    local receipt, recipient = receipt_at(Channel.REVIVE, 1)
+    assert.are.equal(player, recipient)
+    assert.are.equal("same-death-keep", receipt.request_id)
+    assert.is_true(receipt.ok)
+    assert.are.equal(Mode.KEEP_REVIVE, receipt.mode)
+    assert.are_not.equal(first_entity_id, receipt.entity_id)
+    assert.are.same({}, Host.get_account_errors().purchase)
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local live = assert(snapshot(player))
+    assert.is_nil(live.local_player.revive)
+    assert.are.equal(receipt.entity_id, live.local_player.entity_id)
+    assert.are.equal(1, live.local_player.session_revive_count)
+  end)
+
+  it("旧付款在玩家复活并再次阵亡后到达时识别世代不匹配并保留第二次复活等待", function()
+    local player = join()
+    local first_waiting = assert(snapshot(player))
+    assert.is_not_nil(first_waiting.local_player.revive)
+    local first_entity_id = first_waiting.local_player.entity_id
+    local first_total = first_waiting.local_player.revive.total_ticks
+
+    -- 第一次阵亡发起付费复活但不立即完成付款。
+    send(player, Message.CHOOSE_REVIVE, "stale-death-keep", { mode = Mode.KEEP_REVIVE })
+    assert.are.equal(1, #commodity.prompt_calls)
+
+    -- 推进至免费复活倒计时归零自动复活，获得新世代蛇体（仍在 15 秒宽限期内）。
+    for _ = 1, 50 do
+      fake:advance_time(SNAPSHOT_STEP_S)
+      local current = snapshot(player)
+      if current ~= nil and current.local_player ~= nil and current.local_player.revive == nil then
+        break
+      end
+    end
+    local live = assert(snapshot(player))
+    assert.is_nil(live.local_player.revive)
+    assert.are.equal(1, live.local_player.session_revive_count)
+    local second_entity_id = live.local_player.entity_id
+    assert.are_not.equal(first_entity_id, second_entity_id)
+
+    -- 再次阵亡进入第二次 ReviveWaiting，旧蛇实体已切换为第二世代。
+    local second_waiting = waiting(player)
+    assert.is_not_nil(second_waiting.local_player.revive)
+    assert.are.equal(second_entity_id, second_waiting.local_player.entity_id)
+    assert.are.equal(1, second_waiting.local_player.session_revive_count)
+    local second_total = second_waiting.local_player.revive.total_ticks
+    assert.is_true(second_total > first_total)
+    assert.is_true(second_waiting.local_player.revive.remaining_ticks > 0)
+
+    -- 第一次阵亡的旧付款迟到完成：宿主必须识别死亡世代不匹配并进入人工复核。
+    pay(player, goods_raw_id(Mode.KEEP_REVIVE))
+    review("post_charge_invalid", "stale-death-keep", Reason.INVALID_STATE)
+    assert.are.equal(1, #fake:outbound(Channel.REVIVE))
+    local stale_receipt = receipt_at(Channel.REVIVE, 1)
+    assert.are.equal("stale-death-keep", stale_receipt.request_id)
+    assert.is_false(stale_receipt.ok)
+    assert.are.equal(Reason.INVALID_STATE, stale_receipt.reason)
+
+    -- 第二次 ReviveWaiting 不受影响，仍保持等待态且后续可正常完成新付费复活。
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local after_stale = assert(snapshot(player))
+    assert.is_not_nil(after_stale.local_player.revive)
+    assert.are.equal(second_entity_id, after_stale.local_player.entity_id)
+    assert.are.equal(1, after_stale.local_player.session_revive_count)
+    assert.are.equal(second_total, after_stale.local_player.revive.total_ticks)
+    assert.is_true(after_stale.local_player.revive.remaining_ticks > 0)
+
+    send(player, Message.CHOOSE_REVIVE, "second-death-paradise", { mode = Mode.PARADISE_COIN })
+    assert.are.equal(2, #commodity.prompt_calls)
+    pay(player, goods_raw_id(Mode.PARADISE_COIN))
+    assert.are.equal(2, #fake:outbound(Channel.REVIVE))
+    local second_receipt = receipt_at(Channel.REVIVE, 2)
+    assert.are.equal("second-death-paradise", second_receipt.request_id)
+    assert.is_true(second_receipt.ok)
+    assert.are_not.equal(second_entity_id, second_receipt.entity_id)
+
+    fake:advance_time(SNAPSHOT_STEP_S)
+    local revived_again = assert(snapshot(player))
+    assert.is_nil(revived_again.local_player.revive)
+    assert.are.equal(second_receipt.entity_id, revived_again.local_player.entity_id)
+    assert.are.equal(2, revived_again.local_player.session_revive_count)
+  end)
 end)
