@@ -103,10 +103,6 @@ function Resolve-ScopeRouting {
   if ([string]::IsNullOrWhiteSpace($prNumber) -or $prNumber -notmatch "^\d+$" -or [string]::IsNullOrWhiteSpace($repo)) {
     return New-T3Text "缺少合法的 PR 编号或仓库名（Fail-Closed 兜底 T3）"
   }
-  $luaBin = Find-Lua54
-  if ($null -eq $luaBin) {
-    return New-T3Text "Lua 5.4 不可用，Fail-Closed 兜底 T3 全量"
-  }
 
   $metaRes = Invoke-External -Exe "gh" -CmdArgs @("api", "repos/$repo/pulls/$prNumber") -WorkDir $script:WorkDir -Tag "pr-meta"
   if ($metaRes.code -ne 0) {
@@ -180,6 +176,10 @@ function Resolve-ScopeRouting {
     }
   }
 
+  $luaBin = Find-Lua54
+  if ($null -eq $luaBin) {
+    return New-T3Text "Lua 5.4 不可用，Fail-Closed 兜底 T3 全量"
+  }
   $nulFile = Join-Path $script:WorkDir "changed-files.nul"
   $candOut = Join-Path $script:WorkDir "candidate.out"
   [System.IO.File]::WriteAllText($nulFile, ($paths -join [string][char]0), [System.Text.UTF8Encoding]::new($false))

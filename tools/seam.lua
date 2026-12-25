@@ -358,7 +358,12 @@ local function version_ok(exe)
   return code == 0 and has_output(out)
 end
 
+local which_cache = {}
+
 function M.which(name)
+  local cache_key = tostring(name) .. "\0" .. (os.getenv("PATH") or "")
+  local cached = which_cache[cache_key]
+  if cached ~= nil and M.exists(cached) then return cached end
   local names
   if name:match("%.[%a]+$") then
     names = { name }
@@ -366,7 +371,10 @@ function M.which(name)
     names = { name .. ".exe", name .. ".bat" }
   end
   for _, exe in ipairs(M.find_on_path(names, nil, M.exists)) do
-    if version_ok(exe) then return exe end
+    if version_ok(exe) then
+      which_cache[cache_key] = exe
+      return exe
+    end
   end
   return nil
 end
@@ -440,7 +448,7 @@ local function needs_call(cmd)
   return not cmd:match("%.[%w]+$")
 end
 
-function M.spawn_bg(spec)
+local function prepare_bg_handle(spec)
   assert(type(spec) == "table", "spawn_bg 需要一个 table 参数")
   local argv = spec.argv
   assert(type(argv) == "table" and #argv > 0, "spawn_bg.argv 必须是非空字符串数组")
@@ -484,52 +492,117 @@ function M.spawn_bg(spec)
   local file = assert(io.open(handle.cmd, "wb"), handle.cmd .. " 建不出来")
   file:write(table.concat(lines, "\r\n") .. "\r\n")
   file:close()
+  return handle, base
+end
 
-  -- 隐藏窗口启动器记录 cmd 子进程 PID，供超时整树终止；无 Start-Process 与可见窗口。
+local function ps_single_quote(s)
+  return "'" .. tostring(s):gsub("'", "''") .. "'"
+end
+
+-- 批量启动后台子进程：单个短命 PowerShell 启动器一次性发射全部 cmd，记录 PID 后立即退出，
+-- 避免多路分片串行冷启动多个常驻 PowerShell。
+function M.spawn_bg_batch(specs)
+  assert(type(specs) == "table", "spawn_bg_batch 需要一个 spec 数组")
+  if #specs == 0 then return {} end
+
+  local handles = {}
+  local first_base = nil
+  local ok_prep, prep_err = pcall(function()
+    for i = 1, #specs do
+      local h, base = prepare_bg_handle(specs[i])
+      handles[i] = h
+      if not first_base then first_base = base end
+    end
+  end)
+  if not ok_prep then
+    for i = 1, #handles do rmrf(handles[i].dir) end
+    error(prep_err, 0)
+  end
+
   local exe = powershell_exe()
-  local started_ok
   if exe then
-    local ps_path = dir .. "/launch.ps1"
-    local ps_body = table.concat({
-      "param([string]$CmdFile, [string]$PidFile)",
-      "$psi = New-Object System.Diagnostics.ProcessStartInfo",
-      "$psi.FileName = $env:ComSpec",
-      "if (-not $psi.FileName) { $psi.FileName = 'cmd.exe' }",
-      "$psi.Arguments = '/d /c \"' + $CmdFile + '\"'",
-      "$psi.UseShellExecute = $false",
-      "$psi.CreateNoWindow = $true",
-      "$p = [System.Diagnostics.Process]::Start($psi)",
-      "[System.IO.File]::WriteAllText($PidFile, [string]$p.Id)",
-      "$p.WaitForExit()",
-      "",
-    }, "\n")
-    local ok_w, err_w = M.write_file(ps_path, ps_body)
-    assert(ok_w, "写 spawn_bg 启动脚本失败: " .. tostring(err_w))
-    local _, _, lcode = os.execute("@start /B " .. quote("") .. " " .. quote(exe)
+    dir_counter = dir_counter + 1
+    local ps_path = string.format("%s/seam-launch-batch-%d-%06d.ps1", first_base, os.time(), dir_counter)
+    local ps_lines = {
+      "$comspec = $env:ComSpec",
+      "if (-not $comspec) { $comspec = 'cmd.exe' }",
+    }
+    for i = 1, #handles do
+      local h = handles[i]
+      local cmd_win = M.normalize(h.cmd):gsub("/", BACKSLASH)
+      local pid_win = M.normalize(h.pid_file):gsub("/", BACKSLASH)
+      ps_lines[#ps_lines + 1] = "$psi = [System.Diagnostics.ProcessStartInfo]::new()"
+      ps_lines[#ps_lines + 1] = "$psi.FileName = $comspec"
+      ps_lines[#ps_lines + 1] = "$psi.Arguments = '/d /c \"' + " .. ps_single_quote(cmd_win) .. " + '\"'"
+      ps_lines[#ps_lines + 1] = "$psi.UseShellExecute = $false"
+      ps_lines[#ps_lines + 1] = "$psi.CreateNoWindow = $true"
+      ps_lines[#ps_lines + 1] = "$p = [System.Diagnostics.Process]::Start($psi)"
+      ps_lines[#ps_lines + 1] = "[System.IO.File]::WriteAllText(" .. ps_single_quote(pid_win) .. ", [string]$p.Id)"
+      ps_lines[#ps_lines + 1] = "$p.Dispose()"
+    end
+    local ok_w, err_w = M.write_file(ps_path, table.concat(ps_lines, "\n") .. "\n")
+    if not ok_w then
+      for i = 1, #handles do rmrf(handles[i].dir) end
+      error("写 spawn_bg_batch 启动脚本失败: " .. tostring(err_w), 0)
+    end
+    -- 重定向到 nul 防止子进程继承外层管道句柄导致 capture 阻塞。
+    local _, _, lcode = os.execute("@" .. quote(exe)
       .. " -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "
-      .. quote(ps_path) .. " " .. quote(handle.cmd) .. " " .. quote(handle.pid_file) .. " > nul 2>&1")
-    started_ok = (lcode == 0)
+      .. quote(ps_path) .. " > nul 2>&1")
+    M.remove(ps_path)
+    if lcode ~= 0 then
+      local details = {}
+      for i = 1, #handles do
+        details[#details + 1] = handles[i].cmd .. "\n" .. (M.read_file(handles[i].out) or "")
+        rmrf(handles[i].dir)
+      end
+      error(string.format("seam.spawn_bg: 子进程启动失败（退出码 %s）: %s",
+        tostring(lcode), table.concat(details, "\n")), 0)
+    end
   else
-    local _, _, code = os.execute("@start /B " .. quote("") .. " cmd /c " .. quote(handle.cmd) .. " > nul 2>&1")
-    started_ok = (code == 0)
+    for i = 1, #handles do
+      local h = handles[i]
+      local _, _, code = os.execute("@start /B " .. quote("") .. " cmd /c " .. quote(h.cmd) .. " > nul 2>&1")
+      if code ~= 0 then
+        local output = M.read_file(h.out) or ""
+        for j = 1, #handles do rmrf(handles[j].dir) end
+        error(string.format("seam.spawn_bg: 子进程启动失败: %s\n%s", h.cmd, output), 0)
+      end
+    end
   end
-  if not started_ok then
-    local output = M.read_file(handle.out) or ""
-    rmrf(dir)
-    error(string.format("seam.spawn_bg: 子进程启动失败: %s\n%s", handle.cmd, output), 0)
-  end
+
   local BG_LAUNCH_POLL_MAX_ATTEMPTS = 2000
   local BG_LAUNCH_POLL_INTERVAL_MS = 25
   local BG_LAUNCH_TIMEOUT_MS = BG_LAUNCH_POLL_MAX_ATTEMPTS * BG_LAUNCH_POLL_INTERVAL_MS
   -- start 找不到目标时退出码仍是 0（静默什么都不做），所以还要求证据：子进程一启动就建 out.log
-  -- （重定向在命令跑之前就建好）。窗口给到 10 秒：8 路同起、叠上杀软扫描时，
-  -- 进程真正起来可能要几秒，宁可多等也别误判成没起来。
+  -- （重定向在命令跑之前就建好）。窗口给到 50 秒：多路同起、叠上杀软扫描时宁可多等也别误判成没起来。
+  local started = {}
+  local ready_count = 0
   for _ = 1, BG_LAUNCH_POLL_MAX_ATTEMPTS do
-    if M.exists(handle.out) or M.exists(handle.done) then return handle end
+    for i = 1, #handles do
+      if not started[i] then
+        local h = handles[i]
+        if M.exists(h.out) or M.exists(h.done) then
+          started[i] = true
+          ready_count = ready_count + 1
+        end
+      end
+    end
+    if ready_count == #handles then return handles end
     M.sleep(BG_LAUNCH_POLL_INTERVAL_MS)
   end
-  error(string.format("seam.spawn_bg: start 之后 %g 秒内没有生成 %s，子进程没起来：%s",
-    BG_LAUNCH_TIMEOUT_MS / 1000, handle.out, handle.cmd), 0)
+  for i = 1, #handles do
+    if not started[i] then
+      local h = handles[i]
+      error(string.format("seam.spawn_bg: start 之后 %g 秒内没有生成 %s，子进程没起来：%s",
+        BG_LAUNCH_TIMEOUT_MS / 1000, h.out, h.cmd), 0)
+    end
+  end
+  return handles
+end
+
+function M.spawn_bg(spec)
+  return M.spawn_bg_batch({ spec })[1]
 end
 
 function M.bg_done(handle)
