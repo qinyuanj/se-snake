@@ -1,6 +1,7 @@
 local FakeHost = require("tests.support.fake_host")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local Spoke = require("common.packages.spoke.api")
 local ClientApp = require("client.gate.api")
 local ServerApp = require("server.gate.api")
 
@@ -303,6 +304,217 @@ describe("client.gate Bootstrap 消息通道", function()
     assert.are.same({ "进房开始", "进房结束", "快照开始", "快照结束" }, trace)
     fake:advance_frame(1 / 60)
     assert.are.same({ "进房开始", "进房结束", "快照开始", "快照结束", "事件" }, trace)
+  end)
+
+  it("只读投影先于监听通知更新，同消息多监听保持 Spoke.batch 批处理且拒绝重复快照", function()
+    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+
+    local first_state = Spoke.State.new(0)
+    local second_state = Spoke.State.new(0)
+    local effect_runs = 0
+    local observed_pairs = {}
+    local BatchProbe = Spoke.Epoch.extend("BatchProbe", {
+      init = function(_, builder)
+        builder:call(Spoke.Effect.new("probe_pair", function(effect)
+          effect_runs = effect_runs + 1
+          observed_pairs[#observed_pairs + 1] = { effect:d(first_state), effect:d(second_state) }
+        end))
+      end,
+    })
+    local probe_tree = Spoke.SpokeTree.spawn(BatchProbe.new())
+
+    local observed_ticks = {}
+    ClientApp.Bootstrap.on_message(function(message)
+      observed_ticks[#observed_ticks + 1] = ClientApp.Bootstrap.view().latest_tick
+      first_state:set(message.seq)
+    end)
+    ClientApp.Bootstrap.on_message(function(message)
+      observed_ticks[#observed_ticks + 1] = ClientApp.Bootstrap.view().latest_tick
+      second_state:set(message.seq * 10)
+    end)
+
+    assert.are.equal(1, effect_runs)
+
+    local snapshot_remote = fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent
+    snapshot_remote:Fire(assert(Protocol.encode(snapshot_message(10, 300))))
+    assert.are.same({ 300, 300 }, observed_ticks, "监听器触发时只读投影应已更新为最新拍号")
+    assert.are.equal(2, effect_runs, "同一消息的多个监听器应在同一 Spoke.batch 批处理内合并刷新一次")
+    assert.are.same({ 10, 100 }, observed_pairs[2])
+
+    -- 相同 seq 的重复快照必须被拒绝：既不更新投影也不通知监听器。
+    snapshot_remote:Fire(assert(Protocol.encode(snapshot_message(10, 330))))
+    assert.are.equal(300, ClientApp.Bootstrap.view().latest_tick)
+    assert.are.same({ 300, 300 }, observed_ticks)
+    assert.are.equal(2, effect_runs)
+
+    probe_tree:dispose()
+  end)
+
+  it("回执合并组先更新面板再通知监听，监听内重入消息延后至下一轮且销毁后零分发", function()
+    local root = { kind = "EUIRootNode" }
+    local nodes_by_name = {}
+    fake.services.Players = {
+      LocalPlayer = {
+        UserId = "acc-1",
+        PlayerGui = {
+          EuiManager = {
+            GetRootNode = function() return root end,
+            GetDeviceResolution = function() return { x = 1280, y = 720 } end,
+          },
+        },
+      },
+    }
+    local prev_world = _G.World
+    local prev_vector2 = _G.Vector2
+    _G.World = {
+      CreateUnit = function(_, unit_type, values)
+        local click_handlers = {}
+        local node = {
+          unit_type = unit_type,
+          Name = values.Name,
+          Parent = values.Parent,
+          Text = values.Text,
+          Visible = values.Visible,
+          Position = values.Position,
+          Size = values.Size,
+          OnClicked = {
+            Connect = function(_, callback)
+              click_handlers[#click_handlers + 1] = callback
+              return { Disconnect = function() end }
+            end,
+          },
+          OnValueChanged = { Connect = function() return { Disconnect = function() end } end },
+          RemoveFromParent = function() end,
+          Destroy = function() end,
+          fire_click = function()
+            for i = 1, #click_handlers do
+              click_handlers[i]()
+            end
+          end,
+        }
+        if values.Name ~= nil then
+          nodes_by_name[values.Name] = node
+        end
+        return node
+      end,
+    }
+    _G.Vector2 = { New = function(x, y) return { x = x, y = y } end }
+
+    local ok, err = pcall(function()
+      assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1" }))
+      local panel = assert(ClientApp.Bootstrap.create_revive_panel())
+
+      local sent_requests = {}
+      fake:remote(Protocol.CHANNELS.COMMAND).OnServerEvent:Connect(function(_, payload)
+        sent_requests[#sent_requests + 1] = assert(Protocol.decode(payload))
+      end)
+
+      local waiting_snapshot = Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, 1, {
+        tick = 100,
+        snakes = {},
+        pickups = {},
+        placed = {},
+        projectiles = {},
+        effects = {},
+        local_player = {
+          entity_id = 7,
+          account_id = "acc-1",
+          gold_beans = 20,
+          paradise_coins = 100,
+          lifetime_revive_count = 0,
+          session_revive_count = 0,
+          upgrades = { SNAKE_BODY = 0, SPEED = 0, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 },
+          shop = {
+            SNAKE_BODY = { level = 0, max_level = 99, price_gold_beans = 10, at_max_level = false },
+            SPEED = { level = 0, max_level = 10, price_gold_beans = 5, at_max_level = false },
+            SIZE = { level = 0, max_level = 10, price_gold_beans = 5, at_max_level = false },
+            MAGNET = { level = 0, max_level = 10, price_gold_beans = 5, at_max_level = false },
+            REVIVE_TIME_CARD = { level = 0, max_level = 12, price_gold_beans = 5, at_max_level = false },
+          },
+          revive = {
+            death_x_m = 0,
+            death_y_m = 0,
+            remaining_ticks = 180,
+            total_ticks = 240,
+            available_modes = {
+              Protocol.REVIVE_MODES.FREE,
+              Protocol.REVIVE_MODES.PARADISE_COIN,
+              Protocol.REVIVE_MODES.KEEP_REVIVE,
+            },
+          },
+        },
+      })
+      fake:remote(Protocol.CHANNELS.SNAPSHOT).OnClientEvent:Fire(assert(Protocol.encode(waiting_snapshot)))
+      panel:Update(ClientApp.Bootstrap.view())
+      assert.is_true(panel:view().visible)
+      assert.are.equal("6.0s", panel:view().countdown_text)
+
+      assert(nodes_by_name.revive_shop_REVIVE_TIME_CARD_button).fire_click()
+      assert(nodes_by_name.revive_mode_keep_revive_button).fire_click()
+      assert.are.equal(2, #sent_requests)
+      local buy_req = sent_requests[1]
+      local revive_req = sent_requests[2]
+      assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, buy_req.type)
+      assert.are.equal(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, revive_req.type)
+
+      local shop_wire = assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, 1, {
+        request_id = buy_req.request_id,
+        entity_id = 7,
+        account_id = "acc-1",
+        product = Protocol.UPGRADES.REVIVE_TIME_CARD,
+        ok = true,
+        level = 1,
+        max_level = 12,
+        cost = 5,
+        currency = Protocol.CURRENCIES.GOLD_BEANS,
+        balance = 15,
+        revive_remaining_ticks = 30,
+      })))
+      local revive_wire = assert(Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.REVIVE_RESULT, 1, {
+        request_id = revive_req.request_id,
+        entity_id = 7,
+        account_id = "acc-1",
+        mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
+        ok = true,
+      })))
+
+      local trace = {}
+      local revive_remote = fake:remote(Protocol.CHANNELS.REVIVE).OnClientEvent
+      ClientApp.Bootstrap.on_message(function(message)
+        if message.type == Protocol.MESSAGE_TYPES.PURCHASE_RESULT then
+          trace[#trace + 1] = "监听1:商店:" .. panel:view().countdown_text
+          -- 在商店回执监听内重入复活回执，应排入队列延后至下一轮消费，不得打断当前监听序列。
+          revive_remote:Fire(revive_wire)
+        elseif message.type == Protocol.MESSAGE_TYPES.REVIVE_RESULT then
+          trace[#trace + 1] = "监听1:复活:" .. tostring(panel:view().visible)
+        end
+      end)
+      ClientApp.Bootstrap.on_message(function(message)
+        if message.type == Protocol.MESSAGE_TYPES.PURCHASE_RESULT then
+          trace[#trace + 1] = "监听2:商店:" .. tostring(panel:view().visible)
+        elseif message.type == Protocol.MESSAGE_TYPES.REVIVE_RESULT then
+          trace[#trace + 1] = "监听2:复活:" .. tostring(panel:view().visible)
+        end
+      end)
+
+      fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Fire(shop_wire)
+      assert.are.same({ "监听1:商店:1.0s", "监听2:商店:true" }, trace)
+      assert.is_true(panel:view().visible, "重入的复活回执在当前轮不应插队执行")
+
+      fake:advance_frame(1 / 60)
+      assert.are.same({ "监听1:商店:1.0s", "监听2:商店:true", "监听1:复活:false", "监听2:复活:false" }, trace)
+      assert.is_false(panel:view().visible)
+
+      assert.is_true(ClientApp.Bootstrap.dispose())
+      fake:remote(Protocol.CHANNELS.SHOP).OnClientEvent:Fire(shop_wire)
+      revive_remote:Fire(revive_wire)
+      fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Fire(assert(Protocol.encode(event_message(2))))
+      assert.are.equal(4, #trace, "销毁后各下行通道均不得继续分发")
+    end)
+
+    _G.World = prev_world
+    _G.Vector2 = prev_vector2
+    assert.is_true(ok, err)
   end)
 
   it("零脏帧稳态堆增长不超过半 KB", function()
