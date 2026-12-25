@@ -1637,6 +1637,22 @@ describe("repo mechanical contracts", function()
     local accounts = require("server.arena.accounts")
     assert.is_nil(accounts.from_permanent_upgrades)
     assert.is_nil(accounts.set_permanent_levels)
+    local absorption = require("server.arena.absorption")
+    for _, removed in ipairs({
+      "can_absorb",
+      "effective_radius_m",
+      "is_in_forward_semicircle",
+      "attraction_speed_mps",
+      "advance_absorbed_pickup",
+    }) do
+      assert.is_nil(absorption[removed], removed)
+    end
+    local absorption_exports = {}
+    for key in pairs(absorption) do
+      absorption_exports[#absorption_exports + 1] = key
+    end
+    table.sort(absorption_exports)
+    assert.are.same({ "step" }, absorption_exports)
     local ai_exports = {}
     for key in pairs(require("server.arena.npc_ai")) do
       ai_exports[#ai_exports + 1] = key
