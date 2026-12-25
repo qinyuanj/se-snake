@@ -38,47 +38,55 @@ function M.scan(src)
   end
 
   while i <= n do
+    local next_i = src:find("[-\"'%[]", i)
+    if not next_i then break end
+    i = next_i
     local b = src:byte(i)
-    if b == BYTE_DASH and i < n and src:byte(i + 1) == BYTE_DASH then
-      flush(i - 1)
-      local eq = src:match("^%-%-%[(=*)%[", i)
-      local e
-      local is_block = eq ~= nil
-      if is_block then
-        local close = "]" .. eq .. "]"
-        local _, found = src:find(close, i + 4 + #eq, true)
-        if not found then unclosed = true end
-        e = found or n
+    if b == BYTE_DASH then
+      if i < n and src:byte(i + 1) == BYTE_DASH then
+        flush(i - 1)
+        local eq = src:match("^%-%-%[(=*)%[", i)
+        local e
+        local is_block = eq ~= nil
+        if is_block then
+          local close = "]" .. eq .. "]"
+          local _, found = src:find(close, i + 4 + #eq, true)
+          if not found then unclosed = true end
+          e = found or n
+        else
+          local nl = src:find("\n", i, true)
+          e = nl and (nl - 1) or n
+        end
+        local raw = src:sub(i, e)
+        local start_line = line
+        local end_line = line + count_newlines(src, i, e)
+        local body = is_block and raw:gsub("^%-%-%[=*%[", ""):gsub("%]=*%]$", "") or raw
+        comments[#comments + 1] = {
+          line = start_line, endLine = end_line, block = is_block, raw = raw, text = body,
+        }
+        line = end_line
+        local masked = raw:gsub("[^\n]", " ")
+        both[#both + 1] = masked
+        no_comments[#no_comments + 1] = masked
+        i = e + 1
+        plain = i
       else
-        local nl = src:find("\n", i, true)
-        e = nl and (nl - 1) or n
+        i = i + 1
       end
-      local raw = src:sub(i, e)
-      local start_line = line
-      local end_line = line + count_newlines(src, i, e)
-      local body = is_block and raw:gsub("^%-%-%[=*%[", ""):gsub("%]=*%]$", "") or raw
-      comments[#comments + 1] = {
-        line = start_line, endLine = end_line, block = is_block, raw = raw, text = body,
-      }
-      line = end_line
-      local masked = raw:gsub("[^\n]", " ")
-      both[#both + 1] = masked
-      no_comments[#no_comments + 1] = masked
-      i = e + 1
-      plain = i
     elseif b == BYTE_DQUOTE or b == BYTE_SQUOTE then
       flush(i - 1)
       local j = i + 1
       local closed = false
+      local pat = (b == BYTE_DQUOTE) and '["\\]' or "['\\]"
       while j <= n do
-        local sb = src:byte(j)
-        if sb == BYTE_BACKSLASH then
-          j = j + 2
-        elseif sb == b then
+        local str_hit = src:find(pat, j)
+        if not str_hit then break end
+        if src:byte(str_hit) == BYTE_BACKSLASH then
+          j = str_hit + 2
+        else
+          j = str_hit
           closed = true
           break
-        else
-          j = j + 1
         end
       end
       if closed then
@@ -112,8 +120,6 @@ function M.scan(src)
       else
         i = i + 1
       end
-    else
-      i = i + 1
     end
   end
   flush(n)

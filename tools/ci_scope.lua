@@ -111,6 +111,11 @@ end
 
 local LOADERS = { require = true, dofile = true, loadfile = true }
 local CODE_LOADERS = { load = true, loadstring = true }
+local INTERESTING_WORDS = {
+  require = true, dofile = true, loadfile = true,
+  load = true, loadstring = true,
+  _G = true, _ENV = true,
+}
 -- 这些工具链依赖由 CI 工具链安装，不是仓库内模块；同名仓库文件仍优先解析。
 local EXTERNAL_MODULES = {
   lfs = true, dkjson = true, luacheck = true, ["luacheck.config"] = true,
@@ -159,9 +164,8 @@ local function scan_direct_deps(root, rel_file, src, depth)
     while true do
       local a, b, name = code:find("local%s+([%a_][%w_]*)%s*=%s*" .. lname .. "%f[^%w_]", init)
       if not a then break end
-      local rest = no_comments:sub(b + 1)
-      local first_tok = rest:match("^[ \t]*(%S)")
-      if first_tok ~= "(" and first_tok ~= "'" and first_tok ~= '"' and rest:sub(1, 2):match("^%s*%[") == nil then
+      local first_tok = no_comments:match("^[ \t]*(%S)", b + 1)
+      if first_tok ~= "(" and first_tok ~= "'" and first_tok ~= '"' and no_comments:find("^[ \t]*%[", b + 1) == nil then
         aliases[name] = lname
         shadowed[name] = true
         local _, name_last = code:find("local%s+" .. name, a)
@@ -241,25 +245,27 @@ local function scan_direct_deps(root, rel_file, src, depth)
     local first, last, word = code:find("([%a_][%w_]*)", pos)
     if not first then break end
     pos = last + 1
-    local is_member = is_member_access(code, first)
-    if not is_member and aliases[word] and not alias_name_pos[first] then
-      classify_call(aliases[word], word, last)
-    elseif not is_member and (word == "_G" or word == "_ENV") then
-      local p = skip_lua_space(no_comments, last + 1)
-      local ch = no_comments:sub(p, p)
-      if ch == "." then
-        local member = code:match("^%.%s*([%a_][%w_]*)", p)
-        if LOADERS[member] then mark_uncertain("间接访问加载器: " .. word .. "." .. member) end
-      elseif ch == "[" then
-        local key = read_static_string_literal(src, skip_lua_space(no_comments, p + 1))
-        if key == nil or LOADERS[key] then mark_uncertain("动态索引 _G/_ENV 加载器") end
-      else
-        mark_uncertain("环境表作为值传递: " .. word)
+    if INTERESTING_WORDS[word] or aliases[word] then
+      local is_member = is_member_access(code, first)
+      if not is_member and aliases[word] and not alias_name_pos[first] then
+        classify_call(aliases[word], word, last)
+      elseif not is_member and (word == "_G" or word == "_ENV") then
+        local p = skip_lua_space(no_comments, last + 1)
+        local ch = no_comments:sub(p, p)
+        if ch == "." then
+          local member = code:match("^%.%s*([%a_][%w_]*)", p)
+          if LOADERS[member] then mark_uncertain("间接访问加载器: " .. word .. "." .. member) end
+        elseif ch == "[" then
+          local key = read_static_string_literal(src, skip_lua_space(no_comments, p + 1))
+          if key == nil or LOADERS[key] then mark_uncertain("动态索引 _G/_ENV 加载器") end
+        else
+          mark_uncertain("环境表作为值传递: " .. word)
+        end
+      elseif not is_member and LOADERS[word] and not shadowed[word] and not alias_rhs_pos[first] then
+        classify_call(word, word, last)
+      elseif not is_member and CODE_LOADERS[word] and not shadowed[word] then
+        classify_call(word, word, last)
       end
-    elseif not is_member and LOADERS[word] and not shadowed[word] and not alias_rhs_pos[first] then
-      classify_call(word, word, last)
-    elseif not is_member and CODE_LOADERS[word] and not shadowed[word] then
-      classify_call(word, word, last)
     end
   end
   return { deps = deps, uncertain = uncertain, reason = reason }
@@ -357,7 +363,7 @@ function M.filter_files(files, scope, opts)
     for i, f in ipairs(files) do copy[i] = f end
     return copy
   end
-  local graph = M.new_graph((opts and opts.root) or ".")
+  local graph = (opts and opts.graph) or M.new_graph((opts and opts.root) or ".")
   local out = {}
   for _, file in ipairs(files) do
     local c = graph.closure(file)
