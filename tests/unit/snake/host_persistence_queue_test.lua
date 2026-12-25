@@ -1572,19 +1572,15 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       spawn_board_player(fake, player)
     end
     wait_until_revive_waiting(fake, players)
-    local remaining_ticks = 0
-    for _, player in ipairs(players) do
-      local waiting = latest_snapshot_for(fake, player).local_player.revive
-      remaining_ticks = math.max(remaining_ticks, waiting.remaining_ticks)
-    end
-    fake:advance_time(remaining_ticks * FIXED_STEP_S)
     assert.is_true(ServerApp.Host.refresh_leaderboard(KILLS_BOARD))
 
     local function revive(index)
-      send_command_as(fake, players[index], Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
-        request_id = "board-revive",
-        mode = Protocol.REVIVE_MODES.FREE,
+      local player = players[index]
+      send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
+        request_id = "board-revive-" .. tostring(index),
+        mode = Protocol.REVIVE_MODES.PARADISE_COIN,
       }))
+      fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     end
     local read_start = count_store_calls(store, "GetSortedAsync")
     local meta_start = count_store_calls(account_store, "GetAsync", LEADERBOARD_META_KEY)
@@ -1770,6 +1766,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     end
     buy(3, "original-size")
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     commodity.on_prompt = function()
       coroutine.yield()
       error("failed prompt")
@@ -1778,6 +1775,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert(coroutine.resume(prompt_a, 4, "failed-a"))
     assert.are.equal("suspended", coroutine.status(prompt_a))
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     local prompt_b = coroutine.create(buy)
     assert(coroutine.resume(prompt_b, 5, "failed-b"))
     assert.are.equal("suspended", coroutine.status(prompt_b))
@@ -1805,6 +1803,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal(writes, count_store_calls(account_store, "UpdateAsync", "acc-1"))
     assert.are.equal(4, #fake:outbound(Protocol.CHANNELS.SHOP))
     assert.is_false(has_purchase_error("unexpected_completion"))
+    wait_until_revive_waiting(fake, player)
     buy(6, "after-failed-chain")
     assert.are.equal(4, #commodity.prompt_calls)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
@@ -1838,6 +1837,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal("reentrant-timeout", receipt.request_id)
     assert.are.equal(Protocol.REJECTION_REASONS.PURCHASE_TIMEOUT, receipt.reason)
     assert.is_false(receipt.ok)
+    wait_until_revive_waiting(fake, player)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
       request_id = "reentrant-next", product = Protocol.UPGRADES.SPEED,
     }))
@@ -1859,6 +1859,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     end
     buy(3, "body-before-queue-fault", Protocol.UPGRADES.SNAKE_BODY)
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     buy(4, "queued-fault", Protocol.UPGRADES.SPEED)
     assert.are.equal(2, #commodity.prompt_calls)
     local update_async = account_store.UpdateAsync
@@ -1890,6 +1891,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SPEED)
 
+    wait_until_revive_waiting(fake, player)
     buy(5, "after-queue-fault", Protocol.UPGRADES.SIZE)
     assert.are.equal(3, #commodity.prompt_calls)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
@@ -1904,9 +1906,6 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     }))
     local remaining = latest_snapshot_for(fake, player).local_player.revive.remaining_ticks
     fake:advance_time(remaining * FIXED_STEP_S)
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "free-before-payment", mode = Protocol.REVIVE_MODES.FREE,
-    }))
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
     wait_until_revive_waiting(fake, player)
@@ -1931,8 +1930,10 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     end
     buy(3, "keep-body", Protocol.UPGRADES.SNAKE_BODY)
     fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    wait_until_revive_waiting(fake, player)
     buy(4, "keep-card", Protocol.UPGRADES.REVIVE_TIME_CARD)
     fake:advance_time(commodity.prompt_calls[2].show_time + 6)
+    wait_until_revive_waiting(fake, player)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 5, {
       request_id = "keep-first", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
     }))
@@ -1946,7 +1947,8 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     local record = account_store.data["acc-1"]
     assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
     assert.are.equal(0, record.permanent_levels.REVIVE_TIME_CARD)
-    assert.are.equal(3, record.lifetime_revive_count)
+    -- 初始 2 + 两次等待超时期间自动免费复活 2 + 本次保级复活 1 = 5。
+    assert.are.equal(5, record.lifetime_revive_count)
     assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
     local review_count = 0
     for _, entry in ipairs(ServerApp.Host.get_account_errors().purchase) do
@@ -1970,6 +1972,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "late-body", product = Protocol.UPGRADES.SNAKE_BODY,
     }))
     fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    wait_until_revive_waiting(fake, player)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
       request_id = "active-speed", product = Protocol.UPGRADES.SPEED,
     }))
@@ -1992,9 +1995,6 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     }))
     local remaining = latest_snapshot_for(fake, player).local_player.revive.remaining_ticks
     fake:advance_time(remaining * FIXED_STEP_S)
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "free-first", mode = Protocol.REVIVE_MODES.FREE,
-    }))
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
     fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
@@ -2037,7 +2037,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
 
   it("平台预检阻止存活中付费复活与满级永久强化", function()
     local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
-    account_store.data["acc-1"].permanent_levels.SNAKE_BODY = 20
+    account_store.data["acc-1"].permanent_levels.SNAKE_BODY = 99
     assert.is_true(ServerApp.Host.load_account(player))
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
       request_id = "platform-max-level", product = Protocol.UPGRADES.SNAKE_BODY,
@@ -2047,9 +2047,6 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal(Protocol.REJECTION_REASONS.MAX_LEVEL, max_level_result.reason)
     local remaining = latest_snapshot_for(fake, player).local_player.revive.remaining_ticks
     fake:advance_time(remaining * FIXED_STEP_S)
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "platform-free", mode = Protocol.REVIVE_MODES.FREE,
-    }))
     fake:advance_time(SNAPSHOT_STEP_S)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 5, {
       request_id = "platform-alive", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,

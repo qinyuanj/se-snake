@@ -482,13 +482,6 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     for _ = 1, waiting_entry.remaining_ticks do
       sim:step()
     end
-    local ready_tick = sim:snapshot().tick
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      chooseReviveMessage(3, "free-r1"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
 
     local snap = sim:snapshot()
     assert.are.equal(2, #snap.snakes)

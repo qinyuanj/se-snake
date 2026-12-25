@@ -1,4 +1,4 @@
--- 复活等待与复活商城自测：真实 GM 击杀正倒计时/三方式/颜色禁用态 + 手动实例多组合态与安全带。
+-- 复活等待与复活商城自测：真实 GM 击杀验证自动免费复活与倒计时递减，手动实例覆盖付费卡与商城组合态、全屏和安全区。
 ---@type any
 local RunService = game:GetService("RunService")
 if RunService == nil or not RunService:IsStudio() then return end
@@ -13,17 +13,30 @@ local Config = Kernel.Config
 local COLOR = UiKit.Tokens.COLOR
 local FIXTURE_WAIT_TICKS = 120 -- 30Hz 下精确对应 4.0s
 local FIXTURE_WAIT_TEXT = string.format("%.1fs", FIXTURE_WAIT_TICKS / Config.TICK_RATE)
-local SHOP_KEYS = { "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }
+local SHOP_KEYS = { "SNAKE_BODY", "SIZE", "SPEED", "MAGNET", "REVIVE_TIME_CARD" }
+local COIN_MODE = Protocol.REVIVE_MODES.PARADISE_COIN
+local KEEP_MODE = Protocol.REVIVE_MODES.KEEP_REVIVE
 local MODE_DEFS = {
-  { id = Protocol.REVIVE_MODES.FREE, label = "免费复活" },
-  { id = Protocol.REVIVE_MODES.PARADISE_COIN, label = "乐园币复活" },
-  { id = Protocol.REVIVE_MODES.KEEP_REVIVE, label = "保级复活" },
+  { id = COIN_MODE, label = "乐园币复活" },
+  { id = KEEP_MODE, label = "保级复活" },
 }
-local MODE_STATUS = { ["可复活"] = true, ["等待中"] = true, ["不可用"] = true, ["待确认"] = true }
+local MODE_EFFECTS = {
+  [COIN_MODE] = "立即复活，重置本局成长属性，仅保留商城永久强化",
+  [KEEP_MODE] = "跳过倒计时立即复活，保留阵亡前全部状态",
+}
+local COUNTDOWN_EFFECT_TEXT = "倒计时结束自动复活，重置本局成长属性，仅保留商城永久强化"
+local MODE_STATUS = { ["可复活"] = true, ["不可用"] = true, ["待确认"] = true }
 local SHOP_STATUS = { ["购买"] = true, ["已满级"] = true, ["待确认"] = true, ["不可用"] = true }
 local SHOP_EFFECTS = {
   SNAKE_BODY = "出生蛇身 +1 节", SPEED = "出生速度 +10%", SIZE = "体型间距 +10%",
   MAGNET = "吸收半径 +0.5m", REVIVE_TIME_CARD = "复活等待 -5s",
+}
+local SAFE_CHILDREN = {
+  "revive_shop_title", "revive_shop_card", "revive_countdown_card",
+  "revive_mode_paradise_coin_card", "revive_mode_keep_revive_card", "revive_feedback_text",
+}
+local REMOVED_NAMES = {
+  "revive_mode_free_card", "revive_mode_free_button", "revive_penalty_card", "revive_penalty_text",
 }
 
 ---@type any
@@ -70,20 +83,50 @@ local function make_fixture_source(tick, remaining_ticks, available_modes)
   }
 end
 
+-- 底板铺满全屏；安全区约束落在内容区各直接子卡与底部反馈上。
+local function assert_fullscreen_safe_content(r, get_node, tag)
+  local root_size = PH.root_node().Size
+  local bg = get_node("revive_modal_bg")
+  r:assertVisible(tag .. "_bg_visible", bg)
+  if bg ~= nil then
+    r:assert(tag .. "_bg_fullscreen",
+      math.abs(bg.Position.x) <= 1 and math.abs(bg.Position.y) <= 1
+        and math.abs(bg.Size.x - root_size.x) <= 1 and math.abs(bg.Size.y - root_size.y) <= 1,
+      "pos=" .. tostring(bg.Position) .. " size=" .. tostring(bg.Size)
+        .. " root=" .. tostring(root_size.x) .. "x" .. tostring(root_size.y))
+  end
+  for _, name in ipairs(SAFE_CHILDREN) do
+    local node = get_node(name)
+    if node ~= nil then PH.assert_modal_safe_area(r, node, tag .. "_" .. name) end
+  end
+end
+
+local function assert_removed_nodes(r, tag, node_set)
+  for _, node_name in ipairs(REMOVED_NAMES) do
+    r:assert(tag .. "_absent_" .. node_name, TF.findNode(node_name) == nil, "节点仍存在: " .. node_name)
+    if node_set ~= nil then
+      r:assert(tag .. "_manual_absent_" .. node_name, node_set[node_name] == nil, "手动实例仍存在: " .. node_name)
+    end
+  end
+end
+
 local function assert_manual_mode(r, mode_id, expected_status, expected_touch)
   local prefix = "revive_mode_" .. mode_id
   local card = PH.must_node(manual_nodes, prefix .. "_card")
   local label = PH.must_node(manual_nodes, prefix .. "_label")
   local price = PH.must_node(manual_nodes, prefix .. "_price")
+  local effect = PH.must_node(manual_nodes, prefix .. "_effect")
   local status = PH.must_node(manual_nodes, prefix .. "_status")
   local button = PH.must_node(manual_nodes, prefix .. "_button")
   local button_text = PH.must_node(manual_nodes, prefix .. "_button_text")
   r:assertVisible(prefix .. "_manual_card_visible", card)
   r:assertVisible(prefix .. "_manual_label_visible", label)
   r:assertVisible(prefix .. "_manual_price_visible", price)
+  r:assertVisible(prefix .. "_manual_effect_visible", effect)
   r:assertVisible(prefix .. "_manual_status_visible", status)
   r:assertVisible(prefix .. "_manual_button_visible", button)
   r:assertVisible(prefix .. "_manual_button_text_visible", button_text)
+  r:assertEqual(prefix .. "_effect_text", effect.Text, MODE_EFFECTS[mode_id])
   r:assertEqual(prefix .. "_status_text", status.Text, expected_status)
   r:assertTouchEnabled(prefix .. "_touch_expected", button, expected_touch)
   PH.assert_button_color(r, prefix .. "_btn", button, expected_touch and COLOR.BTN_GOLD or COLOR.BTN_DISABLED)
@@ -130,18 +173,21 @@ local steps = {
     r:assertVisible("gm_drawer_open_at_kill", TF.findNode("gm_drawer"))
     TF.safeClick(r, "gm_quick_kill")
   end },
-  TF.scene("真实复活等待：正倒计时、三种复活按钮（含禁用色）与商城状态"),
+  TF.scene("真实复活等待：全屏安全区、两张付费复活卡与商城状态"),
   { name = "check_revive_panel", delay = 1.0, fn = function(r)
     local root = TF.findNodeOrFail(r, "revive_root", "revive_root")
-    local bg = TF.findNodeOrFail(r, "revive_modal_bg", "revive_modal_bg")
+    TF.findNodeOrFail(r, "revive_modal_bg", "revive_modal_bg")
     r:assertVisible("revive_root_visible", root)
-    r:assertVisible("revive_modal_bg_visible", bg)
-    if bg ~= nil then PH.assert_modal_safe_area(r, bg, "live_revive_modal") end
+    assert_fullscreen_safe_content(r, TF.findNode, "live")
     local caption = TF.findNodeOrFail(r, "revive_countdown_caption", "revive_countdown_caption")
     local value = TF.findNodeOrFail(r, "revive_countdown_value", "revive_countdown_value")
+    local effect = TF.findNodeOrFail(r, "revive_countdown_effect", "revive_countdown_effect")
     r:assertVisible("revive_countdown_caption_visible", caption)
     r:assertVisible("revive_countdown_value_visible", value)
+    r:assertVisible("revive_countdown_effect_visible", effect)
+    r:assertText("live_countdown_effect_text", effect, COUNTDOWN_EFFECT_TEXT)
     PH.assert_font_min(r, "revive_countdown_value", value, 12)
+    assert_removed_nodes(r, "live", nil)
     local view = Bootstrap.view()
     local lp = type(view) == "table" and view.local_player or nil
     local revive_data = type(lp) == "table" and lp.revive or nil
@@ -166,9 +212,9 @@ local steps = {
       r:assertVisible(prefix .. "_price_visible", price)
       r:assert(prefix .. "_price_nonempty", price ~= nil and type(price.Text) == "string" and #price.Text > 0,
         "price=" .. tostring(price and price.Text))
-      if price ~= nil and def.id == Protocol.REVIVE_MODES.FREE then
-        r:assertText(prefix .. "_free_price", price, "免费")
-      end
+      local effect = TF.findNodeOrFail(r, prefix .. "_effect", prefix .. "_effect")
+      r:assertVisible(prefix .. "_effect_visible", effect)
+      r:assertText(prefix .. "_effect_text", effect, MODE_EFFECTS[def.id])
       local status = TF.findNodeOrFail(r, prefix .. "_status", prefix .. "_status")
       local button = TF.findNodeOrFail(r, prefix .. "_button", prefix .. "_button")
       local button_text = TF.findNodeOrFail(r, prefix .. "_button_text", prefix .. "_button_text")
@@ -181,14 +227,6 @@ local steps = {
         local is_ready = status.Text == "可复活"
         r:assertTouchEnabled(prefix .. "_touch_matches_ready", button, is_ready)
         PH.assert_button_color(r, prefix .. "_live_btn", button, is_ready and COLOR.BTN_GOLD or COLOR.BTN_DISABLED)
-        -- 刚阵亡倒计时为正期间，免费复活必须处于等待中与禁用态。
-        if def.id == Protocol.REVIVE_MODES.FREE then
-          local now_sec = countdown_seconds(TF.findNode("revive_countdown_value").Text)
-          if now_sec ~= nil and now_sec > 0 then
-            r:assertEqual("live_free_waiting_while_countdown", status.Text, "等待中")
-            r:assertTouchEnabled("live_free_disabled_while_countdown", button, false)
-          end
-        end
       end
     end
   end },
@@ -214,6 +252,9 @@ local steps = {
       if level ~= nil and status ~= nil and button ~= nil and label ~= nil then
         r:assert(prefix .. "_level_format", type(level.Text) == "string"
           and level.Text:match("^%d+/%d+$") ~= nil, "level=" .. tostring(level.Text))
+        if key == "SNAKE_BODY" then
+          r:assert("live_body_max_99", level.Text:match("/99$") ~= nil, "level=" .. tostring(level.Text))
+        end
         r:assertEqual(prefix .. "_effect_text", status.Text, SHOP_EFFECTS[key])
         r:assert(prefix .. "_status_known", SHOP_STATUS[label.Text] == true, "button_label=" .. tostring(label.Text))
         local can_buy = label.Text == "购买"
@@ -231,7 +272,7 @@ local steps = {
         and seconds ~= nil and seconds < r.shared.countdown_first,
       "first=" .. tostring(r.shared.countdown_first) .. " second=" .. tostring(seconds))
   end },
-  TF.scene("手动实例覆盖多组合购买禁用态、按钮配色与安全带"),
+  TF.scene("手动实例覆盖付费卡、商城组合态、按钮配色与全屏安全区"),
   { name = "create_manual_revive_panel", delay = 0.3, fn = function(r)
     local before = PH.snapshot_nodes()
     local panel = Bootstrap.create_revive_panel()
@@ -239,7 +280,6 @@ local steps = {
     assert(panel ~= nil, "Bootstrap.create_revive_panel returned nil")
     manual_panel = panel
     manual_nodes = PH.diff_nodes(before)
-    -- 先核对生产默认 Z 层单调顺序，再仅为终态截图不与底层真实复活面板叠绘而临时 +1000 局部 Z。
     local mask_z = PH.must_node(manual_nodes, "revive_modal_mask").LocalZOrder
     local bg_z = PH.must_node(manual_nodes, "revive_modal_bg").LocalZOrder
     local shop_z = PH.must_node(manual_nodes, "revive_shop_card").LocalZOrder
@@ -250,28 +290,30 @@ local steps = {
     end
     panel:set_visible(true)
     panel:Update(make_fixture_source(1000, FIXTURE_WAIT_TICKS, {
-      Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE,
+      Protocol.REVIVE_MODES.FREE, COIN_MODE, KEEP_MODE,
     }))
   end },
-  { name = "check_manual_countdown_waiting_free", delay = 0.3, fn = function(r)
+  { name = "check_manual_countdown_paid_modes", delay = 0.3, fn = function(r)
     local value = PH.must_node(manual_nodes, "revive_countdown_value")
     r:assertVisible("manual_countdown_value_visible", value)
     r:assertText("manual_countdown_exact_4s", value, FIXTURE_WAIT_TEXT)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.FREE, "等待中", false)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.PARADISE_COIN, "可复活", true)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.KEEP_REVIVE, "可复活", true)
+    r:assertText("manual_countdown_effect", PH.must_node(manual_nodes, "revive_countdown_effect"), COUNTDOWN_EFFECT_TEXT)
+    assert_removed_nodes(r, "manual_initial", manual_nodes)
+    assert_manual_mode(r, COIN_MODE, "可复活", true)
+    assert_manual_mode(r, KEEP_MODE, "可复活", true)
   end },
-  { name = "check_manual_free_ready_at_zero", delay = 0.2, fn = function(r)
+  { name = "check_manual_zero_countdown_paid_modes", delay = 0.2, fn = function(r)
     manual_panel:Update(make_fixture_source(1010, 0, {
-      Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE,
+      Protocol.REVIVE_MODES.FREE, COIN_MODE, KEEP_MODE,
     }))
     r:assertText("manual_zero_countdown_text", PH.must_node(manual_nodes, "revive_countdown_value"), "0.0s")
-    assert_manual_mode(r, Protocol.REVIVE_MODES.FREE, "可复活", true)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.KEEP_REVIVE, "可复活", true)
+    assert_removed_nodes(r, "manual_zero", manual_nodes)
+    assert_manual_mode(r, COIN_MODE, "可复活", true)
+    assert_manual_mode(r, KEEP_MODE, "可复活", true)
   end },
   { name = "prepare_manual_final_states", delay = 0.2, fn = function(r)
     manual_panel:Update(make_fixture_source(1020, FIXTURE_WAIT_TICKS, {
-      Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN,
+      Protocol.REVIVE_MODES.FREE, COIN_MODE,
     }))
     r:assert("manual_pending_purchase_started",
       manual_panel:begin_purchase(Protocol.UPGRADES.MAGNET, "revive-playtest-pending-1") == true,
@@ -279,9 +321,9 @@ local steps = {
   end },
   { name = "check_manual_final_states_and_safe_area", delay = 0.4, fn = function(r)
     r:assertText("manual_final_countdown_exact_4s", PH.must_node(manual_nodes, "revive_countdown_value"), FIXTURE_WAIT_TEXT)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.FREE, "等待中", false)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.PARADISE_COIN, "可复活", true)
-    assert_manual_mode(r, Protocol.REVIVE_MODES.KEEP_REVIVE, "不可用", false)
+    assert_removed_nodes(r, "manual_final", manual_nodes)
+    assert_manual_mode(r, COIN_MODE, "可复活", true)
+    assert_manual_mode(r, KEEP_MODE, "不可用", false)
     assert_manual_shop(r, "SNAKE_BODY", "已满级", false)
     assert_manual_shop(r, "SPEED", "不可用", false)
     assert_manual_shop(r, "MAGNET", "待确认", false)
@@ -291,22 +333,26 @@ local steps = {
     local root_container = PH.must_node(manual_nodes, "revive_root")
     local bg = PH.must_node(manual_nodes, "revive_modal_bg")
     r:assertVisible("manual_root_visible", root_container)
-    r:assertVisible("manual_bg_visible", bg)
-    PH.assert_inside(r, bg, root_container, "manual_revive_modal")
+    assert_fullscreen_safe_content(r, function(name) return manual_nodes[name] end, "manual")
     local root_size = PH.root_node().Size
     r:assert("manual_revive_root_inside_screen",
       root_container.Position.x >= -1 and root_container.Position.y >= -1
         and root_container.Position.x + root_container.Size.x <= root_size.x + 1
         and root_container.Position.y + root_container.Size.y <= root_size.y + 1,
       "manual revive root outside screen")
-    PH.assert_modal_safe_area(r, bg, "manual_revive_modal")
+    PH.assert_inside(r, bg, root_container, "manual_revive_modal")
     for _, def in ipairs(MODE_DEFS) do
       local prefix = "revive_mode_" .. def.id
       local card = PH.must_node(manual_nodes, prefix .. "_card")
       PH.assert_inside(r, card, bg, prefix .. "_card")
-      for _, suffix in ipairs({ "label", "price", "status", "button" }) do
+      for _, suffix in ipairs({ "label", "price", "effect", "status", "button" }) do
         PH.assert_inside(r, PH.must_node(manual_nodes, prefix .. "_" .. suffix), card, prefix .. "_" .. suffix)
       end
+    end
+    local countdown_card = PH.must_node(manual_nodes, "revive_countdown_card")
+    PH.assert_inside(r, countdown_card, bg, "revive_countdown_card")
+    for _, name in ipairs({ "revive_countdown_caption", "revive_countdown_value", "revive_countdown_effect" }) do
+      PH.assert_inside(r, PH.must_node(manual_nodes, name), countdown_card, name)
     end
     local shop_card = PH.must_node(manual_nodes, "revive_shop_card")
     PH.assert_inside(r, shop_card, bg, "revive_shop_card")

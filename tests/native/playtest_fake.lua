@@ -177,14 +177,14 @@ function M.make(state)
   local joy = node_by_name.joystick_move
   make_node("joystick_move_knob", 90 - 0.32 * 180 / 2 + 0, 90 - 0.32 * 180 / 2, 0.36 * 180, 0.36 * 180, joy)
   make_node("revive_root", 0, 0, root_w, root_h)
-  make_node("revive_modal_bg", 480, 200, 960, 680)
-  make_node("revive_mode_free_button", 560, 300, 180, 60)
+  make_node("revive_modal_bg", 0, 0, root_w, root_h)
 
   local function refresh_nodes()
     root_w = 1920
     root_h = math.floor(1920 * view_h / view_w + 0.5)
     ui_root.Size.x, ui_root.Size.y = root_w, root_h
     node_by_name.revive_root.Size.x, node_by_name.revive_root.Size.y = root_w, root_h
+    node_by_name.revive_modal_bg.Size.x, node_by_name.revive_modal_bg.Size.y = root_w, root_h
     local hud_visible = prod_state.mode == "HUD"
     local color_visible = prod_state.mode == "SelectColor"
     local revive_visible = prod_state.mode == "ReviveWaiting"
@@ -198,8 +198,7 @@ function M.make(state)
     node_by_name.joystick_move.TouchEnabled = hud_visible
     node_by_name.revive_root.Visible = revive_visible
     node_by_name.revive_modal_bg.Visible = revive_visible
-    node_by_name.revive_mode_free_button.Visible = revive_visible
-    node_by_name.revive_mode_free_button.TouchEnabled = revive_visible and prod_state.revive_remaining <= 0
+
     local js = joy.Size.x
     local knob_size = js * 0.36
     node_by_name.joystick_move_knob.Size.x = knob_size
@@ -336,6 +335,10 @@ function M.make(state)
     if view_calls <= (state.mount_failures or 0) then return nil end
     if prod_state.mode == "ReviveWaiting" and prod_state.revive_remaining > 0 then
       prod_state.revive_remaining = prod_state.revive_remaining - 1
+      if prod_state.revive_remaining == 0 and not state.pointer_auto_revive_noop then
+        prod_state.has_snake = true
+        prod_state.mode = "HUD"
+      end
     end
     local snakes = {}
     if prod_state.has_snake then
@@ -524,19 +527,13 @@ function M.make(state)
     elseif action == "click" then
       calls.pointer_events[#calls.pointer_events + 1] = { action = action, points = points, argv = argv }
       if state.pointer_click_bad_json then return 0, "pointer click broken json", "" end
-      if state.pointer_click_fail or (state.pointer_free_click_fail and prod_state.mode == "ReviveWaiting") then
+      if state.pointer_click_fail then
         return 1, dkjson.encode({ ok = false, error = "SendInput click failed" }), ""
       end
-      if not state.pointer_click_noop then
-        if prod_state.mode == "ReviveWaiting" and prod_state.revive_remaining <= 0 then
-          prod_state.has_snake = true
-          prod_state.mode = "HUD"
-          prod_state.revive_remaining = 0
-        elseif prod_state.mode == "SelectColor" then
-          prod_state.has_snake = true
-          prod_state.mode = "HUD"
-          prod_state.color_index = 3
-        end
+      if not state.pointer_click_noop and prod_state.mode == "SelectColor" then
+        prod_state.has_snake = true
+        prod_state.mode = "HUD"
+        prod_state.color_index = 3
       end
       return 0, dkjson.encode({ ok = true }), ""
     elseif action == "drag" then

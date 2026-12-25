@@ -142,7 +142,7 @@ describe("真实桌面指针抽检参数与纯函数映射", function()
 end)
 
 describe("真实桌面指针抽检编排", function()
-  it("完整流程仅经外部 pwsh SendInput：选色点击、两正交拖拽与松手归零、阵亡隐藏复活后换点重拖，零信号直调", function()
+  it("完整流程仅经外部 pwsh SendInput：选色点击、两正交拖拽与松手归零、阵亡隐藏自动复活后换点重拖，零信号直调", function()
     local deps, calls, prod = make_pointer_fake({})
     local opts = assert(smoke.parse_args({ "--tier", "pointer", "--timeout", "5" }))
     assert.are.equal(0, smoke.run(deps, opts))
@@ -167,7 +167,7 @@ describe("真实桌面指针抽检编排", function()
       elseif ev.action == "click" then clicks = clicks + 1
       elseif ev.action == "release" then releases = releases + 1 end
     end
-    assert.is_true(clicks >= 2, "真实点击选色与免费复活按钮")
+    assert.are.equal(1, clicks, "仅真实点击选色一次，免费复活由倒计时归零自动触发")
     assert.are.equal(3, #drags)
     assert.is_true(releases >= 3)
     assert.is_true(math.abs(drags[1].points[1].x - drags[3].points[1].x) > 3, "复活后换点拖拽起点应与初次拖拽不同")
@@ -265,10 +265,11 @@ describe("真实桌面指针抽检编排", function()
     local ir = report_of(immortal_calls).pointer
     assert.is_false(ir.immortal_sent)
 
-    local free_deps, free_calls = make_pointer_fake({ pointer_free_click_fail = true })
-    assert.are.equal(1, smoke.run(free_deps, { tier = "pointer", timeout = 3 }))
-    local fr = report_of(free_calls)
-    assert.is_false(fr.pointer.steps.revive_return.ok)
+    local auto_deps, auto_calls = make_pointer_fake({ pointer_auto_revive_noop = true })
+    assert.are.equal(1, smoke.run(auto_deps, { tier = "pointer", timeout = 3 }))
+    local ar = report_of(auto_calls)
+    assert.is_true(ar.pointer.steps.revive_hidden.ok)
+    assert.is_false(ar.pointer.steps.revive_return.ok)
 
     local click_json_deps = make_pointer_fake({ pointer_click_bad_json = true })
     assert.are.equal(1, smoke.run(click_json_deps, { tier = "pointer", timeout = 3 }))
@@ -305,13 +306,14 @@ describe("真实桌面指针抽检编排", function()
     assert.is_true(first_click.points[1].x > 100 and first_click.points[1].y > 60)
   end)
 
-  it("C1：POINTER_STATE_CODE 免费复活可用条件要求剩余次数耗尽且按钮 TouchEnabled 为真", function()
+  it("C1：POINTER_STATE_CODE 暴露倒计时剩余 tick 且不再依赖免费复活按钮", function()
     local path = lfs.currentdir() .. "/tools/playtest_probes.lua"
     local f = assert(io.open(path, "rb"))
     local body = f:read("a")
     f:close()
-    assert.is_nil(body:find("has_free_mode or", 1, true), "服务端 available_modes 恒含 free，不得用 has_free_mode or 洗白")
-    assert.is_truthy(body:find("touch_enabled == true", 1, true))
+    assert.is_truthy(body:find("revive_remaining", 1, true))
+    assert.is_nil(body:find("revive_mode_free_button", 1, true))
+    assert.is_nil(body:find("revive_available_free", 1, true))
   end)
 
   it("pointer_input.ps1 具备 Win32 SendInput 真实指针与窗口/视口枚举实现且无 CRLF/BOM", function()

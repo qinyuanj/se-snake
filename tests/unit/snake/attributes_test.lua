@@ -76,13 +76,6 @@ local function select_color_message(seq, request_id, color_index)
   })
 end
 
-local function choose_revive_message(seq, request_id)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, seq, {
-    request_id = request_id,
-    mode = Protocol.REVIVE_MODES.FREE,
-  })
-end
-
 local function spawn_snake(sim, account_id)
   assert.are.equal(true, sim:submit(account_id, enter_message(1, account_id .. ":enter"), 1))
   assert.are.equal(true, sim:submit(
@@ -447,13 +440,6 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     for _ = 1, waiting.remaining_ticks do
       sim:step()
     end
-    local ready_tick = sim:snapshot().tick
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "free-attribute-reset"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
 
     local revived = sim:snapshot().snakes[1]
     assert.are.equal(Formulas.initialScore(0), revived.score)

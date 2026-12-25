@@ -80,9 +80,7 @@ local function step_until_revive_ready(sim, account_id)
   assert.is_not_nil(waiting)
   step_many(sim, waiting.remaining_ticks)
   local snapshot = sim:snapshot()
-  waiting = find_revive_waiting(snapshot, account_id)
-  assert.is_not_nil(waiting)
-  assert.are.equal(0, waiting.remaining_ticks)
+  assert.is_nil(find_revive_waiting(snapshot, account_id))
   return snapshot.tick
 end
 
@@ -141,13 +139,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     ))
     assert.is_string(wire, tostring(encode_err))
 
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(4, "free-after-body", Protocol.REVIVE_MODES.FREE),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
+    step_until_revive_ready(sim, "acc-1")
 
     local revived = sim:snapshot("acc-1").snakes[1]
     assert.are.equal(Config.SCORE.INITIAL + Config.PERMANENT_UPGRADES.SNAKE_BODY.SCORE_PER_LEVEL, revived.score)
@@ -274,14 +266,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       },
     }, sim:drain_events())
 
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    local revive_tick = ready_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(4, "free-after-time-card", Protocol.REVIVE_MODES.FREE),
-      revive_tick
-    ))
-    assert.are.equal(revive_tick, sim:step())
+    local revive_tick = step_until_revive_ready(sim, "acc-1")
     sim:drain_events()
 
     local next_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
@@ -296,7 +281,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     )
   end)
 
-  it("减时卡把当前剩余倒计时压到 0 后可在下一 tick 免费复活", function()
+  it("减时卡把当前剩余倒计时压到 0 后同拍自动免费复活", function()
     local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price }))
@@ -313,19 +298,16 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(purchase_tick, sim:step())
 
     local snapshot = sim:snapshot("acc-1")
-    assert.are.equal(0, snapshot.local_player.revive.remaining_ticks)
-    assert.are.equal(90, snapshot.local_player.revive.total_ticks)
-    assert.are.equal(0, find_revive_waiting(snapshot, "acc-1").remaining_ticks)
-    sim:drain_events()
-
-    local revive_tick = purchase_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(4, "free-after-floor", Protocol.REVIVE_MODES.FREE),
-      revive_tick
-    ))
-    assert.are.equal(revive_tick, sim:step())
-    assert.are.equal(1, #sim:snapshot("acc-1").snakes)
+    assert.is_nil(snapshot.local_player.revive)
+    assert.is_nil(find_revive_waiting(snapshot, "acc-1"))
+    assert.are.equal(1, #snapshot.snakes)
+    assert.are.equal(1, snapshot.local_player.session_revive_count)
+    local events = sim:drain_events()
+    assert.are.equal(3, #events)
+    assert.are.equal(Protocol.EVENT_TYPES.PURCHASE_RESULT, events[1].event_type)
+    assert.are.equal(Protocol.EVENT_TYPES.REVIVE, events[2].event_type)
+    assert.are.equal(Protocol.REVIVE_MODES.FREE, events[2].mode)
+    assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[3].event_type)
   end)
 
   it("减时卡按总时长的实际减少量刷新剩余倒计时并遵守 1 秒保底总时长", function()
@@ -362,9 +344,9 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(0, #sim:snapshot("acc-1").snakes, "剩余倒计时归零前不得免费复活")
     sim:drain_command_results()
 
-    assert.is_true(sim:submit("acc-1", choose_revive_message(6, "free-after-floor-total", Protocol.REVIVE_MODES.FREE), ready_tick))
     assert.are.equal(ready_tick, sim:step())
     assert.are.equal(1, #sim:snapshot("acc-1").snakes)
+    assert.is_nil(sim:snapshot("acc-1").local_player.revive)
   end)
 
   it("减时卡在 60 秒封顶区间不减少当前剩余倒计时", function()
@@ -579,7 +561,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
   it("五种永久强化按规格售价扣费，并从 Config 读取等级与限购", function()
     local expected_products = {
-      { product = Protocol.UPGRADES.SNAKE_BODY, price = 5, max_level = 20 },
+      { product = Protocol.UPGRADES.SNAKE_BODY, price = 5, max_level = 99 },
       { product = Protocol.UPGRADES.SPEED, price = 15, max_level = 30 },
       { product = Protocol.UPGRADES.SIZE, price = 10, max_level = 30 },
       { product = Protocol.UPGRADES.MAGNET, price = 20, max_level = 30 },
@@ -622,33 +604,27 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     end
   end)
 
-  it("永久蛇身 20 级出生 210 分 21 节，永久加速变大吸力达共享 30 档上限", function()
+  it("永久蛇身 99 级出生 1000 分 100 节，永久加速变大吸力达共享 30 档上限", function()
     local body_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(body_sim:set_account_context("acc-1", {
       gold_beans = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS,
-      permanent_levels = { SNAKE_BODY = 19 },
+      permanent_levels = { SNAKE_BODY = 98 },
     }))
     local body_death_tick = die_at_wall(body_sim, "acc-1")
     local body_purchase_tick = body_death_tick + 1
     assert.are.equal(true, body_sim:submit(
       "acc-1",
-      purchase_message(3, "buy-body-20", Protocol.UPGRADES.SNAKE_BODY),
+      purchase_message(3, "buy-body-99", Protocol.UPGRADES.SNAKE_BODY),
       body_purchase_tick
     ))
     assert.are.equal(body_purchase_tick, body_sim:step())
-    assert.are.equal(20, body_sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
+    assert.are.equal(99, body_sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
     body_sim:drain_events()
 
-    local body_ready_tick = step_until_revive_ready(body_sim, "acc-1")
-    assert.are.equal(true, body_sim:submit(
-      "acc-1",
-      choose_revive_message(4, "free-body-20", Protocol.REVIVE_MODES.FREE),
-      body_ready_tick + 1
-    ))
-    assert.are.equal(body_ready_tick + 1, body_sim:step())
+    step_until_revive_ready(body_sim, "acc-1")
     local max_body_snake = body_sim:snapshot("acc-1").snakes[1]
-    assert.are.equal(210, max_body_snake.score)
-    assert.are.equal(21, #max_body_snake.segments)
+    assert.are.equal(1000, max_body_snake.score)
+    assert.are.equal(100, #max_body_snake.segments)
 
     local attr_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(attr_sim:set_account_context("acc-1", {
@@ -686,13 +662,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.is_true(capped_player.shop.MAGNET.at_max_level)
     attr_sim:drain_events()
 
-    local attr_ready_tick = step_until_revive_ready(attr_sim, "acc-1")
-    assert.is_true(attr_sim:submit(
-      "acc-1",
-      choose_revive_message(6, "free-capped", Protocol.REVIVE_MODES.FREE),
-      attr_ready_tick + 1
-    ))
-    assert.are.equal(attr_ready_tick + 1, attr_sim:step())
+    step_until_revive_ready(attr_sim, "acc-1")
     local capped_snake = attr_sim:snapshot("acc-1").snakes[1]
     assert.are.same({ speed_tier = 30, size_tier = 30, magnet_tier = 30 }, capped_snake.attributes)
   end)

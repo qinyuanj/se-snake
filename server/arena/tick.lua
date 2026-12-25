@@ -48,8 +48,8 @@ local function step_npc(state, _commands, events, _tick)
   Npc.step(state, events)
 end
 
--- 复活等待直接由 state.tick 与 ready_tick 派生；其余可变计时在此阶段统一推进。
-local function step_timers(state, _commands, events, tick)
+-- 计时统一在此阶段推进；复活等待倒计时归零自动触发免费复活。
+local function step_timers(state, commands, events, tick)
   Skills.advance_buffs(state, tick)
   Spawn.advance_protection(state, tick)
   DropPool.advance_timers(state, tick)
@@ -57,6 +57,7 @@ local function step_timers(state, _commands, events, tick)
   AutoTurret.advance(state, events, tick)
   DisguiseMine.advance(state, events, tick)
   AreaSkills.advance(state, events, tick)
+  commands.advance_auto_revives(state, events, tick)
 end
 
 local function step_snapshot_events(state, _commands, _events, _tick)
