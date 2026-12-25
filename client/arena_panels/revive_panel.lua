@@ -1,7 +1,6 @@
 -- 复活等待与 ReviveShop 面板：14588 全屏遮罩 + 31003 明亮底板 + 11081 奶白子卡，全部节点在 Init 经注入工厂创建。
 local ReviveConfig = require("client.arena_panels.revive_config")
 local ReviveModel = require("client.arena_panels.revive_model")
-local ReviveProjection = require("client.arena_panels.revive_projection")
 local Layout = require("client.arena_panels.ui_layout")
 local LayoutUtil = require("client.arena_panels.layout_util")
 local PanelRuntime = require("client.arena_panels.panel_runtime")
@@ -73,7 +72,6 @@ local MIN_FONT_SIZE = 12
 ---@field _mode_visible SpokeState
 ---@field _width SpokeState
 ---@field _layout_width number?
----@field _graph ClientReviveProjection
 ---@field _visibility_nodes ClientReviveNodeAdapter[]
 ---@field _model ClientReviveModel
 ---@field _on_revive (fun(mode: string))?
@@ -133,7 +131,6 @@ function RevivePanel.new(factory, options)
   return setmetatable({
     _factory = PanelRuntime.factory(factory),
     _model = ReviveModel.new(),
-    _graph = ReviveProjection.new(),
     _mode_visible = Spoke.State.new(),
     _width = Spoke.State.new(0),
     _height = Spoke.State.new(0),
@@ -453,29 +450,23 @@ local function assert_initialized(panel)
   if not panel._initialized then error("RevivePanel 需先调用 Init", 3) end
 end
 
-local function update_model(panel, source)
-  local view = panel._model:update(source)
-  panel._graph:write(panel._model, view)
-end
+local project
 
 ---@param source table?
 ---@return table
 function RevivePanel:Update(source)
   assert_initialized(self)
   if self._disposed then return self:view() end
-  Spoke.batch(update_model, self, source)
-  PanelRuntime.sync(self)
-  return self:view()
+  local view = self._model:update(source)
+  PanelRuntime.sync(self, project)
+  return view
 end
 
 local function apply(panel, reduce, first, second)
   assert_initialized(panel)
   if panel._disposed then return false end
   local accepted = reduce(panel._model, first, second)
-  if accepted then
-    Spoke.batch(panel._graph.write, panel._graph, panel._model, panel._model:view())
-  end
-  if accepted then PanelRuntime.sync(panel) end
+  if accepted then PanelRuntime.sync(panel, project) end
   return accepted
 end
 
@@ -737,7 +728,49 @@ end
 function RevivePanel:set_visible(visible)
   if self._disposed then return end
   self._mode_visible:set(visible)
-  if self._initialized then PanelRuntime.sync(self) end
+  if self._initialized then PanelRuntime.sync(self, project) end
+end
+
+local function button_disabled(panel, button, disabled)
+  if button.set_disabled ~= nil then
+    expect(panel, button, "set_disabled", disabled)
+  end
+end
+
+local function project_layout(panel, width, height)
+  if valid_resolution(width) and valid_resolution(height)
+    and (width ~= panel._layout_width or height ~= panel._layout_height) then
+    relayout(panel, width, height)
+    panel._layout_width, panel._layout_height = width, height
+  end
+end
+
+local function project_content(panel, visible, view)
+  for _, node in ipairs(panel._visibility_nodes) do
+    expect(panel, node, "set_visible", visible)
+  end
+  expect(panel, panel._countdown_value, "set_text", view.countdown_text)
+  local feedback = view.feedback_text
+  if not view.visible and feedback ~= ReviveConfig.STATUS_REVIVE_OK then feedback = EMPTY_TEXT end
+  expect(panel, panel._feedback_text, "set_text", feedback)
+  for index, row in ipairs(panel._mode_rows) do
+    local entry = view.modes[index]
+    expect(panel, row.status, "set_text", entry.status_text)
+    button_disabled(panel, row.button, not visible or not entry.enabled)
+  end
+  for index, row in ipairs(panel._shop_rows) do
+    local entry = view.shop[index]
+    expect(panel, row.price, "set_text", entry.price_text)
+    expect(panel, row.level, "set_text", entry.level_text)
+    expect(panel, row.button, "set_text", entry.status_text)
+    button_disabled(panel, row.button, not visible or not entry.enabled)
+  end
+end
+
+project = function(panel)
+  local view = panel._model:view()
+  project_layout(panel, panel._width:now(), panel._height:now())
+  project_content(panel, panel._mode_visible:now() ~= false and view.visible == true, view)
 end
 
 RevivePanel.dispose = PanelRuntime.dispose
@@ -750,15 +783,12 @@ function RevivePanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("复活面板必须已初始化、未挂接且未释放", 2)
   end
-  local graph = self._graph:attach(builder, self._mode_visible)
+  local model = self._model
   PanelRuntime.effect(self, builder, function(panel, effect)
-    local width, height = effect:d(panel._width), effect:d(panel._height)
-    if valid_resolution(width) and valid_resolution(height)
-      and (width ~= panel._layout_width or height ~= panel._layout_height) then
-      relayout(panel, width, height)
-      panel._layout_width, panel._layout_height = width, height
-    end
-    ReviveProjection.project(panel, effect, graph)
+    effect:d(model._revision)
+    project_layout(panel, effect:d(panel._width), effect:d(panel._height))
+    local view = model:view()
+    project_content(panel, effect:d(panel._mode_visible) ~= false and view.visible == true, view)
   end)
 end
 

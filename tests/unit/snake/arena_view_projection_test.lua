@@ -381,6 +381,48 @@ describe("client ArenaView 快照投影与相机行为", function()
     assert.are.equal(initial_view, arena_view:advance(TICK_S))
   end)
 
+  it("已有快照下切换本地账号立即更新 local_entity_id 且不改变视图身份", function()
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
+      make_snake({ entity_id = 7, account_id = "acc-1", x_m = 3, y_m = 4 }),
+      make_snake({ entity_id = 8, account_id = "acc-2", x_m = 30, y_m = 40 }),
+    })))
+    local view = arena_view:view()
+    assert.are.equal(7, view.local_entity_id)
+
+    arena_view:set_local_account_id("acc-2")
+    assert.are.equal(view, arena_view:view())
+    assert.are.equal(8, view.local_entity_id)
+    assert.is_true(view.camera.has_target)
+    assert.are.equal(8, view.camera.entity_id)
+    assert.are.equal(30, view.camera.x_m)
+    assert.are.equal(40, view.camera.y_m)
+
+    arena_view:set_local_account_id("acc-missing")
+    assert.is_nil(view.local_entity_id)
+    assert.is_false(view.camera.has_target)
+  end)
+
+  it("空帧快照清空蛇与拾取物只读列表且复用同一视图", function()
+    local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
+    assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {
+      make_snake({ entity_id = 7, account_id = "acc-1", x_m = 5, y_m = 6 }),
+    }, {
+      make_pickup({ entity_id = 100, x_m = 1, y_m = 2 }),
+    })))
+    local view = arena_view:view()
+    assert.are.equal(1, #view.snakes)
+    assert.are.equal(1, #view.pickups)
+
+    assert.is_true(arena_view:receive_message(make_snapshot(2, 12, {}, {})))
+    assert.are.equal(view, arena_view:view())
+    assert.are.equal(12, view.latest_tick)
+    assert.are.equal(0, #view.snakes)
+    assert.are.equal(0, #view.pickups)
+    assert.is_false(view.camera.has_target)
+    assert.is_nil(view.local_entity_id)
+  end)
+
   it("相机视距基准覆盖 20 m 投掷落点并随体型平滑拉远", function()
     local arena_view = ArenaViewApi.ArenaView.new({ local_account_id = "acc-1" })
     assert.is_true(arena_view:receive_message(make_snapshot(1, 10, {

@@ -63,10 +63,8 @@ local EMPTY_BUFFS = {
 ---@field _debuff_backings table
 ---@field _protection_backing table
 ---@field _view table
----@field _has_snake SpokeState
----@field _stats SpokeState[]
----@field _held_skill SpokeState
----@field _statuses SpokeState[]
+---@field _active_mask integer
+---@field _revision SpokeState
 local HudModel = {}
 HudModel.__index = HudModel
 
@@ -174,19 +172,6 @@ local function segment_text(value)
   return SEGMENT_TEXT[value] or tostring(value)
 end
 
-local STAT_FORMATTERS = { score_text, segment_text, tier_text, tier_text, tier_text }
-
-function HudModel.stat_text(index, value)
-  return STAT_FORMATTERS[index](value)
-end
-
-function HudModel.status_text(index, value)
-  if index == 5 then
-    return value and MUD_SLOWED_TEXT or MUD_CLEAR_TEXT
-  end
-  return value > 0 and duration_text(math.ceil(value * 10 / TICK_RATE)) or ""
-end
-
 ---@return ClientHudModel
 function HudModel.new()
   local attribute_backing = {}
@@ -237,92 +222,55 @@ function HudModel.new()
     _debuff_backings = debuff_backings,
     _protection_backing = protection_backing,
     _view = ReadOnly.wrap(backing),
-    _has_snake = Spoke.State.new(false),
-    _stats = { Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0) },
-    _held_skill = Spoke.State.new(),
-    _statuses = {
-      Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0), Spoke.State.new(0),
-      Spoke.State.new(false), Spoke.State.new(0),
-    },
+    _active_mask = 0,
+    _revision = Spoke.State.new(0),
   }, HudModel)
-end
-
-local function update_states(model, snake)
-  local attributes = snake and snake.attributes or EMPTY_ATTRIBUTES
-  local buffs = snake and snake.buffs or EMPTY_BUFFS
-  local segments = snake and snake.segments
-  local stats = model._stats
-  local statuses = model._statuses
-  model._has_snake:set(snake ~= nil)
-  stats[1]:set(snake and snake.score or 0)
-  stats[2]:set(type(segments) == "table" and #segments or 0)
-  stats[3]:set(attributes.speed_tier or 0)
-  stats[4]:set(attributes.size_tier or 0)
-  stats[5]:set(attributes.magnet_tier or 0)
-  model._held_skill:set(snake and snake.held_skill)
-  statuses[1]:set(math.max(0, buffs.speed_boots_ticks or 0))
-  statuses[2]:set(math.max(0, buffs.giantize_ticks or 0))
-  statuses[3]:set(math.max(0, buffs.vacuum_ticks or 0))
-  statuses[4]:set(math.max(0, buffs.golden_bell_ticks or 0))
-  statuses[5]:set(buffs.mud_slowed == true)
-  statuses[6]:set(math.max(0, buffs.protection_ticks or 0))
-end
-
-function HudModel:active_status_mask(memo)
-  local mask = 0
-  for index, state in ipairs(self._statuses) do
-    local value
-    if memo == nil then value = state:now() else value = memo:d(state) end
-    if value == true or (type(value) == "number" and value > 0) then
-      mask = mask | (1 << (index - 1))
-    end
-  end
-  return mask
 end
 
 ---@param source table?
 ---@return table
 function HudModel:update(source)
-  Spoke.batch(update_states, self, find_local_snake(source))
-  return self:view()
-end
-
----@return table
-function HudModel:view()
+  local snake = find_local_snake(source)
   local backing = self._backing
   local attribute_backing = self._attribute_backing
   local buff_backings = self._buff_backings
   local debuff_backings = self._debuff_backings
   local protection_backing = self._protection_backing
-  local stats = self._stats
-  local statuses = self._statuses
-  local score_state = assert(stats[1])
-  local segment_state = assert(stats[2])
-  local speed_state = assert(stats[3])
-  local size_state = assert(stats[4])
-  local magnet_state = assert(stats[5])
-  local speed_boots_state = assert(statuses[1])
-  local giantize_state = assert(statuses[2])
-  local vacuum_state = assert(statuses[3])
-  local golden_bell_state = assert(statuses[4])
-  local mud_state = assert(statuses[5])
-  local protection_state = assert(statuses[6])
-  local score = score_state:now()
-  local segment_count = segment_state:now()
-  backing.has_snake = self._has_snake:now()
+  local attributes = snake and snake.attributes or EMPTY_ATTRIBUTES
+  local buffs = snake and snake.buffs or EMPTY_BUFFS
+  local segments = snake and snake.segments
+  local score = snake and snake.score or 0
+  local segment_count = type(segments) == "table" and #segments or 0
+  local speed_tier = attributes.speed_tier or 0
+  local size_tier = attributes.size_tier or 0
+  local magnet_tier = attributes.magnet_tier or 0
+  local held_skill = snake and snake.held_skill or nil
+  local changed = backing.has_snake ~= (snake ~= nil)
+    or backing.score ~= score
+    or backing.segment_count ~= segment_count
+    or attribute_backing.speed_tier ~= speed_tier
+    or attribute_backing.size_tier ~= size_tier
+    or attribute_backing.magnet_tier ~= magnet_tier
+    or backing.held_skill ~= held_skill
+    or buff_backings.speed_boots.remaining_ticks ~= (buffs.speed_boots_ticks or 0)
+    or buff_backings.giantize.remaining_ticks ~= (buffs.giantize_ticks or 0)
+    or buff_backings.vacuum.remaining_ticks ~= (buffs.vacuum_ticks or 0)
+    or buff_backings.golden_bell.remaining_ticks ~= (buffs.golden_bell_ticks or 0)
+    or protection_backing.remaining_ticks ~= (buffs.protection_ticks or 0)
+    or debuff_backings.mud_swamp.active ~= (buffs.mud_slowed == true)
+  backing.has_snake = snake ~= nil
   backing.score = score
   backing.score_text = score_text(score)
   backing.segment_count = segment_count
   backing.segment_count_text = segment_text(segment_count)
 
-  attribute_backing.speed_tier = speed_state:now()
-  attribute_backing.size_tier = size_state:now()
-  attribute_backing.magnet_tier = magnet_state:now()
+  attribute_backing.speed_tier = speed_tier
+  attribute_backing.size_tier = size_tier
+  attribute_backing.magnet_tier = magnet_tier
   attribute_backing.speed_tier_text = tier_text(attribute_backing.speed_tier)
   attribute_backing.size_tier_text = tier_text(attribute_backing.size_tier)
   attribute_backing.magnet_tier_text = tier_text(attribute_backing.magnet_tier)
 
-  local held_skill = self._held_skill:now()
   backing.held_skill = held_skill
   if held_skill ~= nil then
     backing.held_skill_name = HudConfig.skill_name(held_skill)
@@ -331,12 +279,28 @@ function HudModel:view()
     backing.held_skill_name = nil
     backing.held_skill_icon = nil
   end
-  write_duration_status(buff_backings.speed_boots, speed_boots_state:now())
-  write_duration_status(buff_backings.giantize, giantize_state:now())
-  write_duration_status(buff_backings.vacuum, vacuum_state:now())
-  write_duration_status(buff_backings.golden_bell, golden_bell_state:now())
-  write_duration_status(protection_backing, protection_state:now())
-  write_mud_status(debuff_backings.mud_swamp, mud_state:now())
+  write_duration_status(buff_backings.speed_boots, buffs.speed_boots_ticks)
+  write_duration_status(buff_backings.giantize, buffs.giantize_ticks)
+  write_duration_status(buff_backings.vacuum, buffs.vacuum_ticks)
+  write_duration_status(buff_backings.golden_bell, buffs.golden_bell_ticks)
+  write_duration_status(protection_backing, buffs.protection_ticks)
+  write_mud_status(debuff_backings.mud_swamp, buffs.mud_slowed)
+  local mask = 0
+  if buff_backings.speed_boots.active then mask = mask | 1 end
+  if buff_backings.giantize.active then mask = mask | 2 end
+  if buff_backings.vacuum.active then mask = mask | 4 end
+  if buff_backings.golden_bell.active then mask = mask | 8 end
+  if debuff_backings.mud_swamp.active then mask = mask | 16 end
+  if protection_backing.active then mask = mask | 32 end
+  self._active_mask = mask
+  if changed then
+    self._revision:set(self._revision:now() + 1)
+  end
+  return self._view
+end
+
+---@return table
+function HudModel:view()
   return self._view
 end
 

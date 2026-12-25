@@ -485,10 +485,6 @@ local function shown_mask(visible, mask)
   return visible and mask or 0
 end
 
-local function skill_text(skill)
-  return HudConfig.skill_name(skill) or EMPTY_TEXT
-end
-
 local function project_layout(self, width, height, mask)
   local layout_changed = self._layout_width ~= width or self._layout_height ~= height
   if layout_changed and valid_resolution(width) and valid_resolution(height) then
@@ -512,16 +508,34 @@ local function project_content(self, visible, mask, held_skill, name)
   PanelRuntime.expect(self, self._skill_icon, "set_image", icon or EMPTY_TEXT)
 end
 
+local function project_timer(self, index, entry)
+  PanelRuntime.expect(self, self._status_rows[index].time, "set_text",
+    entry.active and entry.text or EMPTY_TEXT)
+end
+
+local function project_model(self, width, height, visible, mask)
+  local view = self._model:view()
+  project_layout(self, width, height, mask)
+  project_content(self, visible, mask, view.held_skill, view.held_skill_name or EMPTY_TEXT)
+  local stat_rows = self._stat_rows
+  PanelRuntime.expect(self, stat_rows[1].value, "set_text", view.score_text)
+  PanelRuntime.expect(self, stat_rows[2].value, "set_text", view.segment_count_text)
+  local attributes = view.attributes
+  PanelRuntime.expect(self, stat_rows[3].value, "set_text", attributes.speed_tier_text)
+  PanelRuntime.expect(self, stat_rows[4].value, "set_text", attributes.size_tier_text)
+  PanelRuntime.expect(self, stat_rows[5].value, "set_text", attributes.magnet_tier_text)
+  local buffs = view.buffs
+  project_timer(self, 1, buffs.speed_boots)
+  project_timer(self, 2, buffs.giantize)
+  project_timer(self, 3, buffs.vacuum)
+  project_timer(self, 4, buffs.golden_bell)
+  project_timer(self, 5, view.debuffs.mud_swamp)
+  project_timer(self, 6, view.protection)
+end
+
 project = function(self)
-  local mask, skill = self._model:active_status_mask(), self._model._held_skill:now()
-  project_layout(self, self._width:now(), self._height:now(), mask)
-  project_content(self, self._visible:now() == true, mask, skill, skill_text(skill))
-  for index, state in ipairs(self._model._stats) do
-    PanelRuntime.expect(self, self._stat_rows[index].value, "set_text", HudModel.stat_text(index, state:now()))
-  end
-  for index, state in ipairs(self._model._statuses) do
-    PanelRuntime.expect(self, self._status_rows[index].time, "set_text", HudModel.status_text(index, state:now()))
-  end
+  local model = self._model
+  project_model(self, self._width:now(), self._height:now(), self._visible:now() == true, model._active_mask)
 end
 
 ---@class ClientPanelScope
@@ -535,31 +549,15 @@ function HudPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("HUD 面板必须已初始化、未挂接且未释放", 2)
   end
-  local mask = builder:call(Spoke.Memo.new(function(memo) return self._model:active_status_mask(memo) end))
-  local skill = builder:call(Spoke.Memo.new(function(memo)
-    return skill_text(memo:d(self._model._held_skill))
+  local model = self._model
+  local mask = builder:call(Spoke.Memo.new(function(memo)
+    memo:d(model._revision)
+    return model._active_mask
   end))
-  local stats, statuses = {}, {}
-  for index, state in ipairs(self._model._stats) do
-    stats[index] = builder:call(Spoke.Memo.new(function(memo)
-      return HudModel.stat_text(index, memo:d(state))
-    end))
-  end
-  for index, state in ipairs(self._model._statuses) do
-    statuses[index] = builder:call(Spoke.Memo.new(function(memo)
-      return HudModel.status_text(index, memo:d(state))
-    end))
-  end
   PanelRuntime.effect(self, builder, function(panel, effect)
-    local active_mask, name = effect:d(mask), effect:d(skill)
-    project_layout(panel, effect:d(panel._width), effect:d(panel._height), active_mask)
-    project_content(panel, effect:d(panel._visible) == true, active_mask, effect:d(panel._model._held_skill), name)
-    for index, text in ipairs(stats) do
-      PanelRuntime.expect(panel, panel._stat_rows[index].value, "set_text", effect:d(text))
-    end
-    for index, text in ipairs(statuses) do
-      PanelRuntime.expect(panel, panel._status_rows[index].time, "set_text", effect:d(text))
-    end
+    effect:d(model._revision)
+    project_model(panel, effect:d(panel._width), effect:d(panel._height),
+      effect:d(panel._visible) == true, effect:d(mask))
   end)
 end
 

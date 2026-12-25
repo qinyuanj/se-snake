@@ -465,12 +465,16 @@ local function project_content(self, visible, disabled, selected, text)
   PanelRuntime.expect(self, self._status, "set_text", text)
 end
 
+local function project_view(self, width, height, panel_visible, view)
+  local visible = modal_visible(panel_visible, view.confirmed_color_index)
+  project_layout(self, width, height)
+  project_content(self, visible, not visible or view.pending_color_index ~= nil,
+    view.selected_color_index, view.status_text)
+end
+
 project = function(self)
-  local pending, confirmed = self._model._pending_state:now(), self._model._confirmed_state:now()
-  local visible = modal_visible(self._visible:now(), confirmed)
-  project_layout(self, self._width:now(), self._height:now())
-  project_content(self, visible, not visible or pending ~= nil, ColorModel.selected_color(pending, confirmed),
-    ColorModel.status_text(pending, confirmed))
+  local view = self._model:view()
+  project_view(self, self._width:now(), self._height:now(), self._visible:now(), view)
 end
 
 ---@param builder ClientPanelScope
@@ -478,20 +482,18 @@ function ColorPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("选色面板必须已初始化、未挂接且未释放", 2)
   end
+  local model = self._model
   local visible = builder:call(Spoke.Memo.new(function(memo)
-    return modal_visible(memo:d(self._visible), memo:d(self._model._confirmed_state))
-  end))
-  local selected = builder:call(Spoke.Memo.new(function(memo)
-    return ColorModel.selected_color(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
-  end))
-  local text = builder:call(Spoke.Memo.new(function(memo)
-    return ColorModel.status_text(memo:d(self._model._pending_state), memo:d(self._model._confirmed_state))
+    memo:d(model._revision)
+    return modal_visible(memo:d(self._visible), model:view().confirmed_color_index)
   end))
   PanelRuntime.effect(self, builder, function(panel, effect)
+    effect:d(model._revision)
+    local view = model:view()
     local shown = effect:d(visible)
-    local pending = effect:d(panel._model._pending_state)
     project_layout(panel, effect:d(panel._width), effect:d(panel._height))
-    project_content(panel, shown, not shown or pending ~= nil, effect:d(selected), effect:d(text))
+    project_content(panel, shown, not shown or view.pending_color_index ~= nil,
+      view.selected_color_index, view.status_text)
   end)
 end
 

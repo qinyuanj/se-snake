@@ -106,7 +106,8 @@ end
 ---@param fields table
 local function emit(panel, tab_id, fields)
   local handler = panel._on_command
-  if handler == nil or panel._disposed or not panel._model.open:now() or panel._model.tab:now() ~= tab_id then
+  local view = panel._model:view()
+  if handler == nil or panel._disposed or not view.open or view.tab ~= tab_id then
     return
   end
   handler(fields)
@@ -227,7 +228,7 @@ function GmPanel:Init()
   PanelRuntime.init_text(self, toggle, GmConfig.TOGGLE_TEXT)
   PanelRuntime.init_field(self, toggle, "set_visible", self._entry_visible:now())
   toggle:on_click(function()
-    if self._disposed or not self._entry_visible:now() or self._model.open:now() then
+    if self._disposed or not self._entry_visible:now() or self._model:view().open then
       return
     end
     if self._on_open ~= nil then
@@ -277,7 +278,7 @@ function GmPanel:Init()
     Tokens.COLOR.GM_SUB
   )
   collapse:on_click(function()
-    if self._disposed or not self._model.open:now() then return end
+    if self._disposed or not self._model:view().open then return end
     if self._on_open ~= nil then
       self._on_open(false)
       return
@@ -313,7 +314,7 @@ function GmPanel:Init()
     )
     local tab_id = def.id
     tab_button:on_click(function()
-      if self._disposed or not self._model.open:now() then return end
+      if self._disposed or not self._model:view().open then return end
       self._model:set_tab(tab_id)
       PanelRuntime.sync(self)
       local flush = factory._flush_panel
@@ -910,50 +911,45 @@ function GmPanel:attach_spoke(builder)
   if not self._initialized or self._spoke_attached or self._disposed then
     error("GM 面板必须已初始化、未挂接且未释放", 2)
   end
-  local open, tab, status = self._model.open, self._model.tab, self._model.status
+  local model, hud_model = self._model, self._hud_model
   local entry = builder:call(Spoke.Memo.new(function(read)
-    return not read:d(open) and read:d(self._entry_visible)
+    read:d(model._revision)
+    return not model:view().open and read:d(self._entry_visible)
   end))
-  local tabs, pages, stats = {}, {}, {}
-  for i, view in ipairs(self._tab_views) do
-    local active = builder:call(Spoke.Memo.new(function(read) return read:d(tab) == view.id end))
-    tabs[i] = active
-    pages[i] = builder:call(Spoke.Memo.new(function(read) return read:d(open) and read:d(active) end))
-  end
-  for index, state in ipairs(self._hud_model._stats) do
-    stats[index] = builder:call(Spoke.Memo.new(function(read)
-      return HudModel.stat_text(index, read:d(state))
-    end))
-  end
   PanelRuntime.effect(self, builder, function(panel, effect)
+    effect:d(model._revision)
+    effect:d(hud_model._revision)
     local width, height = effect:d(panel._width), effect:d(panel._height)
     if valid_resolution(width) and valid_resolution(height)
       and (width ~= panel._layout_width or height ~= panel._layout_height) then
       relayout(panel, width, height)
       panel._layout_width, panel._layout_height = width, height
     end
-    local expanded = effect:d(open)
+    local view = model:view()
+    local hud_view = hud_model:view()
+    local expanded = view.open
     expect(panel, panel._toggle, "set_visible", effect:d(entry))
     expect(panel, panel._drawer, "set_visible", expanded)
     for _, node in ipairs(panel._drawer_parts) do expect(panel, node, "set_visible", expanded) end
-    for i, view in ipairs(panel._tab_views) do
-      local active, visible = effect:d(tabs[i]), effect:d(pages[i])
-      expect(panel, view.button, "set_visible", expanded)
-      expect(panel, view.button, "set_rgba", active and Tokens.COLOR.GM_TAB_ACTIVE or Tokens.COLOR.GM_TAB_INACTIVE)
-      expect(panel, view.button, "set_text_color", active and Tokens.COLOR.GM_TEXT or Tokens.COLOR.GM_SUB)
-      expect(panel, view.page, "set_visible", visible)
-      for _, node in ipairs(view.controls) do expect(panel, node, "set_visible", visible) end
-      for _, button in ipairs(view.actions) do
+    for _, tab_view in ipairs(panel._tab_views) do
+      local active = view.tab == tab_view.id
+      local visible = expanded and active
+      expect(panel, tab_view.button, "set_visible", expanded)
+      expect(panel, tab_view.button, "set_rgba", active and Tokens.COLOR.GM_TAB_ACTIVE or Tokens.COLOR.GM_TAB_INACTIVE)
+      expect(panel, tab_view.button, "set_text_color", active and Tokens.COLOR.GM_TEXT or Tokens.COLOR.GM_SUB)
+      expect(panel, tab_view.page, "set_visible", visible)
+      for _, node in ipairs(tab_view.controls) do expect(panel, node, "set_visible", visible) end
+      for _, button in ipairs(tab_view.actions) do
         expect(panel, button, "set_visible", visible)
         expect(panel, button, "set_disabled", not visible)
       end
     end
-    expect(panel, panel._status, "set_text", effect:d(status))
-    expect(panel, panel._body_score_value, "set_text", effect:d(stats[1]))
-    expect(panel, panel._body_segment_value, "set_text", effect:d(stats[2]))
-    for i, row in ipairs(panel._attr_rows) do
-      expect(panel, row.value, "set_text", effect:d(stats[i + 2]))
-    end
+    expect(panel, panel._status, "set_text", view.status)
+    expect(panel, panel._body_score_value, "set_text", hud_view.score_text)
+    expect(panel, panel._body_segment_value, "set_text", hud_view.segment_count_text)
+    expect(panel, panel._attr_rows[1].value, "set_text", hud_view.attributes.speed_tier_text)
+    expect(panel, panel._attr_rows[2].value, "set_text", hud_view.attributes.size_tier_text)
+    expect(panel, panel._attr_rows[3].value, "set_text", hud_view.attributes.magnet_tier_text)
   end)
 end
 
