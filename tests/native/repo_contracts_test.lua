@@ -330,6 +330,59 @@ local function find_text_format_violations(path, content)
   return violations
 end
 
+local OLD_PROJECT_CODENAME = "se" .. "-snake"
+local NEW_PROJECT_CODENAME = OLD_PROJECT_CODENAME .. "100"
+local NEW_PROJECT_CODENAME_PATTERN = NEW_PROJECT_CODENAME:gsub("%-", "%%-")
+local CODENAME_GUARD_SELF_PATH = "tests/native/repo_contracts_test.lua"
+
+local function find_legacy_codename_violations(path, content)
+  local stripped = content:gsub(NEW_PROJECT_CODENAME_PATTERN, " ")
+  if stripped:find(OLD_PROJECT_CODENAME, 1, true) ~= nil then
+    return { path .. ": 不得残留旧工程代号 " .. OLD_PROJECT_CODENAME }
+  end
+  return {}
+end
+
+local function should_scan_codename(path)
+  return not path:match("^common/packages/spoke/") and path ~= CODENAME_GUARD_SELF_PATH
+end
+
+local function is_git_tracked_binary(content)
+  return content:find("\0", 1, true) ~= nil
+end
+
+local function list_git_tracked_files()
+  local pipe = assert(io.popen('git ls-files -z 2>nul', "r"))
+  local raw = pipe:read("*a") or ""
+  local ok = pipe:close()
+  assert(ok == true or ok == 0, "git ls-files 枚举失败，无法执行工程代号守卫")
+  local files = {}
+  for entry in raw:gmatch("[^%z]+") do
+    entry = entry:gsub("\\", "/")
+    files[#files + 1] = entry
+  end
+  table.sort(files)
+  return files
+end
+
+local function collect_codename_violations(tracked_files)
+  local violations = {}
+  for _, path in ipairs(tracked_files) do
+    if should_scan_codename(path) then
+      local f = assert(io.open(path, "rb"))
+      local content = f:read("*a")
+      f:close()
+      if not is_git_tracked_binary(content) then
+        for _, message in ipairs(find_legacy_codename_violations(path, content)) do
+          violations[#violations + 1] = message
+        end
+      end
+    end
+  end
+  table.sort(violations)
+  return violations
+end
+
 local function is_text_format_path(path)
   return path == ".busted"
     or path == ".luacheckrc"
@@ -997,7 +1050,7 @@ describe("repo mechanical contracts", function()
     for _, root in ipairs({ "client", "common", "server" }) do
       assert.is_not_nil(policy:find(':root "' .. root .. '"', 1, true), "policy.edn 缺 :root " .. root)
     end
-    assert.is_not_nil(policy:find(':out "docs/uml/se-snake.edn"', 1, true))
+    assert.is_not_nil(policy:find(':out "docs/uml/se-snake100.edn"', 1, true))
 
     local uq = assert(json.decode(read_text("uml-quality.json")))
     assert.are.same({ "client", "common", "server" }, uq.standardTools.sourceRoots)
@@ -1067,6 +1120,35 @@ describe("repo mechanical contracts", function()
     }) do
       assert.is_true(#find_luacheck_config_violations(bad_luacheck) > 0, bad_luacheck)
     end
+  end)
+
+  it("工程代号契约：入库文本不再残留旧工程代号", function()
+    local tracked = list_git_tracked_files()
+    assert.is_true(#tracked > 0, "git tracked 清单为空")
+    local violations = collect_codename_violations(tracked)
+    assert.are.same({}, violations, table.concat(violations, "\n"))
+  end)
+
+  it("工程代号契约正负例自测：拦截旧代号及变体路径，放行新代号与豁免路径", function()
+    local legacy = OLD_PROJECT_CODENAME
+    local current = NEW_PROJECT_CODENAME
+    for _, bad in ipairs({
+      legacy,
+      legacy .. "-wt",
+      "https://github.com/qinyuanj/" .. legacy .. "/pull/33",
+      current .. " 与 " .. legacy,
+    }) do
+      assert.are.equal(1, #find_legacy_codename_violations("docs/fixture.md", bad), bad)
+    end
+    assert.are.same({}, find_legacy_codename_violations("docs/fixture.md", "se-" .. current .. "snake"))
+    assert.are.same({}, find_legacy_codename_violations("docs/fixture.md", current .. "-wt"))
+    assert.are.same({}, find_legacy_codename_violations("docs/fixture.md", "LuaSource_百人贪吃蛇大战"))
+    assert.is_true(should_scan_codename("docs/fixture.md"))
+    assert.is_true(should_scan_codename("common/arena_rules/config.lua"))
+    assert.is_false(should_scan_codename("common/packages/spoke/api.lua"))
+    assert.is_false(should_scan_codename(CODENAME_GUARD_SELF_PATH))
+    assert.is_true(is_git_tracked_binary("a\0b"))
+    assert.is_false(is_git_tracked_binary("普通文本\n"))
   end)
 
   it("测试车道契约：native 与 unit 专用车道在 .busted 与 tools.test 注册且不重不漏拼成 full", function()
@@ -1190,7 +1272,7 @@ describe("repo mechanical contracts", function()
     assert.is_not_nil(wf:find("lua tools/cli.lua emmylua", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test native --jobs 2 --shard-timeout 120 --no-cache --compact", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test fast --no-cache --compact -- tests/native\n", 1, true))
-    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua --filter=工程配置契约", 1, true))
+    assert.is_not_nil(wf:find("tests/native/repo_contracts_test.lua --filter=工程", 1, true))
     assert.is_not_nil(wf:find("tests/native/lint_test.lua --filter=配置文件语法契约", 1, true))
     assert.is_not_nil(wf:find("lua tools/cli.lua test unit --scope ${{ needs.scope.outputs.scope }} --shard ${{ matrix.shard }}/${{ needs.scope.outputs.unit_shard_count }} --jobs 2 --no-cache --compact", 1, true))
 

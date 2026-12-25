@@ -2,4 +2,4 @@
           {:lang :lua :root "common" :prefix "common"}
           {:lang :lua :root "server" :prefix "server"}]
  :hierarchical true
- :out "docs/uml/se-snake.edn"}
+ :out "docs/uml/se-snake100.edn"}

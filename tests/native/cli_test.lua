@@ -28,6 +28,10 @@ describe("CLI", function()
       local code, out = run_cli(args)
       assert.are.equal(0, code, out)
       assert.matches("用法", out)
+      assert.is_not_nil(
+        out:find("必须在 se-snake100 仓库根运行。", 1, true),
+        "顶层帮助必须提示在 se-snake100 仓库根运行"
+      )
       local names = {}
       local command_lines = {}
       local in_commands = false

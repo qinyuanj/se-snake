@@ -76,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          lua tools/cli.lua test fast --no-cache --compact -- tests/native/repo_contracts_test.lua --filter=工程配置契约
+          lua tools/cli.lua test fast --no-cache --compact -- tests/native/repo_contracts_test.lua --filter=工程
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           lua tools/cli.lua test fast --no-cache --compact -- tests/native/lint_test.lua --filter=配置文件语法契约
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -2,7 +2,7 @@
 
 ## 环境与夹具
 
-- 仓库/分支：`D:\dev\github\se-snake-wt\ticket-32`，`ticket/32`，起点 `4ef9b3a62682fad538a0698d629e29e3e9646ab9`（与 `feat/spec-1-snake-v1` 基点一致）。
+- 仓库/分支：`D:\dev\github\se-snake100-wt\ticket-32`，`ticket/32`，起点 `4ef9b3a62682fad538a0698d629e29e3e9646ab9`（与 `feat/spec-1-snake-v1` 基点一致）。
 - 定标配置（`common/protocol/constants.lua`）：协议版本 `VERSION = 2`；`SNAPSHOT.BROADCAST_HZ = 10`、`INTERVAL_TICKS = 3`、`CLIP_ENABLED = true`、`CLIP_RADIUS_M = 50`、`POSITION_DECIMALS = 3`。
 - 离线满员夹具：`tests/support/full_room.lua` 构造 100 条蛇（默认 10/30/50/80 积分档位）、100 个自然拾取物 + 300 个爆出物 = 最多 400 个拾取物、60 个放置物（AutoTurret / MudSwamp / DisguiseMine 各 20 个），并支持 `npc_count` 追加 NPC 与 `step_npc_ai()` 直接压测 NPC 决策。
 - 压测方法：使用 Lua `os.clock()` 与 `collectgarbage("count")`，先预热 30 拍、完整 GC 两次后停止 GC，再统计稳态 60–300 次迭代的耗时与堆增长；快照线格式数据以 `Snapshot.write_wire` 输出后经 `Protocol.decode` 校验实体数量。数值来自本地临时探针 `lua tmp/probe.lua`（`tmp/` 不入库），同一夹具与断言已固化在 `tests/unit/snake/performance_test.lua`。
