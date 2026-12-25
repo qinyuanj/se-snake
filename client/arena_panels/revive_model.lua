@@ -8,7 +8,6 @@ local TICK_RATE = Config.TICK_RATE
 local MAX_WAIT_TENTHS = math.tointeger(Config.REVIVE.WAIT_MAX_S * 10) or 600
 local MODE_ROWS = ReviveConfig.MODE_ROWS
 local SHOP_ROWS = ReviveConfig.SHOP_ROWS
-local FREE_MODE = Protocol.REVIVE_MODES.FREE
 local TIME_CARD = Protocol.UPGRADES.REVIVE_TIME_CARD
 local PURCHASE_RESULT_TYPE = Protocol.MESSAGE_TYPES.PURCHASE_RESULT
 local REVIVE_RESULT_TYPE = Protocol.MESSAGE_TYPES.REVIVE_RESULT
@@ -143,14 +142,13 @@ ReviveModel.countdown_text = countdown_text
 ReviveModel.price_text = price_text_of
 ReviveModel.level_text = level_text_of
 
-function ReviveModel.mode_available(id, allowed, remaining_ticks)
-  return allowed and (id ~= FREE_MODE or remaining_ticks == 0)
+function ReviveModel.mode_available(_id, allowed, _remaining_ticks)
+  return allowed == true
 end
 
-function ReviveModel.mode_status(id, allowed, available, pending, remaining_ticks)
+function ReviveModel.mode_status(_id, _allowed, available, pending, _remaining_ticks)
   if pending then return ReviveConfig.STATUS_PENDING end
   if available then return ReviveConfig.STATUS_READY end
-  if id == FREE_MODE and allowed and remaining_ticks > 0 then return ReviveConfig.STATUS_WAITING end
   return ReviveConfig.STATUS_UNAVAILABLE
 end
 
@@ -288,6 +286,7 @@ function ReviveModel.new()
       id = row.id,
       label = row.label,
       price_text = row.price_text,
+      effect_text = row.effect_text,
       available = false,
       pending = false,
       enabled = false,
@@ -333,7 +332,7 @@ function ReviveModel.new()
     remaining_ticks = 0,
     total_ticks = 0,
     countdown_text = COUNTDOWN_TEXT[0],
-    penalty_text = ReviveConfig.PENALTY_TEXT,
+    countdown_effect_text = ReviveConfig.COUNTDOWN_EFFECT_TEXT,
     feedback_text = ReviveConfig.STATUS_EMPTY,
     modes = ReadOnly.wrap(mode_list),
     modes_by_id = ReadOnly.wrap(mode_views),

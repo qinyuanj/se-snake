@@ -3,6 +3,7 @@ local Protocol = require("common.arena_messages.api").Protocol
 local Kernel = require("common.arena_rules.api")
 local Events = require("server.arena.events")
 local Accounts = require("server.arena.accounts")
+local Revive = require("server.arena.revive")
 local Session = require("server.arena.session")
 local Movement = require("server.arena.movement")
 local Skills = require("server.arena.skills")
@@ -266,6 +267,28 @@ function Commands.apply_revive(state, events, account_id, mode, request_id, tick
     result.reason = revive_reason(choose_err)
   end
   return result
+end
+
+-- 免费复活倒计时归零自动触发：按 session_order 确定性结算，不生成客户端命令回执。
+---@param state SimulationState
+---@param events SnakeEventQueue
+---@param tick integer
+function Commands.advance_auto_revives(state, events, tick)
+  local order = state.session_order
+  for i = 1, #order do
+    local account_id = order[i]
+    local session = state.sessions[account_id]
+    if session ~= nil
+      and session.status == Revive.STATUS_REVIVE_WAITING
+      and session.revive_waiting ~= nil
+      and Revive.remaining_ticks(state, session) == 0
+    then
+      local snake, revived_session = Session.choose_revive(state, account_id, Protocol.REVIVE_MODES.FREE)
+      if snake ~= nil and revived_session ~= nil then
+        push_revive_event(events, state, snake, revived_session, Protocol.REVIVE_MODES.FREE, tick)
+      end
+    end
+  end
 end
 
 ---@param state SimulationState

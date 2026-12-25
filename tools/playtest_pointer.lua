@@ -517,14 +517,9 @@ function M.run(deps, opts, host, ctx)
     mark_step("revive_hidden", revive_sample ~= nil, { mode = revive_sample and revive_sample.mode or nil })
     if not revive_sample then return 1 end
 
-    local free_sample = wait_state(function(s)
-      return s.revive_available_free == true and node_ok_for_click(s.revive_free) and s.revive_free.touch_enabled == true
-    end)
-    if not free_sample then mark_step("revive_return", false, "免费复活等待超时"); return 1 end
-    local free_point = ui_to_screen_point(free_sample.revive_free.cx, free_sample.revive_free.cy, free_sample, free_sample.revive_free)
-    local free_clicked = call_external("click", { free_point }, false)
-    local revived = free_clicked and wait_state(function(s) return s.mode == "HUD" and s.has_snake == true end) or nil
-    mark_step("revive_return", revived ~= nil, { mode = revived and revived.mode or nil })
+    -- 免费复活倒计时归零后由服务端自动触发，这里等待回 HUD，不再点击免费复活按钮。
+    local revived = wait_state(function(s) return s.mode == "HUD" and s.has_snake == true end)
+    mark_step("revive_return", revived ~= nil, { mode = revived and revived.mode or nil, auto_revive = true })
     if not revived then return 1 end
 
     local hud_before = sample_state()

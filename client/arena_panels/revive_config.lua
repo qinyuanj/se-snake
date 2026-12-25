@@ -15,6 +15,7 @@ local REASONS = Protocol.REJECTION_REASONS
 ---@field id string
 ---@field label string
 ---@field price_text string
+---@field effect_text string
 
 ---@class ClientReviveShopDef
 ---@field id string
@@ -25,13 +26,12 @@ local REASONS = Protocol.REJECTION_REASONS
 
 local ReviveConfig = {}
 
--- 逐字对齐 docs/design/gameplay-spec.md 第 5.1 节惩罚提示真源。
-ReviveConfig.PENALTY_TEXT = "免费复活或乐园币复活将重置本局成长属性，仅保留商城永久强化；保级复活可保留阵亡前全部状态。"
+-- 三种复活方式的效果说明分别展示在各自区域（对齐 docs/design/gameplay-spec.md 第 5.4 节）。
+ReviveConfig.COUNTDOWN_EFFECT_TEXT = "倒计时结束自动复活，重置本局成长属性，仅保留商城永久强化"
 
 ReviveConfig.STATUS_EMPTY = ""
 ReviveConfig.STATUS_PENDING = "待确认"
 ReviveConfig.STATUS_READY = "可复活"
-ReviveConfig.STATUS_WAITING = "等待中"
 ReviveConfig.STATUS_UNAVAILABLE = "不可用"
 ReviveConfig.STATUS_BUY = "购买"
 ReviveConfig.STATUS_MAX_LEVEL = "已满级"
@@ -41,26 +41,23 @@ ReviveConfig.STATUS_REVIVE_OK = "复活成功"
 ReviveConfig.STATUS_REVIVE_FAILED = "复活失败"
 ReviveConfig.GOLD_BEAN_UNIT = " 金豆"
 ReviveConfig.PARADISE_COIN_UNIT = " 乐园币"
-ReviveConfig.FREE_PRICE_TEXT = "免费"
 ReviveConfig.COUNTDOWN_CAPTION = "复活倒计时"
 ReviveConfig.SHOP_TITLE = "复活商城"
 
+-- 免费复活倒计时结束自动触发，不再作为界面选项卡片展示。
 ---@type ClientReviveModeDef[]
 ReviveConfig.MODE_ROWS = {
-  {
-    id = REVIVE_MODES.FREE,
-    label = "免费复活",
-    price_text = ReviveConfig.FREE_PRICE_TEXT,
-  },
   {
     id = REVIVE_MODES.PARADISE_COIN,
     label = "乐园币复活",
     price_text = tostring(REVIVE.PARADISE_COIN_REVIVE_PRICE) .. ReviveConfig.PARADISE_COIN_UNIT,
+    effect_text = "立即复活，重置本局成长属性，仅保留商城永久强化",
   },
   {
     id = REVIVE_MODES.KEEP_REVIVE,
     label = "保级复活",
     price_text = tostring(REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS) .. ReviveConfig.GOLD_BEAN_UNIT,
+    effect_text = "跳过倒计时立即复活，保留阵亡前全部状态",
   },
 }
 
@@ -74,18 +71,18 @@ ReviveConfig.SHOP_ROWS = {
     default_max_level = UPGRADES.SNAKE_BODY.MAX_LEVELS,
   },
   {
-    id = UPGRADE_IDS.SPEED,
-    label = "永久加速",
-    effect_text = "出生速度 +10%",
-    default_price = UPGRADES.SPEED.PRICE_GOLD_BEANS,
-    default_max_level = UPGRADES.SPEED.MAX_LEVELS,
-  },
-  {
     id = UPGRADE_IDS.SIZE,
     label = "永久变大",
     effect_text = "体型间距 +10%",
     default_price = UPGRADES.SIZE.PRICE_GOLD_BEANS,
     default_max_level = UPGRADES.SIZE.MAX_LEVELS,
+  },
+  {
+    id = UPGRADE_IDS.SPEED,
+    label = "永久加速",
+    effect_text = "出生速度 +10%",
+    default_price = UPGRADES.SPEED.PRICE_GOLD_BEANS,
+    default_max_level = UPGRADES.SPEED.MAX_LEVELS,
   },
   {
     id = UPGRADE_IDS.MAGNET,

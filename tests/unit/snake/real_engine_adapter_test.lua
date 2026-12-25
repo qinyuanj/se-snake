@@ -693,26 +693,33 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_false(result.ok)
     assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, result.reason)
 
-    -- 等待倒计时归零后免费复活成功。
+    -- 等待倒计时归零：服务端自动免费复活并下发存活快照，无需手动指令。
     local max_ticks = Config.REVIVE.WAIT_MAX_S * Config.TICK_RATE
     local max_rounds = math.ceil(max_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
+    local alive_snap
     for _ = 1, max_rounds do
       fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
       local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
       local snap = assert(Protocol.decode(out[#out].payload))
-      if #snap.revive_waiting == 0 then
+      if #snap.revive_waiting == 0 and snap.local_player ~= nil and snap.local_player.revive == nil then
+        alive_snap = snap
         break
       end
     end
+    assert.is_not_nil(alive_snap, "倒计时归零后应自动免费复活并下发存活快照")
+    assert.are.equal(1, #revive_messages, "自动免费复活不产生手动指令 REVIVE_RESULT 回执")
+
+    -- 复活完成后再次发送免费复活因已存活被拒绝。
     send_command(fake, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "revive-free-2",
+      request_id = "revive-after-auto",
       mode = Protocol.REVIVE_MODES.FREE,
     }))
     fake:advance_time(FIXED_STEP_S)
-    assert.are.equal(Protocol.MESSAGE_TYPES.REVIVE_RESULT, revive_messages[#revive_messages].type)
     local final_result = revive_messages[#revive_messages]
-    assert.are.equal("revive-free-2", final_result.request_id)
-    assert.is_true(final_result.ok)
+    assert.are.equal(Protocol.MESSAGE_TYPES.REVIVE_RESULT, final_result.type)
+    assert.are.equal("revive-after-auto", final_result.request_id)
+    assert.is_false(final_result.ok)
+    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, final_result.reason)
   end)
 
   local function known_snake_snapshot(x_m, y_m, omit_local_player, seq, state, held_skill, score)
@@ -1562,7 +1569,7 @@ describe("真实引擎宿主接入与入口启动", function()
     assert.is_true(buy_button.TouchEnabled, "可购买的商城按钮必须保留触控")
     buy_button.OnClicked:Fire(fake.local_player)
     fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    assert.are.equal("1/20", find_node(engine, "revive_shop_SNAKE_BODY_level").Text)
+    assert.are.equal("1/99", find_node(engine, "revive_shop_SNAKE_BODY_level").Text)
     assert.is_nil(find_node(engine, "revive_gold_beans_value"))
 
     local revive_button = find_node(engine, "revive_mode_paradise_coin_button")
@@ -2761,7 +2768,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local buy_button = find_node(engine, "revive_shop_SNAKE_BODY_button")
     assert.is_not_nil(buy_button)
     assert.is_false(buy_button.TouchEnabled, "满级商品按钮必须禁用")
-    assert.are.equal("20/20", find_node(engine, "revive_shop_SNAKE_BODY_level").Text)
+    assert.are.equal("99/99", find_node(engine, "revive_shop_SNAKE_BODY_level").Text)
     buy_button.OnClicked:Fire(fake.local_player)
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(0, sent_purchase_requests)
@@ -3761,5 +3768,3 @@ describe("真实引擎宿主接入与入口启动", function()
   end)
 
 end)
-
-

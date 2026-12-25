@@ -69,11 +69,11 @@ describe("common.arena_rules 公开门面：Config 只读与基础战场配置",
   it("PermanentUpgrade 售价、限购与满级效果符合 v1.00", function()
     local body = Kernel.Config.PERMANENT_UPGRADES.SNAKE_BODY
     assert.are.equal(5, body.PRICE_GOLD_BEANS)
-    assert.are.equal(20, body.MAX_LEVELS)
+    assert.are.equal(99, body.MAX_LEVELS)
     assert.are.equal(1, body.SEGMENTS_PER_LEVEL)
     assert.are.equal(10, body.SCORE_PER_LEVEL)
-    assert.are.equal(21, body.MAX_INITIAL_SEGMENTS)
-    assert.are.equal(210, body.MAX_INITIAL_SCORE)
+    assert.are.equal(100, body.MAX_INITIAL_SEGMENTS)
+    assert.are.equal(1000, body.MAX_INITIAL_SCORE)
 
     local speed = Kernel.Config.PERMANENT_UPGRADES.SPEED
     assert.are.equal(15, speed.PRICE_GOLD_BEANS)

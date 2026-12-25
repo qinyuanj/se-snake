@@ -12,26 +12,25 @@ local MODE_ROWS = ReviveConfig.MODE_ROWS
 local SHOP_ROWS = ReviveConfig.SHOP_ROWS
 local EMPTY_TEXT = ReviveConfig.STATUS_EMPTY
 
-local PANEL_WIDTH = 1120
-local PANEL_HEIGHT = 820
-local PANEL_PAD = 28
-local HEADER_HEIGHT = 48
-local PENALTY_HEIGHT = 60
-local MODE_CARD_HEIGHT = 188
-local MODE_TITLE_HEIGHT = 32
-local MODE_PRICE_HEIGHT = 24
-local SHOP_TITLE_HEIGHT = 32
+local HEADER_HEIGHT = 36
+local COUNTDOWN_EFFECT_HEIGHT = 28
+local MODE_CARD_HEIGHT = 224
+local MODE_TITLE_HEIGHT = 36
+local MODE_PRICE_HEIGHT = 28
+local MODE_EFFECT_HEIGHT = 28
+local SHOP_TITLE_HEIGHT = 36
 local SHOP_ROW_HEIGHT = 44
-local FEEDBACK_HEIGHT = 36
-local GAP_SM = 12
-local GAP_MD = 16
-local GAP_LG = 20
-local CARD_PAD = 16
-local CARD_GAP = 8
+local FEEDBACK_HEIGHT = 32
+local GAP_SM = 8
+local GAP_MD = 12
+local GAP_LG = 16
+local CARD_PAD = 12
+local CARD_GAP = 4
 local BUTTON_HEIGHT = 44
-local SHOP_BUTTON_WIDTH = 200
-local COUNTDOWN_CAPTION_WIDTH = 160
-local COUNTDOWN_VALUE_WIDTH = 100
+local MIN_BUTTON_HEIGHT = 36
+local SHOP_BUTTON_WIDTH = 220
+local COUNTDOWN_CAPTION_WIDTH = 208
+local COUNTDOWN_VALUE_WIDTH = 120
 local INLINE_GAP = 8
 local MIN_FONT_SIZE = 12
 
@@ -57,6 +56,7 @@ local MIN_FONT_SIZE = 12
 ---@field card ClientReviveNodeAdapter
 ---@field label ClientReviveNodeAdapter
 ---@field price ClientReviveNodeAdapter
+---@field effect ClientReviveNodeAdapter
 ---@field status ClientReviveNodeAdapter
 ---@field button ClientReviveNodeAdapter
 
@@ -80,14 +80,13 @@ local MIN_FONT_SIZE = 12
 ---@field _on_purchase (fun(product: string))?
 ---@field _initialized boolean
 ---@field _frame ClientUiLayoutFrame
----@field _modal_rect ClientUiRect
 ---@field _root ClientReviveNodeAdapter
 ---@field _modal_mask ClientReviveNodeAdapter
 ---@field _modal_bg ClientReviveNodeAdapter
----@field _penalty_card ClientReviveNodeAdapter
+---@field _countdown_card ClientReviveNodeAdapter
 ---@field _countdown_caption ClientReviveNodeAdapter
 ---@field _countdown_value ClientReviveNodeAdapter
----@field _penalty_text ClientReviveNodeAdapter
+---@field _countdown_effect ClientReviveNodeAdapter
 ---@field _shop_title ClientReviveNodeAdapter
 ---@field _shop_card ClientReviveNodeAdapter
 ---@field _feedback_text ClientReviveNodeAdapter
@@ -145,7 +144,6 @@ function RevivePanel.new(factory, options)
     _on_purchase = on_purchase,
     _initialized = false,
     _frame = Layout.new_frame(),
-    _modal_rect = Layout.new_rect(),
     _mode_rows = {},
     _shop_rows = {},
   }, RevivePanel)
@@ -193,11 +191,21 @@ function RevivePanel:Init()
   init_hidden(self, modal_bg)
   self._modal_bg = modal_bg
 
-  local countdown_caption = require_node(factory:create_label("revive_countdown_caption", {
+  local countdown_card = require_node(factory:create_image("revive_countdown_card", {
     parent = modal_bg,
+    image = Tokens.ASSET.ROUND_RECT,
+    color = Tokens.COLOR.CARD_CREAM,
+    opacity = Tokens.OPACITY.SOLID,
+    stretch = Tokens.STRETCH.SUB_CARD,
+    z_order = Tokens.Z.MODAL_CARD,
+  }), "revive_countdown_card")
+  init_hidden(self, countdown_card)
+  self._countdown_card = countdown_card
+  local countdown_caption = require_node(factory:create_label("revive_countdown_caption", {
+    parent = countdown_card,
     color = Tokens.COLOR.TEXT_DARK,
     bold = true,
-    font_size = Tokens.FONT_SIZE.SUBTITLE,
+    font_size = Tokens.FONT_SIZE.TITLE,
     align_h = "left",
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
@@ -206,38 +214,28 @@ function RevivePanel:Init()
   init_hidden(self, countdown_caption)
   self._countdown_caption = countdown_caption
   local countdown_value = require_node(factory:create_label("revive_countdown_value", {
-    parent = modal_bg,
+    parent = countdown_card,
     text = EMPTY_TEXT,
     color = Tokens.COLOR.TEXT_GOLD,
     bold = true,
-    font_size = Tokens.FONT_SIZE.SUBTITLE,
+    font_size = Tokens.FONT_SIZE.TITLE,
     align_h = "left",
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
   }), "revive_countdown_value")
   init_hidden(self, countdown_value)
   self._countdown_value = countdown_value
-  local penalty_card = require_node(factory:create_image("revive_penalty_card", {
-    parent = modal_bg,
-    image = Tokens.ASSET.ROUND_RECT,
-    color = Tokens.COLOR.CARD_CREAM,
-    opacity = Tokens.OPACITY.SOLID,
-    stretch = Tokens.STRETCH.SUB_CARD,
-    z_order = Tokens.Z.MODAL_CARD,
-  }), "revive_penalty_card")
-  init_hidden(self, penalty_card)
-  self._penalty_card = penalty_card
-  local penalty_text = require_node(factory:create_label("revive_penalty_text", {
-    parent = penalty_card,
+  local countdown_effect = require_node(factory:create_label("revive_countdown_effect", {
+    parent = countdown_card,
     color = Tokens.COLOR.TEXT_DARK,
-    font_size = Tokens.FONT_SIZE.CAPTION,
+    font_size = Tokens.FONT_SIZE.SUBTITLE,
     align_h = "left",
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
-  }), "revive_penalty_text")
-  PanelRuntime.init_text(self, penalty_text, ReviveConfig.PENALTY_TEXT)
-  init_hidden(self, penalty_text)
-  self._penalty_text = penalty_text
+  }), "revive_countdown_effect")
+  PanelRuntime.init_text(self, countdown_effect, ReviveConfig.COUNTDOWN_EFFECT_TEXT)
+  init_hidden(self, countdown_effect)
+  self._countdown_effect = countdown_effect
 
   local mode_rows = self._mode_rows
   for i = 1, #MODE_ROWS do
@@ -256,7 +254,7 @@ function RevivePanel:Init()
       parent = card,
       color = Tokens.COLOR.TEXT_DARK,
       bold = true,
-      font_size = Tokens.FONT_SIZE.SUBTITLE,
+      font_size = Tokens.FONT_SIZE.TITLE,
       align_h = "center",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
@@ -266,18 +264,28 @@ function RevivePanel:Init()
     local price = require_node(factory:create_label(prefix .. "_price", {
       parent = card,
       color = Tokens.COLOR.TEXT_GOLD,
-      font_size = Tokens.FONT_SIZE.CAPTION,
+      font_size = Tokens.FONT_SIZE.SUBTITLE,
       align_h = "center",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
     }), prefix .. "_price")
     PanelRuntime.init_text(self, price, row.price_text)
     init_hidden(self, price)
+    local effect = require_node(factory:create_label(prefix .. "_effect", {
+      parent = card,
+      color = Tokens.COLOR.TEXT_DARK,
+      font_size = Tokens.FONT_SIZE.SUBTITLE,
+      align_h = "center",
+      align_v = "center",
+      z_order = Tokens.Z.MODAL_LABEL,
+    }), prefix .. "_effect")
+    PanelRuntime.init_text(self, effect, row.effect_text)
+    init_hidden(self, effect)
     local status = require_node(factory:create_label(prefix .. "_status", {
       parent = card,
       text = EMPTY_TEXT,
       color = Tokens.COLOR.TEXT_SUB,
-      font_size = Tokens.FONT_SIZE.CAPTION,
+      font_size = Tokens.FONT_SIZE.SUBTITLE,
       align_h = "center",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
@@ -289,7 +297,7 @@ function RevivePanel:Init()
       color = Tokens.COLOR.BTN_GOLD,
       disable_color = Tokens.COLOR.BTN_DISABLED,
       text_color = Tokens.COLOR.BTN_GOLD_TEXT,
-      font_size = Tokens.FONT_SIZE.BUTTON,
+      font_size = Tokens.FONT_SIZE.HEADING,
       stretch = Tokens.STRETCH.BUTTON,
       z_order = Tokens.Z.MODAL_CONTENT,
       disabled = true,
@@ -314,6 +322,7 @@ function RevivePanel:Init()
       card = card,
       label = label,
       price = price,
+      effect = effect,
       status = status,
       button = button,
     }
@@ -323,7 +332,7 @@ function RevivePanel:Init()
     parent = modal_bg,
     color = Tokens.COLOR.TEXT_DARK,
     bold = true,
-    font_size = Tokens.FONT_SIZE.SUBTITLE,
+    font_size = Tokens.FONT_SIZE.TITLE,
     align_h = "left",
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
@@ -351,7 +360,7 @@ function RevivePanel:Init()
       parent = shop_card,
       color = Tokens.COLOR.TEXT_DARK,
       bold = true,
-      font_size = Tokens.FONT_SIZE.BODY,
+      font_size = Tokens.FONT_SIZE.HEADING,
       align_h = "left",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
@@ -362,7 +371,7 @@ function RevivePanel:Init()
       parent = shop_card,
       text = EMPTY_TEXT,
       color = Tokens.COLOR.TEXT_GOLD,
-      font_size = Tokens.FONT_SIZE.BODY,
+      font_size = Tokens.FONT_SIZE.HEADING,
       align_h = "left",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
@@ -372,7 +381,7 @@ function RevivePanel:Init()
       parent = shop_card,
       text = EMPTY_TEXT,
       color = Tokens.COLOR.TEXT_DARK,
-      font_size = Tokens.FONT_SIZE.BODY,
+      font_size = Tokens.FONT_SIZE.HEADING,
       align_h = "left",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
@@ -381,7 +390,7 @@ function RevivePanel:Init()
     local status = require_node(factory:create_label(prefix .. "_status", {
       parent = shop_card,
       color = Tokens.COLOR.TEXT_SUB,
-      font_size = Tokens.FONT_SIZE.BODY,
+      font_size = Tokens.FONT_SIZE.HEADING,
       align_h = "left",
       align_v = "center",
       z_order = Tokens.Z.MODAL_LABEL,
@@ -395,7 +404,7 @@ function RevivePanel:Init()
       disable_color = Tokens.COLOR.BTN_DISABLED,
       text_color = Tokens.COLOR.BTN_BLUE_TEXT,
       text = ReviveConfig.STATUS_BUY,
-      font_size = Tokens.FONT_SIZE.BUTTON,
+      font_size = Tokens.FONT_SIZE.HEADING,
       stretch = Tokens.STRETCH.BUTTON,
       z_order = Tokens.Z.MODAL_CONTENT,
       disabled = true,
@@ -428,7 +437,7 @@ function RevivePanel:Init()
     parent = modal_bg,
     text = EMPTY_TEXT,
     color = Tokens.COLOR.TEXT_DARK,
-    font_size = Tokens.FONT_SIZE.BODY,
+    font_size = Tokens.FONT_SIZE.HEADING,
     align_h = "center",
     align_v = "center",
     z_order = Tokens.Z.MODAL_LABEL,
@@ -513,26 +522,23 @@ local function relayout(self, sw, sh)
   Layout.compute_into(sw, sh, self._frame)
   local frame = self._frame
   local scale = frame.scale
-  local modal = Layout.modal_frame(frame, PANEL_WIDTH, PANEL_HEIGHT, self._modal_rect)
-  local panel_x = modal.x
-  local panel_y = modal.y
-  local panel_w = modal.w
-  local panel_h = modal.h
 
+  -- 全屏复活底板铺满视口，内部内容区落入 CoreGui 与安全区之内。
   expect(self, self._root, "set_position", 0, 0, sh)
   expect(self, self._root, "set_size", sw, sh)
   expect(self, self._modal_mask, "set_position", 0, 0)
   expect(self, self._modal_mask, "set_size", sw, sh)
-  expect(self, self._modal_bg, "set_position", panel_x, panel_y)
-  expect(self, self._modal_bg, "set_size", panel_w, panel_h)
+  expect(self, self._modal_bg, "set_position", 0, 0)
+  expect(self, self._modal_bg, "set_size", sw, sh)
 
-  local title_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
-  local body_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
-  local button_font = scaled_font(Tokens.FONT_SIZE.BUTTON, scale, MIN_FONT_SIZE)
-  local caption_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
+  -- 全屏复活界面字号整体上调两档受控字阶（4px 栅格：24->32、20->28、16->24）。
+  local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
+  local body_font = scaled_font(Tokens.FONT_SIZE.HEADING, scale, MIN_FONT_SIZE)
+  local button_font = scaled_font(Tokens.FONT_SIZE.HEADING, scale, MIN_FONT_SIZE)
+  local caption_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
 
-  local padding = math.max(12, round4(PANEL_PAD * scale))
-  local inner_w = panel_w - padding * 2
+  local content_x = frame.margin
+  local inner_w = frame.modal_avail_width
   if inner_w < 1 then
     inner_w = 1
   end
@@ -542,114 +548,59 @@ local function relayout(self, sw, sh)
   local card_pad = math.max(8, round4(CARD_PAD * scale))
   local card_gap = math.max(4, round4(CARD_GAP * scale))
   local inline_gap = math.max(4, round4(INLINE_GAP * scale))
-  local header_h = math.max(round4(HEADER_HEIGHT * scale), title_font + 8)
-  local penalty_h = math.max(round4(PENALTY_HEIGHT * scale), caption_font + 20)
-  local mode_title_h = math.max(round4(MODE_TITLE_HEIGHT * scale), title_font + 4)
-  local mode_price_h = math.max(round4(MODE_PRICE_HEIGHT * scale), caption_font + 4)
-  local mode_status_h = mode_price_h
-  local button_h = math.max(round4(BUTTON_HEIGHT * scale), button_font + 12)
-  local mode_card_h = math.max(
-    round4(MODE_CARD_HEIGHT * scale),
-    card_pad * 2 + mode_title_h + mode_price_h + mode_status_h + button_h + card_gap * 4
-  )
+
   local shop_title_h = math.max(round4(SHOP_TITLE_HEIGHT * scale), title_font + 4)
-  local shop_row_h = math.max(round4(SHOP_ROW_HEIGHT * scale), body_font + 12)
+  local shop_row_h = math.max(MIN_BUTTON_HEIGHT, round4(SHOP_ROW_HEIGHT * scale), body_font + 12)
   local row_gap = card_gap
   local shop_card_h = card_pad * 2
     + #SHOP_ROWS * shop_row_h
     + (#SHOP_ROWS - 1) * row_gap
-  local feedback_h = math.max(round4(FEEDBACK_HEIGHT * scale), body_font + 8)
-  local content_h = padding * 2
-    + header_h
-    + gap_sm
-    + penalty_h
-    + gap_md
-    + mode_card_h
-    + gap_lg
-    + shop_title_h
+
+  local countdown_header_h = math.max(round4(HEADER_HEIGHT * scale), title_font + 4)
+  local countdown_effect_h = math.max(round4(COUNTDOWN_EFFECT_HEIGHT * scale), caption_font + 4)
+  local countdown_card_h = card_pad * 2 + countdown_header_h + card_gap + countdown_effect_h
+
+  local mode_title_h = math.max(round4(MODE_TITLE_HEIGHT * scale), title_font + 4)
+  local mode_price_h = math.max(round4(MODE_PRICE_HEIGHT * scale), caption_font + 4)
+  local mode_effect_h = math.max(round4(MODE_EFFECT_HEIGHT * scale), caption_font + 4)
+  local mode_status_h = mode_price_h
+  local button_h = math.max(MIN_BUTTON_HEIGHT, round4(BUTTON_HEIGHT * scale), button_font + 12)
+  local mode_card_h = math.max(
+    round4(MODE_CARD_HEIGHT * scale),
+    card_pad * 2 + mode_title_h + mode_price_h + mode_effect_h + mode_status_h + button_h + card_gap * 4
+  )
+  local feedback_h = math.max(round4(FEEDBACK_HEIGHT * scale), body_font + 4)
+  local content_h = shop_title_h
     + gap_sm
     + shop_card_h
+    + gap_lg
+    + countdown_card_h
+    + gap_md
+    + mode_card_h
     + gap_sm
     + feedback_h
-  local extra = panel_h - content_h
-  local content_top = padding
-  if extra > 0 then
-    content_top = content_top + math.floor(extra * 0.5)
+  local avail_h = frame.modal_avail_height
+  local content_top = frame.modal_top
+  if avail_h > content_h then
+    content_top = content_top + math.floor((avail_h - content_h) * 0.5)
+  elseif sh > content_h then
+    content_top = math.floor((sh - content_h) * 0.5)
   end
 
-  local header_y = content_top
-  local penalty_y = header_y + header_h + gap_sm
-  local mode_y = penalty_y + penalty_h + gap_md
-  local shop_title_y = mode_y + mode_card_h + gap_lg
+  -- 复活商城在上，复活区域（倒计时自动复活区 + 付费复活选项卡）在下。
+  local shop_title_y = content_top
   local shop_card_y = shop_title_y + shop_title_h + gap_sm
-  local feedback_y = shop_card_y + shop_card_h + gap_sm
-
-  local countdown_caption_w = round4(COUNTDOWN_CAPTION_WIDTH * scale)
-  local countdown_value_w = round4(COUNTDOWN_VALUE_WIDTH * scale)
-  local countdown_caption_x = padding
-  local countdown_value_x = countdown_caption_x + countdown_caption_w + inline_gap
-
-  local countdown_caption = self._countdown_caption
-  expect(self, countdown_caption, "set_position", countdown_caption_x, header_y)
-  expect(self, countdown_caption, "set_size", countdown_caption_w, header_h)
-  expect(self, countdown_caption, "set_font_size", title_font)
-  local countdown_value = self._countdown_value
-  expect(self, countdown_value, "set_position", countdown_value_x, header_y)
-  expect(self, countdown_value, "set_size", countdown_value_w, header_h)
-  expect(self, countdown_value, "set_font_size", title_font)
-  local penalty_card = self._penalty_card
-  expect(self, penalty_card, "set_position", padding, penalty_y)
-  expect(self, penalty_card, "set_size", inner_w, penalty_h)
-  local penalty_text = self._penalty_text
-  expect(self, penalty_text, "set_position", card_pad, 0)
-  expect(self, penalty_text, "set_size", inner_w - card_pad * 2, penalty_h)
-  expect(self, penalty_text, "set_font_size", caption_font)
-
-  local mode_gap = gap_md
-  local mode_card_w = math.floor((inner_w - mode_gap * 2) / 3)
-  if mode_card_w < 1 then
-    mode_card_w = 1
-  end
-  local mode_inner_w = mode_card_w - card_pad * 2
-  if mode_inner_w < 1 then
-    mode_inner_w = 1
-  end
-  local mode_card_x = padding
-  local mode_rows = self._mode_rows
-  for i = 1, #mode_rows do
-    local row = mode_rows[i]
-    local card = row.card
-    expect(self, card, "set_position", mode_card_x, mode_y)
-    expect(self, card, "set_size", mode_card_w, mode_card_h)
-    local label = row.label
-    expect(self, label, "set_position", card_pad, card_pad)
-    expect(self, label, "set_size", mode_inner_w, mode_title_h)
-    expect(self, label, "set_font_size", title_font)
-    local price = row.price
-    local price_y = card_pad + mode_title_h + card_gap
-    expect(self, price, "set_position", card_pad, price_y)
-    expect(self, price, "set_size", mode_inner_w, mode_price_h)
-    expect(self, price, "set_font_size", caption_font)
-    local status = row.status
-    local status_y = price_y + mode_price_h + card_gap
-    expect(self, status, "set_position", card_pad, status_y)
-    expect(self, status, "set_size", mode_inner_w, mode_status_h)
-    expect(self, status, "set_font_size", caption_font)
-    local button = row.button
-    local button_y = status_y + mode_status_h + card_gap * 2
-    expect(self, button, "set_position", card_pad, button_y)
-    expect(self, button, "set_size", mode_inner_w, button_h)
-    expect(self, button, "set_font_size", button_font)
-    mode_card_x = mode_card_x + mode_card_w + mode_gap
-  end
+  local countdown_y = shop_card_y + shop_card_h + gap_lg
+  local mode_y = countdown_y + countdown_card_h + gap_md
+  local feedback_y = mode_y + mode_card_h + gap_sm
 
   local shop_title = self._shop_title
-  expect(self, shop_title, "set_position", padding, shop_title_y)
+  expect(self, shop_title, "set_position", content_x, shop_title_y)
   expect(self, shop_title, "set_size", inner_w, shop_title_h)
   expect(self, shop_title, "set_font_size", title_font)
 
   local shop_card = self._shop_card
-  expect(self, shop_card, "set_position", padding, shop_card_y)
+  expect(self, shop_card, "set_position", content_x, shop_card_y)
   expect(self, shop_card, "set_size", inner_w, shop_card_h)
   local shop_row_w = inner_w - card_pad * 2
   if shop_row_w < 1 then
@@ -664,9 +615,9 @@ local function relayout(self, sw, sh)
   if columns_rem < 4 then
     columns_rem = 4
   end
-  local name_w = math.floor(columns_rem * 0.30)
-  local price_w = math.floor(columns_rem * 0.24)
-  local level_w = math.floor(columns_rem * 0.20)
+  local name_w = math.floor(columns_rem * 0.28)
+  local price_w = math.floor(columns_rem * 0.22)
+  local level_w = math.floor(columns_rem * 0.18)
   local status_w = columns_rem - name_w - price_w - level_w
   local name_x = card_pad
   local price_x = name_x + name_w + col_gap
@@ -700,8 +651,80 @@ local function relayout(self, sw, sh)
     row_y = row_y + shop_row_h + row_gap
   end
 
+  local countdown_card = self._countdown_card
+  expect(self, countdown_card, "set_position", content_x, countdown_y)
+  expect(self, countdown_card, "set_size", inner_w, countdown_card_h)
+  local countdown_inner_w = math.floor(inner_w) - math.floor(card_pad * 2)
+  if countdown_inner_w < 1 then
+    countdown_inner_w = 1
+  end
+  local countdown_caption_w = math.floor(math.min(round4(COUNTDOWN_CAPTION_WIDTH * scale), countdown_inner_w))
+  local countdown_value_w = math.floor(math.min(
+    round4(COUNTDOWN_VALUE_WIDTH * scale),
+    math.max(1, countdown_inner_w - countdown_caption_w - inline_gap)
+  ))
+  local countdown_caption_x = card_pad
+  local countdown_value_x = countdown_caption_x + countdown_caption_w + inline_gap
+  local countdown_effect_y = card_pad + countdown_header_h + card_gap
+  local countdown_caption = self._countdown_caption
+  expect(self, countdown_caption, "set_position", countdown_caption_x, card_pad)
+  expect(self, countdown_caption, "set_size", countdown_caption_w, countdown_header_h)
+  expect(self, countdown_caption, "set_font_size", title_font)
+  local countdown_value = self._countdown_value
+  expect(self, countdown_value, "set_position", countdown_value_x, card_pad)
+  expect(self, countdown_value, "set_size", countdown_value_w, countdown_header_h)
+  expect(self, countdown_value, "set_font_size", title_font)
+  local countdown_effect = self._countdown_effect
+  expect(self, countdown_effect, "set_position", card_pad, countdown_effect_y)
+  expect(self, countdown_effect, "set_size", countdown_inner_w, countdown_effect_h)
+  expect(self, countdown_effect, "set_font_size", caption_font)
+
+  local mode_rows = self._mode_rows
+  local mode_count = #mode_rows
+  local mode_gap = gap_md
+  local mode_card_w = math.floor((inner_w - mode_gap * (mode_count - 1)) / mode_count)
+  if mode_card_w < 1 then
+    mode_card_w = 1
+  end
+  local mode_inner_w = mode_card_w - card_pad * 2
+  if mode_inner_w < 1 then
+    mode_inner_w = 1
+  end
+  local mode_card_x = content_x
+  for i = 1, mode_count do
+    local row = mode_rows[i]
+    local card = row.card
+    expect(self, card, "set_position", mode_card_x, mode_y)
+    expect(self, card, "set_size", mode_card_w, mode_card_h)
+    local label = row.label
+    expect(self, label, "set_position", card_pad, card_pad)
+    expect(self, label, "set_size", mode_inner_w, mode_title_h)
+    expect(self, label, "set_font_size", title_font)
+    local price = row.price
+    local price_y = card_pad + mode_title_h + card_gap
+    expect(self, price, "set_position", card_pad, price_y)
+    expect(self, price, "set_size", mode_inner_w, mode_price_h)
+    expect(self, price, "set_font_size", caption_font)
+    local effect = row.effect
+    local effect_y = price_y + mode_price_h + card_gap
+    expect(self, effect, "set_position", card_pad, effect_y)
+    expect(self, effect, "set_size", mode_inner_w, mode_effect_h)
+    expect(self, effect, "set_font_size", caption_font)
+    local status = row.status
+    local status_y = effect_y + mode_effect_h + card_gap
+    expect(self, status, "set_position", card_pad, status_y)
+    expect(self, status, "set_size", mode_inner_w, mode_status_h)
+    expect(self, status, "set_font_size", caption_font)
+    local button = row.button
+    local button_y = status_y + mode_status_h + card_gap
+    expect(self, button, "set_position", card_pad, button_y)
+    expect(self, button, "set_size", mode_inner_w, button_h)
+    expect(self, button, "set_font_size", button_font)
+    mode_card_x = mode_card_x + mode_card_w + mode_gap
+  end
+
   local feedback_text = self._feedback_text
-  expect(self, feedback_text, "set_position", padding, feedback_y)
+  expect(self, feedback_text, "set_position", content_x, feedback_y)
   expect(self, feedback_text, "set_size", inner_w, feedback_h)
   expect(self, feedback_text, "set_font_size", body_font)
 end

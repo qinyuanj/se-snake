@@ -378,7 +378,7 @@ local function full_revive_snapshot()
       shop = {
         [Protocol.UPGRADES.SNAKE_BODY] = {
           level = 3,
-          max_level = 20,
+          max_level = 99,
           price_gold_beans = 60,
           at_max_level = false,
         },

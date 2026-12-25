@@ -84,16 +84,16 @@ local function find_revive_waiting(snapshot, account_id)
   return nil
 end
 
-local function step_until_revive_ready(sim, account_id)
-  local snapshot = sim:snapshot()
-  local waiting = find_revive_waiting(snapshot, account_id)
+local function step_until_auto_revive(sim, account_id)
+  local waiting = find_revive_waiting(sim:snapshot(), account_id)
   assert.is_not_nil(waiting)
+  local revive_tick = sim:snapshot().tick + waiting.remaining_ticks
   step_many(sim, waiting.remaining_ticks)
-  snapshot = sim:snapshot()
-  waiting = find_revive_waiting(snapshot, account_id)
-  assert.is_not_nil(waiting)
-  assert.are.equal(0, waiting.remaining_ticks)
-  return snapshot.tick
+  local snapshot = sim:snapshot(account_id)
+  assert.is_nil(find_revive_waiting(snapshot, account_id))
+  assert.is_not_nil(snapshot.local_player)
+  assert.is_nil(snapshot.local_player.revive)
+  return revive_tick
 end
 
 local function distance_between(ax, ay, bx, by)
@@ -130,7 +130,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.is_near(0, waiting.death_y_m, EPSILON)
   end)
 
-  it("倒计时按整数 tick 递减到 0，归零前 choose_revive 不复活且不会自动复活", function()
+  it("倒计时按整数 tick 递减，归零前 choose_revive 不复活且归零拍自动触发免费复活", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-1")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
@@ -152,14 +152,20 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
 
     step_until_tick(sim, death_tick + total_ticks - 1)
     assert.are.equal(1, find_revive_waiting(sim:snapshot(), "acc-1").remaining_ticks)
+    sim:drain_events()
 
     assert.are.equal(death_tick + total_ticks, sim:step())
-    local ready = sim:snapshot()
-    assert.are.same({}, ready.snakes)
-    local waiting = find_revive_waiting(ready, "acc-1")
-    assert.is_not_nil(waiting)
-    assert.are.equal(0, waiting.remaining_ticks)
-    assert.are.equal("integer", math.type(waiting.remaining_ticks))
+    local revived = sim:snapshot("acc-1")
+    assert.are.equal(1, #revived.snakes)
+    assert.are.same({}, revived.revive_waiting)
+    assert.is_nil(revived.local_player.revive)
+    assert.are.equal(1, revived.local_player.session_revive_count)
+    local events = sim:drain_events()
+    assert.are.equal(2, #events)
+    assert.are.equal(Protocol.EVENT_TYPES.REVIVE, events[1].event_type)
+    assert.are.equal(Protocol.REVIVE_MODES.FREE, events[1].mode)
+    assert.are.equal(death_tick + total_ticks, events[1].tick)
+    assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[2].event_type)
   end)
 
   it("归零后 free 复活重置局内 Score 与临时状态，给予 3 秒保护并递增会话复活次数", function()
@@ -177,13 +183,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     sim:drain_events()
     local old_entity_id = grown.entity_id
 
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "free-revive-1"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
+    local revive_tick = step_until_auto_revive(sim, "acc-1")
 
     local snapshot = sim:snapshot()
     assert.are.equal(1, #snapshot.snakes)
@@ -208,7 +208,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(2, #events)
     local expected_event = {
       event_type = Protocol.EVENT_TYPES.REVIVE,
-      tick = ready_tick + 1,
+      tick = revive_tick,
       entity_id = revived.entity_id,
       account_id = "acc-1",
       mode = Protocol.REVIVE_MODES.FREE,
@@ -223,7 +223,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.same(expected_event, events[1])
     assert.are.same({
       event_type = Protocol.EVENT_TYPES.LEADERBOARD_DELTA,
-      tick = ready_tick + 1,
+      tick = revive_tick,
       board = Protocol.LEADERBOARD_BOARDS.REVIVES,
       account_id = "acc-1",
       delta = 1,
@@ -275,17 +275,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.same(player.revive, decoded.local_player.revive)
     assert.are.same(player.upgrades, decoded.local_player.upgrades)
 
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    local ready = sim:snapshot("acc-1").local_player
-    assert.are.equal(0, ready.revive.remaining_ticks)
-    assert.are.equal(expected_total_ticks, ready.revive.total_ticks)
-
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "free-revive-local"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
+    step_until_auto_revive(sim, "acc-1")
     local active = sim:snapshot("acc-1").local_player
     assert.are.equal(1, active.session_revive_count)
     assert.is_nil(active.revive)
@@ -339,13 +329,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     local waiting = find_revive_waiting(sim:snapshot(), "acc-1")
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, waiting.total_ticks)
 
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "free-revive-upgrades"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
+    step_until_auto_revive(sim, "acc-1")
 
     local revived_snapshot = sim:snapshot("acc-1")
     local revived = revived_snapshot.snakes[1]
@@ -373,12 +357,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(0, first_waiting.session_revive_count)
     assert.are.equal(Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, first_waiting.total_ticks)
 
-    step_many(sim, first_waiting.total_ticks)
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "free-revive-growth-0")
-    ))
-    sim:step()
+    step_until_auto_revive(sim, "acc-1")
     assert.are.equal(1, sim:snapshot("acc-1").local_player.session_revive_count)
     sim:drain_events()
 
@@ -414,13 +393,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
     step_until_tick(sim, death_tick)
     sim:drain_events()
-    local waiting = find_revive_waiting(sim:snapshot(), "acc-1")
-    step_many(sim, waiting.total_ticks)
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(3, "free-revive-before-leave")
-    ))
-    sim:step()
+    step_until_auto_revive(sim, "acc-1")
     assert.are.equal(1, sim:snapshot("acc-1").local_player.session_revive_count)
     sim:drain_events()
 
@@ -453,7 +426,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, next_waiting.total_ticks)
   end)
 
-  it("存活时复活请求被拒绝，等待态免费复活正常", function()
+  it("存活时复活请求被拒绝，倒计时归零自动免费复活", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-1")
     local initial = sim:snapshot().snakes[1]
@@ -471,13 +444,8 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     step_until_tick(sim, death_tick)
     sim:drain_events()
     local waiting = find_revive_waiting(sim:snapshot(), "acc-1")
-    step_many(sim, waiting.total_ticks)
-
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(5, "free-revive-after-reject")
-    ))
-    sim:step()
+    assert.is_not_nil(waiting)
+    step_until_auto_revive(sim, "acc-1")
     local revived = sim:snapshot("acc-1")
     assert.are.equal(1, #revived.snakes)
     assert.are.equal(1, revived.local_player.session_revive_count)
@@ -508,9 +476,8 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     step_until_tick(sim, death_tick)
     sim:drain_events()
     local waiting = find_revive_waiting(sim:snapshot(), "acc-1")
-    step_many(sim, waiting.total_ticks)
-    assert.are.equal(true, sim:submit("acc-1", choose_revive_message(3, "free-revive-safe")))
-    sim:step()
+    assert.is_not_nil(waiting)
+    step_until_auto_revive(sim, "acc-1")
 
     local snapshot = sim:snapshot()
     assert.are.equal(2, #snapshot.snakes)
@@ -1109,13 +1076,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(2, third_waiting.local_player.session_revive_count)
     assert.are.equal(2, third_waiting.local_player.lifetime_revive_count)
 
-    local ready_tick = step_until_revive_ready(sim, "acc-1")
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      choose_revive_message(5, "three-free"),
-      ready_tick + 1
-    ))
-    assert.are.equal(ready_tick + 1, sim:step())
+    step_until_auto_revive(sim, "acc-1")
     local final_player = sim:snapshot("acc-1").local_player
     assert.are.equal(3, final_player.session_revive_count)
     assert.are.equal(3, final_player.lifetime_revive_count)

@@ -63,14 +63,7 @@ local function direction_message(seq, direction_x, direction_y)
   })
 end
 
-local function choose_revive_message(seq, request_id)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, seq, {
-    request_id = request_id,
-    mode = Protocol.REVIVE_MODES.FREE,
-  })
-end
-
-local function free_revive(sim, account_id, request_id)
+local function free_revive(sim, account_id)
   local waiting = nil
   for _, entry in ipairs(sim:snapshot().revive_waiting) do
     if entry.account_id == account_id then
@@ -82,13 +75,6 @@ local function free_revive(sim, account_id, request_id)
   for _ = 1, waiting.remaining_ticks do
     sim:step()
   end
-  local ready_tick = sim:snapshot().tick
-  assert.are.equal(true, sim:submit(
-    account_id,
-    choose_revive_message(3, request_id),
-    ready_tick + 1
-  ))
-  assert.are.equal(ready_tick + 1, sim:step())
 end
 
 local function spawn_snake(sim, account_id, color_index, tick)
@@ -191,7 +177,7 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop_event.pickup_kind)
     assert.are.equal(before_expiry.entity_id, drop_event.source_entity_id)
 
-    free_revive(sim, "acc-wall", "free-wall")
+    free_revive(sim, "acc-wall")
     local revived = sim:snapshot().snakes[1]
     assert.is_not_nil(revived)
     assert.are.equal(5, revived.color_index)
@@ -250,7 +236,7 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, events[4].pickup_kind)
     assert.are.equal(before_expiry.snakes[2].entity_id, events[4].source_entity_id)
 
-    free_revive(sim, "acc-attacker", "free-attacker")
+    free_revive(sim, "acc-attacker")
     assert.are.equal(2, #sim:snapshot().snakes)
   end)
 
@@ -377,8 +363,9 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     ))
     assert.is_string(wire, tostring(encode_err))
 
-    free_revive(sim, "acc-first", "free-first")
-    free_revive(sim, "acc-second", "free-second")
+    -- 同拍阵亡双方倒计时相同，到期同拍自动免费复活。
+    free_revive(sim, "acc-first")
+    assert.is_not_nil(sim:snapshot("acc-second").local_player.entity_id)
     assert.are.equal(2, #sim:snapshot().snakes)
   end)
 

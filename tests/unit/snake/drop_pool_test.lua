@@ -691,6 +691,8 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
       assert.is_nil(pickup.expires_in_ticks)
     end
     sim:drain_events()
+    -- 玩家阵亡后离开房间（公开接缝），已掉落物留在场地按原时钟过期，不被自动复活后的蛇拾取干扰。
+    assert.is_true(sim:leave("acc-expire"))
 
     step_until_tick(sim, death_tick + DROP_LIFETIME_TICKS - 1)
     local before_expiry = sim:snapshot()

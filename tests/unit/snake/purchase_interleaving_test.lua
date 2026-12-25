@@ -4,11 +4,14 @@ local UiKit = require("client.arena_panels.api")
 local FakeHost = require("tests.support.fake_host")
 local FakeUI = require("tests.support.fake_ui_factory")
 local Helpers = require("tests.support.host_test_helpers")
+local Kernel = require("common.arena_rules.api")
 local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
+local PersistenceHelpers = require("tests.support.persistence_helpers")
 
 local Channel, Message = Protocol.CHANNELS, Protocol.MESSAGE_TYPES
 local Upgrade, Mode, Reason = Protocol.UPGRADES, Protocol.REVIVE_MODES, Protocol.REJECTION_REASONS
 local goods_raw_id = GoodsCatalog.get_raw_id
+local DevConfig = Kernel.DevConfig
 local ACCOUNT = "purchase-interleaving"
 local SNAPSHOT_STEP_S = 0.2
 local TIMEOUT_S = 15.01
@@ -23,7 +26,7 @@ describe("购买交错时序", function()
     fake:install()
     store, commodity, seq = fake:account_store(), fake.commodity_service, 0
     store.data[ACCOUNT] = Helpers.make_account_record(0, 0, nil, 6, 0)
-    assert.is_true(Host.mount())
+    PersistenceHelpers.mount_with_gm()
   end)
 
   after_each(function()
@@ -41,13 +44,34 @@ describe("购买交错时序", function()
     return Helpers.latest_snapshot_for(fake, player, { include_broadcast = true })
   end
 
-  local function waiting(player)
-    for _ = 1, 500 do
+  -- 经公开 GM 通道快速重进复活等待；仅保留最短快照推进，避免跨 8 秒首档倒计时自动复活。
+  local function ensure_waiting(player)
+    local snap = snapshot(player)
+    if snap and snap.local_player and snap.local_player.revive then return end
+    local gm_channel = DevConfig.GM_CHANNEL
+    PersistenceHelpers.with_gm_enabled(function()
       fake:advance_time(SNAPSHOT_STEP_S)
-      local snap = snapshot(player)
-      if snap and snap.local_player and snap.local_player.revive then return snap end
-    end
-    error("未等到复活等待快照")
+      seq = seq + 1
+      local gm = fake:remote(gm_channel)
+      gm.OnServerEvent:Fire(player, assert(Protocol.encode(Protocol.new_message(
+        Protocol.MESSAGE_TYPES.GM_COMMAND, seq, {
+          request_id = "interleaving-quick-kill-" .. tostring(seq),
+          action = "quick.kill",
+        }
+      ))))
+      for _ = 1, 30 do
+        fake:advance_time(SNAPSHOT_STEP_S)
+        snap = snapshot(player)
+        if snap and snap.local_player and snap.local_player.revive then return end
+      end
+    end)
+    snap = snapshot(player)
+    assert(snap and snap.local_player and snap.local_player.revive ~= nil, "未等到复活等待快照")
+  end
+
+  local function waiting(player)
+    ensure_waiting(player)
+    return assert(snapshot(player))
   end
 
   local function enter(player, color_index)
@@ -111,6 +135,7 @@ describe("购买交错时序", function()
     assert.are.equal("A", timeout.request_id)
     assert.are.equal(Reason.PURCHASE_TIMEOUT, timeout.reason)
 
+    ensure_waiting(player)
     buy(player, "B", Upgrade.SIZE)
     review("superseded_purchase", "A", "ambiguous_completion")
     pay(player, goods_raw_id(Upgrade.SIZE))
@@ -138,6 +163,7 @@ describe("购买交错时序", function()
     assert.are.equal(3, #commodity.prompt_calls)
     assert.are.equal(other, commodity.prompt_calls[3].player)
 
+    ensure_waiting(player)
     buy(player, "C", Upgrade.SIZE)
     command:Fire(player, original)
     assert.are.equal(4, #commodity.prompt_calls)
@@ -199,13 +225,16 @@ describe("购买交错时序", function()
     assert.are.equal("A", timeout.request_id)
     assert.are.equal(Reason.PURCHASE_TIMEOUT, timeout.reason)
     seq = seq + 1
+    ensure_waiting(player)
     local paid = purchase_wire(seq, "B", Upgrade.SIZE)
     command:Fire(player, paid)
     pay(player, goods_raw_id(Upgrade.SIZE))
     review("superseded_purchase", "A", "ambiguous_completion")
+    ensure_waiting(player)
     buy(player, "late", Upgrade.MAGNET)
     fake:advance_time(TIMEOUT_S)
 
+    ensure_waiting(player)
     commodity.prompt_error = "not_for_sale"
     buy(player, "prompt-failed", Upgrade.SPEED)
     commodity.prompt_error = nil
@@ -312,9 +341,11 @@ describe("购买交错时序", function()
     buy(player, "first", Upgrade.SIZE)
     fake:advance_time(TIMEOUT_S)
     commodity.on_prompt = function() coroutine.yield() end
+    ensure_waiting(player)
     local second = coroutine.create(buy)
     assert.is_true(coroutine.resume(second, player, "second", Upgrade.SIZE))
     fake:advance_time(TIMEOUT_S)
+    ensure_waiting(player)
     local third = coroutine.create(buy)
     assert.is_true(coroutine.resume(third, player, "third", Upgrade.SIZE))
     assert.are.equal("suspended", coroutine.status(second))
@@ -617,6 +648,7 @@ describe("购买交错时序", function()
     assert.is_true(panel:begin_purchase(Upgrade.SIZE, "old-size"))
     buy(player, "old-size", Upgrade.SIZE)
     fake:advance_time(TIMEOUT_S)
+    ensure_waiting(player)
     commodity.goods[goods_raw_id(Upgrade.SPEED)].IsForSale = false
     assert.is_true(panel:begin_purchase(Upgrade.SPEED, "new-speed"))
     buy(player, "new-speed", Upgrade.SPEED)
@@ -630,7 +662,7 @@ describe("购买交错时序", function()
     assert.is_false(panel:apply_receipt(receipt))
   end)
 
-  it("满级快照后同等级减时卡回执仍更新免费按钮", function()
+  it("满级减时卡压缩倒计时归零后由服务端自动免费复活关闭面板", function()
     local product = Upgrade.REVIVE_TIME_CARD
     store.data[ACCOUNT].permanent_levels[product] = 11
     local player = join()
@@ -639,26 +671,23 @@ describe("购买交错时序", function()
     assert.is_true(before > 0)
     assert.is_true(panel:begin_purchase(product, "last-card"))
     buy(player, "last-card", product)
-    local shop = fake:remote(Channel.SHOP)
-    local transmit = shop.FireClient
-    shop.FireClient = function(self, recipient, payload)
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local snap = assert(snapshot(player))
-      assert.are.equal(12, snap.local_player.shop[product].level)
-      snap.local_player.revive.remaining_ticks = before
-      panel:Update(snap)
-      assert.are.equal("12/12", nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
-      assert.is_false(nodes.revive_mode_free_button.TouchEnabled)
-      transmit(self, recipient, payload)
-    end
-    fake:advance_time(2)
+    assert.is_nil(nodes.revive_mode_free_button)
     pay(player, goods_raw_id(Upgrade.REVIVE_TIME_CARD))
     assert.are.same({ true }, applied)
     local receipt = receipt_at(Channel.SHOP, 1)
-    assert.are.equal(0, receipt.revive_remaining_ticks)
-    assert.are.equal(0, panel:view().remaining_ticks)
-    assert.is_true(nodes.revive_mode_free_button.TouchEnabled)
+    assert.is_true(receipt.ok)
+    assert.are.equal(12, receipt.level)
+    assert.are.equal("12/12", nodes.revive_shop_REVIVE_TIME_CARD_level.Text)
     assert.is_false(nodes.revive_shop_REVIVE_TIME_CARD_button.TouchEnabled)
+    assert.is_true(panel:view().visible)
+
+    -- 推进越过保底 1 秒倒计时，服务端自动免费复活并随快照关闭复活面板。
+    fake:advance_time(2)
+    local snap = assert(snapshot(player))
+    assert.is_nil(snap.local_player.revive)
+    panel:Update(snap)
+    assert.is_false(panel:view().visible)
+    assert.is_false(nodes.revive_countdown_value.Visible)
   end)
 
   it("前序落盘让出跨截止窗口时不误判新单超时且守住互斥槽", function()
@@ -666,6 +695,7 @@ describe("购买交错时序", function()
     buy(player, "late-1", Upgrade.SIZE)
     assert.are.equal(1, #commodity.prompt_calls)
     fake:advance_time(TIMEOUT_S)
+    ensure_waiting(player)
     local timeout = receipt_at(Channel.SHOP, 1)
     assert.are.equal("late-1", timeout.request_id)
     assert.are.equal(Reason.PURCHASE_TIMEOUT, timeout.reason)
@@ -720,6 +750,7 @@ describe("购买交错时序", function()
     local player = join()
     buy(player, "late-1", Upgrade.SIZE)
     fake:advance_time(TIMEOUT_S)
+    ensure_waiting(player)
     assert.are.equal(1, #fake:outbound(Channel.SHOP))
 
     local update_async = store.UpdateAsync

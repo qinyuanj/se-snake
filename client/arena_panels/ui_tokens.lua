@@ -24,6 +24,7 @@ Tokens.SPACE = {
 -- 受控字阶（全部为 4 的整数倍，仅使用内置圆体 YUANTI_REGULAR / YUANTI_BOLD）。
 Tokens.FONT_SIZE = {
   TITLE = 32,
+  HEADING = 28,
   SUBTITLE = 24,
   BUTTON = 20,
   BODY = 20,

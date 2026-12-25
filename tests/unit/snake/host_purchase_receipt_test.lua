@@ -103,12 +103,9 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
 
     local waiting = latest_snapshot_for(fake, player).local_player.revive
     fake:advance_time(waiting.remaining_ticks * FIXED_STEP_S)
-    send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
-      request_id = "host-to-revive-1",
-      mode = Protocol.REVIVE_MODES.FREE,
-    }))
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.are.equal(0, #latest_snapshot_for(fake, player).revive_waiting)
+    assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
 
     local retry_ok, retry_reason = ServerApp.Host.retry_pending_purchase("acc-1")
     assert.is_true(retry_ok)
@@ -250,6 +247,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), commodity.prompt_calls[1].raw_goods_id)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
       request_id = "later-after-precheck", product = size,
     }))
@@ -275,11 +273,13 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       coroutine.yield()
       error("resumed prompt fault")
     end
+    wait_until_revive_waiting(fake, player)
     local prompt = coroutine.create(buy)
     assert(coroutine.resume(prompt, 4, "failed-size", size))
     assert.are.equal("suspended", coroutine.status(prompt))
     assert.are.equal(2, #commodity.prompt_calls)
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     buy(5, "active-speed", Protocol.UPGRADES.SPEED)
     assert.are.equal(3, #commodity.prompt_calls)
     assert(coroutine.resume(prompt))
@@ -313,6 +313,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     local results = fake:outbound(Protocol.CHANNELS.SHOP)
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, assert(Protocol.decode_payload(results[#results].payload)).reason)
     fake:advance_time(1.1)
+    wait_until_revive_waiting(fake, player)
     buy(5, "after-timeout", Protocol.UPGRADES.SPEED)
     assert.are.equal(2, #calls)
     assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), calls[2].raw_goods_id)
@@ -357,6 +358,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_false(shop_results[1].ok)
     assert.are.equal("purchase_timeout", shop_results[1].reason)
 
+    wait_until_revive_waiting(fake, player)
     assert.is_true(panel:begin_revive(keep, "keep-timeout"))
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
       request_id = "keep-timeout", mode = keep,
@@ -384,6 +386,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_false(revive_results[1].ok)
     assert.are.equal("purchase_timeout", revive_results[1].reason)
 
+    wait_until_revive_waiting(fake, player)
     assert.is_true(panel:begin_revive(coin, "coin-after-timeout"))
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 5, {
       request_id = "coin-after-timeout", mode = coin,
@@ -476,7 +479,9 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.are.same(errors, ServerApp.Host.get_account_errors().purchase)
 
     remote.FireClient = fire_client
-    for _ = 1, 10 do
+    -- 退避重试约在 7.2 秒内补发；收到回执即止，避免跨 8 秒首档倒计时自动复活。
+    for _ = 1, 5 do
+      if #receipts > 0 then break end
       fake:advance_time(1)
       panel:Update(latest_snapshot_for(fake, player))
     end
@@ -505,6 +510,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     shop.FireClient = function() error("offline outbox fault") end
     buy(3, "offline-timeout", Protocol.UPGRADES.SIZE)
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     buy(4, "offline-terminal", Protocol.UPGRADES.SPEED)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.is_true(has_purchase_error("send_receipt", "offline-timeout"))
@@ -545,11 +551,14 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     shop.FireClient = function() error("outbox unavailable") end
     buy(3, "old-size", Protocol.UPGRADES.SIZE)
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     buy(4, "new-size", Protocol.UPGRADES.SIZE)
     fake:advance_time(15.05)
+    wait_until_revive_waiting(fake, player)
     buy(5, "old-body", Protocol.UPGRADES.SNAKE_BODY)
     fake:advance_time(15.05)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    wait_until_revive_waiting(fake, player)
     buy(6, "new-body", Protocol.UPGRADES.SNAKE_BODY)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
@@ -623,8 +632,10 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     end
     buy(3, "expired-body", Protocol.UPGRADES.SNAKE_BODY)
     fake:advance_time(commodity.prompt_calls[1].show_time + 6)
+    wait_until_revive_waiting(fake, player)
     buy(4, "new-body", Protocol.UPGRADES.SNAKE_BODY)
     fake:advance_time(commodity.prompt_calls[2].show_time + 6)
+    wait_until_revive_waiting(fake, player)
     buy(5, "new-speed", Protocol.UPGRADES.SPEED)
     local update_async = account_store.UpdateAsync
     account_store.UpdateAsync = function(store, key, transform)
@@ -639,6 +650,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.are.equal(1, record.permanent_levels.SPEED)
     assert.are.same({ "new-body", "new-speed" }, record.processed_request_order)
     assert.is_true(has_purchase_error("superseded_purchase", "expired-body"))
+    wait_until_revive_waiting(fake, player)
     buy(6, "current-body", Protocol.UPGRADES.SNAKE_BODY)
     assert.are.equal(4, #commodity.prompt_calls)
     commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
