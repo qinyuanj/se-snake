@@ -75,19 +75,6 @@ function DropPool.is_in_cooldown(pickup, entity_id)
   return cooldown_ticks ~= nil and cooldown_ticks > 0
 end
 
--- 写入指定拾取物对某受害者的拾取冷却；冷却 tick 为整数，0 表示清除。
----@param state SimulationState
----@param pickup_id integer
----@param entity_id integer
----@param cooldown_ticks integer
----@return boolean
-function DropPool.set_pickup_cooldown(state, pickup_id, entity_id, cooldown_ticks)
-  if state == nil or state.pickups == nil then
-    return false
-  end
-  return state.pickups:apply_cooldown(pickup_id, entity_id, cooldown_ticks, state.tick)
-end
-
 ---@param state SimulationState
 ---@param events SnakeEventQueue?
 ---@param pickup_kind string
@@ -173,7 +160,7 @@ function DropPool.spawn_food10(
   )
 end
 
--- 在第⑨阶段推进过期与冷却；同 tick 新建或刷新的计时跳过首拍，保证完整生命周期。
+-- 在第⑨阶段推进过期与冷却；同 tick 新建的计时跳过首拍，保证完整生命周期。
 ---@param state SimulationState
 ---@param tick integer?
 function DropPool.advance_timers(state, tick)

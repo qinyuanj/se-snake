@@ -191,34 +191,6 @@ function Pickups:evict_oldest(pool)
   return evicted_id
 end
 
----@param pickup_id integer
----@param entity_id integer
----@param cooldown_ticks integer
----@param start_tick integer?
----@return boolean
-function Pickups:apply_cooldown(pickup_id, entity_id, cooldown_ticks, start_tick)
-  local ticks = math.tointeger(cooldown_ticks) or 0
-  if ticks < 0 then
-    ticks = 0
-  end
-  for i = 1, self.capacity do
-    local slot = self.slots[i]
-    if slot ~= nil and slot.in_use and slot.entity_id == pickup_id then
-      if ticks > 0 then
-        slot.cooldown_entity_id = math.tointeger(entity_id) or 0
-        slot.cooldown_ticks = ticks
-        slot.cooldown_start_tick = start_tick or 0
-      else
-        slot.cooldown_entity_id = 0
-        slot.cooldown_ticks = 0
-        slot.cooldown_start_tick = 0
-      end
-      return true
-    end
-  end
-  return false
-end
-
 ---@return table[]
 function Pickups:snapshot()
   local result = {}
