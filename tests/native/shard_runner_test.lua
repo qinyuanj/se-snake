@@ -156,15 +156,19 @@ fs.write_file(]] .. string.format("%q", sl_out) .. [[, json.encode(m))
   local wf_driver = wf_dir .. "/driver.lua"
   fs.write_file(wf_probe, table.concat({
     "package.path = " .. string.format("%q", REPO .. "/?.lua;") .. " .. package.path",
+    -- 先取出毫秒级单调时钟作为观测秒表，再屏蔽 luasystem 验证 wait_any_bg 的真回退路径，避免 os.time 整秒量化把 150ms 测成 0.000。
+    "local ok_sys, sys = pcall(require, \"system\")",
+    "local obs_time = (ok_sys and type(sys) == \"table\" and type(sys.monotime) == \"function\") and sys.monotime or os.time",
     "package.preload[\"system\"] = function() error(\"no luasystem\") end",
     "package.loaded[\"system\"] = nil",
+    "assert(not pcall(require, \"system\"))",
     "local seam = require(\"tools.seam\")",
-    "local t1 = seam.wall_time()",
+    "local t1 = obs_time()",
     "seam.wait_any_bg({ { done = " .. string.format("%q", wf_done) .. " } }, 3000)",
-    "local fast_s = seam.wall_time() - t1",
-    "local t2 = seam.wall_time()",
+    "local fast_s = obs_time() - t1",
+    "local t2 = obs_time()",
     "seam.wait_any_bg({ { done = " .. string.format("%q", wf_missing) .. " } }, 150)",
-    "local slow_s = seam.wall_time() - t2",
+    "local slow_s = obs_time() - t2",
     "print(string.format(\"%.3f,%.3f\", fast_s, slow_s))",
   }, "\n") .. "\n")
   fs.write_file(wf_driver, wrap_header .. [[
