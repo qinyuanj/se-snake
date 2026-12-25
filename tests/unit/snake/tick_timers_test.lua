@@ -100,7 +100,6 @@ describe("server.arena 固定 tick 第⑨阶段计时", function()
         "entity_settlement",
         "collision_kill",
         "death_drop",
-        "death_drop",
         "refresh",
         "npc",
         "timers:buffs",
