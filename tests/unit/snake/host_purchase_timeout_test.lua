@@ -4,8 +4,10 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
 local PersistenceHelpers = require("tests.support.persistence_helpers")
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local Config = Kernel.Config
+local goods_raw_id = GoodsCatalog.get_raw_id
 local Formulas = Kernel.Formulas
 local DevConfig = Kernel.DevConfig
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -68,7 +70,10 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       request_id = tag .. "-revive-1",
       mode = mode,
     }))
-    fake.commodity_service:complete_purchase(mode == Protocol.REVIVE_MODES.KEEP_REVIVE and "ayx0WlBQdmOAyYWG" or "ayx0W1BQdmOAyYWH", 1, player)
+    local raw_id = mode == Protocol.REVIVE_MODES.KEEP_REVIVE
+      and goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE)
+      or goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN)
+    fake.commodity_service:complete_purchase(raw_id, 1, player)
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.are.equal(1, #revive_results)
     assert.is_true(revive_results[1].ok)
@@ -155,7 +160,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       product = Protocol.UPGRADES.SNAKE_BODY,
     }))
     account_store.update_failures = 10
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(0, #receipts)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(#ServerApp.Host.get_account_errors().purchase >= 1)
@@ -173,7 +178,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     assert.are.equal(1, #receipts)
     assert.is_true(receipts[1].ok)
     assert.are.equal("retry-buy-1", receipts[1].request_id)
-    fake.commodity_service:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.equal(2, #receipts)
     assert.is_true(receipts[2].ok)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
@@ -224,7 +229,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     -- Host 默认共 4 次尝试：前 3 次写前失败，第 4 次落盘后超时，玩家全程未复活。
     account_store.update_failures = 3
     account_store.update_failures_after_write = 1
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(initial_balance, account_store.data["acc-1"].gold_beans)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_not_nil(account_store.data["acc-1"].processed_requests[request_id])
@@ -340,7 +345,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
       request_id = "missing-persist-outcome", product = Protocol.UPGRADES.SIZE,
     }))
-    assert.are.equal("ayx0SlBQdmOAyYV+", commodity.prompt_calls[1].raw_goods_id)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SIZE), commodity.prompt_calls[1].raw_goods_id)
     local update_async = account_store.UpdateAsync
     account_store.UpdateAsync = function()
       return nil
@@ -350,7 +355,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       shop.FireClient = fire_client
       error("review send fault")
     end
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     account_store.UpdateAsync = update_async
     local errors = ServerApp.Host.get_account_errors().purchase
     assert.are.equal(2, #errors)
@@ -361,8 +366,8 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     assert.matches("review send fault", errors[2].error, 1, true)
     assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
 
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     local results = fake:outbound(Protocol.CHANNELS.SHOP)
     assert.are.equal(1, #results)
     local receipt = assert(Protocol.decode_payload(results[1].payload))
@@ -386,7 +391,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     shop.FireClient = function()
       error("receipt send fault")
     end
-    local ok, err = pcall(commodity.complete_purchase, commodity, "ayx0SFBQdmOAyYV8", 1, player)
+    local ok, err = pcall(commodity.complete_purchase, commodity, goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     shop.FireClient = fire_client
     assert.is_true(ok, tostring(err))
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
@@ -404,10 +409,10 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
       request_id = "after-receipt-fault", product = Protocol.UPGRADES.SPEED,
     }))
     assert.are.equal(2, #commodity.prompt_calls)
-    assert.are.equal("ayx0SVBQdmOAyYV9", commodity.prompt_calls[2].raw_goods_id)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), commodity.prompt_calls[2].raw_goods_id)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     local record = account_store.data["acc-1"]
     assert.are.equal(1, record.permanent_levels.SPEED)
     assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
@@ -466,7 +471,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     }))
     account_store.update_failures = 3
     account_store.update_failures_after_write = 1
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(0, #receipts)
     assert.are.equal(body_price, account_store.data["acc-1"].gold_beans)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
@@ -538,7 +543,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     }))
     account_store.update_failures = 3
     account_store.update_failures_after_write = 1
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.is_true(ServerApp.Host.load_account(player))
     fake:advance_time(SNAPSHOT_STEP_S)
 
@@ -598,7 +603,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     }))
     account_store.update_failures = 3
     account_store.update_failures_after_write = 1
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.are.equal(0, #receipts)
     assert.are.equal(0, #purchase_events, "首次落盘超时未发货前不得产生 PURCHASE_RESULT 事件")
@@ -651,7 +656,7 @@ describe("server.gate Host 购买超时补发与持久化异常恢复", function
     }))
     account_store.update_failures = 3
     account_store.update_failures_after_write = 1
-    fake.commodity_service:complete_purchase("ayx0TFBQdmOAyYWA", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.REVIVE_TIME_CARD), 1, player)
     assert.are.equal(0, #receipts)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.REVIVE_TIME_CARD)
 

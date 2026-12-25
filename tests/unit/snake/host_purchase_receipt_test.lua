@@ -6,8 +6,10 @@ local ServerApp = require("server.gate.api")
 local UiKit = require("client.arena_panels.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
 local PersistenceHelpers = require("tests.support.persistence_helpers")
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local Config = Kernel.Config
+local goods_raw_id = GoodsCatalog.get_raw_id
 local DevConfig = Kernel.DevConfig
 local FIXED_STEP_S = 1 / Config.TICK_RATE
 local SNAPSHOT_STEP_S = FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS
@@ -93,7 +95,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     -- Host 默认 max_retries = 3（共 4 次尝试），前 3 次前置失败，第 4 次落盘后超时进入 PERSIST_FAILED。
     account_store.update_failures = 3
     account_store.update_failures_after_write = 1
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(0, #receipts)
     assert.are.equal(initial_balance, account_store.data["acc-1"].gold_beans)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
@@ -153,8 +155,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
 
   it("平台商品缺失停售错价拒绝且记录原因", function()
     local commodity = fake.commodity_service
-    commodity.goods["ayx0SFBQdmOAyYV8"] = nil
-    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
+    commodity.goods[goods_raw_id(Protocol.UPGRADES.SNAKE_BODY)] = nil
+    commodity.goods[goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE)].IsForSale = false
     local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
     local snap = latest_snapshot_for(fake, player).local_player
     assert.is_true(snap.shop.SNAKE_BODY.unavailable)
@@ -171,7 +173,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 4, {
       request_id = "off-sale", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
     }))
-    commodity.goods["ayx0W1BQdmOAyYWH"].Price = { [fake.enums.CurrencyType.GOLD] = 100 }
+    commodity.goods[goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN)].Price = { [fake.enums.CurrencyType.GOLD] = 100 }
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 5, {
       request_id = "wrong-currency", mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
@@ -188,7 +190,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     local errors = ServerApp.Host.get_account_errors().purchase
     local missing = false
     for _, entry in ipairs(errors) do
-      if entry.stage == "get_goods_info" and entry.error:find("ayx0SFBQdmOAyYV8", 1, true) then
+      if entry.stage == "get_goods_info" and entry.error:find(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, true) then
         missing = true
       end
     end
@@ -201,8 +203,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       request_id = "platform-delisted", product = Protocol.UPGRADES.SNAKE_BODY,
     }))
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
-    fake.commodity_service.goods["ayx0SFBQdmOAyYV8"].IsForSale = false
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service.goods[goods_raw_id(Protocol.UPGRADES.SNAKE_BODY)].IsForSale = false
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(has_purchase_error("post_charge_invalid", "platform-delisted"))
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
@@ -245,14 +247,14 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       request_id = "immediately-after-precheck", product = Protocol.UPGRADES.SPEED,
     }))
     assert.are.equal(1, #commodity.prompt_calls)
-    assert.are.equal("ayx0SVBQdmOAyYV9", commodity.prompt_calls[1].raw_goods_id)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), commodity.prompt_calls[1].raw_goods_id)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     fake:advance_time(15.05)
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 5, {
       request_id = "later-after-precheck", product = size,
     }))
-    assert.are.equal("ayx0SlBQdmOAyYV+", commodity.prompt_calls[2].raw_goods_id)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SIZE), commodity.prompt_calls[2].raw_goods_id)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     assert.are.same({ "immediately-after-precheck", "later-after-precheck" },
       account_store.data["acc-1"].processed_request_order)
   end)
@@ -290,8 +292,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     buy(6, "blocked-by-speed", Protocol.UPGRADES.MAGNET)
     assert.are.equal(3, #commodity.prompt_calls)
     assert.are.equal(Protocol.REJECTION_REASONS.CONFLICT, assert(Protocol.decode_payload(results[3].payload)).reason)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.same({ "original-size", "active-speed" }, account_store.data["acc-1"].processed_request_order)
   end)
 
@@ -313,7 +315,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     fake:advance_time(1.1)
     buy(5, "after-timeout", Protocol.UPGRADES.SPEED)
     assert.are.equal(2, #calls)
-    assert.are.equal("ayx0SVBQdmOAyYV9", calls[2].raw_goods_id)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), calls[2].raw_goods_id)
   end)
 
   it("付款超时回执恢复商城和付费复活按钮并允许原地再买", function()
@@ -360,11 +362,11 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       request_id = "keep-timeout", mode = keep,
     }))
     assert.are.equal(2, #commodity.prompt_calls)
-    assert.are.equal("ayx0WlBQdmOAyYWG", commodity.prompt_calls[2].raw_goods_id)
+    assert.are.equal(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), commodity.prompt_calls[2].raw_goods_id)
     assert.is_false(keep_button.TouchEnabled)
 
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(2, #shop_results)
     assert.are.equal("body-timeout", shop_results[2].request_id)
     assert.is_true(shop_results[2].ok)
@@ -387,8 +389,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       request_id = "coin-after-timeout", mode = coin,
     }))
     assert.are.equal(3, #commodity.prompt_calls)
-    assert.are.equal("ayx0W1BQdmOAyYWH", commodity.prompt_calls[3].raw_goods_id)
-    commodity:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), commodity.prompt_calls[3].raw_goods_id)
+    commodity:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     assert.are.equal("coin-after-timeout", revive_results[2].request_id)
     assert.is_true(revive_results[2].ok)
     assert.is_false(panel:view().visible)
@@ -405,7 +407,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 3, {
       request_id = "timeout-send-fault", product = size,
     }))
-    assert.are.equal("ayx0SlBQdmOAyYV+", commodity.prompt_calls[1].raw_goods_id)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SIZE), commodity.prompt_calls[1].raw_goods_id)
     shop.FireClient = function()
       shop.FireClient = fire_client
       error("timeout send fault")
@@ -430,8 +432,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_true(nodes.revive_shop_SIZE_button.TouchEnabled)
     fake:advance_time(5)
     assert.are.equal(1, #receipts)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     assert.are.equal(2, #receipts)
     assert.are.equal("timeout-send-fault", receipts[2].request_id)
     assert.is_true(receipts[2].ok)
@@ -452,13 +454,13 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       request_id = request_id, mode = keep,
     }))
     assert.are.equal(1, #commodity.prompt_calls)
-    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
+    commodity.goods[goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE)].IsForSale = false
     local attempts = 0
     remote.FireClient = function()
       attempts = attempts + 1
       error("manual review send fault")
     end
-    commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
     assert.are.equal(1, attempts)
     assert.are.equal(0, #receipts)
     assert.is_true(panel:view().modes_by_id[keep].pending)
@@ -486,7 +488,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_true(nodes.revive_mode_keep_revive_button.TouchEnabled)
     assert.is_true(nodes.revive_mode_paradise_coin_button.TouchEnabled)
     assert.are.equal(2, account_store.data["acc-1"].lifetime_revive_count)
-    commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
     assert.are.equal(1, #receipts)
   end)
 
@@ -504,7 +506,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     buy(3, "offline-timeout", Protocol.UPGRADES.SIZE)
     fake:advance_time(15.05)
     buy(4, "offline-terminal", Protocol.UPGRADES.SPEED)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.is_true(has_purchase_error("send_receipt", "offline-timeout"))
     assert.is_true(has_purchase_error("send_receipt", "offline-terminal"))
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
@@ -523,8 +525,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     fake:add_player(rejoined)
     fake:advance_time(10)
     assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SIZE)
     assert.are.same({ "offline-terminal", "offline-timeout" }, account_store.data["acc-1"].processed_request_order)
     assert.are.equal(1, #fake:outbound(Protocol.CHANNELS.SHOP))
@@ -547,9 +549,9 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     fake:advance_time(15.05)
     buy(5, "old-body", Protocol.UPGRADES.SNAKE_BODY)
     fake:advance_time(15.05)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     buy(6, "new-body", Protocol.UPGRADES.SNAKE_BODY)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(0, #fake:outbound(Protocol.CHANNELS.SHOP))
     shop.FireClient = fire_client
     fake:advance_time(5.1)
@@ -569,7 +571,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.are.equal(1, by_id["old-body"].level)
     assert.are.equal(2, by_id["new-body"].level)
     assert.are.same({ "old-body", "new-body" }, account_store.data["acc-1"].processed_request_order)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(3, #fake:outbound(Protocol.CHANNELS.SHOP))
   end)
 
@@ -584,10 +586,10 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "delisted-paid-revive", mode = keep,
     }))
-    assert.are.equal("ayx0WlBQdmOAyYWG", commodity.prompt_calls[1].raw_goods_id)
-    commodity.goods["ayx0WlBQdmOAyYWG"].IsForSale = false
-    commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
-    commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), commodity.prompt_calls[1].raw_goods_id)
+    commodity.goods[goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE)].IsForSale = false
+    commodity:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
     assert.is_true(has_purchase_error("post_charge_invalid", "delisted-paid-revive"))
     assert.are.equal(1, #receipts)
     assert.are.equal(Protocol.MESSAGE_TYPES.REVIVE_RESULT, receipts[1].type)
@@ -606,8 +608,8 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
       request_id = "after-revive-review", product = Protocol.UPGRADES.SPEED,
     }))
-    assert.are.equal("ayx0SVBQdmOAyYV9", commodity.prompt_calls[2].raw_goods_id)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), commodity.prompt_calls[2].raw_goods_id)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
   end)
 
@@ -627,11 +629,11 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     local update_async = account_store.UpdateAsync
     account_store.UpdateAsync = function(store, key, transform)
       account_store.UpdateAsync = update_async
-      commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
-      commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+      commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
+      commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
       return update_async(store, key, transform)
     end
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     local record = account_store.data["acc-1"]
     assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
     assert.are.equal(1, record.permanent_levels.SPEED)
@@ -639,7 +641,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_true(has_purchase_error("superseded_purchase", "expired-body"))
     buy(6, "current-body", Protocol.UPGRADES.SNAKE_BODY)
     assert.are.equal(4, #commodity.prompt_calls)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(2, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(account_store.data["acc-1"].processed_requests["current-body"].ok)
   end)
@@ -684,11 +686,11 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     send_command_as(fake, player_1, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "p3-revive-1", mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player_1)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player_1)
     send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "p3-revive-2", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
     }))
-    fake.commodity_service:complete_purchase("ayx0WlBQdmOAyYWG", 1, player_2)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player_2)
     tasks.pause()
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(2, #revive_results)
@@ -723,7 +725,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     }))
     local calls = fake.commodity_service.prompt_calls
     assert.are.equal(1, #calls)
-    assert.are.equal("ayx0SFBQdmOAyYV8", calls[1].raw_goods_id)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), calls[1].raw_goods_id)
     local info = fake.commodity_service:GetGoodsInfo(calls[1].raw_goods_id)
     assert.are.equal(5, info.Price[fake.enums.CurrencyType.GOLD])
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
@@ -732,12 +734,12 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     account_store.UpdateAsync = function(store, key, transform)
       update_calls = update_calls + 1
       if update_calls == 1 then
-        fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+        fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
       end
       return update_async(store, key, transform)
     end
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(1, update_calls)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(0, account_store.data["acc-1"].gold_beans)
@@ -760,7 +762,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
       request_id = "late-duplicate", product = Protocol.UPGRADES.SNAKE_BODY,
     }))
     fake:advance_time(commodity.prompt_calls[1].show_time + 6)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     local results = fake:outbound(Protocol.CHANNELS.SHOP)
     assert.are.equal(2, #results)
     local receipt = assert(Protocol.decode_payload(results[2].payload))
@@ -768,7 +770,7 @@ describe("server.gate Host 购买回执面板恢复与迟到入账幂等", funct
     assert.is_true(receipt.ok)
     local writes = count_store_calls(account_store, "UpdateAsync", "acc-1")
     assert.is_true(writes > 0)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(2, #fake:outbound(Protocol.CHANNELS.SHOP))
     assert.are.equal(writes, count_store_calls(account_store, "UpdateAsync", "acc-1"))
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)

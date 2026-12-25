@@ -4,8 +4,10 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
 local PersistenceHelpers = require("tests.support.persistence_helpers")
+local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 
 local Config = Kernel.Config
+local goods_raw_id = GoodsCatalog.get_raw_id
 local Formulas = Kernel.Formulas
 local DevConfig = Kernel.DevConfig
 local FIXED_STEP_S = 1 / Config.TICK_RATE
@@ -74,7 +76,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "keeper-paid-revive",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
   end
 
   local function check_deferred_leaderboard_leave(target)
@@ -125,12 +127,12 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "online-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player_1)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player_1)
     send_command_as(fake, player_2, Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, 3, {
       request_id = "online-revive-2",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player_2)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player_2)
 
     tasks.pause()
     fake:advance_time(FIXED_STEP_S)
@@ -319,7 +321,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       product = Protocol.UPGRADES.SNAKE_BODY,
     }))
     assert.are.equal(1, #fake.commodity_service.prompt_calls)
-    assert.are.equal("ayx0SFBQdmOAyYV8", fake.commodity_service.prompt_calls[1].raw_goods_id)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), fake.commodity_service.prompt_calls[1].raw_goods_id)
     assert.are.equal(1, #receipts)
 
     -- 待支付期间相同 request_id 重发不重复弹面板或回执。
@@ -335,7 +337,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.is_true(has_purchase_error("unexpected_completion"))
 
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(2, #receipts)
     assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, receipts[2].type)
     assert.are.equal(Protocol.CHANNELS.SHOP, receipts[2].channel)
@@ -346,7 +348,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal(body_price * 2, account_store.data["acc-1"].gold_beans)
 
     -- 完成后的陈旧完成事件被忽略，不重复发货或回执。
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     assert.are.equal(2, #receipts)
     assert.are.equal(2, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(body_price * 2, account_store.data["acc-1"].gold_beans)
@@ -389,7 +391,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "rev-paradise-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     fake:advance_time(FIXED_STEP_S)
 
     assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
@@ -432,7 +434,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "lb-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
     assert.are.equal(3, revives_store.data["acc-1"])
@@ -642,7 +644,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "retry-lb-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
     assert.is_nil(revives_store.data["acc-1"])
@@ -682,7 +684,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
         request_id = "retry-ordered-revive",
         mode = Protocol.REVIVE_MODES.PARADISE_COIN,
       }))
-      fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+      fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     end
     store.set_failures = 12
     fake:advance_time(FIXED_STEP_S)
@@ -967,7 +969,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
         request_id = "stale-write-revive",
         mode = Protocol.REVIVE_MODES.PARADISE_COIN,
       }))
-      fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+      fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     end
     local resume = yielding_tasks()
     local update = account_store.UpdateAsync
@@ -1363,7 +1365,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "async-sess-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     tasks.pause()
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(1, tasks.pending_count())
@@ -1394,7 +1396,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "async-retry-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     fake:advance_time(FIXED_STEP_S)
     assert.are.equal(1, account_store.data["acc-1"].lifetime_revive_count)
     assert.is_nil(revives_store.data["acc-1"])
@@ -1441,7 +1443,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "offline-command-revive-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
 
     tasks.pause()
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, 4, {
@@ -1538,7 +1540,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "auto-delta-revive",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
 
     tasks.pause()
     fake:advance_time(FIXED_STEP_S)
@@ -1679,8 +1681,8 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       }))
       assert.are.equal(1, #commodity.prompt_calls)
       tasks.pause()
-      commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-      commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+      commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+      commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
       assert.are.equal(2, tasks.pending_count())
       tasks.resume()
       local replacement
@@ -1715,8 +1717,8 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
   end
 
   for _, spec in ipairs({
-    { mode = Protocol.REVIVE_MODES.KEEP_REVIVE, raw_id = "ayx0WlBQdmOAyYWG", currency = "GOLD", price = 5 },
-    { mode = Protocol.REVIVE_MODES.PARADISE_COIN, raw_id = "ayx0W1BQdmOAyYWH", currency = "GALLERY", price = 100 },
+    { mode = Protocol.REVIVE_MODES.KEEP_REVIVE, raw_id = goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), currency = "GOLD", price = 5 },
+    { mode = Protocol.REVIVE_MODES.PARADISE_COIN, raw_id = goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), currency = "GALLERY", price = 100 },
   }) do
     it("平台零余额付费复活 " .. spec.raw_id, function()
       local account_store, player = PersistenceHelpers.spawn_waiting_player(fake, 0, 0)
@@ -1789,7 +1791,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.is_true(has_purchase_error("prompt_purchase", "failed-a"))
     assert.is_true(has_purchase_error("prompt_purchase", "failed-b"))
 
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     local record = account_store.data["acc-1"]
     assert.are.equal(1, record.permanent_levels.SIZE)
     assert.are.same({ "original-size" }, record.processed_request_order)
@@ -1799,13 +1801,13 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal("original-size", receipt.request_id)
     assert.is_true(receipt.ok)
     local writes = count_store_calls(account_store, "UpdateAsync", "acc-1")
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     assert.are.equal(writes, count_store_calls(account_store, "UpdateAsync", "acc-1"))
     assert.are.equal(4, #fake:outbound(Protocol.CHANNELS.SHOP))
     assert.is_false(has_purchase_error("unexpected_completion"))
     buy(6, "after-failed-chain")
     assert.are.equal(4, #commodity.prompt_calls)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     record = account_store.data["acc-1"]
     assert.are.equal(2, record.permanent_levels.SIZE)
     assert.are.same({ "original-size", "after-failed-chain" }, record.processed_request_order)
@@ -1840,8 +1842,8 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "reentrant-next", product = Protocol.UPGRADES.SPEED,
     }))
     assert.are.equal(2, #calls)
-    assert.are.equal("ayx0SVBQdmOAyYV9", calls[2].raw_goods_id)
-    fake.commodity_service:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    assert.are.equal(goods_raw_id(Protocol.UPGRADES.SPEED), calls[2].raw_goods_id)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.equal(2, #receipts)
     assert.are.equal("reentrant-next", assert(Protocol.decode_payload(receipts[2].payload)).request_id)
     assert.is_true(assert(Protocol.decode_payload(receipts[2].payload)).ok)
@@ -1862,17 +1864,17 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     local update_async = account_store.UpdateAsync
     account_store.UpdateAsync = function(store, key, transform)
       account_store.UpdateAsync = update_async
-      commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+      commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
       return update_async(store, key, transform)
     end
     local get_goods_info = commodity.GetGoodsInfo
     commodity.GetGoodsInfo = function(service, raw_goods_id)
-      if raw_goods_id == "ayx0SVBQdmOAyYV9" then
+      if raw_goods_id == goods_raw_id(Protocol.UPGRADES.SPEED) then
         return setmetatable({}, { __index = function() error("queued goods fault") end })
       end
       return get_goods_info(service, raw_goods_id)
     end
-    local ok, err = pcall(commodity.complete_purchase, commodity, "ayx0SFBQdmOAyYV8", 1, player)
+    local ok, err = pcall(commodity.complete_purchase, commodity, goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     commodity.GetGoodsInfo = get_goods_info
     assert.is_true(ok, tostring(err))
 
@@ -1885,12 +1887,12 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.matches("queued goods fault", errors[1].error, 1, true)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SPEED)
     assert.are.same({ "body-before-queue-fault" }, account_store.data["acc-1"].processed_request_order)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.equal(0, account_store.data["acc-1"].permanent_levels.SPEED)
 
     buy(5, "after-queue-fault", Protocol.UPGRADES.SIZE)
     assert.are.equal(3, #commodity.prompt_calls)
-    commodity:complete_purchase("ayx0SlBQdmOAyYV+", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SIZE), 1, player)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SIZE)
     assert.are.same({ "body-before-queue-fault", "after-queue-fault" }, account_store.data["acc-1"].processed_request_order)
   end)
@@ -1908,7 +1910,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
     wait_until_revive_waiting(fake, player)
-    fake.commodity_service:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.is_not_nil(latest_snapshot_for(fake, player).local_player.revive)
     assert.are.equal(3, account_store.data["acc-1"].lifetime_revive_count)
@@ -1935,11 +1937,11 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "keep-first", mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
     }))
     assert.are.equal(3, #commodity.prompt_calls)
-    commodity:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    commodity:complete_purchase("ayx0TFBQdmOAyYWA", 1, player)
-    commodity:complete_purchase("ayx0TFBQdmOAyYWA", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.REVIVE_TIME_CARD), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.REVIVE_TIME_CARD), 1, player)
     fake:advance_time(SNAPSHOT_STEP_S)
     local record = account_store.data["acc-1"]
     assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
@@ -1951,7 +1953,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       if entry.request_id == "keep-card" and entry.stage == "post_charge_invalid" then
         review_count = review_count + 1
         assert.are.equal("acc-1", entry.account_id)
-        assert.are.equal("ayx0TFBQdmOAyYWA", entry.raw_goods_id)
+        assert.are.equal(goods_raw_id(Protocol.UPGRADES.REVIVE_TIME_CARD), entry.raw_goods_id)
         assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, entry.error)
       end
     end
@@ -1971,7 +1973,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     send_command_as(fake, player, Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, 4, {
       request_id = "active-speed", product = Protocol.UPGRADES.SPEED,
     }))
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     local record = account_store.data["acc-1"]
     assert.are.equal(1, record.permanent_levels.SNAKE_BODY)
     assert.is_true(record.processed_requests["late-body"].ok)
@@ -1980,7 +1982,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     assert.are.equal("late-body", receipt.request_id)
     assert.is_true(receipt.ok)
     assert.are.equal(2, #commodity.prompt_calls)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, player)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
   end)
   it("先免费复活再付款永久强化仍可入账", function()
@@ -1995,8 +1997,8 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
     }))
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.is_nil(latest_snapshot_for(fake, player).local_player.revive)
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    fake.commodity_service:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
     fake:advance_time(SNAPSHOT_STEP_S)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(1, latest_snapshot_for(fake, player).local_player.upgrades.SNAKE_BODY)
@@ -2024,8 +2026,8 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "after-rejoin", product = Protocol.UPGRADES.SPEED,
     }))
     assert.are.equal(2, #commodity.prompt_calls)
-    commodity:complete_purchase("ayx0SFBQdmOAyYV8", 1, player)
-    commodity:complete_purchase("ayx0SVBQdmOAyYV9", 1, rejoined)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SNAKE_BODY), 1, player)
+    commodity:complete_purchase(goods_raw_id(Protocol.UPGRADES.SPEED), 1, rejoined)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SNAKE_BODY)
     assert.are.equal(1, account_store.data["acc-1"].permanent_levels.SPEED)
     local results = fake:outbound(Protocol.CHANNELS.SHOP)
@@ -2069,7 +2071,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "paradise-persist-1",
       mode = Protocol.REVIVE_MODES.PARADISE_COIN,
     }))
-    fake.commodity_service:complete_purchase("ayx0W1BQdmOAyYWH", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.PARADISE_COIN), 1, player)
     fake:advance_time(FIXED_STEP_S)
 
     assert.are.equal(initial_coins, account_store.data["acc-1"].paradise_coins)
@@ -2100,7 +2102,7 @@ describe("server.gate Host 榜单档案持久化与写队列幂等归属", funct
       request_id = "keep-persist-timeout-1",
       mode = Protocol.REVIVE_MODES.KEEP_REVIVE,
     }))
-    fake.commodity_service:complete_purchase("ayx0WlBQdmOAyYWG", 1, player)
+    fake.commodity_service:complete_purchase(goods_raw_id(Protocol.REVIVE_MODES.KEEP_REVIVE), 1, player)
     fake:advance_time(FIXED_STEP_S)
 
     assert.are.equal(initial_beans, account_store.data["acc-1"].gold_beans, "第 4 次写入已落盘，历史金豆不变")

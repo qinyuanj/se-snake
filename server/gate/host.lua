@@ -5,6 +5,7 @@ local Runtime = require("server.gate.runtime")
 local Persistence = require("server.gate.persistence")
 local Purchase = require("server.gate.purchase")
 local Transactions = require("server.gate.transactions")
+local GoodsCatalog = require("server.gate.goods_catalog")
 
 -- 数据存储集合名须满足 SE DataStoreErrorCode：<= 50 字符，仅字母/数字/下划线。
 local ACCOUNT_STORE_NAME = "snake_accounts"
@@ -22,17 +23,6 @@ local DEV_GM_CHANNEL = Kernel.DevConfig.GM_CHANNEL
 local function dev_gm_enabled()
   return Kernel.DevConfig.GM_ENABLED == true
 end
-
--- 已在平台商店上架并通过实机 GetGoodsInfo 核对的正式商品 RawId。
-local GOODS_ID_BY_PRODUCT = {
-  [Protocol.UPGRADES.SNAKE_BODY] = "ayx0SFBQdmOAyYV8",
-  [Protocol.UPGRADES.SPEED] = "ayx0SVBQdmOAyYV9",
-  [Protocol.UPGRADES.SIZE] = "ayx0SlBQdmOAyYV+",
-  [Protocol.UPGRADES.MAGNET] = "ayx0S1BQdmOAyYV/",
-  [Protocol.UPGRADES.REVIVE_TIME_CARD] = "ayx0TFBQdmOAyYWA",
-  [Protocol.REVIVE_MODES.KEEP_REVIVE] = "ayx0WlBQdmOAyYWG",
-  [Protocol.REVIVE_MODES.PARADISE_COIN] = "ayx0W1BQdmOAyYWH",
-}
 
 local GM_ALLOWED_FIELDS = {
   action = true,
@@ -752,7 +742,7 @@ end
 local function build_commerce_port(session, commodity_service)
   return {
     get_goods_id = function(product)
-      return GOODS_ID_BY_PRODUCT[product]
+      return GoodsCatalog.get_raw_id(product)
     end,
     get_goods_info = function(raw_goods_id)
       if not session_alive(session) then
