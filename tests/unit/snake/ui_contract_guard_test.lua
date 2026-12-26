@@ -290,7 +290,7 @@ local function inspect_visible(nodes, sw, sh)
   return violations, visible_nodes
 end
 
----可见文本/按钮之间不得互相压字；底板与遮罩允许与内容重叠。
+---可见文本、按钮与价格图标之间不得互相遮挡；底板与遮罩允许与内容重叠。
 ---@param visible_nodes table[]
 ---@return string[]
 local function inspect_overlaps(visible_nodes)
@@ -298,7 +298,7 @@ local function inspect_overlaps(visible_nodes)
   local interactive = {}
   for _, entry in ipairs(visible_nodes) do
     local kind = entry.node.kind
-    if kind == "EUITextLabel" or kind == "EUIButton" then
+    if kind == "EUITextLabel" or kind == "EUIButton" or entry.node.name:match("_price_icon$") then
       interactive[#interactive + 1] = entry
     end
   end
@@ -658,6 +658,54 @@ local Concatenated = require("common.packages." .. "spoke.api")
           state.name .. " 重叠 " .. sw .. "x" .. sh
         )
       end
+    end
+  end)
+
+  it("复活等待跨八档画幅原地重排，七组图标与完整金额均在安全区内", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    local created = factory.create_count
+    local source = full_revive_snapshot()
+    source.local_player.shop.SNAKE_BODY.price_gold_beans = 1000000000 -- 协议允许的最大报价
+    panel:Update(source)
+    for _, viewport in ipairs(VIEWPORTS) do
+      local sw, sh = viewport[1], viewport[2]
+      local frame = UiKit.Layout.new_frame()
+      assert.is_true(UiKit.Layout.compute_into(sw, sh, frame))
+      panel:Relayout(sw, sh)
+      assert.are.equal(created, factory.create_count)
+      local nodes = factory.nodes
+      local countdown = nodes.revive_countdown_card:world_rect()
+      local title = nodes.revive_shop_title:world_rect()
+      assert.is_true(countdown.y >= frame.modal_top and countdown.y + countdown.h < title.y)
+      assert.are.equal("1000000000", nodes.revive_shop_SNAKE_BODY_price.Text)
+      local count = 0
+      for _, icon in ipairs(factory.order) do
+        local name = icon.name:match("^(revive_.*_price)_icon$")
+        if name then
+          count = count + 1
+          local price = assert(nodes[name])
+          local tag = name .. " " .. sw .. "x" .. sh
+          assert.is_true(icon:is_effectively_visible() and price:is_effectively_visible(), tag)
+          local image, amount = icon:world_rect(), price:world_rect()
+          assert.are.equal(image.w, image.h, tag)
+          assert.are.equal(0, image.w % UiKit.Tokens.GRID, tag)
+          assert.is_true(image.w >= price.FontSize, tag)
+          assert.are.equal(image.y + image.h / 2, amount.y + amount.h / 2, tag)
+          assert.is_true(image.x + image.w < amount.x, tag)
+          assert.matches("^%d+$", price.Text, tag)
+          assert.is_true(amount.w >= #price.Text * price.FontSize and amount.h >= price.FontSize, tag .. " 金额可能截断")
+          local card = icon.parent:world_rect()
+          for _, rect in ipairs({ image, amount }) do
+            assert.is_true(rect.x >= card.x and rect.x + rect.w <= card.x + card.w
+              and rect.y >= card.y and rect.y + rect.h <= card.y + card.h, tag)
+            assert.is_true(rect.x >= frame.margin and rect.x + rect.w <= sw - frame.margin
+              and rect.y >= frame.modal_top and rect.y + rect.h <= sh - frame.bottom_margin, tag)
+          end
+        end
+      end
+      assert.are.equal(7, count)
     end
   end)
 

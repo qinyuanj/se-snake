@@ -24,7 +24,7 @@ local LEVEL_TEXT_CACHE = {}
 for i = 1, #SHOP_ROWS do
   local row = SHOP_ROWS[i]
   local price = row.default_price
-  PRICE_TEXT_CACHE[price] = tostring(price) .. ReviveConfig.GOLD_BEAN_UNIT
+  PRICE_TEXT_CACHE[price] = string.format("%d", price)
   local max_level = row.default_max_level
   local levels = {}
   for level = 0, max_level do
@@ -50,7 +50,7 @@ end
 local function price_text_of(price_gold_beans)
   local text = PRICE_TEXT_CACHE[price_gold_beans]
   if text == nil then
-    text = tostring(price_gold_beans) .. ReviveConfig.GOLD_BEAN_UNIT
+    text = string.format("%d", price_gold_beans)
     PRICE_TEXT_CACHE[price_gold_beans] = text
   end
   return text
@@ -191,7 +191,7 @@ local function refresh_mode_entries(model)
     entry.pending = pending
     entry.enabled = allowed and not any_pending
     entry.status_text = pending and ReviveConfig.STATUS_PENDING
-      or (allowed and ReviveConfig.STATUS_READY or ReviveConfig.STATUS_UNAVAILABLE)
+      or (allowed and ReviveConfig.STATUS_EMPTY or ReviveConfig.STATUS_UNAVAILABLE)
   end
 end
 
