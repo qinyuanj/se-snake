@@ -16,6 +16,7 @@
      - 圆角染色按钮：EUIImage(official://image/11081) + Color + StretchArea(16) + 子 EUITextLabel 居中
      - 官方渐变胶囊按钮：EUIButton(official://image/10049 / 10047) + StretchArea(16,16,24,24)
      - GM 密集色块按钮：EUIImage(official://image/11017) + Color + StretchArea(6) + 子 EUITextLabel 居中
+     - 货币图标用 CSS 示意，实机使用 156×156 原色方图 official://image/15056（乐园币）和 official://image/15055（金豆）
      - 全屏遮罩：EUIImage(official://image/14588) + Opacity(0.56)
      - 12 色色块：EUIImage(official://image/11018) + 12 色 Color
      - 圆形技能键：EUIButton(official://image/10059) / 摇杆：单 EUIJoystick（已隐藏原生 CoreGui 动作键）
@@ -25,6 +26,10 @@
    ===================================================================== */
 :root {
   --grid: 4px;
+  --coin-rim: #e69622;
+  --coin-fill: #ffdc5b;
+  --bean-fill: #ffba26;
+  --currency-glint: #fff6b1;
   --font-title: 32px;
   --font-subtitle: 24px;
   --font-body: 20px;
@@ -520,8 +525,24 @@ button { font: inherit; cursor: pointer; }
 }
 
 .revive-modal { width: 100%; height: 100%; border-radius: 0; padding: 36px 56px; display: flex; flex-direction: column; justify-content: center; gap: 16px; }
-.revive-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-.wallet { display: flex; gap: 20px; font-size: var(--font-body); font-weight: 700; }
+.revive-price {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--grid);
+  font-size: var(--font-subtitle);
+  white-space: nowrap;
+}
+.currency { display: inline-grid; place-items: center; width: 28px; aspect-ratio: 1; flex: none; }
+.currency.coin { border: 3px solid var(--coin-rim); border-radius: 50%; background: var(--coin-fill); }
+.currency.coin::after { content: ""; width: 10px; height: 10px; transform: rotate(45deg); background: var(--coin-rim); }
+.currency.bean::before {
+  content: "";
+  width: 78%;
+  height: 60%;
+  border-radius: 60% 44% 55% 50%;
+  transform: rotate(-35deg);
+  background: radial-gradient(ellipse at 40% 24%, var(--currency-glint) 8%, var(--bean-fill) 45%, var(--coin-rim));
+}
 .countdown-box {
   background: var(--ui-card-bg);
   border-radius: 16px;
@@ -531,17 +552,28 @@ button { font: inherit; cursor: pointer; }
   gap: 6px;
 }
 .revive-modes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
-.mode-card { background: var(--ui-card-bg); border-radius: 20px; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
-.shop-list { display: flex; flex-direction: column; gap: 10px; }
+.mode-card { text-align: center; font-size: var(--font-title); background: var(--ui-card-bg); border-radius: 20px; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
+.mode-card .revive-price { align-self: center; }
+.revive-effect { color: var(--ui-text-secondary); font-size: var(--font-subtitle); }
+.shop-row button { height: 44px; }
+.shop-list { display: flex; flex-direction: column; gap: var(--grid); padding: 12px; background: var(--ui-card-bg); border-radius: 16px; }
 .shop-row {
   display: grid;
-  grid-template-columns: 160px 140px 120px 1fr 180px;
+  grid-template-columns: 28fr 22fr 18fr 32fr 220px;
   gap: 12px;
   align-items: center;
-  background: var(--ui-card-soft);
-  border-radius: 16px;
-  padding: 10px 18px;
-  font-size: var(--font-body);
+  font-size: var(--font-subtitle);
+}
+#view-revive { container-type: inline-size; }
+#view-revive .modal-mask { padding: 0; }
+@container (width < 1000px) {
+  .revive-modal { padding: 16px; }
+  .shop-row { grid-template-columns: 1.3fr 1fr 1fr 2fr 120px; gap: 4px; }
+  .shop-row, .revive-price { font-size: var(--font-caption); }
+  .currency { width: 20px; }
+  .mode-card { font-size: var(--font-body); padding: 12px; }
+  .revive-effect { font-size: var(--font-caption); }
+  .shop-row button { padding: 0 var(--grid); }
 }
 
 .view-layer { display: none; position: absolute; inset: 0; }
@@ -744,32 +776,32 @@ body[data-view="revive"] #view-revive { display: block; }
         <div class="view-layer" id="view-revive">
           <div class="modal-mask">
             <div class="modal-box revive-modal">
-              <div style="font-size:var(--font-title);font-weight:700;">复活商城（账号永久强化）</div>
-              <div class="shop-list">
-                <div class="shop-row"><strong>永久蛇身</strong><span>5 金豆</span><span>3 / 99</span><span style="color:var(--ui-text-secondary);">出生 +1 节</span><button class="cta-primary" style="height:44px;">购买</button></div>
-                <div class="shop-row"><strong>永久变大</strong><span>10 金豆</span><span>30 / 30</span><span style="color:var(--ui-text-secondary);">已达满级</span><button class="cta-disabled" style="height:44px;">已满级</button></div>
-                <div class="shop-row"><strong>永久加速</strong><span>15 金豆</span><span>5 / 30</span><span style="color:var(--ui-text-secondary);">出生移速 +10%</span><button class="cta-primary" style="height:44px;">购买</button></div>
-                <div class="shop-row"><strong>永久吸力</strong><span>20 金豆</span><span>2 / 30</span><span style="color:var(--ui-text-secondary);">吸收半径 +0.5m</span><button class="cta-primary" style="height:44px;">购买</button></div>
-                <div class="shop-row"><strong>减时卡</strong><span>5 金豆</span><span>1 / 12</span><span style="color:var(--ui-text-secondary);">复活等待 -5s</span><button class="cta-primary" style="height:44px;">购买</button></div>
-              </div>
               <div class="countdown-box">
-                <div style="display:flex;justify-content:space-between;align-items:center;">
-                  <strong style="font-size:var(--font-subtitle);">复活倒计时</strong>
-                  <span style="font-size:var(--font-title);font-weight:700;color:var(--ui-text-accent);">5.2 秒</span>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <strong style="font-size:var(--font-title);">复活倒计时</strong>
+                  <span style="font-size:var(--font-title);font-weight:700;color:var(--ui-text-accent);">5.2s</span>
                 </div>
-                <span style="font-size:var(--font-body);color:var(--ui-text-secondary);">倒计时结束自动复活，重置本局成长属性，仅保留商城永久强化</span>
+                <span class="revive-effect">倒计时结束自动复活，重置本局成长属性，仅保留商城永久强化</span>
+              </div>
+              <div style="font-size:var(--font-title);font-weight:700;">复活商城</div>
+              <div class="shop-list">
+                <div class="shop-row"><strong>永久蛇身</strong><span class="revive-price"><i class="currency bean" role="img" aria-label="金豆" data-image="official://image/15055"></i>5</span><span>3 / 99</span><span style="color:var(--ui-text-secondary);">出生蛇身 +1 节</span><button class="cta-secondary">购买</button></div>
+                <div class="shop-row"><strong>永久变大</strong><span class="revive-price"><i class="currency bean" role="img" aria-label="金豆" data-image="official://image/15055"></i>10</span><span>30 / 30</span><span style="color:var(--ui-text-secondary);">体型间距 +10%</span><button class="cta-disabled">已满级</button></div>
+                <div class="shop-row"><strong>永久加速</strong><span class="revive-price"><i class="currency bean" role="img" aria-label="金豆" data-image="official://image/15055"></i>15</span><span>5 / 30</span><span style="color:var(--ui-text-secondary);">出生速度 +10%</span><button class="cta-secondary">购买</button></div>
+                <div class="shop-row"><strong>永久吸力</strong><span class="revive-price"><i class="currency bean" role="img" aria-label="金豆" data-image="official://image/15055"></i>20</span><span>2 / 30</span><span style="color:var(--ui-text-secondary);">吸收半径 +0.5m</span><button class="cta-secondary">购买</button></div>
+                <div class="shop-row"><strong>减时卡</strong><span class="revive-price"><i class="currency bean" role="img" aria-label="金豆" data-image="official://image/15055"></i>5</span><span>1 / 12</span><span style="color:var(--ui-text-secondary);">复活等待 -5s</span><button class="cta-secondary">购买</button></div>
               </div>
               <div class="revive-modes">
                 <div class="mode-card">
                   <strong>乐园币复活</strong>
-                  <span style="font-size:var(--font-body);color:var(--ui-text-secondary);">100 乐园币</span>
-                  <span style="font-size:var(--font-body);color:var(--ui-text-secondary);">立即复活，重置本局成长属性，仅保留商城永久强化</span>
-                  <button class="cta-secondary">立即复活</button>
+                  <span class="revive-price"><i class="currency coin" role="img" aria-label="乐园币" data-image="official://image/15056"></i>100</span>
+                  <span class="revive-effect">立即复活，重置本局成长属性，仅保留商城永久强化</span>
+                  <button class="cta-primary">乐园币复活</button>
                 </div>
                 <div class="mode-card">
                   <strong>保级复活</strong>
-                  <span style="font-size:var(--font-body);color:var(--ui-text-secondary);">5 金豆</span>
-                  <span style="font-size:var(--font-body);color:var(--ui-text-secondary);">跳过倒计时立即复活，保留阵亡前全部状态</span>
+                  <span class="revive-price"><i class="currency bean" role="img" aria-label="金豆" data-image="official://image/15055"></i>5</span>
+                  <span class="revive-effect">跳过倒计时立即复活，保留阵亡前全部状态</span>
                   <button class="cta-primary">保级复活</button>
                 </div>
               </div>
