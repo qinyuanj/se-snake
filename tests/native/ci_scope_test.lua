@@ -44,8 +44,8 @@ describe("ci_scope 四级 Fail-Closed 改动范围分类", function()
     expect_tier("pull_request", { "tools/deploy.lua", "tests/native/foo_test.lua" },
       "T1", "tools", false, "native-with-slow", {})
     local core_tools = {
-      "tools/test.lua", "tools/fast_runner.lua", "tools/seam.lua", "tools/test_cache.lua",
-      "tools/test_weights.lua", "tools/ci_scope.lua",
+      "tools/test.lua", "tools/fast_runner.lua", "tools/seam.lua",
+      "tools/ci_scope.lua", "tools/lua_scan.lua", "tools/cli.lua",
     }
     for _, path in ipairs(core_tools) do
       expect_tier("pull_request", { path }, "T3", "full", true, "native-with-slow", { 1, 2, 3, 4 })
@@ -703,9 +703,12 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
     }
   end
 
+  local IS_POSIX = package.config:sub(1, 1) == "/"
+  local PATH_SEP = IS_POSIX and ":" or ";"
+
   local function prepare_case(shared_lua_bin, spec)
     local base = SANDBOX .. "/" .. spec.id
-    local path_prefix = spec.lua_mode and (shared_lua_bin .. ";") or ""
+    local path_prefix = spec.lua_mode and (shared_lua_bin .. PATH_SEP) or ""
     local meta_path = base .. "/meta.json"
     local files_path = base .. "/files.json"
     fs.write_file(meta_path, json.encode({ changed_files = spec.changed_files or 1 }))
@@ -735,8 +738,8 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
         PR_NUMBER = "42",
         RUNNER_TEMP = runner_temp,
         GITHUB_OUTPUT = out_path,
-        STUB_META_FILE = meta_path:gsub("/", "\\"),
-        STUB_FILES_FILE = files_path:gsub("/", "\\"),
+        STUB_META_FILE = IS_POSIX and meta_path or meta_path:gsub("/", "\\"),
+        STUB_FILES_FILE = IS_POSIX and files_path or files_path:gsub("/", "\\"),
         STUB_META_EXIT = tostring(spec.meta_exit or 0),
         STUB_FILES_EXIT = tostring(spec.files_exit or 0),
         STUB_LUA_MODE = spec.lua_mode or "",
@@ -744,7 +747,7 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
     }
   end
 
-  -- 共享 1 份 gh.cmd 与 1 份 lua5.4.cmd，单次启动主 pwsh 并直接并发拉起 3 个独立 pwsh 子进程
+  -- 共享 1 份 gh 桩与 1 份 lua5.4 桩，单次启动主 pwsh 并直接并发拉起 3 个独立 pwsh 子进程
   -- （共 4 个 pwsh，无中间 powershell.exe / cmd.exe 壳，无 Start-Process），主进程原地跑完其余 17 个用例。
   local function ensure_ps1_batch()
     if cached_batch then return cached_batch end
@@ -754,36 +757,69 @@ describe("scope Job 路由脚本 ci-scope.ps1 真实行为", function()
     local shared_lua_bin = SANDBOX .. "/shared-lua-bin"
     fs.mkdirp(shared_bin)
     fs.mkdirp(shared_lua_bin)
-    fs.write_file(shared_bin .. "/gh.cmd", table.concat({
-      "@echo off",
-      'if "%*"=="api repos/test/repo/pulls/42" goto meta',
-      'if "%*"=="api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100" goto files',
-      "exit /b 97",
-      ":meta",
-      'if not "%STUB_META_EXIT%"=="0" exit /b %STUB_META_EXIT%',
-      'type "%STUB_META_FILE%"',
-      "if errorlevel 1 exit /b 96",
-      "exit /b 0",
-      ":files",
-      'if not "%STUB_FILES_EXIT%"=="0" exit /b %STUB_FILES_EXIT%',
-      'type "%STUB_FILES_FILE%"',
-      "if errorlevel 1 exit /b 96",
-      "exit /b 0",
-    }, "\r\n") .. "\r\n")
-    fs.write_file(shared_lua_bin .. "/lua5.4.cmd", table.concat({
-      "@echo off",
-      'if "%~1"=="-e" exit /b 0',
-      'if "%STUB_LUA_MODE%"=="fail" exit /b 7',
-      'if "%STUB_LUA_MODE%"=="empty" exit /b 0',
-      'if "%STUB_LUA_MODE%"=="partial" echo tier=T0 > "%~9" & exit /b 0',
-      "exit /b 98",
-    }, "\r\n") .. "\r\n")
+    if IS_POSIX then
+      fs.write_file(shared_bin .. "/gh", table.concat({
+        "#!/bin/sh",
+        'joined="$*"',
+        'if [ "$joined" = "api repos/test/repo/pulls/42" ]; then',
+        '  if [ "$STUB_META_EXIT" != "0" ]; then exit "$STUB_META_EXIT"; fi',
+        '  cat "$STUB_META_FILE" || exit 96',
+        "  exit 0",
+        "fi",
+        'if [ "$joined" = "api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100" ]; then',
+        '  if [ "$STUB_FILES_EXIT" != "0" ]; then exit "$STUB_FILES_EXIT"; fi',
+        '  cat "$STUB_FILES_FILE" || exit 96',
+        "  exit 0",
+        "fi",
+        "exit 97",
+      }, "\n") .. "\n")
+      fs.write_file(shared_lua_bin .. "/lua5.4", table.concat({
+        "#!/bin/sh",
+        'if [ "$1" = "-e" ]; then exit 0; fi',
+        'if [ "$STUB_LUA_MODE" = "fail" ]; then exit 7; fi',
+        'if [ "$STUB_LUA_MODE" = "empty" ]; then exit 0; fi',
+        'if [ "$STUB_LUA_MODE" = "partial" ]; then',
+        '  printf "tier=T0\\n" > "$9"',
+        "  exit 0",
+        "fi",
+        "exit 98",
+      }, "\n") .. "\n")
+      assert(seam.spawn({
+        argv = { "chmod", "+x", shared_bin .. "/gh", shared_lua_bin .. "/lua5.4" },
+        cwd = REPO,
+      }) == 0)
+    else
+      fs.write_file(shared_bin .. "/gh.cmd", table.concat({
+        "@echo off",
+        'if "%*"=="api repos/test/repo/pulls/42" goto meta',
+        'if "%*"=="api --paginate --slurp repos/test/repo/pulls/42/files?per_page=100" goto files',
+        "exit /b 97",
+        ":meta",
+        'if not "%STUB_META_EXIT%"=="0" exit /b %STUB_META_EXIT%',
+        'type "%STUB_META_FILE%"',
+        "if errorlevel 1 exit /b 96",
+        "exit /b 0",
+        ":files",
+        'if not "%STUB_FILES_EXIT%"=="0" exit /b %STUB_FILES_EXIT%',
+        'type "%STUB_FILES_FILE%"',
+        "if errorlevel 1 exit /b 96",
+        "exit /b 0",
+      }, "\r\n") .. "\r\n")
+      fs.write_file(shared_lua_bin .. "/lua5.4.cmd", table.concat({
+        "@echo off",
+        'if "%~1"=="-e" exit /b 0',
+        'if "%STUB_LUA_MODE%"=="fail" exit /b 7',
+        'if "%STUB_LUA_MODE%"=="empty" exit /b 0',
+        'if "%STUB_LUA_MODE%"=="partial" echo tier=T0 > "%~9" & exit /b 0',
+        "exit /b 98",
+      }, "\r\n") .. "\r\n")
+    end
 
     local prepared = {}
     for _, spec in ipairs(build_all_specs()) do
       local item = prepare_case(shared_lua_bin, spec)
       if item.real_proc then
-        item.env.PATH = shared_bin .. ";" .. item.env.PATH
+        item.env.PATH = shared_bin .. PATH_SEP .. item.env.PATH
       end
       prepared[#prepared + 1] = item
     end

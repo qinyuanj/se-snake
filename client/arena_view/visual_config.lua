@@ -1,410 +1,143 @@
 -- 客户端视觉反馈资产映射入口：资源 ID 只允许出现在此配置层，内核与协议保持零资源依赖。
 local Kernel = require("common.arena_rules.api")
+local TICK_RATE, freeze = Kernel.Config.TICK_RATE, Kernel.freeze
 
-local TICK_RATE = Kernel.Config.TICK_RATE
-local VisualConfig = {}
+local function rgb(r, g, b)
+  return { r = r, g = g, b = b }
+end
 
-VisualConfig.PALETTE = {
-  { index = 1, name = "草莓红", rgb = { r = 230, g = 57, b = 70 } },
-  { index = 2, name = "橘子橙", rgb = { r = 247, g = 127, b = 0 } },
-  { index = 3, name = "柠檬黄", rgb = { r = 252, g = 191, b = 73 } },
-  { index = 4, name = "青柠绿", rgb = { r = 138, g = 201, b = 38 } },
-  { index = 5, name = "薄荷绿", rgb = { r = 42, g = 157, b = 143 } },
-  { index = 6, name = "湖水青", rgb = { r = 0, g = 180, b = 216 } },
-  { index = 7, name = "海盐蓝", rgb = { r = 39, g = 125, b = 161 } },
-  { index = 8, name = "宝石蓝", rgb = { r = 67, g = 97, b = 238 } },
-  { index = 9, name = "葡萄紫", rgb = { r = 114, g = 9, b = 183 } },
-  { index = 10, name = "莓果紫红", rgb = { r = 181, g = 23, b = 158 } },
-  { index = 11, name = "樱花粉", rgb = { r = 241, g = 91, b = 181 } },
-  { index = 12, name = "焦糖棕", rgb = { r = 156, g = 102, b = 68 } },
-}
+local function uri_map(prefix, ids)
+  local out = {}
+  for key, id in pairs(ids) do out[key] = prefix .. id end
+  return out
+end
 
--- 官方基础几何占位模型；缺省映射或资源不可用时的安全回退。
-VisualConfig.SHAPES = {
-  sphere = { mesh = "official://mesh/54402" },
-  disc = { mesh = "official://mesh/90003" },
-  cube = { mesh = "official://mesh/90002" },
-  cylinder = { mesh = "official://mesh/90003" },
-  ring = { mesh = "official://mesh/59269" },
-  trail = { mesh = "official://mesh/54402" },
-  line = { mesh = "official://mesh/54402" },
-}
+local function build_palette(rows)
+  local out = {}
+  for i = 1, #rows do
+    local r = rows[i]
+    out[i] = { index = i, name = r[1], rgb = rgb(r[2], r[3], r[4]) }
+  end
+  return out
+end
 
--- SE 2026-12-22 实机测量：Scale=1 时 Size 为完整包围盒尺寸（米）；tint1 为 SetRenderMeshWithDefaultSkin 的槽 1 默认色。
--- 原生染色约束（ADR-0004）：创建后只写 ModelColor1 立即生效；写 ModelColor2~4 会触发默认皮肤重载并把槽 1 重置回默认色。
-VisualConfig.MESH_SPECS = {
-  ["official://mesh/59274"] = {
-    size = { x = 3, y = 3, z = 3 },
-    skin = "official://skin/59274_0",
-    pivot = "center",
-    tint1 = { r = 247, g = 161, b = 161 },
-  },
-  ["official://mesh/54402"] = {
-    size = { x = 3.02, y = 2.88, z = 3.1 },
-    skin = "official://skin/54402_0",
-    pivot = "center",
-    tint1 = { r = 255, g = 255, b = 255 },
-  },
-  ["official://mesh/59269"] = {
-    size = { x = 3, y = 1, z = 3 },
-    skin = "official://skin/59269_0",
-    pivot = "center",
-    tint1 = { r = 247, g = 161, b = 161 },
-  },
-  ["official://mesh/90003"] = {
-    size = { x = 3, y = 3, z = 3 },
-    skin = "official://skin/90003_0",
-    pivot = "center",
-    tint1 = { r = 255, g = 149, b = 160 },
-  },
-  ["official://mesh/90002"] = {
-    size = { x = 3, y = 3, z = 3 },
-    skin = "official://skin/90002_0",
-    pivot = "center",
-    tint1 = { r = 246, g = 161, b = 161 },
-  },
-  ["official://mesh/55702"] = {
-    size = { x = 1, y = 1, z = 1 },
-    skin = "official://skin/55702_0",
-    pivot = "bottom",
-    tint1 = { r = 251, g = 52, b = 26 },
-  },
-  ["official://mesh/58178"] = {
-    size = { x = 10, y = 3.5, z = 10 },
-    skin = "official://skin/58178_0",
-    pivot = "bottom",
-    tint1 = { r = 229, g = 119, b = 169 },
-  },
-  ["official://mesh/58149"] = {
-    size = { x = 6.5, y = 3.5, z = 6.5 },
-    skin = "official://skin/58149_0",
-    pivot = "bottom",
-    tint1 = { r = 100, g = 62, b = 48 },
-  },
-  ["official://mesh/58068"] = {
-    size = { x = 1.5, y = 1.54, z = 1.5 },
-    skin = "official://skin/58068_0",
-    pivot = "bottom",
-    tint1 = { r = 166, g = 236, b = 255 },
-  },
-  ["official://mesh/400808"] = {
-    size = { x = 2, y = 2, z = 2 },
-    skin = "official://skin/400808_0",
-    pivot = "bottom",
-    tint1 = { r = 229, g = 10, b = 32 },
-  },
-  ["official://mesh/57287"] = {
-    size = { x = 2.5, y = 4, z = 4 },
-    skin = "official://skin/57287_0",
-    pivot = "bottom",
-    tint1 = { r = 210, g = 170, b = 123 },
-  },
-  ["official://mesh/58038"] = {
-    size = { x = 1.5, y = 3, z = 2 },
-    skin = "official://skin/58038_0",
-    pivot = "bottom",
-    tint1 = { r = 235, g = 152, b = 152 },
-  },
-  ["official://mesh/50299"] = {
-    size = { x = 2, y = 3.5, z = 2 },
-    skin = "official://skin/50299_0",
-    pivot = "bottom",
-    tint1 = { r = 255, g = 225, b = 148 },
-  },
-  ["official://mesh/7000250"] = {
-    size = { x = 1, y = 3.5, z = 1 },
-    skin = "official://skin/7000250_0",
-    pivot = "bottom",
-    tint1 = { r = 220, g = 183, b = 135 },
-  },
-  ["official://mesh/400807"] = {
-    size = { x = 1.88, y = 1.42, z = 1.08 },
-    skin = "official://skin/400807_0",
-    pivot = "bottom",
-    tint1 = { r = 116, g = 142, b = 213 },
-  },
-  ["official://mesh/400895"] = {
-    size = { x = 1.2, y = 1.8, z = 1.2 },
-    skin = "official://skin/400895_0",
-    pivot = "bottom",
-    tint1 = { r = 234, g = 149, b = 238 },
-  },
-}
+local function build_mesh_specs(rows)
+  local specs = {}
+  for i = 1, #rows do
+    local r = rows[i]
+    specs["official://mesh/" .. r[1]] = {
+      size = { x = r[2], y = r[3], z = r[4] },
+      skin = "official://skin/" .. r[1] .. "_0",
+      pivot = r[5],
+      tint1 = rgb(r[6], r[7], r[8]),
+    }
+  end
+  return specs
+end
 
-VisualConfig.FALLBACK_COLOR = { r = 255, g = 255, b = 255 }
-VisualConfig.FALLBACK_ICON = "official://image/11084"
-
--- 逻辑外观到资源 ID 的可配置映射；缺项由 Appearance 回退到基础几何。
-VisualConfig.MODELS = {
-  SnakeHead = "official://mesh/59274",
-  SnakeSegment = "official://mesh/59274",
-  Food1 = "official://mesh/55702",
-  Food3 = "official://mesh/58178",
-  Food5 = "official://mesh/58149",
-  Food10 = "official://mesh/58068",
-  SpeedPickup = "official://mesh/59274",
-  SizePickup = "official://mesh/59274",
-  MagnetPickup = "official://mesh/59274",
-  InkBomb = "official://mesh/400808",
-  AutoTurret = "official://mesh/57287",
-  Scalpel = "official://mesh/58038",
-  GoldenBell = "official://mesh/50299",
-  Vacuum = "official://mesh/7000250",
-  SpeedBoots = "official://mesh/400807",
-  Giantize = "official://mesh/400895",
-  GoldenBellShield = "official://mesh/59274",
-  SpawnProtection = "official://mesh/59274",
-}
-
-VisualConfig.EFFECTS = {
-  InkBombWarning = "official://effect/7188",
-  InkBombExplosion = "official://effect/1530",
-  FireRing = "official://effect/1290",
-  MudSwampLanding = "official://effect/325",
-  MudSwampPool = "official://effect/4150",
-  AutoTurret = "official://effect/5219",
-  ScalpelSlash = "official://effect/2276",
-  GoldenBellShield = "official://effect/713",
-  SpawnProtection = "official://effect/3290",
-  DisguiseMine = "official://effect/326",
-}
-
-VisualConfig.AUDIO = {
-  InkBombExplosion = "official://audio/10745",
-  FireRing = "official://audio/4881",
-  MudSwamp = "official://audio/10739",
-  MudSwampLanding = "official://audio/10739",
-  AutoTurretAttack = "official://audio/5128",
-  ScalpelSlash = "official://audio/10740",
-  GoldenBellShield = "official://audio/10741",
-  DisguiseMine = "official://audio/5078",
-}
-
-VisualConfig.ICONS = {
-  InkBomb = "official://image/16577",
-  InkBombWarning = "official://image/16577",
-  InkBombProjectile = "official://image/16577",
-  InkBombExplosion = "official://image/16577",
-  FireRing = "official://image/14008",
-  MudSwamp = "official://image/21675",
-  MudSwampLanding = "official://image/21675",
-  MudSwampPool = "official://image/21675",
-  Scalpel = "official://image/15803",
-  ScalpelSlash = "official://image/15803",
-  GoldenBell = "official://image/14095",
-  GoldenBellShield = "official://image/14095",
-  DisguiseMine = "official://image/14107",
-}
-
-VisualConfig.APPEARANCE = {
-  SnakeHead = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    ground_m = 0,
-    alpha = 1,
-    tint_color = true,
-    material_key = "solid",
-  },
-  SnakeSegment = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    ground_m = 0,
-    alpha = 0.42,
-    tint_color = true,
-    material_key = "jelly",
-  },
-  Food1 = {
-    shape = "sphere",
-    diameter_m = 0.7,
-    center_height_m = 0.35,
-    ground_m = 0,
-    color = { r = 240, g = 96, b = 96 },
-    alpha = 1,
-  },
-  Food3 = {
-    shape = "sphere",
-    diameter_m = 1.2,
-    center_height_m = 0.6,
-    ground_m = 0,
-    color = { r = 250, g = 170, b = 80 },
-    alpha = 1,
-  },
-  Food5 = {
-    shape = "sphere",
-    diameter_m = 1.8,
-    center_height_m = 0.9,
-    ground_m = 0,
-    color = { r = 180, g = 130, b = 70 },
-    alpha = 1,
-    material_key = "solid",
-  },
-  Food10 = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    ground_m = 0,
-    color = { r = 255, g = 215, b = 90 },
-    alpha = 1,
-  },
-  SpeedPickup = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    color = { r = 58, g = 154, b = 255 },
-    alpha = 1,
-    tint_color = true,
-  },
-  SizePickup = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    color = { r = 80, g = 200, b = 120 },
-    alpha = 1,
-    tint_color = true,
-  },
-  MagnetPickup = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    color = { r = 170, g = 120, b = 255 },
-    alpha = 1,
-    tint_color = true,
-  },
-  InkBomb = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 35, g = 35, b = 48 },
-    alpha = 1,
-  },
-  MudSwamp = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 92, g = 64, b = 42 },
-    alpha = 1,
-    tint_color = true,
-  },
-  Scalpel = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 220, g = 244, b = 255 },
-    alpha = 1,
-  },
-  GoldenBell = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 255, g = 205, b = 76 },
-    alpha = 1,
-  },
-  Vacuum = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 105, g = 210, b = 255 },
-    alpha = 1,
-  },
-  SpeedBoots = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 58, g = 154, b = 255 },
-    alpha = 1,
-  },
-  Giantize = {
-    shape = "sphere",
-    diameter_m = 0.8,
-    center_height_m = 0.4,
-    color = { r = 80, g = 200, b = 120 },
-    alpha = 1,
-  },
-  InkBombWarning = {
-    shape = "ring",
-    color = { r = 255, g = 72, b = 72 },
-    alpha = 0.55,
-    tint_color = true,
-  },
-  InkBombProjectile = {
-    shape = "sphere",
-    diameter_m = 0.9,
-    center_height_m = 0.45,
-    color = { r = 35, g = 35, b = 48 },
-    alpha = 1,
-    tint_color = true,
-  },
-  InkBombExplosion = {
-    shape = "disc",
-    color = { r = 255, g = 96, b = 32 },
-    alpha = 0.84,
-    tint_color = true,
-  },
-  MudSwampLanding = {
-    shape = "ring",
-    color = { r = 139, g = 94, b = 52 },
-    alpha = 0.5,
-    tint_color = true,
-  },
-  MudSwampPool = {
-    shape = "cylinder",
-    color = { r = 92, g = 64, b = 42 },
-    alpha = 0.72,
-    tint_color = true,
-  },
-  FireRing = {
-    shape = "ring",
-    color = { r = 255, g = 92, b = 24 },
-    alpha = 0.85,
-    tint_color = true,
-  },
-  AutoTurret = {
-    shape = "cylinder",
-    diameter_m = 1.2,
-    center_height_m = 0.6,
-    alpha = 1,
-    tint_color = true,
-  },
-  AutoTurretAttack = {
-    shape = "line",
-    diameter_m = 0.45,
-    center_height_m = 0.45,
-    color = { r = 255, g = 226, b = 122 },
-    alpha = 0.95,
-    tint_color = true,
-  },
-  ScalpelSlash = {
-    shape = "trail",
-    diameter_m = 1,
-    center_height_m = 0.5,
-    color = { r = 220, g = 244, b = 255 },
-    alpha = 0.88,
-    tint_color = true,
-  },
-  GoldenBellShield = {
-    shape = "sphere",
-    color = { r = 255, g = 205, b = 76 },
-    alpha = 0.2,
-    tint_color = true,
-  },
-  SpawnProtection = {
-    shape = "sphere",
-    color = { r = 105, g = 210, b = 255 },
-    alpha = 0.2,
-    tint_color = true,
-  },
-}
+local function app(shape, diameter_m, color, alpha, tint_color, material_key, center_height_m, ground_m)
+  local height_m = center_height_m
+  if height_m == nil and diameter_m ~= nil then height_m = diameter_m / 2 end
+  return {
+    shape = shape, diameter_m = diameter_m, center_height_m = height_m, ground_m = ground_m,
+    color = color, alpha = alpha, tint_color = tint_color, material_key = material_key,
+  }
+end
 
 -- 仅表现层瞬态脉冲时长；权威飞行、持续、冷却与攻击间隔必须来自 Kernel.Config 或服务端事件。
-local VISUAL_PULSE_S = 0.2
-VisualConfig.TIMING = {
-  -- 墨汁炸弹的爆炸判定由服务端权威推进，0.2 s 只控制爆炸视觉淡出，不参与命中时序。
-  InkBombExplosionTicks = assert(math.tointeger(VISUAL_PULSE_S * TICK_RATE)),
-  -- 自动炮台权威间隔为 Config.SKILLS.AutoTurret.ATTACK_INTERVAL_S；30 Hz 以 7/8 tick 交替，
-  -- 此处 0.2 s 仅控制命中连线的表现留存，不形成独立权威时序。
-  AutoTurretAttackTicks = assert(math.tointeger(VISUAL_PULSE_S * TICK_RATE)),
+local VISUAL_PULSE_TICKS = assert(math.tointeger(0.2 * TICK_RATE))
+
+local VisualConfig = {
+  PALETTE = build_palette({
+    { "草莓红", 230, 57, 70 }, { "橘子橙", 247, 127, 0 }, { "柠檬黄", 252, 191, 73 },
+    { "青柠绿", 138, 201, 38 }, { "薄荷绿", 42, 157, 143 }, { "湖水青", 0, 180, 216 },
+    { "海盐蓝", 39, 125, 161 }, { "宝石蓝", 67, 97, 238 }, { "葡萄紫", 114, 9, 183 },
+    { "莓果紫红", 181, 23, 158 }, { "樱花粉", 241, 91, 181 }, { "焦糖棕", 156, 102, 68 },
+  }),
+  -- 官方基础几何占位模型；缺省映射或资源不可用时的安全回退。
+  SHAPES = {
+    sphere = { mesh = "official://mesh/54402" }, disc = { mesh = "official://mesh/90003" },
+    cube = { mesh = "official://mesh/90002" }, cylinder = { mesh = "official://mesh/90003" },
+    ring = { mesh = "official://mesh/59269" }, trail = { mesh = "official://mesh/54402" },
+    line = { mesh = "official://mesh/54402" },
+  },
+  -- SE 2026-12-22 实机测量：Scale=1 时 Size 为完整包围盒尺寸（米）；tint1 为 SetRenderMeshWithDefaultSkin 的槽 1 默认色。
+  -- 原生染色约束（ADR-0004）：创建后只写 ModelColor1 立即生效；写 ModelColor2~4 会触发默认皮肤重载并把槽 1 重置回默认色。
+  MESH_SPECS = build_mesh_specs({
+    { "59274", 3, 3, 3, "center", 247, 161, 161 }, { "54402", 3.02, 2.88, 3.1, "center", 255, 255, 255 },
+    { "59269", 3, 1, 3, "center", 247, 161, 161 }, { "90003", 3, 3, 3, "center", 255, 149, 160 },
+    { "90002", 3, 3, 3, "center", 246, 161, 161 }, { "55702", 1, 1, 1, "bottom", 251, 52, 26 },
+    { "58178", 10, 3.5, 10, "bottom", 229, 119, 169 }, { "58149", 6.5, 3.5, 6.5, "bottom", 100, 62, 48 },
+    { "58068", 1.5, 1.54, 1.5, "bottom", 166, 236, 255 }, { "400808", 2, 2, 2, "bottom", 229, 10, 32 },
+    { "57287", 2.5, 4, 4, "bottom", 210, 170, 123 }, { "58038", 1.5, 3, 2, "bottom", 235, 152, 152 },
+    { "50299", 2, 3.5, 2, "bottom", 255, 225, 148 }, { "7000250", 1, 3.5, 1, "bottom", 220, 183, 135 },
+    { "400807", 1.88, 1.42, 1.08, "bottom", 116, 142, 213 }, { "400895", 1.2, 1.8, 1.2, "bottom", 234, 149, 238 },
+  }),
+  FALLBACK_COLOR = rgb(255, 255, 255),
+  FALLBACK_ICON = "official://image/11084",
+  -- 逻辑外观到资源 ID 的可配置映射；缺项由 Appearance 回退到基础几何。
+  MODELS = uri_map("official://mesh/", {
+    SnakeHead = "59274", SnakeSegment = "59274",
+    Food1 = "55702", Food3 = "58178", Food5 = "58149", Food10 = "58068",
+    SpeedPickup = "59274", SizePickup = "59274", MagnetPickup = "59274",
+    InkBomb = "400808", AutoTurret = "57287", Scalpel = "58038", GoldenBell = "50299",
+    Vacuum = "7000250", SpeedBoots = "400807", Giantize = "400895",
+    GoldenBellShield = "59274", SpawnProtection = "59274",
+  }),
+  EFFECTS = uri_map("official://effect/", {
+    InkBombWarning = "7188", InkBombExplosion = "1530", FireRing = "1290",
+    MudSwampLanding = "325", MudSwampPool = "4150", AutoTurret = "5219",
+    ScalpelSlash = "2276", GoldenBellShield = "713", SpawnProtection = "3290", DisguiseMine = "326",
+  }),
+  AUDIO = uri_map("official://audio/", {
+    InkBombExplosion = "10745", FireRing = "4881", MudSwamp = "10739", MudSwampLanding = "10739",
+    AutoTurretAttack = "5128", ScalpelSlash = "10740", GoldenBellShield = "10741", DisguiseMine = "5078",
+  }),
+  ICONS = uri_map("official://image/", {
+    InkBomb = "16577", InkBombWarning = "16577", InkBombProjectile = "16577", InkBombExplosion = "16577",
+    FireRing = "14008", MudSwamp = "21675", MudSwampLanding = "21675", MudSwampPool = "21675",
+    Scalpel = "15803", ScalpelSlash = "15803",
+    GoldenBell = "14095", GoldenBellShield = "14095", DisguiseMine = "14107",
+  }),
+  APPEARANCE = {
+    SnakeHead = app("sphere", 1.0, nil, 1, true, "solid", nil, 0),
+    SnakeSegment = app("sphere", 1.0, nil, 0.42, true, "jelly", nil, 0),
+    Food1 = app("sphere", 0.7, rgb(240, 96, 96), 1, nil, nil, nil, 0),
+    Food3 = app("sphere", 1.2, rgb(250, 170, 80), 1, nil, nil, nil, 0),
+    Food5 = app("sphere", 1.8, rgb(180, 130, 70), 1, nil, "solid", nil, 0),
+    Food10 = app("sphere", 1.0, rgb(255, 215, 90), 1, nil, nil, nil, 0),
+    SpeedPickup = app("sphere", 1.0, rgb(58, 154, 255), 1, true),
+    SizePickup = app("sphere", 1.0, rgb(80, 200, 120), 1, true),
+    MagnetPickup = app("sphere", 1.0, rgb(170, 120, 255), 1, true),
+    InkBomb = app("sphere", 0.8, rgb(35, 35, 48), 1),
+    MudSwamp = app("sphere", 0.8, rgb(92, 64, 42), 1, true),
+    Scalpel = app("sphere", 0.8, rgb(220, 244, 255), 1),
+    GoldenBell = app("sphere", 0.8, rgb(255, 205, 76), 1),
+    Vacuum = app("sphere", 0.8, rgb(105, 210, 255), 1),
+    SpeedBoots = app("sphere", 0.8, rgb(58, 154, 255), 1),
+    Giantize = app("sphere", 0.8, rgb(80, 200, 120), 1),
+    InkBombWarning = app("ring", nil, rgb(255, 72, 72), 0.55, true),
+    InkBombProjectile = app("sphere", 0.9, rgb(35, 35, 48), 1, true),
+    InkBombExplosion = app("disc", nil, rgb(255, 96, 32), 0.84, true),
+    MudSwampLanding = app("ring", nil, rgb(139, 94, 52), 0.5, true),
+    MudSwampPool = app("cylinder", nil, rgb(92, 64, 42), 0.72, true),
+    FireRing = app("ring", nil, rgb(255, 92, 24), 0.85, true),
+    AutoTurret = app("cylinder", 1.2, nil, 1, true),
+    AutoTurretAttack = app("line", 0.45, rgb(255, 226, 122), 0.95, true, nil, 0.45),
+    ScalpelSlash = app("trail", 1, rgb(220, 244, 255), 0.88, true),
+    GoldenBellShield = app("sphere", nil, rgb(255, 205, 76), 0.2, true),
+    SpawnProtection = app("sphere", nil, rgb(105, 210, 255), 0.2, true),
+  },
+  TIMING = {
+    -- 墨汁炸弹的爆炸判定由服务端权威推进，0.2 s 只控制爆炸视觉淡出，不参与命中时序。
+    InkBombExplosionTicks = VISUAL_PULSE_TICKS,
+    -- 自动炮台权威间隔为 Config.SKILLS.AutoTurret.ATTACK_INTERVAL_S；30 Hz 以 7/8 tick 交替，
+    -- 此处 0.2 s 仅控制命中连线的表现留存，不形成独立权威时序。
+    AutoTurretAttackTicks = VISUAL_PULSE_TICKS,
+  },
 }
 
-return VisualConfig
+---@type any
+local FrozenVisualConfig = freeze(VisualConfig, "VisualConfig 为只读配置，禁止修改字段: ")
+
+return FrozenVisualConfig

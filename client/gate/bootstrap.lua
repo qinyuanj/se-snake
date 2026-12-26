@@ -6,1754 +6,911 @@ local Input = require("client.gate.input")
 local ArenaViewApi = require("client.arena_view.api")
 local Spoke = require("common.packages.spoke.api")
 
-local Bootstrap = {}
-
+local Bootstrap, T, CH = {}, UiKit.Tokens, Protocol.CHANNELS
 ---@type ClientBootstrapSession?
 local active_session = nil
----@type fun(session: ClientBootstrapSession)
+---@type fun(s: ClientBootstrapSession)
 local flush_control
 
-local MODE_SELECT_COLOR = "SelectColor"
-local MODE_REVIVE_WAITING = "ReviveWaiting"
-local MODE_HUD = "HUD"
-local MODE_LEADERBOARD = "Leaderboard"
-local MODE_DEV_GM = "DevGM"
-
+local M_COLOR, M_REVIVE, M_HUD, M_LB, M_GM = "SelectColor", "ReviveWaiting", "HUD", "Leaderboard", "DevGM"
 -- 占位世界换算：待实机探针校准，不视为已证实的米与引擎单位换算事实。
-local PLACEHOLDER_METERS_TO_UNITS = 1
-local RESOLUTION_POLL_INTERVAL_FRAMES = 30
-local ENTER_ROOM_RETRY_INTERVAL_S = 0.6
-local UI_MOUNT_RETRY_INTERVAL_S = 1
-
-local function is_finite_number(value)
-  return type(value) == "number"
-    and value == value
-    and value ~= math.huge
-    and value ~= -math.huge
-end
--- 开发期 GM 构建开关：生产构建恒为关闭，客户端既不创建 GM 节点也不建立 GM 传输通道。
-local DEV_GM_CHANNEL = Kernel.DevConfig.GM_CHANNEL
-
--- 按运行期真源读取构建开关：生产构建恒为关闭。
-local function dev_gm_enabled()
-  return Kernel.DevConfig.GM_ENABLED == true
-end
-
-local LayoutUtil = UiKit.LayoutUtil
+local M2U, RES_POLL_FRAMES, ENTER_RETRY_S, MOUNT_RETRY_S = 1, 30, 0.6, 1
+local DEV_GM_CHANNEL, LayoutUtil = Kernel.DevConfig.GM_CHANNEL, UiKit.LayoutUtil
 local valid_resolution = LayoutUtil.valid_resolution
-
 -- 进入战斗时隐藏不需要的原生 CoreGui 操控控件，仅保留自定义左下摇杆与右下技能键。
-local DISABLED_CORE_GUI_TYPES = {
-  "Joystick", "JumpButton", "RollButton", "RushButton",
-  "LiftButton", "BattleButton", "ResetButton",
+local DISABLED_CORE_GUI = {
+  "Joystick", "JumpButton", "RollButton", "RushButton", "LiftButton", "BattleButton", "ResetButton",
 }
+local ALIGN_H, ALIGN_V = { center = "Center", right = "Right" }, { top = "Top", bottom = "Bottom" }
+local DEFAULT_MESH_SPEC = { size = { x = 1, y = 1, z = 1 }, pivot = "center", tint1 = { r = 255, g = 255, b = 255 } }
 
----@param service_name string
----@return any?
-local function get_game_service(service_name)
+local function is_finite(v) return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge end
+
+local function get_service(name)
   if game == nil or type(game.GetService) ~= "function" then return nil end
-  local ok, service = pcall(game.GetService, game, service_name)
-  if ok then return service end
-  return nil
+  local ok, svc = pcall(game.GetService, game, name)
+  return ok and svc or nil
 end
 
----@param channel_name string
----@return ClientBootstrapRemoteEvent?
-local function new_client_remote(channel_name)
-  local ok, remote = pcall(RemoteEvent.New, channel_name)
-  if not ok or remote == nil then return nil end
-  ---@cast remote ClientBootstrapRemoteEvent
-  return remote
+local function safe_connect(sig, cb)
+  if sig == nil or sig.Connect == nil then return nil end
+  local ok, conn = pcall(sig.Connect, sig, function(...) pcall(cb, ...) end)
+  return ok and conn or nil
 end
 
----@param signal any
----@param callback fun(...: any)
----@return ClientBootstrapConnection?
-local function safe_connect_client(signal, callback)
-  if signal == nil or signal.Connect == nil then return nil end
-  local ok, connection = pcall(signal.Connect, signal, function(...)
-    pcall(callback, ...)
-  end)
-  if ok then return connection end
-  return nil
+local function safe_release(obj)
+  local fn = obj ~= nil and (obj.Disconnect or obj.RemoveFromParent or obj.Destroy or obj.dispose) or nil
+  if fn ~= nil then fn(obj) end
 end
 
-local function disconnect_local(connection)
-  if connection ~= nil and connection.Disconnect ~= nil then connection:Disconnect() end
+local function retain(list, rel, res)
+  if res ~= nil then list[#list + 1], list[#list + 2] = rel, res end
+  return res
 end
 
-local function dispose_listener(listener)
-  listener:dispose()
-end
-
-local function dispose_node(node)
-  if node.RemoveFromParent ~= nil then
-    node:RemoveFromParent()
-  elseif node.Destroy ~= nil then
-    node:Destroy()
+local function release_all(list)
+  while #list > 0 do
+    local res, rel = table.remove(list), table.remove(list)
+    pcall(rel, res)
   end
 end
 
----@class ClientCleanup
----@field release function
----@field resource any
-
----@param cleanups ClientCleanup[]
-local function retain(cleanups, release, resource)
-  if resource ~= nil then
-    cleanups[#cleanups + 1] = { release = release, resource = resource }
-  end
-  return resource
+local function resolve_world(need_cam)
+  local w = World
+  if need_cam and w ~= nil and w.CurrentCamera ~= nil then return w.CurrentCamera end
+  if not need_cam and w ~= nil and type(w.CreateUnit) == "function" then return w end
+  local svc = get_service("World")
+  if need_cam then return svc ~= nil and svc.CurrentCamera or nil end
+  return (svc ~= nil and type(svc.CreateUnit) == "function") and svc or w
 end
 
----@param cleanups ClientCleanup[]
-local function release_all(cleanups)
-  while #cleanups > 0 do
-    local cleanup = table.remove(cleanups)
-    pcall(cleanup.release, cleanup.resource)
-  end
+local function read_lp(players, want_uid)
+  local lp = players.LocalPlayer
+  if lp == nil then return nil end
+  if want_uid then return lp.UserId end
+  return lp.PlayerGui ~= nil and lp.PlayerGui.EuiManager or nil
 end
 
----@param remote any
-local function destroy_remote(remote)
-  if remote.Destroy ~= nil then remote:Destroy() end
+local function resolve_player(want_uid)
+  local players = get_service("Players")
+  if players == nil then return nil end
+  ---@type boolean, unknown
+  local ok, val = pcall(read_lp, players, want_uid)
+  return ok and val or nil
 end
 
----@return any?
-local function resolve_world_for_create()
-  if World ~= nil and type(World.CreateUnit) == "function" then return World end
-  local service = get_game_service("World")
-  if service ~= nil and type(service.CreateUnit) == "function" then return service end
-  return World
+local function resolve_ui_root()
+  ---@type table?
+  local mgr = resolve_player(false)
+  if mgr == nil then return nil, "eui_manager_unavailable" end
+  local ok, root = pcall(function() return mgr:GetRootNode() end)
+  if not ok or root == nil then return nil, "ui_root_unavailable" end
+  return root
 end
 
----@return any?
-local function resolve_current_camera()
-  if World ~= nil and World.CurrentCamera ~= nil then return World.CurrentCamera end
-  local service = get_game_service("World")
-  if service ~= nil then return service.CurrentCamera end
-  return nil
+---@return number?, number?
+local function read_device_resolution()
+  ---@type table?
+  local mgr = resolve_player(false)
+  if mgr == nil or type(mgr.GetDeviceResolution) ~= "function" then return nil, nil end
+  local ok, res = pcall(mgr.GetDeviceResolution, mgr)
+  if not ok or res == nil or not valid_resolution(res.x) or not valid_resolution(res.y) then return nil, nil end
+  return res.x, res.y
+end
+
+local function resolve_local_account_id()
+  local uid = resolve_player(true)
+  local id = uid ~= nil and tostring(uid) or ""
+  return #id > 0 and Kernel.AccountToken.encode(id) or nil
+end
+
+local function read_touch_xy(t, k)
+  local p = t[k]
+  return p and p.x, p and p.y
+end
+
+local function read_touch_pos(t, k)
+  if t == nil then return nil, nil end
+  local ok, x, y = pcall(read_touch_xy, t, k)
+  if ok and type(x) == "number" and type(y) == "number" then return x, y end
+  return nil, nil
 end
 
 -- 面板层只下发 RGBA 表；引擎颜色构造只允许发生在宿主适配层。
----@param rgba table?
----@return any?
-local function to_engine_color(rgba)
-  if type(rgba) ~= "table" or Color == nil or Color.New == nil then return nil end
-  return Color.New(rgba[1], rgba[2], rgba[3], rgba[4] or 255)
+local function to_color(c)
+  return (type(c) == "table" and Color and Color.New) and Color.New(c[1], c[2], c[3], c[4] or 255) or nil
 end
-
--- 内置圆体字阶：面板只声明常规体或粗圆体两种受控档位。
----@param bold boolean?
----@return any?
-local function to_engine_font(bold)
-  if Enums == nil or Enums.TextFontType == nil then return nil end
-  if bold == true then return Enums.TextFontType.YUANTI_BOLD end
-  return Enums.TextFontType.YUANTI_REGULAR
-end
-
-local function make_enum_mapper(group, mapping, fallback)
-  return function(align)
-    local values = Enums ~= nil and Enums[group] or nil
-    if values == nil then
-      return nil
-    end
-    return values[mapping[align] or fallback]
-  end
-end
-
-local to_engine_align_h = make_enum_mapper("EUITextHorizontalAlignment",
-  { center = "Center", right = "Right" }, "Left")
-local to_engine_align_v = make_enum_mapper("EUITextVerticalAlignment",
-  { top = "Top", bottom = "Bottom" }, "Center")
 
 -- 九宫格安全钳制：上+下 必须小于高度，左+右 必须小于宽度，否则贴图折叠爆裂。
----@param stretch table?
----@param width number
----@param height number
----@return any?
-local function to_engine_stretch(stretch, width, height)
-  if type(stretch) ~= "table" or Vector4 == nil or Vector4.New == nil then return nil end
-  local max_vertical = math.max(0, math.floor(height * 0.4))
-  local max_horizontal = math.max(0, math.floor(width * 0.4))
-  return Vector4.New(
-    math.min(stretch.top or 0, max_vertical),
-    math.min(stretch.bottom or 0, max_vertical),
-    math.min(stretch.left or 0, max_horizontal),
-    math.min(stretch.right or 0, max_horizontal)
-  )
+local function to_stretch(s, w, h)
+  if type(s) ~= "table" or Vector4 == nil or Vector4.New == nil then return nil end
+  local mv, mh = math.max(0, math.floor(h * 0.4)), math.max(0, math.floor(w * 0.4))
+  return Vector4.New(math.min(s.top or 0, mv), math.min(s.bottom or 0, mv),
+    math.min(s.left or 0, mh), math.min(s.right or 0, mh))
 end
 
-local function write_engine_field(node, field, value)
-  node[field] = value
+local function write_raw(node, field, ctor, a, b, c, d)
+  if ctor == nil then
+    node[field] = a
+    return
+  end
+  node[field] = ctor(a, b, c, d)
 end
 
-local function write_constructed_field(node, field, constructor, first, second, third, fourth)
-  if fourth ~= nil then
-    node[field] = constructor(first, second, third, fourth)
-  elseif third ~= nil then
-    node[field] = constructor(first, second, third)
-  else
-    node[field] = constructor(first, second)
-  end
+local function write_ui(fac, node, field, ctor, a, b, c, d)
+  if fac._disposed or fac._writes_stopped then return false end
+  return (pcall(write_raw, node, field, ctor, a, b, c, d))
 end
 
-local function clear_failed_slot(factory, slot)
-  factory._failed_slots[slot] = nil
+local function write_rgba(fac, node, field, c)
+  if type(c) ~= "table" or Color == nil or Color.New == nil then return nil end
+  return write_ui(fac, node, field, Color.New, c[1], c[2], c[3], c[4] or 255)
 end
 
-local function apply_ui_slot(factory, node, field, slot)
-  local revision = slot.revision
-  clear_failed_slot(factory, slot)
-  local previous = slot.in_flight
-  slot.in_flight = revision
-  local called, result = pcall(slot.setter, node, field, slot.first, slot.second, slot.third, slot.fourth, slot.fifth)
-  local ok = called and result ~= false
-  slot.in_flight = previous
-  if factory._disposed or factory._writes_stopped then
-    return false
-  end
-  if revision ~= slot.revision then
-    if ok then
-      slot.clean = false
-      return apply_ui_slot(factory, node, field, slot)
-    end
-    return slot.clean
-  end
-  slot.clean = ok
-  if not ok then
-    factory._failed_slots[slot] = true
-    if factory._session ~= nil then
-      factory._session.ui_retries[factory] = true
-    end
-  end
+local function copy_rgba(c)
+  if type(c) ~= "table" then return nil end
+  local r, g, b, a = c[1], c[2], c[3], c[4] or 255
+  return (type(r) == "number" and type(g) == "number" and type(b) == "number" and type(a) == "number")
+    and { r, g, b, a } or nil
+end
+
+-- 按钮 4 标量写成功缓存：保证同色触摸零 Color.New 零写入，拒写后清缓存以便补写。
+local function apply_btn_color(ad, rgba)
+  if rgba == nil or Color == nil or Color.New == nil then return true end
+  local r, g, b, a, fac = rgba[1], rgba[2], rgba[3], rgba[4] or 255, ad._factory
+  if fac._disposed or fac._writes_stopped then return false end
+  if ad._cr == r and ad._cg == g and ad._cb == b and ad._ca == a then return true end
+  ad._cr = nil
+  local ok = pcall(write_raw, ad._node, "Color", Color.New, r, g, b, a)
+  if ok then ad._cr, ad._cg, ad._cb, ad._ca = r, g, b, a end
   return ok
 end
 
-local function write_ui_node_field(factory, node, field, setter, first, second, third, fourth, fifth)
-  if factory._disposed or factory._writes_stopped then return false end
-  local fields = factory._write_slots[node]
-  if fields == nil then
-    fields = {}
-    factory._write_slots[node] = fields
-  end
-  local slot = fields[field]
-  if slot == nil then
-    slot = { revision = 0, node = node, field = field }
-    fields[field] = slot
-  end
-  if slot.setter == setter and slot.first == first and slot.second == second and slot.third == third
-    and slot.fourth == fourth and slot.fifth == fifth then
-    if slot.clean or slot.in_flight == slot.revision then
-      return true
-    end
-  else
-    slot.revision = slot.revision + 1
-    slot.setter, slot.first, slot.second = setter, first, second
-    slot.third, slot.fourth, slot.fifth = third, fourth, fifth
-    slot.clean = false
-  end
-  return apply_ui_slot(factory, node, field, slot)
-end
-
-local function write_ui_field(adapter, field, setter, ...)
-  if adapter._factory._panel_managed then
-    local factory = adapter._factory
-    if factory._disposed or factory._writes_stopped then return false end
-    return pcall(setter, adapter._node, field, ...)
-  end
-  return write_ui_node_field(adapter._factory, adapter._node, field, setter, ...)
-end
-
-local function retry_factory_fields(factory)
-  if factory._retrying then return end
-  factory._retrying = true
-  for slot in pairs(factory._failed_slots) do
-    if factory._disposed or factory._writes_stopped then break end
-    if slot.in_flight ~= slot.revision then apply_ui_slot(factory, slot.node, slot.field, slot) end
-  end
-  factory._retrying = false
-end
-
-local function retry_ui_fields(session)
-  for factory in pairs(session.ui_retries) do
-    if factory ~= session.joystick_factory then
-      retry_factory_fields(factory)
-      if next(factory._failed_slots) == nil then
-        session.ui_retries[factory] = nil
-      end
-    end
-  end
-end
-
----@param rgba table?
----@return table?
-local function copy_rgba(rgba)
-  if type(rgba) ~= "table" then return nil end
-  local r = rgba[1]
-  local g = rgba[2]
-  local b = rgba[3]
-  local a = rgba[4] or 255
-  if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" or type(a) ~= "number" then return nil end
-  return { r, g, b, a }
-end
-
----@param cached table?
----@param rgba table?
----@return boolean
-local function same_rgba(cached, rgba)
-  if cached == nil or type(rgba) ~= "table" then return false end
-  return cached[1] == rgba[1]
-    and cached[2] == rgba[2] and cached[3] == rgba[3]
-    and cached[4] == (rgba[4] or 255)
-end
-
----@param adapter table
----@param field string
----@param rgba table?
-local function apply_adapter_color(adapter, field, rgba)
-  if type(rgba) ~= "table" or Color == nil or Color.New == nil then return end
-  return write_ui_field(adapter, field, write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
-end
-
-local function apply_button_color(adapter, rgba)
-  if Color == nil or Color.New == nil then return end
-  return write_ui_node_field(adapter._factory, adapter._node, "Color", write_constructed_field,
-    Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
-end
-
----@param adapter table
-local function adapter_apply_stretch(adapter)
-  local stretch = adapter._stretch
-  if stretch == nil then return end
-  if Vector4 ~= nil and Vector4.New ~= nil then
-    -- SE 的 StretchArea 默认按比例解释，Token 的九宫格边距使用像素。
-    local flags_ok = write_ui_field(adapter, "StretchAreaPercentEnabled", write_engine_field, false)
-    local area_ok = write_ui_field(adapter, "StretchArea", write_constructed_field, to_engine_stretch, stretch,
-      adapter._width, adapter._height)
-    return flags_ok and area_ok
-  end
-end
-
--- 统一逻辑左上原点换算为引擎左下原点：顶层节点相对屏高，容器子节点相对父容器高。
----@param adapter table
-local function apply_adapter_position(adapter)
-  local parent_adapter = adapter._parent_adapter
-  local layout = adapter._factory._layout
-  local container_height = parent_adapter ~= nil and parent_adapter._height or (layout ~= nil and layout.height or 0)
-  local y = adapter._logical_y
-  if container_height > 0 then y = container_height - adapter._logical_y - adapter._height end
-  local x = adapter._logical_x
-  if not adapter._factory._panel_managed then
-    return write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, x, y)
-  end
-  local depth = adapter._position_depth or 0
-  if depth == 0 and adapter._position_x == x and adapter._position_y == y then
-    return true
-  end
-  adapter._position_depth = depth + 1
-  local ok = write_ui_field(adapter, "Position", write_constructed_field, Vector2.New, x, y)
-  adapter._position_depth = depth
-  adapter._position_x, adapter._position_y = ok and x or nil, ok and y or nil
-  return ok
-end
-
-local function adapter_set_position(self, x, y)
-  self._logical_x = x
-  self._logical_y = y
-  return apply_adapter_position(self)
-end
-
-local function adapter_set_size(self, width, height)
-  self._width = width
-  self._height = height
-  local sized = write_ui_field(self, "Size", write_constructed_field, Vector2.New, width, height)
-  local stretched = adapter_apply_stretch(self) ~= false
-  local positioned = apply_adapter_position(self)
-  local ok = sized and stretched and positioned
-  local children = self._children
-  for i = 1, children and #children or 0 do
-    local child = children[i]
-    -- 铺满父容器的子节点（按钮文字标签）必须跟随父级尺寸，否则重排后文字框与按钮底板脱节。
-    local child_ok
-    if child._fill_parent == true then
-      child_ok = adapter_set_size(child, self._width, self._height)
-    else
-      child_ok = apply_adapter_position(child)
-    end
-    ok = child_ok and ok
-  end
-  return ok
-end
-
----@class ClientEuiNodeAdapter
----@field _factory table
----@field _node any
----@field _parent_adapter table?
----@field _children table[]?
----@field _logical_x number
----@field _logical_y number
----@field _width number
----@field _height number
----@field _visible boolean?
----@field _stretch table?
+---统一 EUI 节点与按钮适配器：
+---SE 实测约束（2026-12）：`EUIButton.ButtonText` 在 11081 上不渲染且 `EUIButton` 不渲染子节点，
+---按钮一律走「EUIImage 色块 + 子 EUITextLabel」。
+---@class ClientEuiNode
+---@field _factory ClientEuiUiFactory
+---@field _node table
+---@field _parent_adapter ClientEuiNode?
+---@field _children ClientEuiNode[]?
+---@field _label ClientEuiNode?
+---@field _is_button boolean?
 ---@field _fill_parent boolean?
-local EuiNodeAdapter = {}
-EuiNodeAdapter.__index = EuiNodeAdapter
-
-local function make_field_setter(field)
-  return function(self, value)
-    return write_ui_field(self, field, write_engine_field, value)
-  end
-end
-
-local function make_number_setter(field)
-  return function(self, value)
-    if type(value) == "number" then
-      return write_ui_field(self, field, write_engine_field, value)
-    end
-  end
-end
-
-local function make_label_forwarder(method)
-  return function(self, value)
-    local label = self._label
-    if label ~= nil then return label[method](label, value) end
-  end
-end
-
-function EuiNodeAdapter:set_color(r, g, b)
-  if Color == nil or Color.New == nil then return end
-  return write_ui_field(self, "Color", write_constructed_field, Color.New, r, g, b, 255)
-end
-
----@param rgba table?
-function EuiNodeAdapter:set_rgba(rgba)
-  return apply_adapter_color(self, "Color", rgba)
-end
-
----@param rgba table?
-function EuiNodeAdapter:set_text_color(rgba)
-  return apply_adapter_color(self, "TextColor", rgba)
-end
-
-local function adapter_set_stretch(self, stretch)
-  self._stretch = stretch
-  adapter_apply_stretch(self)
-end
-
-local function adapter_on_click(self, callback)
-  return self._factory:connect(self._node.OnClicked, callback)
-end
-
-local function adapter_set_disabled(self, disabled)
-  return write_ui_field(self, "TouchEnabled", write_engine_field, disabled ~= true)
-end
-
-EuiNodeAdapter.set_text = make_field_setter("Text")
-EuiNodeAdapter.set_image = make_field_setter("Image")
-EuiNodeAdapter.set_opacity = make_number_setter("Opacity")
-EuiNodeAdapter.set_z_order = make_number_setter("LocalZOrder")
-EuiNodeAdapter.set_font_size = make_field_setter("FontSize")
-EuiNodeAdapter.set_disabled = adapter_set_disabled
-EuiNodeAdapter.set_visible = make_field_setter("Visible")
-EuiNodeAdapter.set_stretch, EuiNodeAdapter.set_position = adapter_set_stretch, adapter_set_position
-EuiNodeAdapter.set_size, EuiNodeAdapter.on_click = adapter_set_size, adapter_on_click
-
----宿主按钮适配器：底板是 EUIImage 色块，文案是挂在底板下的子 EUITextLabel。
----
----SE 实测约束（2026-12 试玩取证）：`EUIButton.ButtonText` 只在按钮贴图自带文本框时（如 10059/10049）
----才落在按钮内；11081 圆角矩形不渲染内建文字，改用 `EUIButton` 会得到空白按钮。
----而 `EUIButton` 不渲染子节点，因此按钮一律走「EUIImage 色块 + 子 EUITextLabel」，
----这也是官方 `eggy-se-ui-dev` 的 `_createColorBtn` 模式。
----@class ClientEuiButtonAdapter
----@field _factory table
----@field _node any
----@field _label table?
----@field _parent_adapter table?
----@field _children table[]?
----@field _logical_x number
----@field _logical_y number
----@field _width number
----@field _height number
----@field _visible boolean?
----@field _stretch table?
+---@field _disabled boolean?
 ---@field _normal_rgba table?
 ---@field _press_rgba table?
 ---@field _disable_rgba table?
----@field _disabled boolean
-local EuiButtonAdapter = {}
-EuiButtonAdapter.__index = EuiButtonAdapter
+---@field _stretch table?
+---@field _cr number?
+---@field _cg number?
+---@field _cb number?
+---@field _ca number?
+local UiNode = {}
+UiNode.__index = UiNode
 
-function EuiButtonAdapter:set_visible(visible)
-  self._visible = visible
-  local ok = write_ui_field(self, "Visible", write_engine_field, visible)
-  if self._label ~= nil then
-    return self._label:set_visible(self._visible) and ok
+-- 统一逻辑左上原点换算为引擎左下原点：顶层节点相对屏高，容器子节点相对父容器高。
+local function apply_position(ad)
+  local parent, layout = ad._parent_adapter, ad._factory._layout
+  local ch = parent ~= nil and parent._height or (layout ~= nil and layout.height or 0)
+  local x, y = ad._logical_x, ad._logical_y
+  if ch > 0 then y = ch - y - ad._height end
+  local depth = ad._pos_depth or 0
+  if depth == 0 and ad._pos_x == x and ad._pos_y == y then return true end
+  ad._pos_depth = depth + 1
+  local ok = write_ui(ad._factory, ad._node, "Position", Vector2.New, x, y)
+  ad._pos_depth, ad._pos_x, ad._pos_y = depth, ok and x or nil, ok and y or nil
+  return ok
+end
+
+function UiNode:set_position(x, y)
+  self._logical_x, self._logical_y = x, y
+  return apply_position(self)
+end
+
+function UiNode:set_size(w, h)
+  self._width, self._height = w, h
+  local ok = write_ui(self._factory, self._node, "Size", Vector2.New, w, h) == true
+  if self._stretch ~= nil and Vector4 ~= nil and Vector4.New ~= nil then
+    -- SE 的 StretchArea 默认按比例解释，Token 的九宫格边距使用像素。
+    ok = (write_ui(self._factory, self._node, "StretchAreaPercentEnabled", nil, false)
+      and write_ui(self._factory, self._node, "StretchArea", to_stretch, self._stretch, w, h)) == true and ok
+  end
+  ok = apply_position(self) == true and ok
+  if self._children ~= nil then
+    for i = 1, #self._children do
+      local c = self._children[i]
+      -- 铺满父容器的子节点（按钮文字标签）必须跟随父级尺寸，否则重排后文字框与按钮底板脱节。
+      if c._fill_parent then
+        ok = c:set_size(w, h) == true and ok
+      else
+        ok = apply_position(c) == true and ok
+      end
+    end
   end
   return ok
 end
 
-function EuiButtonAdapter:set_disabled(disabled)
-  self._disabled = disabled == true
-  local ok = write_ui_field(self, "TouchEnabled", write_engine_field, not self._disabled)
-  local rgba = self._disabled and self._disable_rgba or self._normal_rgba
-  if rgba ~= nil then return apply_button_color(self, rgba) and ok end
-  return ok
+for method, spec in pairs({
+  set_text = { "Text", true }, set_font_size = { "FontSize", true },
+  set_image = { "Image" }, set_text_color = { "TextColor", true, true },
+}) do
+  local field, fwd, is_col = spec[1], spec[2], spec[3]
+  UiNode[method] = function(self, value)
+    if fwd and self._is_button then
+      if self._label == nil then return nil end
+      return self._label[method](self._label, value)
+    end
+    if is_col then return write_rgba(self._factory, self._node, field, value) end
+    return write_ui(self._factory, self._node, field, nil, value)
+  end
 end
 
-function EuiButtonAdapter:set_rgba(rgba)
-  if not self._factory._panel_managed and same_rgba(self._normal_rgba, rgba) then
-    return
-  end
+function UiNode:set_visible(v)
+  self._visible = v
+  local ok = write_ui(self._factory, self._node, "Visible", nil, v)
+  return (self._label == nil or self._label:set_visible(v)) and ok
+end
+
+function UiNode:set_disabled(dis)
+  if not self._is_button then return write_ui(self._factory, self._node, "TouchEnabled", nil, dis ~= true) end
+  self._disabled = dis == true
+  local ok = write_ui(self._factory, self._node, "TouchEnabled", nil, not self._disabled)
+  return apply_btn_color(self, self._disabled and self._disable_rgba or self._normal_rgba) and ok
+end
+
+function UiNode:set_rgba(rgba)
+  if not self._is_button then return write_rgba(self._factory, self._node, "Color", rgba) end
   local copied = copy_rgba(rgba)
   if copied == nil then return end
   self._normal_rgba = copied
-  if not self._disabled then return apply_button_color(self, copied) end
+  if not self._disabled then return apply_btn_color(self, copied) end
 end
 
-EuiButtonAdapter.set_text = make_label_forwarder("set_text")
-EuiButtonAdapter.set_text_color = make_label_forwarder("set_text_color")
-EuiButtonAdapter.set_font_size = make_label_forwarder("set_font_size")
-EuiButtonAdapter.set_z_order = make_number_setter("LocalZOrder")
-EuiButtonAdapter.set_stretch, EuiButtonAdapter.set_position = adapter_set_stretch, adapter_set_position
-EuiButtonAdapter.set_size, EuiButtonAdapter.on_click = adapter_set_size, adapter_on_click
-
----绑定色块按钮的按下反馈：按下切到按下染色，抬起恢复常态或禁用染色。
----@param adapter table
-local function bind_button_press(adapter)
-  local node = adapter._node
-  if node == nil then return end
-  local factory = adapter._factory
-  factory:connect(node.OnTouchBegan, function()
-    if not adapter._disabled and adapter._press_rgba ~= nil then apply_button_color(adapter, adapter._press_rgba) end
-  end)
-  factory:connect(node.OnTouchEnded, function()
-    local rgba = adapter._disabled and adapter._disable_rgba or adapter._normal_rgba
-    if rgba ~= nil then apply_button_color(adapter, rgba) end
-  end)
+function UiNode:set_color(r, g, b)
+  if Color == nil or Color.New == nil then return nil end
+  return write_ui(self._factory, self._node, "Color", Color.New, r, g, b, 255)
 end
+
+function UiNode:on_click(cb) return self._factory:connect(self._node.OnClicked, cb) end
 
 ---@class ClientEuiUiFactory
----@field _parent any
----@field _world any
+---@field _parent unknown
+---@field _world table
 ---@field _layout { width: number, height: number }
----@field _cleanups ClientCleanup[]
+---@field _cleanups unknown[]
 ---@field _session ClientBootstrapSession?
----@field _disposed boolean?
----@field _writes_stopped boolean?
----@field _retrying boolean?
 ---@field _slot_key string?
 ---@field _dedicated_panel boolean?
----@field _panel_managed boolean?
----@field _failed_slots table<table, boolean>
----@field _write_slots table<any, table<string, table>>
+---@field _disposed boolean?
+---@field _writes_stopped boolean?
 local EuiUiFactory = {}
 EuiUiFactory.__index = EuiUiFactory
 
-function EuiUiFactory:connect(signal, callback)
-  if self._disposed then error("ui_factory_disposed", 2) end
-  local connection = safe_connect_client(signal, callback)
+local function guard_retain(self, res)
   if self._disposed then
-    disconnect_local(connection)
+    safe_release(res)
     return nil
   end
-  return retain(self._cleanups, disconnect_local, connection)
+  return retain(self._cleanups, safe_release, res)
 end
 
----@param factory ClientEuiUiFactory
----@param parent_opt any?
----@return any, table?
-local function resolve_parent(factory, parent_opt)
-  if type(parent_opt) == "table" and parent_opt._node ~= nil then
-    return parent_opt._node, parent_opt
-  end
-  return parent_opt or factory._parent, nil
-end
-
----@param parent_adapter table?
----@param child table
-local function attach_child(parent_adapter, child)
-  if parent_adapter == nil then return end
-  local children = parent_adapter._children
-  if children == nil then
-    children = {}
-    parent_adapter._children = children
-  end
-  children[#children + 1] = child
-end
-
-local SEED_VALUE_FIELDS = {
-  { "Text", "text" }, { "Image", "image" }, { "FontSize", "font_size" },
-  { "Opacity", "opacity" }, { "LocalZOrder", "z_order" },
-}
-
-local function seed_field(fields, node, field, setter, first, second, third, fourth, fifth)
-  if first == nil then return end
-  fields[field] = {
-    revision = 0, clean = true, setter = setter, first = first, second = second,
-    third = third, fourth = fourth, fifth = fifth, node = node, field = field,
-  }
-end
-
-local function seed_color_field(fields, node, field, rgba)
-  if rgba ~= nil and Color ~= nil then
-    seed_field(fields, node, field, write_constructed_field, Color.New, rgba[1], rgba[2], rgba[3], rgba[4] or 255)
-  end
-end
-
-local function seed_ui_fields(factory, node, initial)
-  if factory._panel_managed and initial.applied_color == nil then return end
-  local fields = {}
-  factory._write_slots[node] = fields
-  seed_color_field(fields, node, "Color", initial.applied_color or initial.color)
-  if factory._panel_managed then return end
-  seed_field(fields, node, "Position", write_constructed_field, Vector2.New, 0, 0)
-  seed_field(fields, node, "Size", write_constructed_field, Vector2.New, 0, 0)
-  seed_field(fields, node, "Visible", write_engine_field, initial.visible == true)
-  seed_field(fields, node, "TouchEnabled", write_engine_field, initial.touch_enabled == true)
-  for i = 1, #SEED_VALUE_FIELDS do
-    local entry = SEED_VALUE_FIELDS[i]
-    seed_field(fields, node, entry[1], write_engine_field, initial[entry[2]])
-  end
-  seed_color_field(fields, node, "TextColor", initial.text_color)
-end
-
-local function new_node_adapter(factory, node, parent_adapter, initial, adapter_class, stretch)
-  if node == nil then return nil end
-  initial = initial or {}
-  seed_ui_fields(factory, node, initial)
-  local adapter = setmetatable({
-    _factory = factory,
-    _node = node,
-    _parent_adapter = parent_adapter,
-    _logical_x = 0, _logical_y = 0, _width = 0, _height = 0,
-    _visible = initial.visible == true,
-  }, adapter_class)
-  if adapter_class == EuiButtonAdapter then
-    adapter._stretch = stretch
-    adapter._normal_rgba = copy_rgba(initial.normal_color)
-    adapter._press_rgba = copy_rgba(initial.press_color)
-    adapter._disable_rgba = copy_rgba(initial.disable_color)
-    adapter._disabled = initial.disabled == true
-  end
-  attach_child(parent_adapter, adapter)
-  return adapter
-end
-
-local function wrap_eui_node(factory, node, parent_adapter, initial)
-  return new_node_adapter(factory, node, parent_adapter, initial, EuiNodeAdapter)
+function EuiUiFactory:connect(sig, cb)
+  if self._disposed then error("ui_factory_disposed", 2) end
+  return guard_retain(self, safe_connect(sig, cb))
 end
 
 function EuiUiFactory:_create_unit(unit_type, values)
   if self._disposed then error("ui_factory_disposed", 2) end
-  local world = self._world
-  if world == nil or type(world.CreateUnit) ~= "function" then return nil end
-  local ok, node = pcall(world.CreateUnit, world, unit_type, values)
-  if not ok then return nil end
-  if self._disposed and node ~= nil then
-    dispose_node(node)
-    return nil
+  if self._world == nil or type(self._world.CreateUnit) ~= "function" then return nil end
+  local ok, node = pcall(self._world.CreateUnit, self._world, unit_type, values)
+  return ok and guard_retain(self, node) or nil
+end
+
+local function create_unit_node(fac, unit_type, name, opts, def_z, values, col, tcol, stretch)
+  opts = type(opts) == "table" and opts or {}
+  local p_opt = opts.parent
+  local p_node, p_ad = p_opt or fac._parent, nil
+  if type(p_opt) == "table" and p_opt._node ~= nil then p_node, p_ad = p_opt._node, p_opt end
+  values.Name, values.Parent, values.Anchor, values.Visible = name, p_node, Vector2.New(0, 0), false
+  values.LocalZOrder, values.Position, values.Size = opts.z_order or def_z, Vector2.New(0, 0), Vector2.New(0, 0)
+  if col ~= nil then values.Color = to_color(col) end
+  if tcol ~= nil then values.TextColor = to_color(tcol) end
+  if type(stretch) == "table" then values.StretchAreaPercentEnabled = false end
+  local node = fac:_create_unit(unit_type, values)
+  if node == nil then return nil end
+  local ad = setmetatable({
+    _factory = fac, _node = node, _parent_adapter = p_ad,
+    _logical_x = 0, _logical_y = 0, _width = 0, _height = 0, _visible = false, _stretch = stretch,
+  }, UiNode)
+  if p_ad ~= nil then
+    p_ad._children = p_ad._children or {}
+    p_ad._children[#p_ad._children + 1] = ad
   end
-  return retain(self._cleanups, dispose_node, node)
+  return ad
 end
 
-local function base_eui_values(name, parent_node, z_order)
-  return {
-    Name = name, Parent = parent_node, Anchor = Vector2.New(0, 0), Visible = false,
-    LocalZOrder = z_order, Position = Vector2.New(0, 0), Size = Vector2.New(0, 0),
-  }
+function EuiUiFactory:create_container(n, o) return create_unit_node(self, "EUILayout", n, o, T.Z.HUD_BG, {}) end
+
+function EuiUiFactory:create_label(name, opts)
+  local o, E = type(opts) == "table" and opts or {}, Enums
+  local ah, av, ft = E and E.EUITextHorizontalAlignment, E and E.EUITextVerticalAlignment, E and E.TextFontType
+  return create_unit_node(self, "EUITextLabel", name, o, T.Z.MODAL_CONTENT, {
+    Text = o.text or "", FontSize = o.font_size or 16, TouchEnabled = false, SwallowTouchEnabled = false,
+    Font = ft and (o.bold == true and ft.YUANTI_BOLD or ft.YUANTI_REGULAR) or nil,
+    TextHorizontalAlignment = ah and ah[ALIGN_H[o.align_h] or "Left"] or nil,
+    TextVerticalAlignment = av and av[ALIGN_V[o.align_v] or "Center"] or nil,
+  }, nil, o.color or { 255, 255, 255, 255 })
 end
 
-local function set_optional(values, field, value)
-  if value ~= nil then values[field] = value end
+function EuiUiFactory:create_image(name, opts)
+  opts = type(opts) == "table" and opts or {}
+  local touch = opts.touch_enabled == true
+  return create_unit_node(self, "EUIImage", name, opts, T.Z.MODAL_CONTENT, {
+    Image = opts.image or "", TouchEnabled = touch, SwallowTouchEnabled = touch and (opts.swallow_touch ~= false),
+    Opacity = type(opts.opacity) == "number" and opts.opacity or nil,
+  }, opts.color, nil, opts.stretch)
 end
 
----@return table, table?, table, number
-local function base_create_args(factory, name, options, default_z)
-  options = type(options) == "table" and options or {}
-  local parent_node, parent_adapter = resolve_parent(factory, options.parent)
-  local z_order = options.z_order or default_z
-  return base_eui_values(name, parent_node, z_order), parent_adapter, options, z_order
-end
-
-function EuiUiFactory:create_container(name, options)
-  local values, parent_adapter, _, z_order = base_create_args(self, name, options, UiKit.Tokens.Z.HUD_BG)
-  local node = self:_create_unit("EUILayout", values)
-  return wrap_eui_node(self, node, parent_adapter, { z_order = z_order })
-end
-
-function EuiUiFactory:create_label(name, options)
-  local values, parent_adapter, opts = base_create_args(self, name, options, UiKit.Tokens.Z.MODAL_CONTENT)
-  local rgba = opts.color or { 255, 255, 255, 255 }
-  values.Text = opts.text or ""
-  values.TextColor = to_engine_color(rgba)
-  values.FontSize = opts.font_size or 16
-  values.TouchEnabled, values.SwallowTouchEnabled = false, false
-  set_optional(values, "Font", to_engine_font(opts.bold))
-  set_optional(values, "TextHorizontalAlignment", to_engine_align_h(opts.align_h))
-  set_optional(values, "TextVerticalAlignment", to_engine_align_v(opts.align_v))
-  local node = self:_create_unit("EUITextLabel", values)
-  return wrap_eui_node(self, node, parent_adapter, {
-    text = values.Text, font_size = values.FontSize, z_order = values.LocalZOrder, text_color = rgba,
+function EuiUiFactory:create_button(name, opts)
+  opts = type(opts) == "table" and opts or {}
+  local C, img, stretch = T.COLOR, opts.image or T.ASSET.ROUND_RECT, opts.stretch
+  if stretch == nil and img == T.ASSET.ROUND_RECT then stretch = T.STRETCH.BUTTON end
+  local dis_f, norm = opts.disabled == true, opts.color or C.BTN_BLUE
+  local press, dis = opts.press_color or opts.color or C.BTN_BLUE_PRESS, opts.disable_color or C.BTN_DISABLED
+  local app = dis_f and dis or norm
+  local ad = create_unit_node(self, "EUIImage", name, opts, T.Z.MODAL_CONTENT,
+    { Image = img, TouchEnabled = not dis_f, SwallowTouchEnabled = true }, app, nil, stretch)
+  if ad == nil then return nil end
+  ad._is_button, ad._disabled, ad._cr, ad._cg, ad._cb, ad._ca = true, dis_f, app[1], app[2], app[3], app[4] or 255
+  ad._normal_rgba, ad._press_rgba, ad._disable_rgba = copy_rgba(norm), copy_rgba(press), copy_rgba(dis)
+  local lbl = self:create_label(name .. "_text", {
+    parent = ad, text = opts.text or "", color = opts.text_color or C.BTN_BLUE_TEXT,
+    bold = opts.bold ~= false, font_size = opts.font_size or T.FONT_SIZE.BUTTON,
+    align_h = "center", align_v = "center", z_order = opts.z_order or T.Z.MODAL_CONTENT,
   })
+  if lbl ~= nil then lbl._fill_parent, ad._label = true, lbl end
+  self:connect(ad._node.OnTouchBegan, function() if not ad._disabled then apply_btn_color(ad, ad._press_rgba) end end)
+  self:connect(ad._node.OnTouchEnded, function()
+    apply_btn_color(ad, ad._disabled and ad._disable_rgba or ad._normal_rgba)
+  end)
+  return ad
 end
 
-function EuiUiFactory:create_image(name, options)
-  local values, parent_adapter, opts = base_create_args(self, name, options, UiKit.Tokens.Z.MODAL_CONTENT)
-  local touch_enabled = opts.touch_enabled == true
-  values.Image = opts.image or ""
-  values.TouchEnabled = touch_enabled
-  values.SwallowTouchEnabled = touch_enabled and (opts.swallow_touch ~= false)
-  if opts.color ~= nil then values.Color = to_engine_color(opts.color) end
-  if type(opts.opacity) == "number" then values.Opacity = opts.opacity end
-  if type(opts.stretch) == "table" then values.StretchAreaPercentEnabled = false end
-  local adapter = wrap_eui_node(self, self:_create_unit("EUIImage", values), parent_adapter, {
-    image = values.Image, touch_enabled = touch_enabled, z_order = values.LocalZOrder, opacity = opts.opacity,
-    color = values.Color ~= nil and opts.color or nil,
-  })
-  if adapter ~= nil then
-    adapter._stretch = opts.stretch
-  end
-  return adapter
+function EuiUiFactory:set_layout_size(w, h)
+  if valid_resolution(w) and valid_resolution(h) then self._layout.width, self._layout.height = w, h end
 end
 
-function EuiUiFactory:set_layout_size(screen_width, screen_height)
-  if valid_resolution(screen_width) and valid_resolution(screen_height) then
-    self._layout.width, self._layout.height = screen_width, screen_height
-  end
-end
-
-function EuiUiFactory:_stop_panel_writes()
-  self._writes_stopped = true
-  if self._session ~= nil then self._session.ui_retries[self] = nil end
-  for slot in pairs(self._failed_slots) do self._failed_slots[slot] = nil end
-end
+function EuiUiFactory:_stop_panel_writes() self._writes_stopped = true end
 
 function EuiUiFactory:dispose()
-  self._disposed = true
-  self:_stop_panel_writes()
+  self._disposed, self._writes_stopped = true, true
   release_all(self._cleanups)
   return true
 end
 
-function EuiUiFactory:_manage_panel_writes()
-  self._panel_managed = true
-end
+function EuiUiFactory:_flush_panel() if self._session and self._slot_key then flush_control(self._session) end end
 
-function EuiUiFactory:_flush_panel()
-  local session = self._session
-  if session ~= nil and self._slot_key ~= nil then flush_control(session) end
+local function mark_sync(s, only_modal)
+  s[only_modal and "modal_recheck" or "reconcile_dirty"] = true
+  s.sync_rev:set(s.sync_rev:now() + 1)
 end
 
 function EuiUiFactory:_panel_projected()
-  local session = self._session
-  if self._panel_managed and session ~= nil and session.project_modal then
-    session.modal_revision:set(session.modal_revision:now() + 1)
-  end
+  if self._session ~= nil and self._session.project_modal then mark_sync(self._session, true) end
+end
+
+local function new_ui_factory(parent, world, w, h, session, slot_key, dedicated)
+  return setmetatable({
+    _parent = parent, _world = world, _layout = { width = w, height = h }, _cleanups = {},
+    _session = session, _slot_key = slot_key, _dedicated_panel = dedicated,
+  }, EuiUiFactory)
 end
 
 function EuiUiFactory:_for_panel()
   if self._disposed then error("ui_factory_disposed", 2) end
   if self._dedicated_panel then return self end
-  local panel_factory = setmetatable({
-    _parent = self._parent,
-    _world = self._world,
-    _layout = { width = self._layout.width, height = self._layout.height },
-    _cleanups = {},
-    _session = self._session,
-    _slot_key = self._slot_key, _dedicated_panel = true,
-    _failed_slots = {}, _write_slots = {},
-  }, EuiUiFactory)
-  return retain(self._cleanups, EuiUiFactory.dispose, panel_factory)
+  local l = self._layout
+  return retain(self._cleanups, EuiUiFactory.dispose,
+    new_ui_factory(self._parent, self._world, l.width, l.height, self._session, self._slot_key, true))
 end
 
-local function set_mesh_with_default_skin(unit, mesh_id)
-  local result = unit.SetRenderMeshWithDefaultSkin(unit, mesh_id)
-  if result == false then
-    return false
-  end
+local function set_mesh_default_skin(unit, id)
+  if unit.SetRenderMeshWithDefaultSkin(unit, id) == false then return false end
   -- SE 实测对不存在的 mesh 不抛错，而是写入 official://skin/0 占位皮肤；SkinId 读取异常同样视为装载失败。
   return unit.SkinId ~= "official://skin/0"
 end
 
-local function write_model_color1(unit, color3)
-  unit.ModelColor1 = color3
-end
-
-local function write_model_alpha(unit, alpha)
-  unit.ModelAlpha = alpha
-end
-
-local function try_render_mesh(unit, mesh_id)
-  if type(mesh_id) ~= "string" or mesh_id == "" then return false end
-  local ok, loaded = pcall(set_mesh_with_default_skin, unit, mesh_id)
-  return ok and loaded == true
-end
-
-local function apply_render_mesh(unit, descriptor)
-  if unit == nil or unit.SetRenderMeshWithDefaultSkin == nil then return nil end
-  local primary = descriptor.mesh_id
-  local fallback = descriptor.fallback_mesh_id
-  if try_render_mesh(unit, primary) then return primary end
-  if fallback ~= primary and try_render_mesh(unit, fallback) then return fallback end
-  return nil
-end
-
 -- 探测缓存以 Vector3.New 引用为键：引擎全局不变时只探测一次，测试替换构造器时会重新探测。
-local probed_vector3_new = nil
-local vector3_component_writable = false
+---@type function?
+local probed_v3_new, v3_writable = nil, false
 
----@param vec any
----@return boolean
-local function probe_vector_write(vec)
-  vec.x = 1
-  return vec.x == 1
-end
-
----@param x number
----@param y number
----@param z number
----@return any?
-local function new_vector3(x, y, z)
+local function new_vec3(x, y, z)
   if Vector3 == nil or type(Vector3.New) ~= "function" then return nil end
   local ok, vec = pcall(Vector3.New, x, y, z)
-  if ok then return vec end
-  return nil
+  return ok and vec or nil
 end
 
----@return boolean
-local function is_vector3_component_writable()
-  if Vector3 == nil or type(Vector3.New) ~= "function" then return false end
-  if probed_vector3_new == Vector3.New then return vector3_component_writable end
-  probed_vector3_new = Vector3.New
-  vector3_component_writable = false
-  local vec = new_vector3(0, 0, 0)
-  if vec ~= nil then
-    local ok, matched = pcall(probe_vector_write, vec)
-    vector3_component_writable = ok and matched == true
+local function probe_v3(v)
+  v.x = 1
+  return v.x == 1
+end
+
+-- 分量可写时就地覆写预分配向量避免逐帧分配；Issue #47 只读值对象回退为构造新 Vector3。
+local function write_vec3(vec, x, y, z)
+  if Vector3 == nil or type(Vector3.New) ~= "function" then return nil end
+  if probed_v3_new ~= Vector3.New then
+    probed_v3_new, v3_writable = Vector3.New, false
+    local probe = new_vec3(0, 0, 0)
+    if probe ~= nil then
+      ---@type boolean, unknown
+      local ok, m = pcall(probe_v3, probe)
+      v3_writable = ok and m == true
+    end
   end
-  return vector3_component_writable
-end
-
-local DEFAULT_MESH_SPEC = {
-  size = { x = 1, y = 1, z = 1 },
-  pivot = "center",
-  tint1 = { r = 255, g = 255, b = 255 },
-}
-
-local function mesh_spec_of(mesh_id)
-  local specs = ArenaViewApi.Config.MESH_SPECS
-  local spec = specs ~= nil and mesh_id ~= nil and specs[mesh_id] or nil
-  if spec ~= nil then return spec end
-  return DEFAULT_MESH_SPEC
-end
-
-local function positive_base(value)
-  if type(value) == "number" and value > 0 then return value end
-  return 1
+  if v3_writable and vec ~= nil then
+    vec.x, vec.y, vec.z = x, y, z
+    return vec
+  end
+  return new_vec3(x, y, z)
 end
 
 ---@class ClientWorldRenderHandle
----@field _factory table
----@field _units any[]
----@field _mesh_id string?
----@field _fallback_mesh_id string?
----@field _color_r any
----@field _color_g any
----@field _color_b any
----@field _alpha any
----@field _positions any[]
----@field _scales any[]
+---@field _factory ClientWorldRenderFactory
 ---@field _applied_mesh_id string?
----@field _tint_active boolean?
 local WorldRenderHandle = {}
 WorldRenderHandle.__index = WorldRenderHandle
 
-local function sub_unit_count(descriptor)
-  if descriptor.shape == "trail" then return 5 end
-  if descriptor.shape == "line" then
-    return math.max(2, math.min(8, math.ceil(descriptor.length_m or 0)))
-  end
-  return 1
+local function pos1(v) return (type(v) == "number" and v > 0) and v or 1 end
+
+local function try_mesh(unit, id)
+  if type(id) ~= "string" or id == "" then return false end
+  local ok, loaded = pcall(set_mesh_default_skin, unit, id)
+  return ok and loaded == true
 end
 
-function WorldRenderHandle.new(factory, descriptor)
-  local handle = setmetatable({
-    _factory = factory, _units = {}, _positions = {}, _scales = {}, _last_transforms = {},
-  }, WorldRenderHandle)
-  local count = sub_unit_count(descriptor)
-  for _ = 1, count do
-    local position = new_vector3(0, 0, 0)
-    local scale = new_vector3(1, 1, 1)
-    local values = {
-      Position = position, Scale = scale, ModelVisible = true,
-      ModelAlpha = 1, UseSkinList = false, CastShadow = false, Parent = factory._parent,
-    }
-    local ok, unit = pcall(factory._world.CreateUnit, factory._world, "RenderUnit", values)
-    if ok and unit ~= nil then
-      local index = #handle._units + 1
-      handle._units[index] = unit
-      handle._positions[index] = position
-      handle._scales[index] = scale
-      handle._last_transforms[index] = {}
+function WorldRenderHandle:_set_transform(idx, unit, px, py, pz, sx, sy, sz)
+  local c = self._last_transforms[idx]
+  if c.x == px and c.y == py and c.z == pz and c.sx == sx and c.sy == sy and c.sz == sz then return end
+  local pos, scale = write_vec3(self._positions[idx], px, py, pz), write_vec3(self._scales[idx], sx, sy, sz)
+  if pos == nil or scale == nil then error("vector3_construct_failed") end
+  unit.Position, unit.Scale = pos, scale
+  c.x, c.y, c.z, c.sx, c.sy, c.sz = px, py, pz, sx, sy, sz
+end
+
+function WorldRenderHandle:update(desc)
+  local mesh_ch, units, p, fb = false, self._units, desc.mesh_id, desc.fallback_mesh_id
+  if p ~= self._mesh_id or fb ~= self._fallback_mesh_id or self._applied_mesh_id == nil then
+    self._mesh_id, self._fallback_mesh_id, mesh_ch, self._applied_mesh_id = p, fb, true, nil
+    for i = 1, #units do
+      local u = units[i]
+      local got = (u ~= nil and u.SetRenderMeshWithDefaultSkin ~= nil)
+        and (try_mesh(u, p) and p or (fb ~= p and try_mesh(u, fb) and fb or nil)) or nil
+      if self._applied_mesh_id == nil then self._applied_mesh_id = got end
     end
   end
-  if #handle._units == 0 then return nil end
-  local ok = pcall(handle.update, handle, descriptor)
-  if not ok then
-    handle:destroy()
-    return nil
-  end
-  return handle
-end
-
-function WorldRenderHandle:_apply_mesh(descriptor)
-  local mesh_id = descriptor.mesh_id
-  local fallback_mesh_id = descriptor.fallback_mesh_id
-  if mesh_id == self._mesh_id and fallback_mesh_id == self._fallback_mesh_id and self._applied_mesh_id ~= nil then
-    return false
-  end
-  self._mesh_id = mesh_id
-  self._fallback_mesh_id = fallback_mesh_id
-  local first_applied = nil
-  for i = 1, #self._units do
-    local applied = apply_render_mesh(self._units[i], descriptor)
-    if first_applied == nil then first_applied = applied end
-  end
-  self._applied_mesh_id = first_applied
-  return true
-end
-
-function WorldRenderHandle:_apply_color(descriptor, mesh_changed)
-  local applied_mesh = self._applied_mesh_id
-  local specs = ArenaViewApi.Config.MESH_SPECS
-  local spec = (specs ~= nil and applied_mesh ~= nil) and specs[applied_mesh] or nil
+  local app, specs = self._applied_mesh_id, ArenaViewApi.Config.MESH_SPECS
+  local spec = (specs ~= nil and app ~= nil) and specs[app] or nil
   local tint1 = spec ~= nil and spec.tint1 or nil
-  local is_placeholder_fallback = descriptor.using_fallback == true
-    or (applied_mesh ~= nil and descriptor.mesh_id ~= nil and applied_mesh ~= descriptor.mesh_id)
-  local want_tint = descriptor.tint_color == true or is_placeholder_fallback
-  local color = want_tint and descriptor.color or tint1
-  local r = color ~= nil and color.r or 255
-  local g = color ~= nil and color.g or 255
-  local b = color ~= nil and color.b or 255
-  local alpha = descriptor.alpha or 1
-  local color_changed = r ~= self._color_r or g ~= self._color_g or b ~= self._color_b
-  local alpha_changed = alpha ~= self._alpha
-  local tint_mode_changed = want_tint ~= self._tint_active
-  if not mesh_changed and not color_changed and not alpha_changed and not tint_mode_changed then return end
-  local write_color = (want_tint and (mesh_changed or color_changed or tint_mode_changed))
-    or (not want_tint and self._tint_active == true and tint1 ~= nil)
-  local color3 = write_color and Color3.FromRGB(r, g, b) or nil
-  self._color_r, self._color_g, self._color_b, self._alpha, self._tint_active = r, g, b, alpha, want_tint
-  for i = 1, #self._units do
-    local unit = self._units[i]
-    if color3 ~= nil then
+  local want = desc.tint_color == true or desc.using_fallback == true or (app ~= nil and p ~= nil and app ~= p)
+  local col, alpha = want and desc.color or tint1, desc.alpha or 1
+  local r, g, b = col and col.r or 255, col and col.g or 255, col and col.b or 255
+  local col_ch, alpha_ch, tint_ch = r ~= self._color_r or g ~= self._color_g or b ~= self._color_b,
+    alpha ~= self._alpha, want ~= self._tint_active
+  if mesh_ch or col_ch or alpha_ch or tint_ch then
+    local c3 = ((want and (mesh_ch or col_ch or tint_ch))
+      or (not want and self._tint_active == true and tint1 ~= nil)) and Color3.FromRGB(r, g, b) or nil
+    self._color_r, self._color_g, self._color_b, self._alpha, self._tint_active = r, g, b, alpha, want
+    for i = 1, #units do
       -- ADR-0004 实机约束：只写 ModelColor1；写 ModelColor2~4 会重载默认皮肤并抹掉槽 1 颜色。
-      pcall(write_model_color1, unit, color3)
-    end
-    if mesh_changed or alpha_changed then pcall(write_model_alpha, unit, alpha) end
-  end
-end
-
-function WorldRenderHandle:_set_transform(index, unit, position_x_units, position_y_units, position_z_units, scale_x_units, scale_y_units, scale_z_units)
-  local cache = self._last_transforms[index]
-  if cache.x == position_x_units and cache.y == position_y_units and cache.z == position_z_units
-    and cache.sx == scale_x_units and cache.sy == scale_y_units and cache.sz == scale_z_units then
-    return
-  end
-  local position_vector, scale_vector = self._positions[index], self._scales[index]
-  if is_vector3_component_writable() then
-    -- 分量可写时复用预分配向量，稳态更新只写分量，不再逐帧构造 Vector3。
-    if position_vector ~= nil and scale_vector ~= nil then
-      position_vector.x, position_vector.y, position_vector.z = position_x_units, position_y_units, position_z_units
-      scale_vector.x, scale_vector.y, scale_vector.z = scale_x_units, scale_y_units, scale_z_units
-      unit.Position = position_vector
-      unit.Scale = scale_vector
-      cache.x, cache.y, cache.z = position_x_units, position_y_units, position_z_units
-      cache.sx, cache.sy, cache.sz = scale_x_units, scale_y_units, scale_z_units
-      return
+      if c3 ~= nil then pcall(write_raw, units[i], "ModelColor1", nil, c3) end
+      if mesh_ch or alpha_ch then pcall(write_raw, units[i], "ModelAlpha", nil, alpha) end
     end
   end
-  -- Issue #47 只读回退：引擎只读值对象不可就地写分量，仅在变换缓存未命中时构造新 Vector3。
-  position_vector = new_vector3(position_x_units, position_y_units, position_z_units)
-  scale_vector = new_vector3(scale_x_units, scale_y_units, scale_z_units)
-  if position_vector == nil or scale_vector == nil then error("vector3_construct_failed") end
-  unit.Position = position_vector
-  unit.Scale = scale_vector
-  cache.x, cache.y, cache.z = position_x_units, position_y_units, position_z_units
-  cache.sx, cache.sy, cache.sz = scale_x_units, scale_y_units, scale_z_units
-end
-
-function WorldRenderHandle:update(descriptor)
-  local mesh_changed = self:_apply_mesh(descriptor)
-  self:_apply_color(descriptor, mesh_changed)
-  local unit_scale = self._factory._meters_to_units
-  local spec = mesh_spec_of(self._applied_mesh_id)
-  local bx = positive_base(spec.size and spec.size.x)
-  local by = positive_base(spec.size and spec.size.y)
-  local bz = positive_base(spec.size and spec.size.z)
-  local count = #self._units
-  if descriptor.shape == "trail" or descriptor.shape == "line" then
-    local origin_x_m = descriptor.origin_x_m or descriptor.x_m or 0
-    local origin_y_m = descriptor.origin_y_m or descriptor.y_m or 0
-    local target_x_m = descriptor.target_x_m or origin_x_m
-    local target_y_m = descriptor.target_y_m or origin_y_m
-    local width_m = descriptor.width_m or descriptor.diameter_m or 0.45
-    local height_m = descriptor.height_m or 0.5
-    local pos_y_units = height_m * unit_scale
-    local sx = width_m * unit_scale / bx
-    local sy = 0.35 * unit_scale / by
-    local sz = width_m * unit_scale / bz
+  spec = spec or DEFAULT_MESH_SPEC
+  local us, sz_t, count = self._factory._meters_to_units, spec.size, #units
+  local bx, by, bz = pos1(sz_t and sz_t.x), pos1(sz_t and sz_t.y), pos1(sz_t and sz_t.z)
+  local is_seg = desc.shape == "trail" or desc.shape == "line"
+  local hm = desc.height_m or (is_seg and 0.5 or 0)
+  local py = hm * us
+  if is_seg then
+    local wm, ox, oy = desc.width_m or desc.diameter_m or 0.45, desc.origin_x_m or desc.x_m or 0,
+      desc.origin_y_m or desc.y_m or 0
+    local tx, ty, sx, sy, sz = desc.target_x_m or ox, desc.target_y_m or oy, wm * us / bx, 0.35 * us / by, wm * us / bz
     for i = 1, count do
-      local ratio = (i - 0.5) / count
-      local x_m = origin_x_m + (target_x_m - origin_x_m) * ratio
-      local y_m = origin_y_m + (target_y_m - origin_y_m) * ratio
-      self:_set_transform(i, self._units[i], x_m * unit_scale, pos_y_units, y_m * unit_scale, sx, sy, sz)
+      local t = (i - 0.5) / count
+      self:_set_transform(i, units[i], (ox + (tx - ox) * t) * us, py, (oy + (ty - oy) * t) * us, sx, sy, sz)
     end
     return
   end
-  local pos_x_units = (descriptor.x_m or 0) * unit_scale
-  local pos_z_units = (descriptor.y_m or 0) * unit_scale
-  local height_m = descriptor.height_m or 0
-  local pos_y_units = height_m * unit_scale
-  local scale_x_m = descriptor.scale_x_m or descriptor.diameter_m or 1
-  local scale_y_m = descriptor.scale_y_m or descriptor.diameter_m or scale_x_m
-  local scale_z_m = descriptor.scale_z_m or descriptor.diameter_m or scale_x_m
+  local sxm = desc.scale_x_m or desc.diameter_m or 1
+  local sym, szm = desc.scale_y_m or desc.diameter_m or sxm, desc.scale_z_m or desc.diameter_m or sxm
   local sx, sy, sz
   if spec.pivot == "bottom" then
     -- 官方食物/道具模型为底部轴心：保持模型自然长宽比，底部对齐逻辑底面 height_m - diameter/2。
-    local uniform_scale = math.max(scale_x_m, scale_y_m, scale_z_m) * unit_scale / math.max(bx, by, bz)
-    sx, sy, sz = uniform_scale, uniform_scale, uniform_scale
-    pos_y_units = (height_m - scale_y_m * 0.5) * unit_scale
+    local uni = math.max(sxm, sym, szm) * us / math.max(bx, by, bz)
+    sx, sy, sz, py = uni, uni, uni, (hm - sym * 0.5) * us
   else
-    local thickness_m = scale_y_m
-    if descriptor.shape == "ring" and thickness_m >= scale_x_m * 0.5 then
-      thickness_m = scale_x_m * 0.18
-    end
-    sx = scale_x_m * unit_scale / bx
-    sy = thickness_m * unit_scale / by
-    sz = scale_z_m * unit_scale / bz
+    local thick = (desc.shape == "ring" and sym >= sxm * 0.5) and (sxm * 0.18) or sym
+    sx, sy, sz = sxm * us / bx, thick * us / by, szm * us / bz
   end
   for i = 1, count do
-    self:_set_transform(i, self._units[i], pos_x_units, pos_y_units, pos_z_units, sx, sy, sz)
+    self:_set_transform(i, units[i], (desc.x_m or 0) * us, py, (desc.y_m or 0) * us, sx, sy, sz)
   end
 end
 
 function WorldRenderHandle:destroy()
-  local remaining_units = {}
+  local rem = {}
   for i = 1, #self._units do
-    local unit = self._units[i]
-    if unit ~= nil and unit.Destroy ~= nil then
-      local ok, destroyed = pcall(unit.Destroy, unit)
-      if not ok or destroyed == false then remaining_units[#remaining_units + 1] = unit end
+    local u = self._units[i]
+    if u ~= nil and u.Destroy ~= nil then
+      local ok, done = pcall(u.Destroy, u)
+      if not ok or done == false then rem[#rem + 1] = u end
     end
   end
-  self._units = remaining_units
-  if #remaining_units == 0 then
-    self._positions, self._scales, self._last_transforms = {}, {}, {}
-  end
-  return #remaining_units == 0
+  self._units = rem
+  if #rem == 0 then self._positions, self._scales, self._last_transforms = {}, {}, {} end
+  return #rem == 0
 end
 
 ---@class ClientWorldRenderFactory
----@field _parent any?
 ---@field _meters_to_units number
-local WorldRenderFactory = {}
-WorldRenderFactory.__index = WorldRenderFactory
+---@field create fun(self: ClientWorldRenderFactory, desc: table): ClientWorldRenderHandle?
 
-function WorldRenderFactory.new(options)
-  local world = resolve_world_for_create()
-  if world == nil or type(world.CreateUnit) ~= "function" or Vector3 == nil or Color3 == nil then
-    return nil, "visual_unavailable"
+local function create_render_handle(fac, desc)
+  local h = setmetatable({ _factory = fac, _units = {}, _positions = {}, _scales = {}, _last_transforms = {} },
+    WorldRenderHandle)
+  local count = desc.shape == "trail" and 5
+    or (desc.shape == "line" and math.max(2, math.min(8, math.ceil(desc.length_m or 0))) or 1)
+  for _ = 1, count do
+    local pos, scale = new_vec3(0, 0, 0), new_vec3(1, 1, 1)
+    local ok, u = pcall(fac._world.CreateUnit, fac._world, "RenderUnit", {
+      Position = pos, Scale = scale, ModelVisible = true, ModelAlpha = 1,
+      UseSkinList = false, CastShadow = false, Parent = fac._parent,
+    })
+    if ok and u ~= nil then
+      local idx = #h._units + 1
+      h._units[idx], h._positions[idx], h._scales[idx], h._last_transforms[idx] = u, pos, scale, {}
+    end
   end
-  options = type(options) == "table" and options or {}
-  local meters_to_units = options.meters_to_units
-  if type(meters_to_units) ~= "number" or meters_to_units <= 0 then
-    meters_to_units = PLACEHOLDER_METERS_TO_UNITS
-  end
-  return setmetatable({
-    _parent = options.parent, _world = world, _meters_to_units = meters_to_units,
-  }, WorldRenderFactory)
-end
-
-function WorldRenderFactory:create(descriptor)
-  return WorldRenderHandle.new(self, descriptor)
-end
-
-function EuiUiFactory:create_button(name, options)
-  local values, parent_adapter, opts, z_order = base_create_args(self, name, options, UiKit.Tokens.Z.MODAL_CONTENT)
-  local tokens = UiKit.Tokens
-  local image = opts.image or tokens.ASSET.ROUND_RECT
-  local stretch = opts.stretch
-  if stretch == nil and image == tokens.ASSET.ROUND_RECT then stretch = tokens.STRETCH.BUTTON end
-  local is_disabled = opts.disabled == true
-  local normal_rgba = opts.color or tokens.COLOR.BTN_BLUE
-  local press_rgba = opts.press_color or opts.color or tokens.COLOR.BTN_BLUE_PRESS
-  local disable_rgba = opts.disable_color or tokens.COLOR.BTN_DISABLED
-  local applied_rgba = is_disabled and disable_rgba or normal_rgba
-  values.Image = image
-  values.Color = to_engine_color(applied_rgba)
-  values.TouchEnabled = not is_disabled
-  values.SwallowTouchEnabled = true
-  if type(stretch) == "table" then values.StretchAreaPercentEnabled = false end
-  local adapter = new_node_adapter(self, self:_create_unit("EUIImage", values), parent_adapter, {
-    visible = false, touch_enabled = not is_disabled, z_order = z_order, disabled = is_disabled,
-    normal_color = normal_rgba, press_color = press_rgba, disable_color = disable_rgba, applied_color = applied_rgba,
-  }, EuiButtonAdapter, stretch)
-  if adapter == nil then return nil end
-  -- 按钮文案由子 EUITextLabel 承载：EUIImage 不渲染内建文字，
-  -- 子标签铺满按钮底板并居中对齐，文字才会稳定落在按钮内。
-  local label = self:create_label(name .. "_text", {
-    parent = adapter, text = opts.text or "", color = opts.text_color or tokens.COLOR.BTN_BLUE_TEXT,
-    bold = opts.bold ~= false, font_size = opts.font_size or tokens.FONT_SIZE.BUTTON,
-    align_h = "center", align_v = "center", z_order = z_order,
-  })
-  if label ~= nil then
-    label._fill_parent = true
-    adapter._label = label
-  end
-  bind_button_press(adapter)
-  return adapter
-end
-
----@return any?
-local function read_local_eui_manager(players)
-  local local_player = players.LocalPlayer
-  if local_player == nil then return nil end
-  local player_gui = local_player.PlayerGui
-  return player_gui ~= nil and player_gui.EuiManager or nil
-end
-
-local function read_local_user_id(players)
-  local local_player = players.LocalPlayer
-  if local_player == nil then return nil end
-  return local_player.UserId
-end
-
-local function resolve_eui_manager()
-  local players = get_game_service("Players")
-  if players == nil then return nil end
-  local ok, manager = pcall(read_local_eui_manager, players)
-  return ok and manager or nil
-end
-
-local function get_ui_root(manager)
-  return manager:GetRootNode()
-end
-
-local function resolve_ui_root()
-  local manager = resolve_eui_manager()
-  if manager == nil then return nil, "eui_manager_unavailable" end
-  local ok, root = pcall(get_ui_root, manager)
-  if not ok or root == nil then return nil, "ui_root_unavailable" end
-  return root
-end
-
----@return string?
-local function resolve_local_account_id()
-  local players = get_game_service("Players")
-  if players == nil then
+  if #h._units == 0 or not pcall(h.update, h, desc) then
+    h:destroy()
     return nil
   end
-  local ok, user_id = pcall(read_local_user_id, players)
-  if not ok or user_id == nil then
-    return nil
-  end
-  local account_id = tostring(user_id)
-  if #account_id == 0 then
-    return nil
-  end
-  return Kernel.AccountToken.encode(account_id)
+  return h
 end
 
----@return number?, number?
-local function read_device_resolution()
-  local manager = resolve_eui_manager()
-  if manager == nil or type(manager.GetDeviceResolution) ~= "function" then
-    return nil, nil
-  end
-  local ok, resolution = pcall(manager.GetDeviceResolution, manager)
-  if not ok or resolution == nil then
-    return nil, nil
-  end
-  local width = resolution.x
-  local height = resolution.y
-  if not valid_resolution(width) or not valid_resolution(height) then
-    return nil, nil
-  end
-  return width, height
+local function apply_camera_props(cam_unit, mode, pitch, dist, focus, pos, cf)
+  if mode ~= nil then cam_unit.Mode = mode end
+  cam_unit.Pitch, cam_unit.Distance, cam_unit.Focus, cam_unit.Position, cam_unit.CFrame = pitch, dist, focus, pos, cf
 end
 
-local function apply_camera_properties(camera_unit, mode, pitch, distance, focus, position, cframe)
-  if mode ~= nil then
-    camera_unit.Mode = mode
+local function sync_camera(s)
+  if s.arena_view == nil or Vector3 == nil or type(Vector3.New) ~= "function" then return false end
+  local cam_unit = resolve_world(true)
+  local cam = cam_unit ~= nil and s.arena_view:view().camera or nil
+  if cam == nil or not cam.has_target then return false end
+  local fx, fz, pitch = (cam.x_m or 0) * M2U, (cam.y_m or 0) * M2U, cam.pitch_deg or 55
+  local dist, rad = (cam.distance_m or 0) * M2U, pitch * math.pi / 180
+  local px, py, pz, vecs = fx, dist * math.sin(rad), fz + dist * math.cos(rad), s.camera_vectors
+  if vecs == nil then
+    vecs = { focus = new_vec3(0, 0, 0), position = new_vec3(0, 0, 0),
+      direction = new_vec3(0, 0, 0), up = new_vec3(0, 1, 0) }
+    s.camera_vectors = vecs
   end
-  camera_unit.Pitch = pitch
-  camera_unit.Distance = distance
-  camera_unit.Focus = focus
-  camera_unit.Position = position
-  camera_unit.CFrame = cframe
-end
-
----@param session ClientBootstrapSession
----@return boolean
-local function sync_camera(session)
-  if session.arena_view == nil or Vector3 == nil or type(Vector3.New) ~= "function" then return false end
-  local camera_unit = resolve_current_camera()
-  if camera_unit == nil then return false end
-  local view = session.arena_view:view()
-  ---@type { has_target: boolean?, x_m: number?, y_m: number?, pitch_deg: number?, distance_m: number? }
-  local camera_view = view.camera
-  if camera_view == nil or not camera_view.has_target then return false end
-  local scale = PLACEHOLDER_METERS_TO_UNITS
-  local focus_x = (camera_view.x_m or 0) * scale
-  local focus_z = (camera_view.y_m or 0) * scale
-  local pitch_deg = camera_view.pitch_deg or 55
-  local distance = (camera_view.distance_m or 0) * scale
-  local pitch_rad = pitch_deg * math.pi / 180
-  local position_x, position_y = focus_x, distance * math.sin(pitch_rad)
-  local position_z = focus_z + distance * math.cos(pitch_rad)
-  local dir_x, dir_y, dir_z = focus_x - position_x, -position_y, focus_z - position_z
-  local vectors = session.camera_vectors
-  if vectors == nil then
-    vectors = {
-      focus = new_vector3(0, 0, 0), position = new_vector3(0, 0, 0),
-      direction = new_vector3(0, 0, 0), up = new_vector3(0, 1, 0),
-    }
-    session.camera_vectors = vectors
-  end
-  local focus, position, direction = vectors.focus, vectors.position, vectors.direction
-  if is_vector3_component_writable() and vectors.focus ~= nil and vectors.position ~= nil and vectors.direction ~= nil then
-    focus.x, focus.y, focus.z = focus_x, 0, focus_z
-    position.x, position.y, position.z = position_x, position_y, position_z
-    direction.x, direction.y, direction.z = dir_x, dir_y, dir_z
-  elseif focus == nil or position == nil or direction == nil
-    or vectors.last_focus_x ~= focus_x or vectors.last_focus_z ~= focus_z
-    or vectors.last_pos_y ~= position_y or vectors.last_pos_z ~= position_z then
+  local focus, pos, dir = vecs.focus, vecs.position, vecs.direction
+  if focus == nil or pos == nil or dir == nil
+    or vecs.lfx ~= fx or vecs.lfz ~= fz or vecs.lpy ~= py or vecs.lpz ~= pz then
     -- Issue #47 只读回退：相机值未变化时复用上次构造的只读向量，避免静止帧重复分配。
-    focus, position, direction = new_vector3(focus_x, 0, focus_z), new_vector3(position_x, position_y, position_z),
-      new_vector3(dir_x, dir_y, dir_z)
-    if focus == nil or position == nil or direction == nil then return false end
-    vectors.focus, vectors.position, vectors.direction = focus, position, direction
-    vectors.last_focus_x, vectors.last_focus_z = focus_x, focus_z
-    vectors.last_pos_y, vectors.last_pos_z = position_y, position_z
+    focus, pos, dir = write_vec3(focus, fx, 0, fz), write_vec3(pos, px, py, pz), write_vec3(dir, fx - px, -py, fz - pz)
+    if focus == nil or pos == nil or dir == nil then return false end
+    vecs.focus, vecs.position, vecs.direction, vecs.lfx, vecs.lfz, vecs.lpy, vecs.lpz = focus, pos, dir, fx, fz, py, pz
   end
-  ---@type any
-  local cframe = position
+  local cf = pos
   if CFrame ~= nil and type(CFrame.LookAlong) == "function" then
     -- CFrame.LookAlong 只返回新对象且 API 未提供就地覆写，构造结果无法复用。
-    local ok, built = pcall(CFrame.LookAlong, position, direction, vectors.up)
-    if ok and built ~= nil then cframe = built end
+    local ok, built = pcall(CFrame.LookAlong, pos, dir, vecs.up)
+    if ok and built ~= nil then cf = built end
   end
-  local mode = nil
-  if Enums ~= nil and Enums.CameraMode ~= nil then mode = Enums.CameraMode.SCRIPTABLE end
-  pcall(apply_camera_properties, camera_unit, mode, pitch_deg, distance, focus, position, cframe)
+  pcall(apply_camera_props, cam_unit, Enums and Enums.CameraMode and Enums.CameraMode.SCRIPTABLE,
+    pitch, dist, focus, pos, cf)
   return true
 end
 
----@param view table
-local function find_local_player_snake(view)
-  local entity_id = view.local_entity_id
-  if entity_id ~= nil then
-    local snakes = view.snakes
-    for i = 1, #snakes do
-      local snake = snakes[i]
-      if snake.entity_id == entity_id and snake.kind == Protocol.ENTITY_KINDS.PLAYER then return snake end
-    end
-  end
+local function write_knob_pos(knob, r, h, dx, dy)
+  knob.Position = Vector2.New(r + math.max(-r + h, math.min(r - h, dx)) - h,
+    r + math.max(-r + h, math.min(r - h, dy)) - h)
 end
 
-local function write_knob_position(knob, radius, half, dx, dy)
-  local offset_x = math.max(-radius + half, math.min(radius - half, dx))
-  local offset_y = math.max(-radius + half, math.min(radius - half, dy))
-  knob.Position = Vector2.New(radius + offset_x - half, radius + offset_y - half)
+local function set_knob(knob, sz, dx, dy)
+  if knob ~= nil and Vector2 ~= nil then pcall(write_knob_pos, knob, sz * 0.5, sz * 0.18, dx, dy) end
 end
 
-local function set_knob_offset(knob, size, dx, dy)
-  if knob == nil or Vector2 == nil then return end
-  pcall(write_knob_position, knob, size * 0.5, size * 0.18, dx, dy)
+local function clear_joystick_touch(s)
+  if s.joystick_origin_x == nil then return end
+  s.joystick_touch_id, s.joystick_origin_x, s.joystick_origin_y = nil, nil, nil
+  set_knob(s.joystick_knob, s.joystick_size or UiKit.Layout.JOYSTICK_MIN_SIZE, 0, 0)
+  if s.input ~= nil then s.input:set_direction(0, 0) end
 end
 
----@param session ClientBootstrapSession
-local function clear_joystick_touch(session)
-  if session.joystick_origin_x == nil then return end
-  session.joystick_touch_id, session.joystick_origin_x, session.joystick_origin_y = nil, nil, nil
-  set_knob_offset(session.joystick_knob, session.joystick_size, 0, 0)
-  if session.input ~= nil then session.input:set_direction(0, 0) end
+local function project_joystick(s, vis)
+  if not vis then clear_joystick_touch(s) end
+  local js = s.joystick
+  if js == nil then return end
+  if s.js_vis ~= vis then s.js_vis, s.js_vis_ok, s.js_touch_ok = vis, false, false end
+  if not s.js_vis_ok then s.js_vis_ok = pcall(write_raw, js, "Visible", nil, vis) end
+  if not s.js_touch_ok then s.js_touch_ok = pcall(write_raw, js, "TouchEnabled", nil, vis) end
 end
 
-local function project_joystick(session, visible)
-  if not visible then clear_joystick_touch(session) end
-  local joystick = session.joystick
-  local factory = session.joystick_factory
-  if joystick == nil or factory == nil then return end
-  if session.joystick_visible ~= visible then
-    session.joystick_visible = visible
-    write_ui_node_field(factory, joystick, "Visible", write_engine_field, visible)
-    write_ui_node_field(factory, joystick, "TouchEnabled", write_engine_field, visible)
-  end
-end
-
-local function write_panel_states(session, view)
-  if session.color_panel ~= nil then session.color_panel:Update(view) end
+local function write_panel_states(s, view)
+  if s.color_panel ~= nil then s.color_panel:Update(view) end
   local waiting = view.local_player ~= nil and view.local_player.revive ~= nil
-  if session.revive_panel ~= nil then waiting = session.revive_panel:Update(view).visible end
-  local snake = find_local_player_snake(view)
-  local in_arena = snake ~= nil
-  session.in_arena:set(in_arena)
-  session.revive_waiting:set(waiting)
-  if in_arena then session.color_confirmed:set(true) end
-  if waiting or not in_arena then
-    session.panel_intent:set(nil)
-  end
-  if (waiting or not in_arena) and session.joystick_origin_x ~= nil then session.release_capture:set(true) end
-  if session.hud_panel ~= nil then session.hud_panel:Update(view) end
-  if session.gm_panel ~= nil then session.gm_panel:Update(view) end
-  session.held_skill:set(snake and snake.held_skill)
-end
-
-local function cancel_joystick_hide(session)
-  local factory, joystick = session.joystick_factory, session.joystick
-  if factory == nil or joystick == nil then return end
-  for slot in pairs(factory._failed_slots) do
-    if slot.node == joystick and slot.first == false
-      and (slot.field == "Visible" or slot.field == "TouchEnabled") then
-      clear_failed_slot(factory, slot)
-    end
-  end
-end
-
--- 面板字段与目标模式表：数组顺序保持隐藏投影的检查顺序；gm_panel 走 set_mode 特例。
-local PANEL_MODE_SPECS = {
-  { key = "leaderboard_panel", mode = MODE_LEADERBOARD },
-  { key = "revive_panel", mode = MODE_REVIVE_WAITING },
-  { key = "gm_panel", mode = MODE_DEV_GM, gm = true },
-  { key = "color_panel", mode = MODE_SELECT_COLOR },
-  { key = "hud_panel", mode = MODE_HUD },
-}
-
-local ENTER_VISIBLE_PANEL_KEY = {
-  [MODE_SELECT_COLOR] = "color_panel",
-  [MODE_REVIVE_WAITING] = "revive_panel",
-  [MODE_LEADERBOARD] = "leaderboard_panel",
-}
-
-local function project_panel_mode(session, mode, held_skill)
-  if session.active_ui_mode ~= mode then session.active_ui_mode = nil end
-  local hud = session.active_ui_mode == MODE_HUD
-  for i = 1, #PANEL_MODE_SPECS do
-    local spec = PANEL_MODE_SPECS[i]
-    if mode ~= spec.mode then
-      local panel = session[spec.key]
-      if panel ~= nil then
-        if spec.gm then panel:set_mode(hud, false) else panel:set_visible(false) end
+  if s.revive_panel ~= nil then waiting = s.revive_panel:Update(view).visible end
+  local snake, eid = nil, view.local_entity_id
+  if eid ~= nil then
+    for i = 1, #view.snakes do
+      local sn = view.snakes[i]
+      if sn.entity_id == eid and sn.kind == Protocol.ENTITY_KINDS.PLAYER then
+        snake = sn
+        break
       end
     end
   end
-  local skill_button = session.skill_button
-  if skill_button ~= nil then
-    if mode ~= MODE_HUD or hud then skill_button:set_visible(hud) end
-    skill_button:set_disabled(not hud or held_skill == nil)
-    if held_skill ~= session.skill_button_skill then
-      session.skill_button_skill = held_skill
-      local skill_name = UiKit.skill_name(held_skill)
-      skill_button:set_text(skill_name and ("释放\n" .. skill_name) or "无技能")
-    end
-  end
-  if mode == MODE_HUD then cancel_joystick_hide(session) else project_joystick(session, false) end
+  local in_arena, confirmed, intent = snake ~= nil, s.color_confirmed or (snake ~= nil), s.panel_intent
+  if waiting or not in_arena then intent = nil end
+  local release = s.release_capture or ((waiting or not in_arena) and s.joystick_origin_x ~= nil)
+  local skill = snake and snake.held_skill or nil
+  local changed = in_arena ~= s.in_arena or confirmed ~= s.color_confirmed or waiting ~= s.revive_waiting
+    or intent ~= s.panel_intent or release ~= s.release_capture or skill ~= s.held_skill
+  s.in_arena, s.color_confirmed, s.revive_waiting = in_arena, confirmed, waiting
+  s.panel_intent, s.release_capture, s.held_skill = intent, release, skill
+  if s.hud_panel ~= nil then s.hud_panel:Update(view) end
+  if s.gm_panel ~= nil then s.gm_panel:Update(view) end
+  if changed then mark_sync(s) end
 end
 
-local function enter_panel_mode(session, mode)
-  if mode == MODE_HUD then
-    if session.hud_panel ~= nil then session.hud_panel:set_visible(true) end
-    if session.gm_panel ~= nil then session.gm_panel:set_mode(true, false) end
-    if session.skill_button ~= nil then
-      session.skill_button:set_visible(true)
-      session.skill_button:set_disabled(session.held_skill:now() == nil)
+local PANEL_SPECS = {
+  { "leaderboard_panel", M_LB }, { "revive_panel", M_REVIVE },
+  { "gm_panel", M_GM }, { "color_panel", M_COLOR }, { "hud_panel", M_HUD },
+}
+local ENTER_PANEL = { [M_LB] = "leaderboard_panel", [M_REVIVE] = "revive_panel", [M_COLOR] = "color_panel" }
+
+local function sync_panel_mode(s, mode, full)
+  if active_session ~= s then return end
+  local btn = s.skill_button
+  if full then
+    if s.release_capture then
+      clear_joystick_touch(s)
+      s.release_capture = false
+      if active_session ~= s then return end
     end
-    project_joystick(session, true)
-  elseif mode == MODE_DEV_GM then
-    if session.gm_panel ~= nil then session.gm_panel:set_mode(false, true) end
+    s.project_modal = true
+    if s.active_ui_mode ~= mode then s.active_ui_mode = nil end
+    local hud = s.active_ui_mode == M_HUD
+    for i = 1, #PANEL_SPECS do
+      local sp, p = PANEL_SPECS[i], s[PANEL_SPECS[i][1]]
+      if mode ~= sp[2] and p ~= nil then
+        if sp[2] == M_GM then
+          p:set_mode(hud, false)
+        else
+          p:set_visible(false)
+        end
+      end
+    end
+    if btn ~= nil then
+      local held = s.held_skill
+      if mode ~= M_HUD or hud then btn:set_visible(hud) end
+      btn:set_disabled(not hud or held == nil)
+      if held ~= s.skill_button_skill then
+        s.skill_button_skill = held
+        btn:set_text(held and ("释放\n" .. (UiKit.skill_name(held) or held)) or "无技能")
+      end
+    end
+    if mode ~= M_HUD then project_joystick(s, false) end
+  end
+  if active_session ~= s or not s.project_modal then return end
+  local hud_active = mode == M_HUD and s.active_ui_mode == M_HUD
+  for i = 1, #PANEL_SPECS do
+    local sp, p = PANEL_SPECS[i], s[PANEL_SPECS[i][1]]
+    if mode ~= sp[2] and not (sp[2] == M_GM and hud_active) and p ~= nil and not p:_projection_hidden() then return end
+  end
+  if mode ~= M_HUD and s.joystick ~= nil and not s.js_vis_ok then return end
+  s.project_modal = false
+  if mode == M_HUD then
+    if s.hud_panel ~= nil then s.hud_panel:set_visible(true) end
+    if s.gm_panel ~= nil then s.gm_panel:set_mode(true, false) end
+    if btn ~= nil then
+      btn:set_visible(true)
+      btn:set_disabled(s.held_skill == nil)
+    end
+    project_joystick(s, true)
+  elseif mode == M_GM then
+    if s.gm_panel ~= nil then s.gm_panel:set_mode(false, true) end
   else
-    local key = ENTER_VISIBLE_PANEL_KEY[mode]
-    local panel = key ~= nil and session[key] or nil
-    if panel ~= nil then panel:set_visible(true) end
+    local ep = mode and ENTER_PANEL[mode] and s[ENTER_PANEL[mode]] or nil
+    if ep ~= nil then ep:set_visible(true) end
   end
-  if session.leaderboard_toggle ~= nil then
-    local leaderboard = mode == MODE_LEADERBOARD
-    local show_toggle = mode == MODE_HUD or leaderboard or mode == MODE_DEV_GM
-    session.leaderboard_toggle:set_visible(show_toggle)
-    session.leaderboard_toggle:set_disabled(not show_toggle)
-    session.leaderboard_toggle:set_text(leaderboard and "关闭榜单" or "榜单")
+  local tog = s.leaderboard_toggle
+  if tog ~= nil then
+    local show = mode == M_HUD or mode == M_LB or mode == M_GM
+    tog:set_visible(show)
+    tog:set_disabled(not show)
+    tog:set_text(mode == M_LB and "关闭榜单" or "榜单")
   end
-  session.active_ui_mode = mode
+  s.active_ui_mode = mode
 end
 
-local function set_screen_resolution(session, width, height)
-  session.screen_width:set(width)
-  session.screen_height:set(height)
+local function refresh_resolution(s)
+  local w, h = read_device_resolution()
+  if w ~= nil and h ~= nil and (w ~= s.screen_w or h ~= s.screen_h) then
+    s.screen_w, s.screen_h, s.relayout_dirty = w, h, true
+    s.sync_rev:set(s.sync_rev:now() + 1)
+  end
 end
 
----@param session ClientBootstrapSession
-local function refresh_resolution(session)
-  local width, height = read_device_resolution()
-  if width ~= nil and height ~= nil then Spoke.batch(set_screen_resolution, session, width, height) end
-end
-
-local function read_touch_field(value, key)
-  return value[key]
-end
-
-local function read_position_xy(position)
-  return position.x, position.y
-end
-
-local function touch_xy(touch, key)
-  if touch == nil then return nil end
-  local pos_ok, position = pcall(read_touch_field, touch, key)
-  if not pos_ok or position == nil then return nil end
-  local xy_ok, x, y = pcall(read_position_xy, position)
-  if not xy_ok or type(x) ~= "number" or type(y) ~= "number" then return nil end
-  return x, y
-end
-
----@return number?, number?, number?, number?
-local function read_camera_ground_basis(camera)
-  if camera == nil then return nil end
-  local cframe = camera.CFrame
-  local right = cframe ~= nil and cframe.RightVector or nil
-  local look = cframe ~= nil and cframe.LookVector or nil
-  local rx = right ~= nil and right.x or nil
-  local rz = right ~= nil and right.z or nil
-  local lx = look ~= nil and look.x or nil
-  local lz = look ~= nil and look.z or nil
-  if not is_finite_number(rx) or not is_finite_number(rz)
-    or not is_finite_number(lx) or not is_finite_number(lz) then
+local function read_cam_basis(cam)
+  local cf = cam ~= nil and cam.CFrame or nil
+  local r, l = cf and cf.RightVector, cf and cf.LookVector
+  if r == nil or l == nil or not is_finite(r.x) or not is_finite(r.z) or not is_finite(l.x) or not is_finite(l.z) then
     return nil
   end
-  local r_len = math.sqrt(rx * rx + rz * rz)
-  local l_len = math.sqrt(lx * lx + lz * lz)
-  if r_len < 1e-6 or l_len < 1e-6 then return nil end
-  return rx / r_len, rz / r_len, lx / l_len, lz / l_len
+  local rl, ll = math.sqrt(r.x * r.x + r.z * r.z), math.sqrt(l.x * l.x + l.z * l.z)
+  if rl < 1e-6 or ll < 1e-6 then return nil end
+  return r.x / rl, r.z / rl, l.x / ll, l.z / ll
 end
 
----@return number?, number?, number?, number?
-local function read_camera_ground_basis_safe(camera)
-  local ok, rx, rz, lx, lz = pcall(read_camera_ground_basis, camera)
-  if not ok or not is_finite_number(rx) or not is_finite_number(rz)
-    or not is_finite_number(lx) or not is_finite_number(lz) then
-    return nil
-  end
-  return rx, rz, lx, lz
-end
-
--- ADR-0004：默认相机位于蛇头 +Z 上方看向 -Z，RightVector 指向世界 -X；触摸 EUI 的 +y 为物理向上。
-local function screen_drag_to_world_direction(dx, dy)
-  local rx, rz, lx, lz = read_camera_ground_basis_safe(resolve_current_camera())
-  if rx == nil or rz == nil or lx == nil or lz == nil then return -dx, -dy end
-  return rx * dx + lx * dy, rz * dx + lz * dy
-end
-
-local function layout_joystick_nodes(joystick, knob, size)
-  joystick.Anchor = Vector2.New(0, 0)
-  joystick.Position = Vector2.New(0, 0)
-  joystick.Size = Vector2.New(size, size)
-  joystick.Opacity = 0.45
-  knob.Anchor = Vector2.New(0, 0)
-  knob.Position = Vector2.New(size * 0.5 - size * 0.18, size * 0.5 - size * 0.18)
-  knob.Size = Vector2.New(size * 0.36, size * 0.36)
-  knob.Opacity = 0.95
-end
-
-local function is_other_touch(session, touch)
-  return session.joystick_touch_id ~= nil and touch ~= nil and touch.TouchID ~= session.joystick_touch_id
-end
-
----@param session ClientBootstrapSession
----@return any joystick, any knob
-local function create_joystick(session, factory)
+local function create_joystick(s, fac)
   -- SE 当前 EUIJoystick 不显示也不接收触摸，触摸盘改用可绘制、可命中的 EUIImage。
+  if Vector2 == nil or Vector2.New == nil then return nil end
   local size = UiKit.Layout.JOYSTICK_MIN_SIZE
-  local joystick = factory:_create_unit("EUIImage", {
-    Parent = factory._parent, Name = "joystick_move", Image = "official://image/11018",
-    Color = to_engine_color({ 70, 130, 180, 255 }), Opacity = 0.45, Visible = false,
-    TouchEnabled = false, SwallowTouchEnabled = true, LocalZOrder = UiKit.Tokens.Z.PANEL_BG,
-  })
-  assert(joystick, "joystick_unavailable")
-  local knob = factory:_create_unit("EUIImage", {
-    Parent = joystick, Name = "joystick_move_knob", Image = "official://image/11018",
-    Color = to_engine_color({ 255, 220, 100, 255 }), Opacity = 0.95, Visible = true,
-    TouchEnabled = false, SwallowTouchEnabled = false,
-  })
-  assert(knob, "joystick_knob_unavailable")
-  local props_ok = pcall(layout_joystick_nodes, joystick, knob, size)
-  if not props_ok then return nil end
 
-  local began_connection = factory:connect(joystick.OnTouchBegan, function(touch)
-    if active_session ~= session or session.input == nil then return end
-    if session.active_ui_mode ~= MODE_HUD or not joystick.Visible or not joystick.TouchEnabled
-      or session.joystick_origin_x ~= nil or session.release_capture:now() then return end
-    local bx, by = touch_xy(touch, "BeganPosition")
-    if bx == nil or by == nil then return end
-    session.joystick_touch_id = touch ~= nil and touch.TouchID or nil
-    session.joystick_origin_x, session.joystick_origin_y = bx, by
-    set_knob_offset(knob, session.joystick_size or size, 0, 0)
-  end)
-  local moved_connection = began_connection ~= nil and factory:connect(joystick.OnTouchMoved, function(touch)
-    local origin_x, origin_y = session.joystick_origin_x, session.joystick_origin_y
-    if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD
-      or session.release_capture:now() or origin_x == nil or origin_y == nil then return end
-    if is_other_touch(session, touch) then return end
-    local mx, my = touch_xy(touch, "MovedPosition")
-    if mx == nil or my == nil then return end
-    local current_size = session.joystick_size or size
-    local radius = math.max(1, current_size * 0.5)
-    local dx, dy = (mx - origin_x) / radius, (my - origin_y) / radius
-    local distance = math.sqrt(dx * dx + dy * dy)
-    if distance > 1 then dx, dy = dx / distance, dy / distance end
-    local world_dx, world_dz = screen_drag_to_world_direction(dx, dy)
-    session.input:set_direction(world_dx, world_dz)
-    set_knob_offset(knob, current_size, dx * radius, dy * radius)
-  end) or nil
-  local ended_connection = moved_connection ~= nil and factory:connect(joystick.OnTouchEnded, function(touch)
-    if active_session ~= session or session.input == nil or is_other_touch(session, touch) then return end
-    clear_joystick_touch(session)
-  end) or nil
-  assert(ended_connection, "joystick_touch_unavailable")
-  return joystick, knob
-end
-
-local function disable_unused_core_gui()
-  local starter_gui = get_game_service("StarterGui")
-  if starter_gui == nil or type(starter_gui.SetCoreGuiEnabled) ~= "function" then return end
-  if Enums == nil or Enums.CoreGuiType == nil then return end
-  local core_types = Enums.CoreGuiType
-  for i = 1, #DISABLED_CORE_GUI_TYPES do
-    local enum_value = core_types[DISABLED_CORE_GUI_TYPES[i]]
-    if enum_value ~= nil then pcall(starter_gui.SetCoreGuiEnabled, starter_gui, enum_value, false) end
+  local function mk(parent, name, col, op, vis, sw, z, px, py, w, h)
+    return fac:_create_unit("EUIImage", {
+      Parent = parent, Name = name, Image = "official://image/11018", Color = to_color(col),
+      Opacity = op, Visible = vis, TouchEnabled = false, SwallowTouchEnabled = sw, LocalZOrder = z,
+      Anchor = Vector2.New(0, 0), Position = Vector2.New(px, py), Size = Vector2.New(w, h),
+    })
   end
+  local js = assert(mk(fac._parent, "joystick_move", { 70, 130, 180, 255 }, 0.45, false, true,
+    T.Z.PANEL_BG, 0, 0, size, size), "joystick_unavailable")
+  local off, kw = size * 0.5 - size * 0.18, size * 0.36
+  local knob = assert(mk(js, "joystick_move_knob", { 255, 220, 100, 255 }, 0.95, true, false,
+    nil, off, off, kw, kw), "joystick_knob_unavailable")
+
+  local function other(t) return s.joystick_touch_id ~= nil and t ~= nil and t.TouchID ~= s.joystick_touch_id end
+
+  local function hud_ready() return active_session == s and s.input ~= nil and s.active_ui_mode == M_HUD end
+
+  assert(fac:connect(js.OnTouchBegan, function(t)
+    if not hud_ready() or not js.Visible or not js.TouchEnabled or s.joystick_origin_x ~= nil or s.release_capture then
+      return
+    end
+    local bx, by = read_touch_pos(t, "BeganPosition")
+    if bx == nil or by == nil then return end
+    s.joystick_touch_id, s.joystick_origin_x, s.joystick_origin_y = t.TouchID, bx, by
+    set_knob(knob, s.joystick_size or size, 0, 0)
+  end), "joystick_touch_unavailable")
+  assert(fac:connect(js.OnTouchMoved, function(t)
+    local ox, oy = s.joystick_origin_x, s.joystick_origin_y
+    if not hud_ready() or s.release_capture or ox == nil or oy == nil or other(t) then return end
+    local mx, my = read_touch_pos(t, "MovedPosition")
+    if mx == nil or my == nil then return end
+    local cur = s.joystick_size or size
+    local rad = math.max(1.0, cur * 0.5)
+    local dx, dy = (mx - ox) / rad, (my - oy) / rad
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d > 1 then dx, dy = dx / d, dy / d end
+    -- ADR-0004：默认相机位于蛇头 +Z 上方看向 -Z，RightVector 指向世界 -X；触摸 EUI 的 +y 为物理向上。
+    ---@type boolean, unknown, unknown, unknown, unknown
+    local ok, rx, rz, lx, lz = pcall(read_cam_basis, resolve_world(true))
+    local wx, wz = -dx, -dy
+    if ok and type(rx) == "number" and type(rz) == "number" and type(lx) == "number" and type(lz) == "number" then
+      wx, wz = rx * dx + lx * dy, rz * dx + lz * dy
+    end
+    s.input:set_direction(wx, wz)
+    set_knob(knob, cur, dx * rad, dy * rad)
+  end), "joystick_touch_unavailable")
+  assert(fac:connect(js.OnTouchEnded, function(t)
+    if active_session == s and s.input ~= nil and not other(t) then clear_joystick_touch(s) end
+  end), "joystick_touch_unavailable")
+  return js, knob
 end
 
-local function create_bound_button(factory, name, options, on_click)
-  local button = factory:create_button(name, options)
-  if button == nil then return nil end
-  if not button:on_click(on_click) then return nil end
-  return button
+local function set_panel_intent(s, next_intent)
+  if next_intent ~= s.panel_intent then
+    s.panel_intent = next_intent
+    mark_sync(s)
+  end
+  flush_control(s)
 end
 
----@param session ClientBootstrapSession
----@return table?
-local function create_skill_button(session, factory)
-  local tokens = UiKit.Tokens
-  return create_bound_button(factory, "btn_cast_skill", {
-    image = tokens.ASSET.SKILL_BTN,
-    press_image = tokens.ASSET.SKILL_BTN_PRESS, disable_image = tokens.ASSET.SKILL_BTN,
-    color = tokens.COLOR.TINT_WHITE, press_color = tokens.COLOR.SKILL_BTN_PRESS,
-    disable_color = tokens.COLOR.SKILL_BTN_DISABLED,
-    text = "无技能", text_color = tokens.COLOR.BTN_GOLD_TEXT, bold = true,
-    font_size = tokens.FONT_SIZE.CAPTION, z_order = tokens.Z.HUD_ACCENT, disabled = true,
-  }, function()
-    local held_skill = session.held_skill:now()
-    if active_session ~= session or session.input == nil or session.active_ui_mode ~= MODE_HUD
-      or held_skill == nil then return end
-    session.input:cast_skill(held_skill)
-  end)
+local function create_hud_button(s, fac, is_skill)
+  local btn = fac:create_button(is_skill and "btn_cast_skill" or "btn_toggle_leaderboard", is_skill and {
+    image = T.ASSET.SKILL_BTN, color = T.COLOR.TINT_WHITE, press_color = T.COLOR.SKILL_BTN_PRESS,
+    disable_color = T.COLOR.SKILL_BTN_DISABLED, text = "无技能", text_color = T.COLOR.BTN_GOLD_TEXT,
+    font_size = T.FONT_SIZE.CAPTION, z_order = T.Z.HUD_ACCENT, disabled = true,
+  } or { text = "榜单", z_order = T.Z.MODAL_LABEL })
+  if btn == nil then return nil end
+  local cb = is_skill and function()
+    if active_session == s and s.input ~= nil and s.active_ui_mode == M_HUD and s.held_skill ~= nil then
+      s.input:cast_skill(s.held_skill)
+    end
+  end or function()
+    local m = s.active_ui_mode
+    if active_session == s and s.leaderboard_panel ~= nil and (m == M_HUD or m == M_LB or m == M_GM) then
+      set_panel_intent(s, m ~= M_LB and M_LB or nil)
+    end
+  end
+  return btn:on_click(cb) and btn or nil
 end
 
----@param session ClientBootstrapSession
----@return table?
-local function create_leaderboard_toggle(session, factory)
-  local tokens = UiKit.Tokens
-  return create_bound_button(factory, "btn_toggle_leaderboard", {
-    image = tokens.ASSET.ROUND_RECT, color = tokens.COLOR.BTN_BLUE,
-    press_color = tokens.COLOR.BTN_BLUE_PRESS, disable_color = tokens.COLOR.BTN_DISABLED,
-    text = "榜单", text_color = tokens.COLOR.BTN_BLUE_TEXT, bold = true,
-    font_size = tokens.FONT_SIZE.BUTTON, stretch = tokens.STRETCH.BUTTON, z_order = tokens.Z.MODAL_LABEL,
-  }, function()
-    local mode = session.active_ui_mode
-    if active_session ~= session or session.leaderboard_panel == nil
-      or (mode ~= MODE_HUD and mode ~= MODE_LEADERBOARD and mode ~= MODE_DEV_GM) then return end
-    session.panel_intent:set(mode ~= MODE_LEADERBOARD and MODE_LEADERBOARD or nil)
-    flush_control(session)
-  end)
+local function subscribe_channel(s, fac, ch, handler)
+  retain(fac._cleanups, safe_release,
+    s.channel:on_message(function(msg) if active_session == s then handler(msg) end end, ch))
 end
 
----@param session ClientBootstrapSession
-local function subscribe_session_channel(session, factory, channel_name, handler)
-  local listener = session.channel:on_message(function(message)
-    if active_session == session then handler(message) end
-  end, channel_name)
-  retain(factory._cleanups, dispose_listener, listener)
-end
-
----@param session ClientBootstrapSession
----@return table?, string?
-local function create_gm_panel(session, factory)
-  ---@type ClientGmPanel?
-  local panel
-  local created = UiKit.GmPanel.new(factory, {
+local function create_gm_panel(s, fac)
+  ---@type ClientGmPanel
+  local p
+  p = UiKit.GmPanel.new(fac, {
     on_open = function(open)
-      local mode = session.active_ui_mode
-      if active_session == session and (mode == MODE_HUD or mode == MODE_DEV_GM) then
-        session.panel_intent:set(open and MODE_DEV_GM or nil)
-        flush_control(session)
-      end
+      local m = s.active_ui_mode
+      if active_session == s and (m == M_HUD or m == M_GM) then set_panel_intent(s, open and M_GM or nil) end
     end,
     on_command = function(fields)
-      if active_session ~= session or panel == nil or session.active_ui_mode ~= MODE_DEV_GM then return end
-      local current_panel = panel
-      if Bootstrap.send_gm(fields) then
-        current_panel:set_status("已发送：" .. tostring(fields.action))
-      else
-        current_panel:set_status("指令发送失败")
-      end
-      flush_control(session)
+      if active_session ~= s or s.active_ui_mode ~= M_GM then return end
+      p:set_status(Bootstrap.send_gm(fields) and ("已发送：" .. tostring(fields.action)) or "指令发送失败")
+      flush_control(s)
     end,
   })
-  panel = created
-  created:Init()
-  subscribe_session_channel(session, factory, Protocol.CHANNELS.EVENT, function(message)
-    if panel == nil then return end
-    local events = message.events
-    if type(events) ~= "table" then return end
-    for i = 1, #events do
-      local event = events[i]
-      if event ~= nil and event.event_type == Protocol.EVENT_TYPES.GM_INJECT then
-        local text = event.text
-        if type(text) == "string" and #text > 0 then panel:set_status(text) end
+  subscribe_channel(s, fac, CH.EVENT, function(msg)
+    if type(msg.events) ~= "table" then return end
+    for i = 1, #msg.events do
+      local ev = msg.events[i]
+      if ev ~= nil and ev.event_type == Protocol.EVENT_TYPES.GM_INJECT
+        and type(ev.text) == "string" and #ev.text > 0 then
+        p:set_status(ev.text)
       end
     end
   end)
-  return created
+  return p
 end
 
-
----@class ClientBootstrapConnection
----@field Disconnect fun(self: ClientBootstrapConnection)
-
----@class ClientBootstrapSignal
----@field Connect fun(self: ClientBootstrapSignal, callback: fun(payload: any)): ClientBootstrapConnection
-
 ---@class ClientBootstrapRemoteEvent
----@field OnClientEvent ClientBootstrapSignal
+---@field OnClientEvent { Connect: fun(self: table, cb: function): { Disconnect: fun(self: table) } }
 ---@field FireServer fun(self: ClientBootstrapRemoteEvent, payload: string)
 
 ---@class ClientBootstrapSession
 ---@field command_remote ClientBootstrapRemoteEvent?
 ---@field tree SpokeTreeInstance?
 ---@field channel ClientMessageChannel
----@field cleanups ClientCleanup[]
----@field in_frame boolean?
----@field flushing boolean?
----@field revive_sending boolean?
----@field control_error string?
----@field init_error string?
+---@field cleanups unknown[]
+---@field sync_rev SpokeState
 ---@field arena_view ClientArenaView?
 ---@field input ClientInput?
----@field visual_attached boolean
 ---@field local_account_id string?
----@field screen_width SpokeState
----@field screen_height SpokeState
----@field waiting_for_room? SpokeState
----@field poll_mount (fun(delta_seconds: number))?
----@field retry_enter (fun(delta_seconds: number))?
----@field hud_panel table?
----@field color_panel table?
----@field revive_panel table?
----@field leaderboard_panel table?
----@field gm_panel table?
----@field gm_remote any?
+---@field gm_remote ClientBootstrapRemoteEvent?
 ---@field gm_seq integer
----@field joystick any?
----@field joystick_factory ClientEuiUiFactory?
----@field joystick_knob any?
----@field joystick_size number?
----@field joystick_touch_id any?
----@field joystick_origin_x number?
----@field joystick_origin_y number?
----@field skill_button table?
----@field skill_button_skill string?
----@field leaderboard_toggle table?
----@field held_skill SpokeState
----@field in_arena SpokeState
----@field color_confirmed SpokeState
----@field revive_waiting SpokeState
----@field panel_intent SpokeState
----@field slots_revision SpokeState
----@field modal_revision SpokeState
----@field consume (fun(message: table))?
+---@field control_error string?
+---@field init_error string?
 ---@field project_modal boolean?
----@field active_ui_mode string?
----@field joystick_visible boolean?
----@field release_capture SpokeState
----@field joystick_retry_revision SpokeState
----@field ui_retries table<ClientEuiUiFactory, boolean>
----@field frame_counter integer
----@field camera_vectors table?
+---@field revive_sending boolean?
 
----@type string[]
-local SERVER_TO_CLIENT_CHANNELS = {}
-for _, channel_name in pairs(Protocol.CHANNELS) do
-  if channel_name ~= Protocol.CHANNELS.COMMAND then
-    SERVER_TO_CLIENT_CHANNELS[#SERVER_TO_CLIENT_CHANNELS + 1] = channel_name
-  end
-end
-table.sort(SERVER_TO_CLIENT_CHANNELS)
-
+local SERVER_CHANNELS = { CH.EVENT, CH.LEADERBOARD, CH.REVIVE, CH.SHOP, CH.SNAPSHOT }
 local channel = Channel.new()
 ---@type ClientArenaView?
 local pending_render_dispose = nil
+---@type fun(builder: ClientPanelScope, s: ClientBootstrapSession)
+local install_auto_mount
 
----@param arena_view ClientArenaView
-local function dispose_arena_view(arena_view)
-  local ok, disposed, err = pcall(arena_view.dispose, arena_view)
-  if ok and disposed then
+local function dispose_arena_view(av)
+  local ok, done, err = pcall(av.dispose, av)
+  if ok and done then
     pending_render_dispose = nil
     return true
   end
-  pending_render_dispose = arena_view
+  pending_render_dispose = av
   return false, err or "render_dispose_failed"
-end
-
----@param session ClientBootstrapSession
-local function finish_enter_room(session)
-  local arena_view = session.arena_view
-  if session.waiting_for_room ~= nil and arena_view ~= nil and arena_view:view().local_player ~= nil then
-    session.waiting_for_room:set(false)
-  end
-end
-
----@type fun(builder: ClientPanelScope, session: ClientBootstrapSession)
-local install_auto_mount
-
-local UI_SLOT_MODE = {
-  hud_panel = MODE_HUD,
-  joystick = MODE_HUD,
-  skill_button = MODE_HUD,
-  color_panel = MODE_SELECT_COLOR,
-  revive_panel = MODE_REVIVE_WAITING,
-  leaderboard_panel = MODE_LEADERBOARD,
-  gm_panel = MODE_DEV_GM,
-}
-
-local function modal_hide_pending(session, mode)
-  local hud_active = mode == MODE_HUD and session.active_ui_mode == MODE_HUD
-  for i = 1, #PANEL_MODE_SPECS do
-    local spec = PANEL_MODE_SPECS[i]
-    if mode ~= spec.mode and not (spec.gm and hud_active) then
-      local panel = session[spec.key]
-      if panel ~= nil and not panel:_projection_hidden() then return true end
-    end
-  end
-  for factory in pairs(session.ui_retries) do
-    if factory._slot_key ~= nil and UI_SLOT_MODE[factory._slot_key] ~= mode then
-      for slot in pairs(factory._failed_slots) do
-        if slot.field == "Visible" and slot.first == false then return true end
-      end
-    end
-  end
-  return false
 end
 
 local function flush_ui(session)
@@ -1761,300 +918,218 @@ local function flush_ui(session)
   if tree ~= nil and tree:has_pending() then tree:flush() end
 end
 
-local function derive_panel_mode(waiting, confirmed, in_arena, intent)
-  if waiting then return MODE_REVIVE_WAITING end
-  if not confirmed then return MODE_SELECT_COLOR end
-  if in_arena then return intent or MODE_HUD end
-end
-
-local function finish_panel_mode(session, mode)
-  if active_session == session and session.project_modal and not modal_hide_pending(session, mode) then
-    session.project_modal = false
-    enter_panel_mode(session, mode)
-  end
-end
-
-local function reconcile_panel_mode(session, mode, skill, release_capture, retry_joystick)
-  if active_session ~= session then return end
-  if release_capture then
-    clear_joystick_touch(session)
-    session.release_capture:set(false)
-    if active_session ~= session then return end
-  end
-  local factory = session.joystick_factory
-  if retry_joystick and factory ~= nil and session.joystick_visible == (mode == MODE_HUD) then
-    retry_factory_fields(factory)
-    if next(factory._failed_slots) == nil then session.ui_retries[factory] = nil end
-  end
-  session.project_modal = true
-  project_panel_mode(session, mode, skill)
-  finish_panel_mode(session, mode)
-end
-
 local function drive_control(session)
-  local recheck_modal = session.project_modal and next(session.ui_retries) ~= nil
-  retry_ui_fields(session)
   if active_session == session then
     session.channel:drain(assert(session.consume))
-    local factory = session.joystick_factory
-    if factory ~= nil and session.ui_retries[factory] and next(factory._failed_slots) ~= nil then
-      session.joystick_retry_revision:set(session.joystick_retry_revision:now() + 1)
+    if session.joystick ~= nil and (not session.js_vis_ok or not session.js_touch_ok) then mark_sync(session) end
+    for i = 1, #PANEL_SPECS do
+      local p = session[PANEL_SPECS[i][1]]
+      if p ~= nil then p:_request_projection_retry() end
     end
-    if session.hud_panel ~= nil then session.hud_panel:_request_projection_retry() end
-    if session.color_panel ~= nil then session.color_panel:_request_projection_retry() end
-    if session.revive_panel ~= nil then session.revive_panel:_request_projection_retry() end
-    if session.leaderboard_panel ~= nil then session.leaderboard_panel:_request_projection_retry() end
-    if session.gm_panel ~= nil then session.gm_panel:_request_projection_retry() end
-    if recheck_modal then session.modal_revision:set(session.modal_revision:now() + 1) end
   end
   flush_ui(session)
 end
 
----@param session ClientBootstrapSession
-flush_control = function(session)
-  local tree = session.tree
-  if tree == nil or session.in_frame or session.flushing or session.revive_sending then return end
-  local previous = session.flushing
-  session.flushing = true
-  local ok, err = pcall(drive_control, session)
-  session.flushing = previous
-  if not ok or tree.fault ~= nil then session.control_error = tostring(tree.fault or err) end
+flush_control = function(s)
+  local tree = s.tree
+  if tree == nil or s.in_frame or s.flushing or s.revive_sending then return end
+  s.flushing = true
+  local ok, err = pcall(drive_control, s)
+  s.flushing = false
+  if not ok or tree.fault ~= nil then s.control_error = tostring(tree.fault or err) end
 end
 
----@param session ClientBootstrapSession
-local function advance(session, delta_seconds)
-  local valid_delta = is_finite_number(delta_seconds)
-  if session.local_account_id == nil then
-    local resolved_account_id = resolve_local_account_id()
-    if resolved_account_id ~= nil then
-      session.local_account_id = resolved_account_id
-      if session.arena_view ~= nil then
-        session.arena_view:set_local_account_id(resolved_account_id)
-        finish_enter_room(session)
-        Spoke.batch(write_panel_states, session, session.arena_view:view())
-      end
+local function sync_view(s, av)
+  local v = av:view()
+  if s.waiting_for_room and v.local_player ~= nil then s.waiting_for_room = false end
+  Spoke.batch(write_panel_states, s, v)
+end
+
+local function apply_receipt(s, msg)
+  local panel = s.revive_panel
+  if panel ~= nil and panel:apply_receipt(msg) and panel:view().visible ~= s.revive_waiting then
+    s.revive_waiting = panel:view().visible
+    mark_sync(s)
+  end
+end
+
+local function advance(s, dt)
+  local valid_dt, av, inp = is_finite(dt), s.arena_view, s.input
+  if s.local_account_id == nil then
+    s.local_account_id = resolve_local_account_id()
+    if s.local_account_id ~= nil and av ~= nil then
+      av:set_local_account_id(s.local_account_id)
+      sync_view(s, av)
     end
   end
-  local startup_delta = valid_delta and math.max(0, delta_seconds) or 0
-  if session.poll_mount ~= nil then session.poll_mount(startup_delta) end
-  if valid_delta and session.arena_view ~= nil then session.arena_view:advance(delta_seconds) end
-  if valid_delta and session.input ~= nil then session.input:advance(delta_seconds) end
-  if session.retry_enter ~= nil then session.retry_enter(startup_delta) end
-  pcall(sync_camera, session)
-  session.frame_counter = session.frame_counter + 1
-  if session.frame_counter >= RESOLUTION_POLL_INTERVAL_FRAMES then
-    session.frame_counter = 0
-    pcall(refresh_resolution, session)
+  local sdt = valid_dt and math.max(0, dt) or 0
+  if s.poll_mount ~= nil then s.poll_mount(sdt) end
+  if valid_dt and av ~= nil then av:advance(dt) end
+  if valid_dt and inp ~= nil then inp:advance(dt) end
+  if s.waiting_for_room then
+    s.enter_retry_elapsed = s.enter_retry_elapsed + sdt
+    if s.enter_retry_elapsed >= ENTER_RETRY_S then
+      s.enter_retry_elapsed = 0
+      if inp ~= nil then inp:enter_room() end
+    end
+  end
+  pcall(sync_camera, s)
+  s.frame_counter = s.frame_counter + 1
+  if s.frame_counter >= RES_POLL_FRAMES then
+    s.frame_counter = 0
+    pcall(refresh_resolution, s)
   end
 end
-
-local SESSION_RESET_FIELDS = {
-  "tree", "arena_view", "input", "command_remote", "gm_remote",
-  "hud_panel", "color_panel", "revive_panel", "leaderboard_panel", "gm_panel",
-  "joystick", "joystick_factory", "joystick_knob", "skill_button", "leaderboard_toggle",
-  "camera_vectors", "consume",
-}
 
 local ClientSessionRoot = Spoke.Epoch.extend("ClientSessionRoot", {
   auto_arm_tick_after_init = false,
   init = function(root, builder)
-    local session = root.session
-    local function require_mount(resource, code)
-      if resource == nil then
-        session.init_error = code
+    local s = root.session
+
+    local function mount(res, code)
+      if res == nil then
+        s.init_error = code
         error(code, 0)
       end
-      return resource
-    end
-    local function mount_remote(channel_name)
-      local remote = require_mount(new_client_remote(channel_name), "remote_event_unavailable")
-      builder:on_cleanup(function() pcall(destroy_remote, remote) end)
-      return remote
-    end
-    local function mount_connection(signal, callback, code)
-      local connection = require_mount(safe_connect_client(signal, callback), code)
-      builder:on_cleanup(function() pcall(disconnect_local, connection) end)
-    end
-    builder:use(session.channel)
-    local command_remote = mount_remote(Protocol.CHANNELS.COMMAND)
-    require_mount(type(command_remote.FireServer) == "function" and command_remote or nil, "remote_event_unavailable")
-    session.command_remote = command_remote
-    if dev_gm_enabled() then
-      session.gm_remote = mount_remote(DEV_GM_CHANNEL)
+      builder:on_cleanup(function() pcall(safe_release, res) end)
+      return res
     end
 
-    local account_id = root.options.local_account_id
-    if account_id == nil then
-      account_id = resolve_local_account_id()
+    local function mount_remote(ch)
+      local ok, r = pcall(RemoteEvent.New, ch)
+      return mount(ok and r or nil, "remote_event_unavailable")
+    end
+    builder:use(s.channel)
+    s.command_remote = mount_remote(CH.COMMAND)
+    if type(s.command_remote.FireServer) ~= "function" then mount(nil, "remote_event_unavailable") end
+    if Kernel.DevConfig.GM_ENABLED == true then s.gm_remote = mount_remote(DEV_GM_CHANNEL) end
+    local aid = root.options.local_account_id
+    if aid == nil then
+      aid = resolve_local_account_id()
     else
-      account_id = Kernel.AccountToken.encode(account_id)
+      aid = Kernel.AccountToken.encode(aid)
     end
-    session.local_account_id = account_id
-    local arena_view = assert(ArenaViewApi.ArenaView.new({
-      local_account_id = account_id,
-      config = root.options.visual_config,
-    }))
-    session.arena_view = arena_view
-    local input = Input.new({
-      send = function(message)
-        if active_session ~= session then
-          return false, "not_initialized"
+    local av = assert(ArenaViewApi.ArenaView.new({ local_account_id = aid, config = root.options.visual_config }))
+    s.local_account_id, s.arena_view = aid, av
+    s.input = Input.new({ send = function(msg)
+      if active_session ~= s then return false, "not_initialized" end
+      return Bootstrap.send(msg)
+    end })
+    builder:call(Spoke.Effect.new("client_ui_reconcile", function(effect)
+      effect:d(s.sync_rev)
+      if s.auto_mount_boot and s.poll_mount ~= nil then
+        s.auto_mount_boot = false
+        s.poll_mount(0, true)
+      end
+      if s.relayout_dirty and s.relayout_slots ~= nil then
+        s.relayout_dirty = false
+        s.relayout_slots()
+      end
+      if s.reconcile_dirty or s.modal_recheck then
+        local mode = s.revive_waiting and M_REVIVE or (not s.color_confirmed and M_COLOR)
+          or (s.in_arena and (s.panel_intent or M_HUD)) or nil
+        local full = s.reconcile_dirty
+        s.reconcile_dirty, s.modal_recheck = false, false
+        sync_panel_mode(s, mode, full)
+      end
+    end))
+    for _, ch in ipairs(SERVER_CHANNELS) do
+      local remote = mount_remote(ch)
+      mount(safe_connect(remote.OnClientEvent, function(payload)
+        local msg = active_session == s and s.channel:receive_wire(payload, ch) or nil
+        if msg ~= nil then
+          s.channel:enqueue(msg)
+          flush_control(s)
         end
-        return Bootstrap.send(message)
-      end,
-    })
-    session.input = input
-
-    local panel_mode = builder:call(Spoke.Memo.new("client_panel_mode", function(memo)
-      return derive_panel_mode(memo:d(session.revive_waiting), memo:d(session.color_confirmed), memo:d(session.in_arena),
-        memo:d(session.panel_intent))
-    end))
-    local joystick_retry_revision = session.joystick_retry_revision:now()
-    builder:call(Spoke.Effect.new("client_panel_projection", function(effect)
-      effect:d(session.slots_revision)
-      local revision = effect:d(session.joystick_retry_revision)
-      local retry = revision ~= joystick_retry_revision
-      joystick_retry_revision = revision
-      reconcile_panel_mode(session, effect:d(panel_mode), effect:d(session.held_skill),
-        effect:d(session.release_capture), retry)
-    end))
-    builder:call(Spoke.Effect.new("client_modal_visibility", function(effect)
-      effect:d(session.modal_revision)
-      finish_panel_mode(session, panel_mode:now())
-    end))
-    for _, channel_name in ipairs(SERVER_TO_CLIENT_CHANNELS) do
-      local remote = mount_remote(channel_name)
-      mount_connection(remote.OnClientEvent, function(payload)
-        if active_session ~= session then return end
-        local message = session.channel:receive_wire(payload, channel_name)
-        if message ~= nil then
-          session.channel:enqueue(message)
-          flush_control(session)
-        end
-      end, "remote_event_unavailable")
+      end), "remote_event_unavailable")
     end
-    mount_connection(root.frame_signal, function(delta_seconds)
-      if active_session ~= session or session.tree == nil or session.in_frame then return end
-      local previous = session.in_frame
-      session.in_frame = true
-      pcall(advance, session, delta_seconds)
-      session.in_frame = previous
-      flush_control(session)
-    end, "frame_update_unavailable")
-
+    mount(safe_connect(root.frame_signal, function(dt)
+      if active_session ~= s or s.tree == nil or s.in_frame then return end
+      s.in_frame = true
+      pcall(advance, s, dt)
+      s.in_frame = false
+      flush_control(s)
+    end), "frame_update_unavailable")
     builder:on_cleanup(function()
-      if active_session == session then
-        pcall(clear_joystick_touch, session)
+      if active_session == s then
+        pcall(clear_joystick_touch, s)
         active_session = nil
       end
-      release_all(session.cleanups)
-      for i = 1, #SESSION_RESET_FIELDS do session[SESSION_RESET_FIELDS[i]] = nil end
+      release_all(s.cleanups)
+      s.tree, s.poll_mount, s.relayout_slots, s.consume = nil, nil, nil, nil
     end)
-    active_session = session
-    pcall(refresh_resolution, session)
+    active_session = s
+    pcall(refresh_resolution, s)
     if root.options.auto_mount == true then
-      install_auto_mount(builder, session)
-      local waiting = Spoke.State.new(true)
-      session.waiting_for_room = waiting
-      builder:call(Spoke.Phase.new("enter_room", waiting, function(phase)
-        local elapsed = 0
-        session.retry_enter = function(delta_seconds)
-          elapsed = elapsed + delta_seconds
-          if elapsed >= ENTER_ROOM_RETRY_INTERVAL_S and waiting:now() then
-            elapsed = 0
-            input:enter_room()
-          end
-        end
-        phase:on_cleanup(function() session.retry_enter = nil end)
-      end))
+      install_auto_mount(builder, s)
+      s.waiting_for_room = true
     end
 
-    session.consume = function(message)
-      local channel_name = message.channel
-      if channel_name == Protocol.CHANNELS.SNAPSHOT or channel_name == Protocol.CHANNELS.EVENT then
-        local ok, accepted = pcall(arena_view.receive_channel_message, arena_view, message)
-        if channel_name == Protocol.CHANNELS.SNAPSHOT and (not ok or not accepted) then return end
+    s.consume = function(msg)
+      local ch = msg.channel
+      if ch == CH.SNAPSHOT or ch == CH.EVENT then
+        local ok, acc = pcall(av.receive_channel_message, av, msg)
+        if ch == CH.SNAPSHOT and (not ok or not acc) then return end
+        if ch == CH.SNAPSHOT then sync_view(s, av) end
+      elseif ch == CH.REVIVE or ch == CH.SHOP then
+        Spoke.batch(apply_receipt, s, msg)
       end
-      if channel_name == Protocol.CHANNELS.SNAPSHOT then
-        finish_enter_room(session)
-        Spoke.batch(write_panel_states, session, arena_view:view())
-      elseif (channel_name == Protocol.CHANNELS.REVIVE or channel_name == Protocol.CHANNELS.SHOP)
-        and session.revive_panel ~= nil then
-        local panel = session.revive_panel
-        Spoke.batch(function()
-          if panel:apply_receipt(message) then
-            session.revive_waiting:set(panel:view().visible)
-          end
-        end)
-      end
-      Spoke.batch(session.channel.dispatch, session.channel, message)
+      Spoke.batch(s.channel.dispatch, s.channel, msg)
     end
   end,
 })
 
----@param options table?
----@return boolean, string?
 function Bootstrap.init(options)
-  if active_session ~= nil then
-    local err = active_session.control_error
-    return err == nil, err
-  end
+  if active_session ~= nil then return active_session.control_error == nil, active_session.control_error end
   if pending_render_dispose ~= nil then
-    local cleaned, cleanup_error = dispose_arena_view(pending_render_dispose)
-    if not cleaned then return false, cleanup_error end
+    local cleaned, err = dispose_arena_view(pending_render_dispose)
+    if not cleaned then return false, err end
   end
-  if game == nil or type(game.GetService) ~= "function" or RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
+  if game == nil or type(game.GetService) ~= "function"
+    or RemoteEvent == nil or type(RemoteEvent.New) ~= "function" then
     return false, "host_unavailable"
   end
-  local run_service = get_game_service("RunService")
-  if run_service == nil or run_service.FrameUpdate == nil or run_service.FrameUpdate.Connect == nil then
+  local rs = get_service("RunService")
+  if rs == nil or rs.FrameUpdate == nil or rs.FrameUpdate.Connect == nil then
     return false, "run_service_unavailable"
   end
   options = type(options) == "table" and options or {}
   ---@type ClientBootstrapSession
-  local session = {
-    channel = channel, cleanups = {}, visual_attached = false, gm_seq = 0, frame_counter = 0, ui_retries = {},
-    screen_width = Spoke.State.new(0), screen_height = Spoke.State.new(0),
-    in_arena = Spoke.State.new(false), color_confirmed = Spoke.State.new(false), revive_waiting = Spoke.State.new(false),
-    panel_intent = Spoke.State.new(), held_skill = Spoke.State.new(), slots_revision = Spoke.State.new(0),
-    modal_revision = Spoke.State.new(0), release_capture = Spoke.State.new(false),
-    joystick_retry_revision = Spoke.State.new(0),
+  local s = {
+    channel = channel, cleanups = {}, sync_rev = Spoke.State.new(0), visual_attached = false, gm_seq = 0,
+    frame_counter = 0, screen_w = 0, screen_h = 0, waiting_for_room = false, enter_retry_elapsed = 0,
+    in_arena = false, color_confirmed = false, revive_waiting = false, release_capture = false, reconcile_dirty = true,
   }
   local root = ClientSessionRoot.new()
-  root.session = session
-  root.options = options
-  root.frame_signal = run_service.FrameUpdate
+  root.session, root.options, root.frame_signal = s, options, rs.FrameUpdate
   local tree, fault = Spoke.SpokeTree.spawn_manual(root, nil, { rollback_on_error = true })
-  if fault ~= nil or active_session ~= session then
+  if fault ~= nil or active_session ~= s then
     if fault == nil then tree:dispose() end
-    if channel == session.channel then channel = Channel.new() end
-    return false, session.init_error or (fault and tostring(fault)) or "disposed"
+    if channel == s.channel then channel = Channel.new() end
+    return false, s.init_error or (fault and tostring(fault)) or "disposed"
   end
-  session.tree = tree
-  flush_control(session)
-  if session.control_error ~= nil then
+  s.tree = tree
+  flush_control(s)
+  local fail = s.control_error
+  if fail == nil and options.auto_mount == true then
+    local ok, err = assert(s.input):enter_room()
+    if not ok then fail = err or "enter_room_failed" end
+  end
+  if fail ~= nil then
     Bootstrap.dispose()
-    return false, session.control_error
-  end
-  if options.auto_mount == true then
-    local enter_ok, err = assert(session.input):enter_room()
-    if not enter_ok then
-      Bootstrap.dispose()
-      return false, err or "enter_room_failed"
-    end
+    return false, fail
   end
   return true
 end
 
----@return boolean, string?
 function Bootstrap.dispose()
-  local session = active_session
-  if session ~= nil then pcall(clear_joystick_touch, session) end
+  local s = active_session
+  if s ~= nil then pcall(clear_joystick_touch, s) end
   active_session = nil
   local cleaned, err = true, nil
   if pending_render_dispose ~= nil then cleaned, err = dispose_arena_view(pending_render_dispose) end
-  if session ~= nil and session.tree ~= nil then
-    session.tree:dispose()
+  if s ~= nil and s.tree ~= nil then
+    s.tree:dispose()
   else
     channel:dispose()
   end
@@ -2063,366 +1138,206 @@ function Bootstrap.dispose()
   return cleaned, err
 end
 
----@return table?
 function Bootstrap.view()
-  local session = active_session
-  if session == nil or session.arena_view == nil then return nil end
-  return session.arena_view:view()
+  local s = active_session
+  return (s and s.arena_view) and s.arena_view:view() or nil
 end
 
----@return ClientInput?
-function Bootstrap.input()
-  local session = active_session
-  if session == nil then return nil end
-  return session.input
-end
+function Bootstrap.input() return active_session ~= nil and active_session.input or nil end
 
----@param listener fun(message: table)
----@return ClientMessageListener?, string?
-function Bootstrap.on_message(listener)
-  return channel:on_message(listener)
-end
+function Bootstrap.on_message(listener) return channel:on_message(listener) end
 
----@param message table
----@return boolean, string?
 function Bootstrap.send(message)
-  local session = active_session
-  if session == nil then return false, "not_initialized" end
-  return session.channel:send(session.command_remote, message)
+  if active_session == nil then return false, "not_initialized" end
+  return active_session.channel:send(active_session.command_remote, message)
 end
 
 -- 开发期 GM 指令下发：走独立的开发通道，生产构建直接拒绝。
----@param fields table?
----@return boolean, string?
 function Bootstrap.send_gm(fields)
-  local session = active_session
-  if session == nil then return false, "not_initialized" end
-  if not dev_gm_enabled() then return false, "gm_disabled" end
-  local remote = session.gm_remote
-  if remote == nil then return false, "gm_unavailable" end
-  session.gm_seq = session.gm_seq + 1
+  local s = active_session
+  if s == nil then return false, "not_initialized" end
+  if Kernel.DevConfig.GM_ENABLED ~= true then return false, "gm_disabled" end
+  if s.gm_remote == nil then return false, "gm_unavailable" end
+  s.gm_seq = s.gm_seq + 1
   local payload = {}
-  if type(fields) == "table" then for key, value in pairs(fields) do payload[key] = value end end
-  payload.request_id = "gmc-" .. tostring(session.gm_seq)
-  ---@type any
-  local protocol_api = Protocol
-  local message, message_err = protocol_api.new_message(protocol_api.MESSAGE_TYPES.GM_COMMAND, session.gm_seq, payload)
-  if message == nil then return false, message_err end
-  local envelope, encode_err = protocol_api.encode_envelope(message)
-  if envelope == nil then return false, encode_err end
-  remote:FireServer(envelope)
+  if type(fields) == "table" then
+    for k, v in pairs(fields) do payload[k] = v end
+  end
+  payload.request_id = "gmc-" .. tostring(s.gm_seq)
+  local msg, err = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, s.gm_seq, payload)
+  if msg ~= nil then msg, err = Protocol.encode_envelope(msg) end
+  if msg == nil then return false, err end
+  s.gm_remote:FireServer(msg)
   return true
 end
 
--- 生产 EggyUI 普通控件创建入口只留在宿主适配层；面板只接收节点适配器。
-local function resolve_ui_world()
-  local world = resolve_world_for_create()
-  if game == nil or world == nil or type(world.CreateUnit) ~= "function" or Vector2 == nil then return nil end
-  return world
-end
-
----@return ClientEuiUiFactory
-local function new_ui_factory(world, parent, width, height, auto_session)
-  return setmetatable({
-    _parent = parent, _world = world, _session = auto_session,
-    _layout = { width = width, height = height },
-    _cleanups = {}, _failed_slots = {}, _write_slots = {},
-  }, EuiUiFactory)
-end
-
-local function resolve_ui_factory(parent, session)
-  local world = resolve_ui_world()
-  if world == nil then return nil, "ui_unavailable" end
+local function make_ui_factory(parent, s, auto_s)
+  local world = resolve_world(false)
+  if game == nil or world == nil or type(world.CreateUnit) ~= "function" or Vector2 == nil then
+    return nil, "ui_unavailable"
+  end
   if parent == nil then
     local err
     parent, err = resolve_ui_root()
     if parent == nil then return nil, err end
   end
-  local width, height = read_device_resolution()
-  return new_ui_factory(world, parent,
-    width or (session and session.screen_width:now()) or 0,
-    height or (session and session.screen_height:now()) or 0)
+  local w, h
+  if auto_s == nil then w, h = read_device_resolution() end
+  return new_ui_factory(parent, world, w or (s and s.screen_w) or 0, h or (s and s.screen_h) or 0, auto_s)
 end
 
----@param parent any?
----@return ClientEuiUiFactory?, string?
 function Bootstrap.create_ui_factory(parent)
-  local session = active_session
-  local factory, err = resolve_ui_factory(parent, session)
-  if factory ~= nil and session ~= nil then
-    retain(session.cleanups, EuiUiFactory.dispose, factory)
+  local fac, err = make_ui_factory(parent, active_session)
+  if fac ~= nil and active_session ~= nil then retain(active_session.cleanups, EuiUiFactory.dispose, fac) end
+  return fac, err
+end
+
+local function submit_revive(s, panel, send, begin, key)
+  if s == nil or active_session ~= s or s.input == nil or s.revive_sending then return end
+  s.revive_sending = true
+  local ok, sent, _, msg = pcall(send, s.input, key)
+  s.revive_sending = false
+  if ok and sent and active_session == s and type(msg) == "table" and msg.request_id ~= nil then
+    begin(panel, key, msg.request_id)
   end
-  return factory, err
+  flush_control(s)
+  if not ok then error(sent, 0) end
 end
 
-local function layout_and_sync_panel(panel, session, width, height)
-  if valid_resolution(width) and valid_resolution(height) then
-    if not panel:Relayout(width, height) then error("panel_layout_failed", 0) end
-  end
-  if session ~= nil and session.arena_view ~= nil then panel:Update(session.arena_view:view()) end
-end
-
-local function create_hud(_, factory)
-  local panel = UiKit.HudPanel.new(factory)
-  panel:Init()
-  return panel
-end
-
-local function create_color_panel(session, factory)
-  ---@type ClientColorPanel?
-  local panel
-  local created = UiKit.ColorPanel.new(factory, {
-    on_select = function(color_index)
-      if session == nil or active_session ~= session or session.input == nil then return end
-      local ok, _, message = session.input:select_color(color_index)
-      if ok and panel ~= nil and message ~= nil and message.request_id ~= nil then
-        panel:begin_select(color_index, message.request_id)
-        flush_control(session)
+local PANEL_CREATORS = {
+  create_hud = function(_, fac) return UiKit.HudPanel.new(fac) end,
+  create_color_panel = function(s, fac)
+    ---@type ClientColorPanel
+    local p
+    p = UiKit.ColorPanel.new(fac, { on_select = function(ci)
+      if s == nil or active_session ~= s or s.input == nil then return end
+      local ok, _, msg = s.input:select_color(ci)
+      if ok and msg ~= nil and msg.request_id ~= nil then
+        p:begin_select(ci, msg.request_id)
+        flush_control(s)
       end
-    end,
-  })
-  panel = created
-  created:Init()
-  return created
-end
+    end })
+    return p
+  end,
+  create_leaderboard_panel = function(s, fac)
+    local p = UiKit.LeaderboardPanel.new(fac)
+    if s ~= nil then subscribe_channel(s, fac, CH.LEADERBOARD, function(msg) p:apply_message(msg) end) end
+    return p
+  end,
+  create_revive_panel = function(s, fac, scope)
+    ---@type ClientRevivePanel
+    local p
+    p = UiKit.RevivePanel.new(fac, {
+      on_revive = function(m) submit_revive(s, p, Input.choose_revive, p.begin_revive, m) end,
+      on_purchase = function(pr) submit_revive(s, p, Input.purchase_request, p.begin_purchase, pr) end,
+    })
+    if scope == nil and s ~= nil then subscribe_channel(s, fac, CH.REVIVE, function(msg) p:apply_receipt(msg) end) end
+    return p
+  end,
+}
 
-local function create_leaderboard_panel(session, factory, scope)
-  local panel = UiKit.LeaderboardPanel.new(factory)
-  panel:Init()
-  -- 会话内手动实例默认隐藏，保留榜单订阅，后续显隐由调用方控制。
-  if scope == nil and session ~= nil then
-    panel:set_visible(false)
-  end
-  if session ~= nil then
-    subscribe_session_channel(session, factory, Protocol.CHANNELS.LEADERBOARD, function(message)
-      panel:apply_message(message)
-    end)
-  end
-  return panel
-end
-
----@param session ClientBootstrapSession?
----@param panel ClientRevivePanel
----@param send fun(input: ClientInput, key: string): boolean, string?, table?
----@param begin fun(panel: ClientRevivePanel, key: string, request_id: string): boolean
----@param key string
-local function submit_revive(session, panel, send, begin, key)
-  if session == nil or active_session ~= session or session.input == nil or session.revive_sending then return end
-  session.revive_sending = true
-  local called, sent, _, message = pcall(send, session.input, key)
-  session.revive_sending = false
-  if called and sent and active_session == session and message ~= nil and message.request_id ~= nil then
-    begin(panel, key, message.request_id)
-  end
-  flush_control(session)
-  if not called then error(sent, 0) end
-end
-
-local function create_revive_panel(session, factory, scope)
-  ---@type ClientRevivePanel?
-  local panel
-  local created = UiKit.RevivePanel.new(factory, {
-    on_revive = function(mode)
-      if panel ~= nil then submit_revive(session, panel, Input.choose_revive, panel.begin_revive, mode) end
-    end,
-    on_purchase = function(product)
-      if panel ~= nil then submit_revive(session, panel, Input.purchase_request, panel.begin_purchase, product) end
-    end,
-  })
-  panel = created
-  created:Init()
-  if scope == nil and session ~= nil then
-    subscribe_session_channel(session, factory, Protocol.CHANNELS.REVIVE, function(message)
-      created:apply_receipt(message)
-    end)
-  end
-  return created
-end
-
-local function create_panel(parent, create)
-  local session = active_session
-  local factory, err = resolve_ui_factory(parent, session)
-  if factory == nil then return nil, err end
-  factory._dedicated_panel = true
-  local ok, result = pcall(function()
-    local panel = create(session, factory)
-    if panel.dispose ~= nil then retain(factory._cleanups, panel.dispose, panel) end
-    if session ~= nil and active_session == session then retain(session.cleanups, EuiUiFactory.dispose, factory) end
-    if session == nil or active_session == session then
-      layout_and_sync_panel(panel, session, factory._layout.width, factory._layout.height)
-      if next(factory._failed_slots) ~= nil or (panel._projection_clean ~= nil and not panel:_projection_clean()) then
-        error("panel_sync_failed", 0)
-      end
-    end
-    return panel
-  end)
-  if not ok then
-    factory:dispose()
-    if session ~= nil and active_session ~= session then return nil, "panel_disposed" end
-    return nil, tostring(result)
-  end
-  if session ~= nil and active_session == session and not factory._disposed then flush_control(session) end
-  if factory._disposed or (session ~= nil and active_session ~= session) then
-    factory:dispose()
-    return nil, "panel_disposed"
-  end
-  return result
-end
-
-for name, create in pairs({
-  create_hud = create_hud,
-  create_color_panel = create_color_panel,
-  create_leaderboard_panel = create_leaderboard_panel,
-  create_revive_panel = create_revive_panel,
-}) do
+for name, create in pairs(PANEL_CREATORS) do
   Bootstrap[name] = function(parent)
-    return create_panel(parent, create)
+    local s = active_session
+    local fac, err = make_ui_factory(parent, s)
+    if fac == nil then return nil, err end
+    fac._dedicated_panel = true
+    local ok, res = pcall(function()
+      ---@type table?
+      local p = create(s, fac)
+      assert(p)
+      p:Init()
+      if name == "create_leaderboard_panel" and s ~= nil then p:set_visible(false) end
+      if p.dispose ~= nil then retain(fac._cleanups, p.dispose, p) end
+      if s ~= nil and active_session == s then retain(s.cleanups, EuiUiFactory.dispose, fac) end
+      if s == nil or active_session == s then
+        local w, h = fac._layout.width, fac._layout.height
+        if valid_resolution(w) and valid_resolution(h) and not p:Relayout(w, h) then error("panel_layout_failed", 0) end
+        if s ~= nil and s.arena_view ~= nil then p:Update(s.arena_view:view()) end
+        if p._projection_clean ~= nil and not p:_projection_clean() then error("panel_sync_failed", 0) end
+      end
+      return p
+    end)
+    if ok and s ~= nil and active_session == s and not fac._disposed then flush_control(s) end
+    if not ok or fac._disposed or (s ~= nil and active_session ~= s) then
+      fac:dispose()
+      return nil, (ok or (s ~= nil and active_session ~= s)) and "panel_disposed" or tostring(res)
+    end
+    return res
   end
 end
 
--- 世界占位渲染工厂入口：只有本宿主适配层可以接触 World/Vector3/Color3 等引擎全局。
----@param options { parent: any?, meters_to_units: number? }?
----@return table?, string?
 function Bootstrap.create_visual_factory(options)
-  return WorldRenderFactory.new(options)
+  local world = resolve_world(false)
+  if world == nil or type(world.CreateUnit) ~= "function" or Vector3 == nil or Color3 == nil then
+    return nil, "visual_unavailable"
+  end
+  local o = type(options) == "table" and options or {}
+  local m2u = (type(o.meters_to_units) == "number" and o.meters_to_units > 0) and o.meters_to_units or M2U
+  return { _parent = o.parent, _world = world, _meters_to_units = m2u, create = create_render_handle }
 end
 
--- 挂接战场视图渲染工厂：可注入离线假工厂，缺省由宿主适配工厂创建 RenderUnit。
----@param options table?
----@return boolean?, string?
-local function attach_visual_factory(session, options)
-  if session == nil or session.arena_view == nil then return nil, "not_initialized" end
-  if session.visual_attached and options == nil then return true end
-  local factory, err
-  if type(options) == "table" and type(options.create) == "function" then
-    factory = options
-  elseif type(options) == "table" and options.factory ~= nil then
-    factory = options.factory
+local function attach_visual(s, opts, do_retain)
+  if s == nil or s.arena_view == nil then return nil, "not_initialized" end
+  if s.visual_attached and opts == nil then return true end
+  local fac, err
+  if type(opts) == "table" and (type(opts.create) == "function" or opts.factory ~= nil) then
+    fac = type(opts.create) == "function" and opts or opts.factory
   else
-    factory, err = Bootstrap.create_visual_factory(options)
+    fac, err = Bootstrap.create_visual_factory(opts)
   end
-  if factory == nil then return nil, err or "visual_unavailable" end
-  if type(factory) ~= "table" or type(factory.create) ~= "function" then return nil, "invalid_visual_factory" end
-  local attached, attach_error = session.arena_view:attach_factory(factory)
-  if not attached then return nil, attach_error end
+  if fac == nil then return nil, err or "visual_unavailable" end
+  if type(fac) ~= "table" or type(fac.create) ~= "function" then return nil, "invalid_visual_factory" end
+  local attached, aerr = s.arena_view:attach_factory(fac)
+  if not attached then return nil, aerr end
+  if do_retain and not s.visual_attached then
+    retain(s.cleanups, dispose_arena_view, s.arena_view)
+    s.visual_attached = true
+  end
   return true
 end
 
-function Bootstrap.attach_visual_factory(options)
-  local session = active_session
-  local attached, err = attach_visual_factory(session, options)
-  if attached and session ~= nil and not session.visual_attached then
-    retain(session.cleanups, dispose_arena_view, session.arena_view)
-    session.visual_attached = true
+function Bootstrap.attach_visual_factory(options) return attach_visual(active_session, options, true) end
+
+local function relayout_slot(s, slot, frame, w, h)
+  if not valid_resolution(w) or not valid_resolution(h) or (slot.lw == w and slot.lh == h) then return end
+  if not slot.control then
+    slot.res:Relayout(w, h)
+    slot.lw, slot.lh = w, h
+    return
   end
-  return attached, err
+  if w ~= frame._w or h ~= frame._h then
+    if not UiKit.Layout.compute_into(w, h, frame) then return end
+    frame._w, frame._h = w, h
+  end
+  local r = frame[slot.key]
+  if slot.knob ~= nil then
+    slot.res.Position, slot.res.Size = Vector2.New(r.x, h - r.y - r.h), Vector2.New(r.w, r.h)
+    slot.knob.Size, s.joystick_size = Vector2.New(r.w * 0.36, r.h * 0.36), r.w
+    set_knob(slot.knob, r.w, 0, 0)
+  else
+    slot.fac:set_layout_size(w, h)
+    slot.res:set_position(r.x, r.y)
+    slot.res:set_size(r.w, r.h)
+  end
+  slot.lw, slot.lh = w, h
 end
 
----@class ClientUiSlot
----@field key string
----@field create function
----@field control boolean?
----@field relayout (fun(width: number, height: number))?
+install_auto_mount = function(builder, s)
+  -- 保留极简 Dock 托管动态槽位：冷启动延迟补挂发生在 Init 之后，必须经 Dock 创建未封存子 scope。
+  local dock, frame, PC = builder:call(Spoke.Dock.new("client_slots")), UiKit.Layout.new_frame(), PANEL_CREATORS
+  ---@type table[]
+  local slots = {
+    { key = "leaderboard_panel", create = PC.create_leaderboard_panel }, { key = "hud_panel", create = PC.create_hud },
+    { key = "color_panel", create = PC.create_color_panel }, { key = "revive_panel", create = PC.create_revive_panel },
+    { key = "joystick", create = create_joystick, control = true },
+    { key = "skill_button", create = function(_, f) return create_hud_button(s, f, true) end, control = true },
+    { key = "leaderboard_toggle", create = function(_, f) return create_hud_button(s, f, false) end, control = true },
+  }
+  if Kernel.DevConfig.GM_ENABLED == true then slots[#slots + 1] = { key = "gm_panel", create = create_gm_panel } end
 
-local CLIENT_UI_SLOTS = {
-  { key = "leaderboard_panel", create = create_leaderboard_panel },
-  { key = "hud_panel", create = create_hud },
-  { key = "color_panel", create = create_color_panel },
-  { key = "revive_panel", create = create_revive_panel },
-  { key = "joystick", create = create_joystick, control = true },
-  { key = "skill_button", create = create_skill_button, control = true },
-  { key = "leaderboard_toggle", create = create_leaderboard_toggle, control = true },
-}
-
----@param builder ClientPanelScope
----@param session ClientBootstrapSession
-install_auto_mount = function(builder, session)
-  local dock = builder:call(Spoke.Dock.new("client_slots"))
-  ---@type ClientUiSlot[]
-  local slots = {}
-  for index, slot in ipairs(CLIENT_UI_SLOTS) do
-    slots[index] = { key = slot.key, create = slot.create, control = slot.control }
-  end
-  if dev_gm_enabled() then
-    slots[#slots + 1] = { key = "gm_panel", create = create_gm_panel }
-  end
-
-  local width_state, height_state = session.screen_width, session.screen_height
-  local frame = UiKit.Layout.new_frame()
-  local frame_width, frame_height = 0, 0
-  local function layout_control(slot, resource, knob, factory, width, height)
-    if width ~= frame_width or height ~= frame_height then
-      if not UiKit.Layout.compute_into(width, height, frame) then return end
-      frame_width, frame_height = width, height
-    end
-    local rect = slot.key == "joystick" and frame.joystick
-      or (slot.key == "skill_button" and frame.skill_button or frame.leaderboard_toggle)
-    if knob ~= nil then
-      resource.Position = Vector2.New(rect.x, height - rect.y - rect.h)
-      resource.Size = Vector2.New(rect.w, rect.h)
-      knob.Size = Vector2.New(rect.w * 0.36, rect.h * 0.36)
-      set_knob_offset(knob, rect.w, 0, 0)
-      session.joystick_size = rect.w
-    else
-      factory:set_layout_size(width, height)
-      resource:set_position(rect.x, rect.y)
-      resource:set_size(rect.w, rect.h)
-    end
-  end
-
-  local function mount_ui(slot, parent, scope)
-    local width, height = width_state:now(), height_state:now()
-    local factory = scope:use(new_ui_factory(assert(resolve_ui_world(), "ui_unavailable"), parent, width, height, session))
-    factory._slot_key = slot.key
-    factory._dedicated_panel = true
-    local resource, knob = slot.create(session, factory, scope)
-    assert(resource, knob or "ui_slot_unavailable")
-    if not slot.control then
-      retain(factory._cleanups, resource.dispose, resource)
-      resource:attach_spoke(scope)
-      if slot.key == "gm_panel" then resource:set_mode(false, false) else resource:set_visible(false) end
-    end
-    local layout_width, layout_height = 0, 0
-    local function relayout(next_width, next_height)
-      if next_width == layout_width and next_height == layout_height then return end
-      if slot.control then
-        layout_control(slot, resource, knob, factory, next_width, next_height)
-      else
-        resource:Relayout(next_width, next_height)
-      end
-      layout_width, layout_height = next_width, next_height
-    end
-    if valid_resolution(width) and valid_resolution(height) then relayout(width, height) end
-    if knob ~= nil then
-      session.joystick_factory = factory
-      session.joystick_visible = false
-      session.joystick_knob = knob
-      session.joystick_size = session.joystick_size or UiKit.Layout.JOYSTICK_MIN_SIZE
-    end
-    if slot.key == "skill_button" then session.skill_button_skill = nil end
-    session[slot.key] = resource
-    slot.relayout = relayout
-  end
-
-  builder:call(Spoke.Effect.new("client_resolution", function(effect)
-    local width, height = effect:d(width_state), effect:d(height_state)
-    if valid_resolution(width) and valid_resolution(height) then
-      for _, slot in ipairs(slots) do
-        if slot.relayout ~= nil then
-          local ok, err = pcall(slot.relayout, width, height)
-          if not ok then print("client relayout " .. slot.key .. ": " .. tostring(err)) end
-        end
-      end
-    end
-  end))
-
-  local Slot = Spoke.Epoch.extend("ClientSlot", { init = function(slot, scope)
-    slot.mount(scope)
-  end })
-  local function try_mount(key, mount)
-    local child = Slot.new()
-    child.mount = mount
-    local ok, err = pcall(dock.call, dock, key, child)
+  local function try_mount(key, fn)
+    local ok, err = pcall(dock.call, dock, key, Spoke.LambdaEpoch.new(fn))
     if not ok then
       dock:drop(key)
       print("client mount " .. key .. ": " .. tostring(err))
@@ -2430,47 +1345,76 @@ install_auto_mount = function(builder, session)
     return ok
   end
 
-  local pending = Spoke.State.new(true)
-  builder:call(Spoke.Phase.new("client_mount", pending, function(phase)
-    local elapsed, visual_retry_at = 0.0, 0.0
-    local remaining = #slots
-    local next_ui_attempt = 0.0
-    session.poll_mount = function(delta_seconds)
-      elapsed = elapsed + delta_seconds
-      if not session.visual_attached and elapsed >= visual_retry_at then
-        local factory = Bootstrap.create_visual_factory()
-        if factory ~= nil and not try_mount("world_renderer", function(scope)
-          local arena_view = assert(session.arena_view)
-          local attached, err = attach_visual_factory(session, factory)
-          assert(attached, err)
-          scope:on_cleanup(function() dispose_arena_view(arena_view) end)
-          session.visual_attached = true
-        end) then
-          visual_retry_at = elapsed + UI_MOUNT_RETRY_INTERVAL_S
-        end
+  local function mount_ui(slot, parent, scope)
+    local fac = assert(make_ui_factory(parent, s, s))
+    scope:use(fac)
+    fac._slot_key, fac._dedicated_panel = slot.key, true
+    local res, knob = slot.create(s, fac, scope)
+    assert(res, knob or "ui_slot_unavailable")
+    if not slot.control then
+      res:Init()
+      retain(fac._cleanups, res.dispose, res)
+      res:attach_spoke(scope)
+      if slot.key == "gm_panel" then
+        res:set_mode(false, false)
+      else
+        res:set_visible(false)
       end
-      if remaining > 0 and elapsed >= next_ui_attempt then
-        local parent = resolve_ui_root()
-        if parent ~= nil then
-          if remaining == #slots then
-            pcall(disable_unused_core_gui)
-          end
-          pcall(refresh_resolution, session)
-          next_ui_attempt = elapsed + UI_MOUNT_RETRY_INTERVAL_S
-          for _, slot in ipairs(slots) do
-            if slot.relayout == nil and try_mount(slot.key, function(scope)
-              mount_ui(slot, parent, scope)
-            end) then remaining = remaining - 1 end
-          end
-          Spoke.batch(write_panel_states, session, assert(session.arena_view):view())
-          session.slots_revision:set(session.slots_revision:now() + 1)
-        end
-      end
-      if remaining == 0 and session.visual_attached then pending:set(false) end
     end
-    phase:on_cleanup(function() session.poll_mount = nil end)
-    session.poll_mount(0)
-  end))
+    slot.res, slot.knob, slot.fac, s[slot.key] = res, knob, fac, res
+    relayout_slot(s, slot, frame, s.screen_w, s.screen_h)
+    if knob ~= nil then
+      s.js_vis, s.js_vis_ok, s.js_touch_ok, s.joystick_knob = false, true, true, knob
+      s.joystick_size = s.joystick_size or UiKit.Layout.JOYSTICK_MIN_SIZE
+    end
+  end
+
+  s.relayout_slots = function()
+    for _, slot in ipairs(slots) do
+      if slot.res ~= nil then
+        local ok, err = pcall(relayout_slot, s, slot, frame, s.screen_w, s.screen_h)
+        if not ok then print("client relayout " .. slot.key .. ": " .. tostring(err)) end
+      end
+    end
+  end
+  local elapsed, visual_at, ui_at, remaining = 0.0, 0.0, 0.0, #slots
+
+  s.poll_mount = function(dt, is_boot)
+    elapsed = elapsed + dt
+    if not s.visual_attached and elapsed >= visual_at then
+      local fac = Bootstrap.create_visual_factory()
+      if fac ~= nil and not try_mount("world_renderer", function(scope)
+        local av = assert(s.arena_view)
+        assert(attach_visual(s, fac))
+        scope:on_cleanup(function() dispose_arena_view(av) end)
+        s.visual_attached = true
+      end) then visual_at = elapsed + MOUNT_RETRY_S end
+    end
+    if remaining > 0 and elapsed >= ui_at then
+      local parent = resolve_ui_root()
+      if parent ~= nil then
+        local sg, cgt = remaining == #slots and get_service("StarterGui") or nil, Enums and Enums.CoreGuiType
+        if sg ~= nil and type(sg.SetCoreGuiEnabled) == "function" and cgt then
+          for i = 1, #DISABLED_CORE_GUI do
+            local val = cgt[DISABLED_CORE_GUI[i]]
+            if val ~= nil then pcall(sg.SetCoreGuiEnabled, sg, val, false) end
+          end
+        end
+        pcall(refresh_resolution, s)
+        ui_at = elapsed + MOUNT_RETRY_S
+        for _, slot in ipairs(slots) do
+          if slot.res == nil and try_mount(slot.key, function(scope) mount_ui(slot, parent, scope) end) then
+            remaining = remaining - 1
+          end
+        end
+        Spoke.batch(write_panel_states, s, assert(s.arena_view):view())
+        s.reconcile_dirty = true
+        if not is_boot then s.sync_rev:set(s.sync_rev:now() + 1) end
+      end
+    end
+    if remaining == 0 and s.visual_attached then s.poll_mount = nil end
+  end
+  s.auto_mount_boot = true
 end
 
 return Bootstrap

@@ -1,7 +1,7 @@
 local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
 local seam = require("tools.seam")
-local test_cache = require("tools.test_cache")
+local test_cache = require("tools.test").cache
 
 local REPO = fs.repo_root()
 local SANDBOX = REPO .. "/tmp/test-cache-unit"
@@ -10,11 +10,9 @@ local function seed_core(root)
   for _, rel in ipairs({
     ".busted",
     "tests/native/helper.lua",
-    "tools/exit_code.lua",
     "tools/fast_runner.lua",
     "tools/seam.lua",
     "tools/test.lua",
-    "tools/test_cache.lua",
   }) do
     fs.write_file(root .. "/" .. rel, "-- core: " .. rel .. "\n")
   end
@@ -206,7 +204,8 @@ end)
     fs.write_file(SANDBOX .. "/tests/exec_test.lua", [[
 describe("exec", function()
   it("runs external shell", function()
-    local ok = os.execute("@echo hi > nul")
+    local is_posix = package.config:sub(1, 1) == "/"
+    local ok = os.execute(is_posix and "echo hi > /dev/null" or "@echo hi > nul")
     assert.is_truthy(ok)
   end)
 end)

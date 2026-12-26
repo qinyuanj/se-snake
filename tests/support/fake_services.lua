@@ -1,386 +1,204 @@
--- 离线 SE 持久化与商业化服务替身：模拟 DataStoreService、OrderedDataStore、CommodityService 与 Enums.CurrencyType。
+-- 离线 SE 服务替身：模拟 DataStore、OrderedDataStore、Commodity、Task 与 Players。
 local FakeServices = {}
 
+local function class()
+  local c = {}
+  c.__index = c
+  return c
+end
+
 local function deep_copy(value)
-  if type(value) ~= "table" then
-    return value
-  end
+  if type(value) ~= "table" then return value end
   local copy = {}
-  for key, item in pairs(value) do
-    copy[key] = deep_copy(item)
-  end
+  for key, item in pairs(value) do copy[key] = deep_copy(item) end
   return copy
 end
 
-local Connection = {}
-Connection.__index = Connection
+local Connection, Signal, DataStore = class(), class(), class()
+local DataStoreSvc, CommoditySvc, TaskSvc, PlayersSvc = class(), class(), class(), class()
 
-function Connection:Disconnect()
-  if not self.Connected then
-    return
-  end
-  self.Connected = false
-  self._fn = nil
-end
+function Connection:Disconnect() self.Connected, self._fn = false, nil end
 
-local Signal = {}
-Signal.__index = Signal
-
-function Signal.new()
-  return setmetatable({
-    _connections = {},
-  }, Signal)
-end
+function Signal.new() return setmetatable({ _connections = {} }, Signal) end
 
 function Signal:Connect(fn)
   assert(type(fn) == "function", "Signal:Connect 需要函数")
-  local connection = setmetatable({
-    Connected = true,
-    _fn = fn,
-  }, Connection)
-  self._connections[#self._connections + 1] = connection
-  return connection
+  local conn = setmetatable({ Connected = true, _fn = fn }, Connection)
+  self._connections[#self._connections + 1] = conn
+  return conn
 end
 
 function Signal:Fire(...)
-  local connections = self._connections
-  for i = 1, #connections do
-    local connection = connections[i]
-    if connection.Connected and connection._fn ~= nil then
-      connection._fn(...)
-    end
+  for i = 1, #self._connections do
+    local conn = self._connections[i]
+    if conn.Connected and conn._fn ~= nil then conn._fn(...) end
   end
 end
 
 function Signal:listener_count()
   local count = 0
-  local connections = self._connections
-  for i = 1, #connections do
-    if connections[i].Connected then
-      count = count + 1
-    end
+  for i = 1, #self._connections do
+    if self._connections[i].Connected then count = count + 1 end
   end
   return count
 end
 
-local FakeDataStore = {}
-FakeDataStore.__index = FakeDataStore
+local function consume_failure(store, field, err_msg)
+  if store[field] > 0 then
+    store[field] = store[field] - 1
+    error(err_msg)
+  end
+end
 
-function FakeDataStore.new(name, scope, ordered)
+local function check_ordered_int(store, value)
+  if store.ordered and math.type(value) ~= "integer" then error("ordered_value_must_be_integer") end
+end
+
+function DataStore.new(name, scope, ordered)
   return setmetatable({
-    name = name,
-    scope = scope or "global",
-    ordered = ordered == true,
-    data = {},
-    versions = {},
-    get_failures = 0,
-    set_failures = 0,
-    update_failures = 0,
-    update_failures_after_write = 0,
-    reverse_ties = false,
-    max_page_size = nil,
-    conflict_retries = 0,
-    calls = {},
-    on_call = nil,
-  }, FakeDataStore)
+    name = name, scope = scope or "global", ordered = ordered == true, data = {}, versions = {}, calls = {},
+    get_failures = 0, set_failures = 0, update_failures = 0, update_failures_after_write = 0,
+    reverse_ties = false, conflict_retries = 0,
+  }, DataStore)
 end
 
-function FakeDataStore:_record(op, key, value)
-  self.calls[#self.calls + 1] = {
-    op = op,
-    key = key,
-    value = deep_copy(value),
-  }
-  if self.on_call ~= nil then
-    self.on_call(op, key, value)
-  end
+function DataStore:_record(op, key, value)
+  self.calls[#self.calls + 1] = { op = op, key = key, value = deep_copy(value) }
+  if self.on_call ~= nil then self.on_call(op, key, value) end
 end
 
-function FakeDataStore:GetAsync(key)
+function DataStore:_write_value(key, value)
+  check_ordered_int(self, value)
+  self.data[key], self.versions[key] = deep_copy(value), (self.versions[key] or 0) + 1
+  return self.versions[key]
+end
+
+function DataStore:GetAsync(key)
   self:_record("GetAsync", key, nil)
-  if self.get_failures > 0 then
-    self.get_failures = self.get_failures - 1
-    error("simulated_get_error")
-  end
+  consume_failure(self, "get_failures", "simulated_get_error")
   return deep_copy(self.data[key]), nil
 end
 
-function FakeDataStore:SetAsync(key, value)
+function DataStore:SetAsync(key, value)
   self:_record("SetAsync", key, value)
-  if self.ordered and math.type(value) ~= "integer" then
-    error("ordered_value_must_be_integer")
-  end
-  if self.set_failures > 0 then
-    self.set_failures = self.set_failures - 1
-    error("simulated_set_error")
-  end
-  self.data[key] = deep_copy(value)
-  local version = (self.versions[key] or 0) + 1
-  self.versions[key] = version
-  return tostring(version), nil
+  check_ordered_int(self, value)
+  consume_failure(self, "set_failures", "simulated_set_error")
+  return tostring(self:_write_value(key, value)), nil
 end
 
-function FakeDataStore:UpdateAsync(key, transform_fn)
+function DataStore:UpdateAsync(key, transform_fn)
   self:_record("UpdateAsync", key, nil)
-  if self.update_failures > 0 then
-    self.update_failures = self.update_failures - 1
-    error("simulated_update_error")
-  end
-  local attempts = 1 + self.conflict_retries
+  consume_failure(self, "update_failures", "simulated_update_error")
   local new_value = nil
-  for _ = 1, attempts do
-    new_value = transform_fn(deep_copy(self.data[key]), nil)
-  end
-  if new_value == nil then
-    return nil, nil
-  end
-  if self.ordered and math.type(new_value) ~= "integer" then
-    error("ordered_value_must_be_integer")
-  end
-  self.data[key] = deep_copy(new_value)
-  local version = (self.versions[key] or 0) + 1
-  self.versions[key] = version
-  if self.update_failures_after_write > 0 then
-    self.update_failures_after_write = self.update_failures_after_write - 1
-    error("simulated_timeout_after_write")
-  end
+  for _ = 1, 1 + self.conflict_retries do new_value = transform_fn(deep_copy(self.data[key]), nil) end
+  if new_value == nil then return nil, nil end
+  self:_write_value(key, new_value)
+  consume_failure(self, "update_failures_after_write", "simulated_timeout_after_write")
   return deep_copy(new_value), nil
 end
 
-function FakeDataStore:GetSortedAsync(ascending, page_size, min_value, max_value)
-  self:_record("GetSortedAsync", "", {
-    ascending = ascending,
-    page_size = page_size,
-    min_value = min_value,
-    max_value = max_value,
-  })
+function DataStore:GetSortedAsync(asc, ps, lo, hi)
+  self:_record("GetSortedAsync", "", { ascending = asc, page_size = ps, min_value = lo, max_value = hi })
   local entries = {}
   for key, value in pairs(self.data) do
-    local include = true
-    if min_value ~= nil and value < min_value then
-      include = false
-    end
-    if max_value ~= nil and value > max_value then
-      include = false
-    end
-    if include then
-      entries[#entries + 1] = {
-        Key = key,
-        Scope = self.scope,
-        UpdatedTime = self.versions[key] or 0,
-        Value = value,
-      }
+    if (lo == nil or value >= lo) and (hi == nil or value <= hi) then
+      entries[#entries + 1] = { Key = key, Scope = self.scope, Value = value }
     end
   end
-  table.sort(entries, function(left, right)
-    if left.Value ~= right.Value then
-      if ascending then
-        return left.Value < right.Value
-      end
-      return left.Value > right.Value
+  table.sort(entries, function(a, b)
+    if a.Value ~= b.Value then
+      if asc then return a.Value < b.Value end
+      return a.Value > b.Value
     end
-    if self.reverse_ties then
-      return left.Key > right.Key
-    end
-    return left.Key < right.Key
+    if self.reverse_ties then return a.Key > b.Key end
+    return a.Key < b.Key
   end)
-  local limit = page_size
-  if limit == nil or limit <= 0 then
-    limit = 100
-  end
-  if self.max_page_size ~= nil and limit > self.max_page_size then
-    limit = self.max_page_size
-  end
-  local total = #entries
-  local cursor = 1
-  local function current_page()
+
+  local limit = (ps ~= nil and ps > 0) and ps or 100
+  if self.max_page_size ~= nil and limit > self.max_page_size then limit = self.max_page_size end
+  local total, cursor, pages = #entries, 1, { IsFinished = #entries <= limit }
+
+  function pages.GetCurrentPage()
+    self:_record("GetCurrentPage", "", nil)
     local slice = {}
-    local last_index = math.min(total, cursor + limit - 1)
-    for index = cursor, last_index do
-      slice[#slice + 1] = deep_copy(entries[index])
-    end
+    for i = cursor, math.min(total, cursor + limit - 1) do slice[#slice + 1] = deep_copy(entries[i]) end
     return slice
   end
-  local pages = {}
-  pages.IsFinished = total <= limit
-  pages.GetCurrentPage = function()
-    self:_record("GetCurrentPage", "", nil)
-    return current_page()
-  end
-  pages.AdvanceToNextPageAsync = function()
-    if pages.IsFinished then
-      return false
-    end
-    cursor = cursor + limit
-    pages.IsFinished = cursor + limit - 1 >= total
+
+  function pages.AdvanceToNextPageAsync()
+    if pages.IsFinished then return false end
+    cursor, pages.IsFinished = cursor + limit, cursor + limit * 2 - 1 >= total
     return true
   end
+
   return pages
 end
 
-function FakeServices.new_enums()
-  return {
-    CurrencyType = {
-      GALLERY = 0,
-      GOLD = 1,
-    },
-  }
+local function open_store(bucket, name, scope, ordered)
+  local key = tostring(scope or "global") .. "::" .. tostring(name)
+  if bucket[key] == nil then bucket[key] = DataStore.new(name, scope, ordered) end
+  return bucket[key]
 end
 
-local FakeDataStoreService = {}
-FakeDataStoreService.__index = FakeDataStoreService
+function DataStoreSvc.new() return setmetatable({ stores = {}, ordered_stores = {} }, DataStoreSvc) end
 
-function FakeDataStoreService.new()
+function DataStoreSvc:GetDataStore(name, scope) return open_store(self.stores, name, scope, false) end
+
+function DataStoreSvc:GetOrderedDataStore(name, scope) return open_store(self.ordered_stores, name, scope, true) end
+
+function CommoditySvc.new()
   return setmetatable({
-    stores = {},
-    ordered_stores = {},
-  }, FakeDataStoreService)
+    goods = {}, GoodsPurchaseCompleted = Signal.new(), prompt_calls = {}, auto_complete = false,
+  }, CommoditySvc)
 end
 
-local function store_key(name, scope)
-  return tostring(scope or "global") .. "::" .. tostring(name)
+function CommoditySvc:register_goods(raw_id, info) self.goods[raw_id] = deep_copy(info) end
+
+function CommoditySvc:GetGoodsInfo(goods_id) return deep_copy(self.goods[goods_id]) end
+
+function CommoditySvc:ShowGoodsPurchasePanel(player, raw_goods_id, show_time)
+  self.prompt_calls[#self.prompt_calls + 1] = { player = player, raw_goods_id = raw_goods_id, show_time = show_time }
+  if self.on_prompt ~= nil then self.on_prompt(player, raw_goods_id, show_time) end
+  if self.prompt_error ~= nil then error(self.prompt_error) end
+  if self.auto_complete then self.GoodsPurchaseCompleted:Fire(raw_goods_id, 1, player) end
 end
 
-function FakeDataStoreService:GetDataStore(name, scope)
-  local key = store_key(name, scope)
-  local store = self.stores[key]
-  if store == nil then
-    store = FakeDataStore.new(name, scope, false)
-    self.stores[key] = store
-  end
-  return store
-end
-
-function FakeDataStoreService:GetOrderedDataStore(name, scope)
-  local key = store_key(name, scope)
-  local store = self.ordered_stores[key]
-  if store == nil then
-    store = FakeDataStore.new(name, scope, true)
-    self.ordered_stores[key] = store
-  end
-  return store
-end
-
-local FakeCommodityService = {}
-FakeCommodityService.__index = FakeCommodityService
-
-function FakeCommodityService.new()
-  return setmetatable({
-    goods = {},
-    GoodsPurchaseCompleted = Signal.new(),
-    prompt_calls = {},
-    prompt_error = nil,
-    get_goods_error = nil,
-    auto_complete = false,
-    on_prompt = nil,
-  }, FakeCommodityService)
-end
-
-function FakeCommodityService:register_goods(raw_id, info)
-  self.goods[raw_id] = deep_copy(info)
-end
-
-function FakeCommodityService:GetGoods()
-  if self.get_goods_error ~= nil then
-    error(self.get_goods_error)
-  end
-  return deep_copy(self.goods)
-end
-
-function FakeCommodityService:GetGoodsInfo(goods_id)
-  if self.get_goods_error ~= nil then
-    error(self.get_goods_error)
-  end
-  return deep_copy(self.goods[goods_id])
-end
-
-function FakeCommodityService:ShowGoodsPurchasePanel(player, raw_goods_id, show_time)
-  self.prompt_calls[#self.prompt_calls + 1] = {
-    player = player,
-    raw_goods_id = raw_goods_id,
-    show_time = show_time,
-  }
-  if self.on_prompt ~= nil then
-    self.on_prompt(player, raw_goods_id, show_time)
-  end
-  if self.prompt_error ~= nil then
-    error(self.prompt_error)
-  end
-  if self.auto_complete then
-    self.GoodsPurchaseCompleted:Fire(raw_goods_id, 1, player)
-  end
-end
-
-function FakeCommodityService:complete_purchase(raw_goods_id, goods_num, player)
-  self.GoodsPurchaseCompleted:Fire(raw_goods_id, goods_num or 1, player)
-end
-
-local FakeTaskService = {}
-FakeTaskService.__index = FakeTaskService
-
-function FakeTaskService.new()
-  return setmetatable({
-    depth = 0,
-    spawn_calls = 0,
-  }, FakeTaskService)
-end
+function CommoditySvc:complete_purchase(id, n, p) self.GoodsPurchaseCompleted:Fire(id, n or 1, p) end
 
 -- 离线 Task 替身同步立即执行，并记录当前调用是否处于 Task:Spawn 协程上下文内。
-function FakeTaskService:Spawn(fn)
+function TaskSvc.new() return setmetatable({ depth = 0, spawn_calls = 0 }, TaskSvc) end
+
+function TaskSvc:Spawn(fn)
   assert(type(fn) == "function", "Task:Spawn 需要函数")
-  self.spawn_calls = self.spawn_calls + 1
-  self.depth = self.depth + 1
+  self.spawn_calls, self.depth = self.spawn_calls + 1, self.depth + 1
   local ok, err = pcall(fn)
   self.depth = self.depth - 1
-  if not ok then
-    error(err, 2)
-  end
+  if not ok then error(err, 2) end
   return true
 end
 
-local FakePlayersService = {}
-FakePlayersService.__index = FakePlayersService
-
-function FakePlayersService.new()
-  local service = setmetatable({
-    PlayerAdded = Signal.new(),
-    PlayerRemoving = Signal.new(),
-    LocalPlayer = nil,
-    _players = {},
-  }, FakePlayersService)
-  return service
+function PlayersSvc.new()
+  return setmetatable({ PlayerAdded = Signal.new(), PlayerRemoving = Signal.new(), _players = {} }, PlayersSvc)
 end
 
-function FakePlayersService:GetPlayers()
+function PlayersSvc:GetPlayers()
   local list = {}
-  for i = 1, #self._players do
-    list[i] = self._players[i]
-  end
+  for i = 1, #self._players do list[i] = self._players[i] end
   return list
 end
 
-function FakePlayersService:GetPlayerByUserId(user_id)
-  for i = 1, #self._players do
-    local player = self._players[i]
-    if tostring(player.UserId) == tostring(user_id) then
-      return player
-    end
-  end
-  return nil
-end
-
-function FakePlayersService:add_online(player)
+function PlayersSvc:add_online(player)
   self._players[#self._players + 1] = player
   return player
 end
 
-function FakePlayersService:add_player(player)
+function PlayersSvc:add_player(player)
   self:add_online(player)
   self.PlayerAdded:Fire(player)
   return player
 end
 
-function FakePlayersService:remove_player(player)
+function PlayersSvc:remove_player(player)
   for i = 1, #self._players do
     if self._players[i] == player then
       table.remove(self._players, i)
@@ -390,11 +208,10 @@ function FakePlayersService:remove_player(player)
   self.PlayerRemoving:Fire(player)
 end
 
-FakeServices.Signal = Signal
-FakeServices.DataStore = FakeDataStore
-FakeServices.DataStoreService = FakeDataStoreService
-FakeServices.CommodityService = FakeCommodityService
-FakeServices.TaskService = FakeTaskService
-FakeServices.PlayersService = FakePlayersService
+function FakeServices.new_enums() return { CurrencyType = { GALLERY = 0, GOLD = 1 } } end
+
+FakeServices.Signal, FakeServices.DataStore = Signal, DataStore
+FakeServices.DataStoreService, FakeServices.CommodityService = DataStoreSvc, CommoditySvc
+FakeServices.TaskService, FakeServices.PlayersService = TaskSvc, PlayersSvc
 
 return FakeServices

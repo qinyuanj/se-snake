@@ -3,7 +3,7 @@ local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
 local seam = require("tools.seam")
 local test = require("tools.test")
-local test_weights = require("tools.test_weights")
+local test_weights = test.WEIGHTS
 
 local REPO = fs.repo_root()
 -- 进程级唯一沙箱标签：避免嵌套测试进程或并行分片同时运行时互相清理沙箱目录。
@@ -24,6 +24,7 @@ local function ensure_async_probes()
     .. "local fs = require('tests.support.fs_fixture')\n"
     .. "local interpreter = require('tests.support.interpreter')\n"
     .. "local seam = require('tools.seam')\n"
+    .. "local child_meter = require('tests.support.measure_child')\n"
     .. "local REPO = " .. string.format("%q", REPO) .. "\n"
 
   -- 1. multi_lane 子驱动
@@ -135,7 +136,7 @@ fs.write_file(]] .. string.format("%q", ml_out) .. [[, json.encode(res))
     "seam.sleep(550)",
   }, "\n") .. "\n")
   fs.write_file(sl_driver, wrap_header .. [[
-local m = assert(seam.measure_child({
+local m = assert(child_meter.measure_child({
   argv = { interpreter.path(), ]] .. string.format("%q", sl_probe) .. [[ },
   sample_ms = 350,
   ready_file = ]] .. string.format("%q", sl_ready) .. [[,
@@ -249,7 +250,7 @@ return {
     "os.exit(0)",
   }, "\n") .. "\n")
   fs.write_file(to_driver, wrap_header .. [[
-local m = assert(seam.measure_child({
+local m = assert(child_meter.measure_child({
   argv = { interpreter.path(), ]] .. string.format("%q", to_entry) .. [[ },
   sample_ms = 600,
   ready_file = ]] .. string.format("%q", to_ready) .. [[,
@@ -263,13 +264,24 @@ local log_dir = out:match("日志目录 ([^%s\r\n]+)")
 local log_dir_exists = (log_dir ~= nil) and seam.is_dir(log_dir) or false
 local out_log_exists = (log_dir ~= nil) and seam.exists(log_dir .. "/out.log") or false
 local pid = log_dir and tonumber((seam.read_file(log_dir .. "/pid.txt") or ""):match("%d+")) or nil
+local is_posix = package.config:sub(1, 1) == "/"
 local alive_code, alive_has_pid, alive_out = nil, nil, ""
 if pid and pid > 0 then
   for attempt = 1, 7 do
-    alive_code, alive_out = seam.capture({
-      argv = { "tasklist", "/FI", "PID eq " .. tostring(pid), "/NH" },
-      cwd = REPO, tmp_dir = ]] .. string.format("%q", to_dir) .. [[,
-    })
+    if is_posix then
+      alive_code, alive_out = seam.capture({
+        argv = {
+          "sh", "-c",
+          "st=$(ps -p " .. tostring(pid) .. " -o stat= 2>/dev/null); case \"$st\" in ''|Z*) ;; *) echo " .. tostring(pid) .. " ;; esac",
+        },
+        cwd = REPO, tmp_dir = ]] .. string.format("%q", to_dir) .. [[,
+      })
+    else
+      alive_code, alive_out = seam.capture({
+        argv = { "tasklist", "/FI", "PID eq " .. tostring(pid), "/NH" },
+        cwd = REPO, tmp_dir = ]] .. string.format("%q", to_dir) .. [[,
+      })
+    end
     alive_has_pid = (alive_out or ""):find(tostring(pid), 1, true) ~= nil
     if alive_code ~= 0 or not alive_has_pid or attempt == 7 then break end
     seam.sleep(50)
@@ -452,10 +464,10 @@ describe("tools.test 历史耗时权重基线与本地分桶", function()
   it("基线模块加载结果损坏时静默回退字节数估算且不报错", function()
     local f = "tests/baseline_corrupt_probe_test.lua"
     fs.write_file(SANDBOX .. "/" .. f, string.rep("z", 500))
-    local saved = package.loaded["tools.test_weights"]
-    package.loaded["tools.test_weights"] = "损坏的基线"
+    local saved = test.WEIGHTS
+    test.WEIGHTS = "损坏的基线"
     local ok, res = pcall(test.shard_files, SANDBOX, { f }, 1, nil)
-    package.loaded["tools.test_weights"] = saved
+    test.WEIGHTS = saved
     assert.is_true(ok)
     assert.are.equal(5, res[1].weight)
   end)

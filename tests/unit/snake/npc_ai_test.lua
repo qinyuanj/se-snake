@@ -1,1740 +1,651 @@
+-- server.arena 公开门面：NPC AI 四面边界回场、漫游、目标选择、拾取即用与攻击技能几何边界。
 local Core = require("server.arena.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local FakeRng = require("tests.support.fake_rng")
+local H = require("tests.support.arena_test_helpers")
 
-local Config = Kernel.Config
-local TICK_RATE = Config.TICK_RATE
-local FIXED_SEED = 20261220
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SAFE_MIN_X_M = -HALF_WIDTH_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MAX_X_M = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MIN_Y_M = -HALF_HEIGHT_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MAX_Y_M = HALF_HEIGHT_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local NATURAL_MIN_X_M = -HALF_WIDTH_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MAX_X_M = HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MAX_Y_M = HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local BASE_STEP_M = Config.MOVEMENT.BASE_SPEED_MPS / TICK_RATE
-local FOOD1_ROLL = 1
+local Config, EV, SK = Kernel.Config, Protocol.EVENT_TYPES, Protocol.SKILLS
+local TICK_RATE, FIXED_SEED, BASE_STEP_M = Config.TICK_RATE, 20261220, H.BASE_STEP_M
+local HALF_W, HALF_H, FOOD1_ROLL = Config.ARENA.WIDTH_M / 2, Config.ARENA.HEIGHT_M / 2, H.FOOD1_ROLL
+local SAFE_MIN_X, SAFE_MAX_X = -HALF_W + Config.SPAWN.BOUNDARY_MARGIN_M, HALF_W - Config.SPAWN.BOUNDARY_MARGIN_M
+local SAFE_MIN_Y, SAFE_MAX_Y = -HALF_H + Config.SPAWN.BOUNDARY_MARGIN_M, HALF_H - Config.SPAWN.BOUNDARY_MARGIN_M
+local dist, find_p = H.distance_between, H.find_pickup
 
-local function unit_for_heading(heading_rad)
-  heading_rad = math.atan(math.sin(heading_rad), math.cos(heading_rad))
-  return (heading_rad + math.pi) / (math.pi * 2)
+local function aim_err(s, tx, ty)
+  return math.abs(H.normalize_angle(math.atan(ty - s.y_m, tx - s.x_m) - s.heading_rad))
 end
 
-local function unit_for_range(value_m, min_m, max_m)
-  return (value_m - min_m) / (max_m - min_m)
+local function snk(sim, id)
+  return assert(H.find_snake_by_id(sim:snapshot(), id))
 end
 
-local function unit_for_spawn_x(x_m)
-  return unit_for_range(x_m, SAFE_MIN_X_M, SAFE_MAX_X_M)
+local function psnk(sim, acc)
+  return snk(sim, assert(sim:snapshot(acc).local_player).entity_id)
 end
 
-local function unit_for_spawn_y(y_m)
-  return unit_for_range(y_m, SAFE_MIN_Y_M, SAFE_MAX_Y_M)
+local function step_evs(sim, tick)
+  assert.are.equal(tick, sim:step())
+  return sim:drain_events()
 end
 
-local function unit_for_natural_x(x_m)
-  return unit_for_range(x_m, NATURAL_MIN_X_M, NATURAL_MAX_X_M)
-end
-
-local function unit_for_natural_y(y_m)
-  return unit_for_range(y_m, NATURAL_MIN_Y_M, NATURAL_MAX_Y_M)
-end
-
-local function new_script_rng()
-  local rng = {
-    floats = {},
-    ints = {},
-    float_default = 0.005,
-    int_default = FOOD1_ROLL,
-  }
-  function rng:push_float(value)
-    self.floats[#self.floats + 1] = value
-  end
-  function rng:push_int(value)
-    self.ints[#self.ints + 1] = value
-  end
-  function rng:range_int(_min_value, _max_value)
-    if #self.ints > 0 then
-      return table.remove(self.ints, 1)
-    end
-    return self.int_default
-  end
-  function rng:range_float(min_value, max_value)
-    local unit = self.float_default
-    if #self.floats > 0 then
-      unit = table.remove(self.floats, 1)
-    end
-    return min_value + (max_value - min_value) * unit
-  end
-  return rng
-end
-
-local function enter_message(seq, request_id)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
-    request_id = request_id,
-  })
-end
-
-local function select_color_message(seq, request_id, color_index)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
-    request_id = request_id,
-    color_index = color_index,
-  })
-end
-
-local function spawn_player_at(sim, rng, account_id, tick, x_m, y_m, heading_rad)
-  rng:push_float(unit_for_heading(heading_rad))
-  rng:push_float(unit_for_spawn_x(x_m))
-  rng:push_float(unit_for_spawn_y(y_m))
-  assert.is_true(sim:submit(
-    account_id,
-    enter_message(1, account_id .. ":enter"),
-    tick
-  ))
-  assert.is_true(sim:submit(
-    account_id,
-    select_color_message(2, account_id .. ":color", 1),
-    tick
-  ))
-end
-
-local function step_to(sim, target_tick)
-  local tick = sim:snapshot().tick
-  while tick < target_tick do
-    tick = sim:step()
-  end
-  return tick
-end
-
-local function find_snake(snapshot, entity_id)
-  for i = 1, #snapshot.snakes do
-    local snake = snapshot.snakes[i]
-    if snake.entity_id == entity_id then
-      return snake
-    end
-  end
-  return nil
-end
-
-local function find_pickup(snapshot, entity_id)
-  for i = 1, #snapshot.pickups do
-    local pickup = snapshot.pickups[i]
-    if pickup.entity_id == entity_id then
-      return pickup
-    end
-  end
-  return nil
-end
-
-local function boundary_distance(snake)
-  return math.min(
-    snake.x_m + HALF_WIDTH_M,
-    HALF_WIDTH_M - snake.x_m,
-    snake.y_m + HALF_HEIGHT_M,
-    HALF_HEIGHT_M - snake.y_m
-  )
-end
-
-local function clearance_from_snakes(snapshot, snake)
-  local min_sq = math.huge
-  for i = 1, #snapshot.snakes do
-    local other = snapshot.snakes[i]
-    if other.entity_id ~= snake.entity_id then
-      local dx_m = other.x_m - snake.x_m
-      local dy_m = other.y_m - snake.y_m
-      local dist_sq = dx_m * dx_m + dy_m * dy_m
-      if dist_sq < min_sq then
-        min_sq = dist_sq
-      end
-      for j = 1, #other.segments do
-        local segment = other.segments[j]
-        local sx_m = segment.x_m - snake.x_m
-        local sy_m = segment.y_m - snake.y_m
-        local segment_sq = sx_m * sx_m + sy_m * sy_m
-        if segment_sq < min_sq then
-          min_sq = segment_sq
-        end
-      end
-    end
-  end
-  return math.sqrt(min_sq)
-end
-
-local function find_isolated_npc(snapshot, min_clearance_m, min_boundary_m)
-  local best = nil
-  local best_clearance = -1
-  for i = 1, #snapshot.snakes do
-    local snake = snapshot.snakes[i]
-    if snake.kind == Protocol.ENTITY_KINDS.NPC
-      and boundary_distance(snake) >= min_boundary_m
-    then
-      local clearance = clearance_from_snakes(snapshot, snake)
-      if clearance >= min_clearance_m
-        and (clearance > best_clearance
-          or (clearance == best_clearance
-            and (best == nil or snake.entity_id < best.entity_id)))
-      then
-        best = snake
-        best_clearance = clearance
-      end
-    end
-  end
-  return best, best_clearance
-end
-
-local function spawn_observer(sim, rng)
-  spawn_player_at(sim, rng, "observer", 1, -89, -89, 0)
-  assert.are.equal(1, sim:step())
+local function goto_tick(sim, tick)
+  H.step_to(sim, tick)
   sim:drain_events()
 end
 
-local function collect_events_of_type(events, event_type)
-  local matched = {}
-  for i = 1, #events do
-    if events[i].event_type == event_type then
-      matched[#matched + 1] = events[i]
+local function find_match(list, pat)
+  for _, row in ipairs(list) do
+    local ok = true
+    for k, v in pairs(pat) do
+      if row[k] ~= v then
+        ok = false
+        break
+      end
     end
+    if ok then return row end
   end
-  return matched
-end
-
-local function nearest_outward_normal(snake)
-  local right_m = HALF_WIDTH_M - snake.x_m
-  local left_m = snake.x_m + HALF_WIDTH_M
-  local top_m = HALF_HEIGHT_M - snake.y_m
-  local bottom_m = snake.y_m + HALF_HEIGHT_M
-  local nearest_m = math.min(right_m, left_m, top_m, bottom_m)
-  if nearest_m == right_m then
-    return 1, 0, nearest_m
-  elseif nearest_m == left_m then
-    return -1, 0, nearest_m
-  elseif nearest_m == top_m then
-    return 0, 1, nearest_m
-  end
-  return 0, -1, nearest_m
-end
-
-local function angle_delta(a, b)
-  local delta = (b - a) % (math.pi * 2)
-  if delta > math.pi then
-    delta = delta - math.pi * 2
-  end
-  return delta
-end
-
-local function direction_angle(from_x_m, from_y_m, to_x_m, to_y_m)
-  return math.atan(to_y_m - from_y_m, to_x_m - from_x_m)
+  return nil
 end
 
 local function is_decision_tick(tick)
-  local current = 1
-  local phase = 0
-  while current < tick do
-    current = current + (phase == 0 and 8 or 7)
-    phase = (phase + 1) % 2
-  end
-  return current == tick
+  local cur, phase = 1, 0
+  while cur < tick do cur, phase = cur + (phase == 0 and 8 or 7), (phase + 1) % 2 end
+  return cur == tick
 end
 
-local function point_clearance(snapshot, x_m, y_m)
-  local min_sq = math.huge
-  for i = 1, #snapshot.snakes do
-    local snake = snapshot.snakes[i]
-    local dx_m = snake.x_m - x_m
-    local dy_m = snake.y_m - y_m
-    local dist_sq = dx_m * dx_m + dy_m * dy_m
-    if dist_sq < min_sq then
-      min_sq = dist_sq
+local function spawn_player_at(sim, rng, acc, tick, x_m, y_m, heading_rad)
+  rng:push_float(H.unit_for_heading(math.atan(math.sin(heading_rad), math.cos(heading_rad))))
+  rng:push_float(H.unit_for_spawn_x(x_m))
+  rng:push_float(H.unit_for_spawn_y(y_m))
+  assert.is_true(sim:submit(acc, H.enter_message(1, acc .. ":enter"), tick))
+  assert.is_true(sim:submit(acc, H.select_color_message(2, acc .. ":color", 1), tick))
+end
+
+local function spawn_nat(sim, rng, roll, x_m, y_m, tick)
+  rng:push_int(roll)
+  rng:push_float(H.unit_for_natural_x(x_m))
+  rng:push_float(H.unit_for_natural_y(y_m))
+  assert.are.equal(tick, sim:step())
+  for _, p in ipairs(sim:snapshot().pickups) do
+    if math.abs(p.x_m - x_m) < 1e-6 and math.abs(p.y_m - y_m) < 1e-6 then return p end
+  end
+  assert(false, "未在目标坐标找到自然刷新物")
+end
+
+local function spawn_rel(sim, rng, id, roll, d, ang_off, tick)
+  local s = snk(sim, id)
+  local a = s.heading_rad + ang_off
+  return spawn_nat(sim, rng, roll, s.x_m + math.cos(a) * d, s.y_m + math.sin(a) * d, tick)
+end
+
+local function point_clearance(snap, x_m, y_m, skip_id)
+  local min_d = math.huge
+  for _, s in ipairs(snap.snakes) do
+    if s.entity_id ~= skip_id then
+      min_d = math.min(min_d, dist(s.x_m, s.y_m, x_m, y_m))
+      for _, seg in ipairs(s.segments) do min_d = math.min(min_d, dist(seg.x_m, seg.y_m, x_m, y_m)) end
     end
-    for j = 1, #snake.segments do
-      local segment = snake.segments[j]
-      local sx_m = segment.x_m - x_m
-      local sy_m = segment.y_m - y_m
-      local segment_sq = sx_m * sx_m + sy_m * sy_m
-      if segment_sq < min_sq then
-        min_sq = segment_sq
+  end
+  return min_d
+end
+
+local function setup_sim(seed, min_c, min_b, int_def, feed_roll)
+  local rng = FakeRng.scripted({ int_default = int_def or FOOD1_ROLL })
+  local sim = Core.Simulation.new({ seed = seed or FIXED_SEED, rng = rng })
+  spawn_player_at(sim, rng, "observer", 1, -89, -89, 0)
+  step_evs(sim, 1)
+  if min_c == nil then return sim, rng end
+  H.step_to(sim, 5)
+  local snap, best, best_c = sim:snapshot(), nil, -1
+  for _, s in ipairs(snap.snakes) do
+    if s.kind == Protocol.ENTITY_KINDS.NPC and H.boundary_dist(s) >= min_b then
+      local c = point_clearance(snap, s.x_m, s.y_m, s.entity_id)
+      if c >= min_c and (c > best_c or (c == best_c and (best == nil or s.entity_id < best.entity_id))) then
+        best, best_c = s, c
       end
     end
   end
-  return math.sqrt(min_sq)
+  local npc = assert(best)
+  if feed_roll == nil then return sim, rng, npc end
+  local pickup = spawn_rel(sim, rng, npc.entity_id, feed_roll, BASE_STEP_M, 0, 6)
+  assert.are.equal(7, sim:step())
+  return sim, rng, npc, pickup
 end
 
-local function is_safe_spawn_point(snapshot, x_m, y_m, heading_rad, min_clearance_m)
-  if x_m < SAFE_MIN_X_M or x_m > SAFE_MAX_X_M
-    or y_m < SAFE_MIN_Y_M or y_m > SAFE_MAX_Y_M
-  then
-    return false
+local function mk_spawn(acc, tx, ty, h, moves, body)
+  moves = moves or 0
+  return {
+    acc = acc, tick = 24 - moves, heading = h, body = body,
+    sx = tx - math.cos(h) * BASE_STEP_M * moves, sy = ty - math.sin(h) * BASE_STEP_M * moves,
+  }
+end
+
+local function stage_decision_24(group, label, build_spawns)
+  local sim, rng, npc = setup_sim(group.seed, 25, 25, 830, group.roll)
+  local pickup_evs = sim:drain_events()
+  H.step_to(sim, 17)
+  local actor = snk(sim, npc.entity_id)
+  assert.are.equal(group.skill, actor.held_skill, label)
+  local dx, dy = math.cos(actor.heading_rad), math.sin(actor.heading_rad)
+  local ax, ay = actor.x_m + dx * BASE_STEP_M * 7, actor.y_m + dy * BASE_STEP_M * 7
+  local spawns = build_spawns(actor, ax, ay, dx, dy)
+  if spawns[1].tick <= 17 then sim, rng = setup_sim(group.seed, 25, 25, 830, group.roll) end
+  for _, sp in ipairs(spawns) do
+    if sp.body then assert.is_true(sim:set_account_context(sp.acc, { permanent_levels = { SNAKE_BODY = 10 } })) end
+    if sp.tick < 24 then
+      goto_tick(sim, sp.tick - 1)
+      spawn_player_at(sim, rng, sp.acc, sp.tick, sp.sx, sp.sy, sp.heading)
+    end
   end
-  if point_clearance(snapshot, x_m, y_m) < min_clearance_m then
-    return false
+  goto_tick(sim, 22)
+  assert.is_nil(find_match(step_evs(sim, 23), { event_type = EV.SKILL_CAST, entity_id = npc.entity_id }), label)
+  local snap23 = sim:snapshot()
+  for _, sp in ipairs(spawns) do
+    if sp.tick == 24 then spawn_player_at(sim, rng, sp.acc, 24, sp.sx, sp.sy, sp.heading) end
   end
-  local spacing_m = Config.SNAKE.BASE_FOLLOW_SPACING_M
-  local segment_x_m = x_m - math.cos(heading_rad) * spacing_m
-  local segment_y_m = y_m - math.sin(heading_rad) * spacing_m
-  return point_clearance(snapshot, segment_x_m, segment_y_m) >= min_clearance_m
+  local ev24, snap24 = step_evs(sim, 24), sim:snapshot()
+  local caster = assert(H.find_snake_by_id(snap24, npc.entity_id))
+  H.assert_fields(caster, { x_m = H.near(ax, 1e-8), y_m = H.near(ay, 1e-8) }, label)
+  return {
+    sim = sim, snap23 = snap23, snap24 = snap24, ev24 = ev24, pickup_evs = pickup_evs,
+    caster = caster, actor = actor, ax = ax, ay = ay, dx = dx, dy = dy,
+  }
 end
 
 describe("server.arena 公开门面：NPC AI 边界回场", function()
   local WALL_FACES = {
-    {
-      name = "+X",
-      seed = 20261222,
-      npc_id = 15,
-      out_x = 1,
-      out_y = 0,
-      edge_tick = 36,
-      offset_m = -3.1592269617335589,
-    },
-    {
-      name = "-X",
-      seed = 20261222,
-      npc_id = 29,
-      out_x = -1,
-      out_y = 0,
-      edge_tick = 19,
-      offset_m = 3.3898616304225015,
-    },
-    {
-      name = "+Y",
-      seed = FIXED_SEED,
-      npc_id = 45,
-      out_x = 0,
-      out_y = 1,
-      edge_tick = 24,
-      offset_m = 1.7575414730345074,
-    },
-    {
-      name = "-Y",
-      seed = 20261223,
-      npc_id = 25,
-      out_x = 0,
-      out_y = -1,
-      edge_tick = 21,
-      offset_m = 2.4149001978317619,
-    },
+    { name = "+X", seed = 20261222, npc_id = 15, ox = 1, oy = 0, edge_tick = 36, offset = -3.1592269617335589 },
+    { name = "-X", seed = 20261222, npc_id = 29, ox = -1, oy = 0, edge_tick = 19, offset = 3.3898616304225015 },
+    { name = "+Y", seed = FIXED_SEED, npc_id = 45, ox = 0, oy = 1, edge_tick = 24, offset = 1.7575414730345074 },
+    { name = "-Y", seed = 20261223, npc_id = 25, ox = 0, oy = -1, edge_tick = 21, offset = 2.4149001978317619 },
   }
 
-  local function wall_distance_along(snake, out_x, out_y)
-    if out_x == 1 then
-      return HALF_WIDTH_M - snake.x_m
-    elseif out_x == -1 then
-      return snake.x_m + HALF_WIDTH_M
-    elseif out_y == 1 then
-      return HALF_HEIGHT_M - snake.y_m
-    end
-    return snake.y_m + HALF_HEIGHT_M
+  local function wdist(s, ox, oy)
+    if ox ~= 0 then return HALF_W - ox * s.x_m end
+    return HALF_H - oy * s.y_m
   end
 
-  local function edge_lure(face, offset_m)
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = face.seed, rng = rng })
-    spawn_observer(sim, rng)
+  local function wdot(s, ox, oy)
+    return math.cos(s.heading_rad) * ox + math.sin(s.heading_rad) * oy
+  end
 
-    local chosen = assert(find_snake(sim:snapshot(), face.npc_id))
-    assert.are.equal(Protocol.ENTITY_KINDS.NPC, chosen.kind)
-
-    step_to(sim, 5)
-    local snapshot5 = sim:snapshot()
-    local actor = assert(find_snake(snapshot5, face.npc_id))
-    assert.is_true(boundary_distance(actor) < 15)
-    local out_x, out_y = nearest_outward_normal(actor)
-    assert.are.equal(face.out_x, out_x, face.name .. " 外法向 X 应固定")
-    assert.are.equal(face.out_y, out_y, face.name .. " 外法向 Y 应固定")
-    local lure_x_m = actor.x_m
-    local lure_y_m = actor.y_m
-    if out_x ~= 0 then
-      lure_x_m = out_x * (HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M)
-      lure_y_m = lure_y_m + offset_m
-    else
-      lure_y_m = out_y * (HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M)
-      lure_x_m = lure_x_m + offset_m
-    end
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(lure_x_m))
-    rng:push_float(unit_for_natural_y(lure_y_m))
-    assert.are.equal(6, sim:step())
-
-    local lure_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - lure_x_m) < 1e-6
-        and math.abs(pickup.y_m - lure_y_m) < 1e-6
-      then
-        lure_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(lure_id)
+  local function edge_lure(face, offset)
+    local sim, rng = setup_sim(face.seed)
+    assert.are.equal(Protocol.ENTITY_KINDS.NPC, snk(sim, face.npc_id).kind)
+    H.step_to(sim, 5)
+    local a, m = snk(sim, face.npc_id), Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
+    assert.is_true(H.boundary_dist(a) < 15 and wdist(a, face.ox, face.oy) == H.boundary_dist(a))
+    local lx = face.ox ~= 0 and face.ox * (HALF_W - m) or (a.x_m + offset)
+    local ly = face.ox ~= 0 and (a.y_m + offset) or face.oy * (HALF_H - m)
+    local lure = spawn_nat(sim, rng, FOOD1_ROLL, lx, ly, 6)
     sim:drain_events()
-    return sim, face.npc_id, out_x, out_y, lure_id
+    return sim, face.npc_id, face.ox, face.oy, lure.entity_id
   end
 
   for _, face in ipairs(WALL_FACES) do
-    it("固定种子脚本化：接近 " .. face.name .. " 边界小于 5 m 的 NPC 强制朝场内转向且不撞墙", function()
-      local sim, chosen_id, out_x, out_y, lure_id = edge_lure(face, 0)
-      local enter_tick = nil
-      local enter_distance = nil
-      local enter_heading = nil
+    it("固定种子脚本化：" .. face.name .. " 边界 5 m 外仍追诱饵，进入后强制朝场内转向且不撞墙", function()
+      local sim, id, ox, oy, lure_id = edge_lure(face, 0)
+      local wall_pat = { event_type = EV.DEATH, entity_id = id, cause = Protocol.DEATH_CAUSES.WALL }
+      local enter_t, enter_d, enter_h = nil, nil, nil
       for tick = 7, 130 do
-        assert.are.equal(tick, sim:step())
-        for _, event in ipairs(sim:drain_events()) do
-          assert.is_false(
-            event.event_type == Protocol.EVENT_TYPES.DEATH
-              and event.entity_id == chosen_id
-              and event.cause == Protocol.DEATH_CAUSES.WALL,
-            "回场 NPC 不应撞墙死亡"
-          )
-        end
-        local now = assert(find_snake(sim:snapshot(), chosen_id))
-        local distance_m = wall_distance_along(now, out_x, out_y)
-        if distance_m < 5 then
-          assert.are.equal(distance_m, boundary_distance(now))
-          assert.is_true(math.cos(now.heading_rad) * out_x + math.sin(now.heading_rad) * out_y > 0.85)
-          enter_tick = tick
-          enter_distance = distance_m
-          enter_heading = now.heading_rad
+        assert.is_nil(find_match(step_evs(sim, tick), wall_pat))
+        local now = snk(sim, id)
+        local d = wdist(now, ox, oy)
+        if d < 5 then
+          assert.is_true(d == H.boundary_dist(now) and wdot(now, ox, oy) > 0.85)
+          enter_t, enter_d, enter_h = tick, d, now.heading_rad
           break
         end
       end
-      assert.is_not_nil(enter_tick, face.name .. " NPC 应接近边界进入 5 m 范围")
-      assert.is_true(enter_distance < 5)
-
-      local min_outward_dot = math.huge
-      local max_wall_dist = enter_distance
-      for tick = enter_tick + 1, enter_tick + 20 do
-        assert.are.equal(tick, sim:step())
-        local now = assert(find_snake(sim:snapshot(), chosen_id))
-        if tick == enter_tick + 1 then
-          assert.is_near(
-            math.rad(12),
-            math.abs(angle_delta(enter_heading, now.heading_rad)),
-            1e-6,
-            face.name .. " 进阈值下一拍应立即以最大角速度转向回场"
-          )
+      local min_dot, max_d = math.huge, assert(enter_d)
+      for tick = assert(enter_t) + 1, enter_t + 20 do
+        assert.is_nil(find_match(step_evs(sim, tick), wall_pat))
+        local now = snk(sim, id)
+        if tick == enter_t + 1 then
+          assert.is_near(math.rad(12), math.abs(H.normalize_angle(now.heading_rad - enter_h)), 1e-6)
         end
-        local dot_now = math.cos(now.heading_rad) * out_x + math.sin(now.heading_rad) * out_y
-        if dot_now < min_outward_dot then
-          min_outward_dot = dot_now
-        end
-        local dist_now = wall_distance_along(now, out_x, out_y)
-        if dist_now > max_wall_dist then
-          max_wall_dist = dist_now
-        end
-        for _, event in ipairs(sim:drain_events()) do
-          assert.is_false(
-            event.event_type == Protocol.EVENT_TYPES.DEATH
-              and event.entity_id == chosen_id
-              and event.cause == Protocol.DEATH_CAUSES.WALL,
-            "回场 NPC 不应撞墙死亡"
-          )
-        end
+        min_dot, max_d = math.min(min_dot, wdot(now, ox, oy)), math.max(max_d, wdist(now, ox, oy))
       end
-      assert.is_not_nil(find_pickup(sim:snapshot(), lure_id))
-      assert.is_true(
-        min_outward_dot < -0.5,
-        face.name .. " 回场窗口内航向应指向场内，实际 min outward dot=" .. tostring(min_outward_dot)
-      )
-      assert.is_true(
-        max_wall_dist > 5 and max_wall_dist > enter_distance,
-        face.name .. " 回场窗口内应离开 5 m 警戒区，实际 max dist=" .. tostring(max_wall_dist)
-      )
-    end)
+      assert.is_true(find_p(sim:snapshot(), lure_id) ~= nil and min_dot < -0.5 and max_d > 5 and max_d > enter_d)
 
-    it("距 " .. face.name .. " 墙恰好 5 m 时仍追逐诱饵，进入后下一拍才回场", function()
-      local sim, npc_id, out_x, out_y = edge_lure(face, face.offset_m)
-      step_to(sim, face.edge_tick)
-      local edge = assert(find_snake(sim:snapshot(), npc_id))
-      local wall_m = wall_distance_along(edge, out_x, out_y)
-      assert.are.equal(5, wall_m, face.name .. " 边界拍应恰好距墙 5 m")
-      assert.are.equal(5, boundary_distance(edge), face.name .. " 应为唯一最近边界")
-      assert.is_true(math.cos(edge.heading_rad) * out_x + math.sin(edge.heading_rad) * out_y > 0.85)
-      step_to(sim, face.edge_tick + 1)
-      local inside = assert(find_snake(sim:snapshot(), npc_id))
-      assert.is_near(0, angle_delta(edge.heading_rad, inside.heading_rad), 1e-9)
-      assert.is_true(wall_distance_along(inside, out_x, out_y) < 5)
-      assert.is_true(boundary_distance(inside) < 5)
-      step_to(sim, face.edge_tick + 2)
-      local turning = assert(find_snake(sim:snapshot(), npc_id))
-      assert.is_near(math.rad(12), math.abs(angle_delta(inside.heading_rad, turning.heading_rad)), 1e-9)
+      local sim2 = edge_lure(face, face.offset)
+      H.step_to(sim2, face.edge_tick)
+      local edge = snk(sim2, id)
+      assert.is_true(wdist(edge, ox, oy) == 5 and H.boundary_dist(edge) == 5 and wdot(edge, ox, oy) > 0.85)
+      H.step_to(sim2, face.edge_tick + 1)
+      local inside = snk(sim2, id)
+      assert.is_near(0, H.normalize_angle(inside.heading_rad - edge.heading_rad), 1e-9)
+      assert.is_true(wdist(inside, ox, oy) < 5 and H.boundary_dist(inside) < 5)
+      H.step_to(sim2, face.edge_tick + 2)
+      assert.is_near(math.rad(12), math.abs(H.normalize_angle(snk(sim2, id).heading_rad - inside.heading_rad)), 1e-9)
     end)
-  end
-end)
-
-describe("server.arena 公开门面：NPC AI 无目标平滑漫游", function()
-  local function run_wander(seed, ticks)
-    local rng = new_script_rng()
-    rng.int_default = 830
-    local sim = Core.Simulation.new({ seed = seed, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-    local tracked = assert(find_isolated_npc(sim:snapshot(), 25, 25))
-    local tracked_id = tracked.entity_id
-    rng:push_float(unit_for_natural_x(tracked.x_m + math.cos(tracked.heading_rad) * BASE_STEP_M))
-    rng:push_float(unit_for_natural_y(tracked.y_m + math.sin(tracked.heading_rad) * BASE_STEP_M))
-    step_to(sim, 7)
-    local history = {}
-    for index = 1, ticks do
-      local snapshot = sim:snapshot()
-      local now = assert(find_snake(snapshot, tracked_id))
-      assert.are.equal(Protocol.SKILLS.FIRE_RING, now.held_skill)
-      assert.is_true(boundary_distance(now) >= 5)
-      for _, pickup in ipairs(snapshot.pickups) do
-        assert.are.equal(Protocol.SKILLS.FIRE_RING, pickup.pickup_kind)
-      end
-      history[index] = {
-        x_m = now.x_m,
-        y_m = now.y_m,
-        heading_rad = now.heading_rad,
-      }
-      sim:drain_events()
-      if index < ticks then sim:step() end
-    end
-    return tracked_id, history
   end
 
   it("固定种子无目标时持续前进、逐 tick 受限转向且同种子完全可复现", function()
-    local max_turn_rad = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / TICK_RATE
-    local first_id, first = run_wander(FIXED_SEED, 40)
-    local second_id, second = run_wander(FIXED_SEED, 40)
-    assert.are.equal(first_id, second_id)
-    assert.are.same(first, second)
-
-    local changed_ticks = 0
-    local max_observed_delta = 0
-    for tick = 2, #first do
-      local previous = first[tick - 1]
-      local current = first[tick]
-      local dx_m = current.x_m - previous.x_m
-      local dy_m = current.y_m - previous.y_m
-      local moved_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
-      assert.is_near(BASE_STEP_M, moved_m, 1e-9, "tick " .. tostring(tick) .. " 应持续前进")
-      local delta_rad = math.abs(angle_delta(previous.heading_rad, current.heading_rad))
-      assert.is_true(
-        delta_rad <= max_turn_rad + 1e-9,
-        "tick " .. tostring(tick) .. " 转向超过 360°/s 上限"
-      )
-      if delta_rad > 1e-6 then
-        changed_ticks = changed_ticks + 1
+    local function run_wander()
+      local sim, _, npc = setup_sim(FIXED_SEED, 25, 25, 830, 830)
+      local hist = {}
+      for i = 1, 40 do
+        local snap, now = sim:snapshot(), snk(sim, npc.entity_id)
+        assert.is_true(now.held_skill == SK.FIRE_RING and H.boundary_dist(now) >= 5)
+        for _, p in ipairs(snap.pickups) do assert.are.equal(SK.FIRE_RING, p.pickup_kind) end
+        hist[i] = { x_m = now.x_m, y_m = now.y_m, heading_rad = now.heading_rad }
+        sim:drain_events()
+        if i < 40 then sim:step() end
       end
-      if delta_rad > max_observed_delta then
-        max_observed_delta = delta_rad
-      end
+      return npc.entity_id, hist
     end
-    assert.is_true(changed_ticks >= 5, "无目标时应随机漫游而非固定直行")
-    assert.is_true(max_observed_delta > 0.05, "漫游应产生可见转向")
+    local max_turn, id1, h1 = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / TICK_RATE, run_wander()
+    local id2, h2 = run_wander()
+    assert.are.same({ id1, h1 }, { id2, h2 })
+    local changed, max_d = 0, 0
+    for i = 2, #h1 do
+      assert.is_near(BASE_STEP_M, dist(h1[i - 1], h1[i]), 1e-9)
+      local d = math.abs(H.normalize_angle(h1[i].heading_rad - h1[i - 1].heading_rad))
+      assert.is_true(d <= max_turn + 1e-9)
+      if d > 1e-6 then changed = changed + 1 end
+      max_d = math.max(max_d, d)
+    end
+    assert.is_true(changed >= 5 and max_d > 0.05)
   end)
-end)
 
-describe("server.arena 公开门面：NPC AI 目标选择与重选", function()
   it("固定种子脚本化：决策拍重选最近目标，拾取当前目标后立即重选", function()
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-
-    local snapshot5 = sim:snapshot()
-    local npc = assert(find_isolated_npc(snapshot5, 20, 25))
-    local npc_id = npc.entity_id
-
-    local target_a_x_m = npc.x_m + math.cos(npc.heading_rad) * 12
-    local target_a_y_m = npc.y_m + math.sin(npc.heading_rad) * 12
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(target_a_x_m))
-    rng:push_float(unit_for_natural_y(target_a_y_m))
-    assert.are.equal(6, sim:step())
-    local target_a_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - target_a_x_m) < 1e-6
-        and math.abs(pickup.y_m - target_a_y_m) < 1e-6
-      then
-        target_a_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(target_a_id)
+    local sim, rng, npc = setup_sim(FIXED_SEED, 20, 25)
+    local id = npc.entity_id
+    local ta = spawn_rel(sim, rng, id, FOOD1_ROLL, 12, 0, 6)
+    goto_tick(sim, 9)
+    assert.is_true(aim_err(snk(sim, id), ta.x_m, ta.y_m) < 1.2)
+    goto_tick(sim, 17)
+    local n17 = snk(sim, id)
+    local ang = math.atan(ta.y_m - n17.y_m, ta.x_m - n17.x_m)
+    local px, py = -math.sin(ang), math.cos(ang)
+    local tb = spawn_nat(sim, rng, FOOD1_ROLL, n17.x_m + px * 4, n17.y_m + py * 4, 18)
+    goto_tick(sim, 23)
+    local n23 = snk(sim, id)
+    assert.is_true(aim_err(n23, ta.x_m, ta.y_m) < 0.35 and aim_err(n23, tb.x_m, tb.y_m) > 0.9)
+    local tc = spawn_nat(sim, rng, FOOD1_ROLL, n23.x_m - px * 7, n23.y_m - py * 7, 24)
     sim:drain_events()
-
-    step_to(sim, 9)
-    local at_decision_9 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_a_angle = direction_angle(
-      at_decision_9.x_m,
-      at_decision_9.y_m,
-      target_a_x_m,
-      target_a_y_m
-    )
-    assert.is_true(
-      math.abs(angle_delta(at_decision_9.heading_rad, to_a_angle)) < 1.2,
-      "决策拍应转向 12 m 外的最接近目标"
-    )
-    sim:drain_events()
-    step_to(sim, 17)
-
-    local snapshot17 = sim:snapshot()
-    local npc17 = assert(find_snake(snapshot17, npc_id))
-    local to_a_17 = direction_angle(npc17.x_m, npc17.y_m, target_a_x_m, target_a_y_m)
-    local dir_a_x = math.cos(to_a_17)
-    local dir_a_y = math.sin(to_a_17)
-    local perp_x = -dir_a_y
-    local perp_y = dir_a_x
-    local target_b_x_m = npc17.x_m + perp_x * 4
-    local target_b_y_m = npc17.y_m + perp_y * 4
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(target_b_x_m))
-    rng:push_float(unit_for_natural_y(target_b_y_m))
-    assert.are.equal(18, sim:step())
-    local target_b_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - target_b_x_m) < 1e-6
-        and math.abs(pickup.y_m - target_b_y_m) < 1e-6
-      then
-        target_b_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(target_b_id)
-    sim:drain_events()
-
-    step_to(sim, 23)
-    local npc23 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_a_23 = direction_angle(npc23.x_m, npc23.y_m, target_a_x_m, target_a_y_m)
-    local to_b_23 = direction_angle(npc23.x_m, npc23.y_m, target_b_x_m, target_b_y_m)
-    assert.is_true(
-      math.abs(angle_delta(npc23.heading_rad, to_a_23)) < 0.35,
-      "非决策拍不应提前切向更近的新目标"
-    )
-    assert.is_true(
-      math.abs(angle_delta(npc23.heading_rad, to_b_23)) > 0.9,
-      "新目标应在下一决策拍才被纳入转向"
-    )
-
-    local target_c_x_m = npc23.x_m - perp_x * 7
-    local target_c_y_m = npc23.y_m - perp_y * 7
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(target_c_x_m))
-    rng:push_float(unit_for_natural_y(target_c_y_m))
-    assert.are.equal(24, sim:step())
-    assert.is_true(is_decision_tick(24))
-    local target_c_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - target_c_x_m) < 1e-6
-        and math.abs(pickup.y_m - target_c_y_m) < 1e-6
-      then
-        target_c_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(target_c_id)
-    sim:drain_events()
-
-    local npc24 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_b_24 = direction_angle(npc24.x_m, npc24.y_m, target_b_x_m, target_b_y_m)
-    assert.are.equal(25, sim:step())
-    local npc25 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_b_25 = direction_angle(npc25.x_m, npc25.y_m, target_b_x_m, target_b_y_m)
-    assert.is_true(
-      math.abs(angle_delta(npc25.heading_rad, to_b_25))
-        < math.abs(angle_delta(npc24.heading_rad, to_b_24)),
-      "决策拍 24 后应在 tick 25 转向更近目标 B"
-    )
-    sim:drain_events()
-
-    local pickup_tick = nil
+    local n24, pt = snk(sim, id), nil
+    step_evs(sim, 25)
+    assert.is_true(is_decision_tick(24) and aim_err(snk(sim, id), tb.x_m, tb.y_m) < aim_err(n24, tb.x_m, tb.y_m))
     for tick = 26, 60 do
-      assert.are.equal(tick, sim:step())
-      local events = sim:drain_events()
-      for _, event in ipairs(events) do
-        if event.event_type == Protocol.EVENT_TYPES.PICKUP
-          and event.entity_id == npc_id
-          and event.pickup_id == target_b_id
-        then
-          pickup_tick = tick
-          break
-        end
-      end
-      if pickup_tick ~= nil then
+      if find_match(step_evs(sim, tick), { event_type = EV.PICKUP, entity_id = id, pickup_id = tb.entity_id }) then
+        pt = tick
         break
       end
     end
-    assert.is_not_nil(pickup_tick, "NPC 应拾取目标 B")
-    assert.is_false(
-      is_decision_tick(pickup_tick + 1),
-      "测试需落在非决策拍以验证拾取后立即重选，实际 tick=" .. tostring(pickup_tick)
-    )
-
-    local at_pickup = sim:snapshot()
-    local npc_at_pickup = assert(find_snake(at_pickup, npc_id))
-    local to_c_at_pickup = direction_angle(
-      npc_at_pickup.x_m,
-      npc_at_pickup.y_m,
-      target_c_x_m,
-      target_c_y_m
-    )
-    assert.is_true(
-      math.abs(angle_delta(npc_at_pickup.heading_rad, to_c_at_pickup)) > 0.5,
-      "拾取前仍应朝 B 而非 C 前进"
-    )
-    assert.is_not_nil(find_pickup(at_pickup, target_c_id))
-
-    assert.are.equal(pickup_tick + 1, sim:step())
-    sim:drain_events()
-    local after_pickup = assert(find_snake(sim:snapshot(), npc_id))
-    local to_c_after = direction_angle(
-      after_pickup.x_m,
-      after_pickup.y_m,
-      target_c_x_m,
-      target_c_y_m
-    )
-    assert.is_true(
-      math.abs(angle_delta(after_pickup.heading_rad, to_c_after))
-        < math.abs(angle_delta(npc_at_pickup.heading_rad, to_c_at_pickup)),
-      "拾取 B 后应立即重选最近目标 C 并在下一 tick 转向"
-    )
+    local err_b = aim_err(snk(sim, id), tc.x_m, tc.y_m)
+    assert.is_true(pt ~= nil and not is_decision_tick(pt + 1) and err_b > 0.5)
+    assert.is_not_nil(find_p(sim:snapshot(), tc.entity_id))
+    step_evs(sim, pt + 1)
+    assert.is_true(aim_err(snk(sim, id), tc.x_m, tc.y_m) < err_b)
   end)
-end)
+  local C30, C45 = math.cos(math.rad(30)), math.cos(math.rad(45))
+  local GEOM_OK = {
+    [SK.INK_BOMB] = function(fwd, _, d) return d >= 15 - 1e-6 and d <= 25 + 1e-6 and fwd + 1e-6 >= d * C30 end,
+    [SK.MUD_SWAMP] = function(fwd, _, d) return d >= 5 - 1e-6 and d <= 15 + 1e-6 and fwd + 1e-6 >= d * C45 end,
+    [SK.FIRE_RING] = function(_, _, d) return d <= 5 + 1e-6 end,
+    [SK.SCALPEL] = function(fwd, lat) return fwd >= -1e-6 and fwd <= 10 + 1e-6 and math.abs(lat) <= 1 + 1e-6 end,
+  }
 
-describe("server.arena 公开门面：NPC AI 攻击技能释放", function()
-  local function relative_coords(caster, target)
-    local dir_x = math.cos(caster.heading_rad)
-    local dir_y = math.sin(caster.heading_rad)
-    local dx_m = target.x_m - caster.x_m
-    local dy_m = target.y_m - caster.y_m
-    local forward_m = dx_m * dir_x + dy_m * dir_y
-    local lateral_m = -dx_m * dir_y + dy_m * dir_x
-    return forward_m, lateral_m, math.sqrt(dx_m * dx_m + dy_m * dy_m)
+  local function assert_in_geom(skill, c, e, label)
+    local dx, dy = e.x_m - c.x_m, e.y_m - c.y_m
+    local fwd = dx * math.cos(c.heading_rad) + dy * math.sin(c.heading_rad)
+    local lat = -dx * math.sin(c.heading_rad) + dy * math.cos(c.heading_rad)
+    assert.is_true(GEOM_OK[skill](fwd, lat, math.sqrt(dx * dx + dy * dy)), label)
   end
 
-  local function assert_in_attack_geometry(skill, caster, enemy, label)
-    local forward_m, lateral_m, distance_m = relative_coords(caster, enemy)
-    if skill == Protocol.SKILLS.INK_BOMB then
-      assert.is_true(distance_m >= 15 - 1e-6 and distance_m <= 25 + 1e-6, label)
-      assert.is_true(forward_m + 1e-6 >= distance_m * math.cos(math.rad(30)), label)
-    elseif skill == Protocol.SKILLS.MUD_SWAMP then
-      assert.is_true(distance_m >= 5 - 1e-6 and distance_m <= 15 + 1e-6, label)
-      assert.is_true(forward_m + 1e-6 >= distance_m * math.cos(math.rad(45)), label)
-    elseif skill == Protocol.SKILLS.FIRE_RING then
-      assert.is_true(distance_m <= 5 + 1e-6, label)
-    else
-      assert.is_true(forward_m >= -1e-6 and forward_m <= 10 + 1e-6, label)
-      assert.is_true(math.abs(lateral_m) <= 1 + 1e-6, label)
-    end
-  end
-
-  for _, case in ipairs({
-    {
-      skill = Protocol.SKILLS.INK_BOMB,
-      roll = 810,
-      seed = 20261229,
-      forward_m = 20,
-      lateral_m = 0,
-      heading_offset = 0,
-      moves = 1,
-    },
-    {
-      skill = Protocol.SKILLS.MUD_SWAMP,
-      roll = 850,
-      seed = FIXED_SEED,
-      forward_m = 10,
-      lateral_m = 0,
-      heading_offset = 0,
-      moves = 1,
-    },
-    {
-      skill = Protocol.SKILLS.FIRE_RING,
-      roll = 830,
-      seed = FIXED_SEED,
-      forward_m = 4.2,
-      lateral_m = 0,
-      heading_offset = math.pi,
-      moves = 4,
-    },
-    {
-      skill = Protocol.SKILLS.SCALPEL,
-      roll = 890,
-      seed = FIXED_SEED,
-      forward_m = 8,
-      lateral_m = 0,
-      heading_offset = 0,
-      moves = 1,
-    },
+  for _, c in ipairs({
+    { skill = SK.INK_BOMB, roll = 810, seed = 20261229, fwd = 20, h_off = 0, moves = 1,
+      list = "projectiles", kind = Protocol.PROJECTILE_KINDS.INK_BOMB },
+    { skill = SK.MUD_SWAMP, roll = 850, seed = FIXED_SEED, fwd = 10, h_off = 0, moves = 1,
+      list = "placed", kind = Protocol.PLACED_KINDS.MUD_SWAMP },
+    { skill = SK.FIRE_RING, roll = 830, seed = FIXED_SEED, fwd = 4.2, h_off = math.pi, moves = 4,
+      list = "effects", kind = Protocol.EFFECT_KINDS.FIRE_RING },
+    { skill = SK.SCALPEL, roll = 890, seed = FIXED_SEED, fwd = 8, h_off = 0, moves = 1,
+      list = "effects", kind = Protocol.EFFECT_KINDS.SCALPEL_SLASH },
   }) do
-    local skill = case.skill
-    it("固定种子脚本化：持 " .. skill .. " 时仅在决策拍且几何命中时释放", function()
-      local rng = new_script_rng()
-      rng.int_default = 830
-      local sim = Core.Simulation.new({ seed = case.seed, rng = rng })
-      spawn_observer(sim, rng)
-      step_to(sim, 5)
-
-      local snapshot5 = sim:snapshot()
-      local npc = assert(find_isolated_npc(snapshot5, 25, 25))
-      local npc_id = npc.entity_id
-      local predicted_x_m = npc.x_m + math.cos(npc.heading_rad) * BASE_STEP_M
-      local predicted_y_m = npc.y_m + math.sin(npc.heading_rad) * BASE_STEP_M
-
-      rng:push_int(case.roll)
-      rng:push_float(unit_for_natural_x(predicted_x_m))
-      rng:push_float(unit_for_natural_y(predicted_y_m))
-      assert.are.equal(6, sim:step())
-      assert.are.equal(7, sim:step())
-      local pickup_events = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
-      assert.are.equal(1, #pickup_events)
-      assert.are.equal(npc_id, pickup_events[1].entity_id)
-      assert.are.equal(skill, pickup_events[1].pickup_kind)
-
-      step_to(sim, 17)
-      local actor17 = assert(find_snake(sim:snapshot(), npc_id))
-      assert.are.equal(skill, actor17.held_skill)
-      local dir_x = math.cos(actor17.heading_rad)
-      local dir_y = math.sin(actor17.heading_rad)
-      local at24_x = actor17.x_m + dir_x * BASE_STEP_M * 7
-      local at24_y = actor17.y_m + dir_y * BASE_STEP_M * 7
-      local target24_x = at24_x + dir_x * case.forward_m - dir_y * case.lateral_m
-      local target24_y = at24_y + dir_y * case.forward_m + dir_x * case.lateral_m
-      local enemy_heading = actor17.heading_rad + case.heading_offset
-      local spawn_tick = 24 - case.moves
-      step_to(sim, spawn_tick - 1)
-      sim:drain_events()
-      spawn_player_at(
-        sim,
-        rng,
-        "enemy",
-        spawn_tick,
-        target24_x - math.cos(enemy_heading) * BASE_STEP_M * case.moves,
-        target24_y - math.sin(enemy_heading) * BASE_STEP_M * case.moves,
-        enemy_heading
-      )
-
-      -- 同一合法目标先进入明确的非决策拍（tick 23），校验公开位置确在几何内但不得施放。
-      step_to(sim, 22)
-      sim:drain_events()
-      assert.are.equal(23, sim:step())
-      assert.is_false(is_decision_tick(23))
-      local snap23 = sim:snapshot()
-      local caster23 = assert(find_snake(snap23, npc_id))
-      local enemy23_player = assert(sim:snapshot("enemy").local_player)
-      local enemy23 = assert(find_snake(snap23, enemy23_player.entity_id))
-      assert_in_attack_geometry(skill, caster23, enemy23, skill .. " 非决策拍目标必须位于几何内")
-      for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
-        assert.are_not.equal(npc_id, event.entity_id, skill .. " 非决策拍不得施放")
-      end
-      assert.are.equal(skill, caster23.held_skill, skill .. " 非决策拍后仍应持有技能")
-
-      -- 下一拍为决策拍（tick 24），同一合法目标仍在几何内，立即施放并消耗技能。
-      assert.are.equal(24, sim:step())
-      assert.is_true(is_decision_tick(24))
-      local cast_snapshot = sim:snapshot()
-      local caster24 = assert(find_snake(cast_snapshot, npc_id))
-      local enemy24 = assert(find_snake(cast_snapshot, enemy23_player.entity_id))
-      assert_in_attack_geometry(skill, caster24, enemy24, skill .. " 决策拍目标必须位于几何内")
-      local casts = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)
-      local matched = nil
-      for i = 1, #casts do
-        if casts[i].entity_id == npc_id and casts[i].skill == skill then
-          matched = casts[i]
-          break
-        end
-      end
-      assert.is_not_nil(matched, "应在决策拍 24 释放 " .. skill)
-      assert.are.equal(24, matched.tick)
-      assert.is_nil(caster24.held_skill)
-      if skill == Protocol.SKILLS.INK_BOMB then
-        local found = false
-        for _, projectile in ipairs(cast_snapshot.projectiles) do
-          if projectile.kind == Protocol.PROJECTILE_KINDS.INK_BOMB
-            and projectile.owner_id == npc_id
-          then
-            found = true
-          end
-        end
-        assert.is_true(found, "应生成 InkBomb 抛投物")
-      elseif skill == Protocol.SKILLS.MUD_SWAMP then
-        local found = false
-        for _, placed in ipairs(cast_snapshot.placed) do
-          if placed.kind == Protocol.PLACED_KINDS.MUD_SWAMP
-            and placed.owner_id == npc_id
-          then
-            found = true
-          end
-        end
-        assert.is_true(found, "应生成 MudSwamp 放置物")
-      elseif skill == Protocol.SKILLS.FIRE_RING then
-        local found = false
-        for _, effect in ipairs(cast_snapshot.effects) do
-          if effect.kind == Protocol.EFFECT_KINDS.FIRE_RING
-            and effect.owner_id == npc_id
-          then
-            found = true
-          end
-        end
-        assert.is_true(found, "应生成 FireRing 特效")
-      else
-        local found = false
-        for _, effect in ipairs(cast_snapshot.effects) do
-          if effect.kind == Protocol.EFFECT_KINDS.SCALPEL_SLASH
-            and effect.owner_id == npc_id
-          then
-            found = true
-          end
-        end
-        assert.is_true(found, "应生成 ScalpelSlash 特效")
-      end
+    it("固定种子脚本化：持 " .. c.skill .. " 时仅在决策拍且几何命中时释放", function()
+      local ctx = stage_decision_24(c, c.skill, function(a, ax, ay, dx, dy)
+        return { mk_spawn("enemy", ax + dx * c.fwd, ay + dy * c.fwd, a.heading_rad + c.h_off, c.moves) }
+      end)
+      local id, eid = ctx.caster.entity_id, assert(ctx.sim:snapshot("enemy").local_player).entity_id
+      local p_evs, c23 = H.events_of_type(ctx.pickup_evs, EV.PICKUP), assert(H.find_snake_by_id(ctx.snap23, id))
+      assert.are.equal(1, #p_evs)
+      H.assert_fields(p_evs[1], { entity_id = id, pickup_kind = c.skill })
+      assert.is_true(not is_decision_tick(23) and is_decision_tick(24) and c23.held_skill == c.skill)
+      assert_in_geom(c.skill, c23, assert(H.find_snake_by_id(ctx.snap23, eid)), c.skill .. " 非决策拍")
+      assert_in_geom(c.skill, ctx.caster, assert(H.find_snake_by_id(ctx.snap24, eid)), c.skill .. " 决策拍")
+      local cast = assert(find_match(ctx.ev24, { event_type = EV.SKILL_CAST, entity_id = id, skill = c.skill }))
+      assert.is_true(cast.tick == 24 and ctx.caster.held_skill == nil
+        and find_match(ctx.snap24[c.list], { kind = c.kind, owner_id = id }) ~= nil)
     end)
-  end
-end)
-
-describe("server.arena 公开门面：NPC AI 目标失效与筛选", function()
-  local function replace_target_on_side(side)
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-
-    local snapshot5 = sim:snapshot()
-    local npc = assert(find_isolated_npc(snapshot5, 20, 25))
-    local npc_id = npc.entity_id
-    local target_a_x_m = npc.x_m + math.cos(npc.heading_rad) * 10
-    local target_a_y_m = npc.y_m + math.sin(npc.heading_rad) * 10
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(target_a_x_m))
-    rng:push_float(unit_for_natural_y(target_a_y_m))
-    assert.are.equal(6, sim:step())
-    local target_a_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - target_a_x_m) < 1e-6
-        and math.abs(pickup.y_m - target_a_y_m) < 1e-6
-      then
-        target_a_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(target_a_id)
-    step_to(sim, 11)
-    sim:drain_events()
-
-    local npc11 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_a_11 = direction_angle(npc11.x_m, npc11.y_m, target_a_x_m, target_a_y_m)
-    local dir_a_x = math.cos(to_a_11)
-    local dir_a_y = math.sin(to_a_11)
-    local target_b_x_m = npc11.x_m - dir_a_y * 4 * side
-    local target_b_y_m = npc11.y_m + dir_a_x * 4 * side
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(target_b_x_m))
-    rng:push_float(unit_for_natural_y(target_b_y_m))
-    assert.are.equal(12, sim:step())
-    local target_b_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - target_b_x_m) < 1e-6
-        and math.abs(pickup.y_m - target_b_y_m) < 1e-6
-      then
-        target_b_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(target_b_id)
-    step_to(sim, 13)
-    sim:drain_events()
-    assert.is_not_nil(find_pickup(sim:snapshot(), target_a_id))
-    spawn_player_at(sim, rng, "collector", 14, target_a_x_m, target_a_y_m, to_a_11)
-
-    assert.are.equal(14, sim:step())
-    local collected = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
-    local collector = assert(sim:snapshot("collector").local_player)
-    local removed_by_collector = false
-    for _, event in ipairs(collected) do
-      if event.pickup_id == target_a_id and event.entity_id == collector.entity_id then
-        removed_by_collector = true
-      end
-    end
-    assert.is_true(removed_by_collector)
-    local npc14 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_b_14 = direction_angle(npc14.x_m, npc14.y_m, target_b_x_m, target_b_y_m)
-    assert.are.equal(15, sim:step())
-    sim:drain_events()
-    assert.is_false(is_decision_tick(15))
-    local npc15 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_b_15 = direction_angle(npc15.x_m, npc15.y_m, target_b_x_m, target_b_y_m)
-    local desired_turn = angle_delta(npc14.heading_rad, to_b_14)
-    local turn_limit = math.rad(12)
-    assert.is_true(math.abs(desired_turn) > turn_limit)
-    assert.is_near(desired_turn > 0 and turn_limit or -turn_limit,
-      angle_delta(npc14.heading_rad, npc15.heading_rad), 1e-9)
-    assert.is_true(
-      math.abs(angle_delta(npc15.heading_rad, to_b_15))
-        < math.abs(angle_delta(npc14.heading_rad, to_b_14)),
-      "目标 A 被移除后应立即转向最近目标 B"
-    )
-    assert.is_not_nil(find_pickup(sim:snapshot(), target_b_id))
   end
 
   it("固定种子脚本化：当前目标被移除后在非决策拍立即重选最近目标", function()
-    replace_target_on_side(1)
-    replace_target_on_side(-1)
+    for _, side in ipairs({ 1, -1 }) do
+      local sim, rng, npc = setup_sim(FIXED_SEED, 20, 25)
+      local id = npc.entity_id
+      local ta = spawn_rel(sim, rng, id, FOOD1_ROLL, 10, 0, 6)
+      goto_tick(sim, 11)
+      local n11 = snk(sim, id)
+      local ang = math.atan(ta.y_m - n11.y_m, ta.x_m - n11.x_m)
+      local tb = spawn_nat(sim, rng, FOOD1_ROLL, n11.x_m - math.sin(ang) * 4 * side,
+        n11.y_m + math.cos(ang) * 4 * side, 12)
+      goto_tick(sim, 13)
+      assert.is_not_nil(find_p(sim:snapshot(), ta.entity_id))
+      spawn_player_at(sim, rng, "collector", 14, ta.x_m, ta.y_m, ang)
+      local ev14, col_id = step_evs(sim, 14), assert(sim:snapshot("collector").local_player).entity_id
+      assert.is_not_nil(find_match(ev14, { event_type = EV.PICKUP, pickup_id = ta.entity_id, entity_id = col_id }))
+      local n14 = snk(sim, id)
+      local desired = H.normalize_angle(math.atan(tb.y_m - n14.y_m, tb.x_m - n14.x_m) - n14.heading_rad)
+      step_evs(sim, 15)
+      assert.is_true(not is_decision_tick(15) and math.abs(desired) > math.rad(12))
+      local n15 = snk(sim, id)
+      local exp_t = desired > 0 and math.rad(12) or -math.rad(12)
+      assert.is_near(exp_t, H.normalize_angle(n15.heading_rad - n14.heading_rad), 1e-9)
+      assert.is_true(aim_err(n15, tb.x_m, tb.y_m) < math.abs(desired) and find_p(sim:snapshot(), tb.entity_id) ~= nil)
+    end
   end)
-
-  local function prefer_legal_pickup(roll, kind)
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-
-    local snapshot5 = sim:snapshot()
-    local npc = assert(find_isolated_npc(snapshot5, 25, 25))
-    local npc_id = npc.entity_id
-    local predicted_x_m = npc.x_m + math.cos(npc.heading_rad) * BASE_STEP_M
-    local predicted_y_m = npc.y_m + math.sin(npc.heading_rad) * BASE_STEP_M
-    rng:push_int(830)
-    rng:push_float(unit_for_natural_x(predicted_x_m))
-    rng:push_float(unit_for_natural_y(predicted_y_m))
-    assert.are.equal(6, sim:step())
-    assert.are.equal(7, sim:step())
-    local pickups = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
-    assert.are.equal(1, #pickups)
-    assert.are.equal(npc_id, pickups[1].entity_id)
-    assert.are.equal(Protocol.SKILLS.FIRE_RING, pickups[1].pickup_kind)
-
-    step_to(sim, 11)
-    local npc11 = assert(find_snake(sim:snapshot(), npc_id))
-    local gold_x_m = npc11.x_m + math.sin(npc11.heading_rad) * 3
-    local gold_y_m = npc11.y_m - math.cos(npc11.heading_rad) * 3
-    rng:push_int(901)
-    rng:push_float(unit_for_natural_x(gold_x_m))
-    rng:push_float(unit_for_natural_y(gold_y_m))
-    step_to(sim, 12)
-    local gold_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - gold_x_m) < 1e-6
-        and math.abs(pickup.y_m - gold_y_m) < 1e-6
-      then
-        gold_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(gold_id)
-    sim:drain_events()
-
-    step_to(sim, 17)
-    local npc17 = assert(find_snake(sim:snapshot(), npc_id))
-    local food_angle_rad = npc17.heading_rad + math.pi / 2
-    local food_x_m = npc17.x_m + math.cos(food_angle_rad) * 10
-    local food_y_m = npc17.y_m + math.sin(food_angle_rad) * 10
-    rng:push_int(roll)
-    rng:push_float(unit_for_natural_x(food_x_m))
-    rng:push_float(unit_for_natural_y(food_y_m))
-    step_to(sim, 18)
-    local food_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - food_x_m) < 1e-6
-        and math.abs(pickup.y_m - food_y_m) < 1e-6
-      then
-        food_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(food_id)
-    assert.are.equal(kind, assert(find_pickup(sim:snapshot(), food_id)).pickup_kind)
-    sim:drain_events()
-
-    step_to(sim, 23)
-    local npc23 = assert(find_snake(sim:snapshot(), npc_id))
-    assert.are.equal(Protocol.SKILLS.FIRE_RING, npc23.held_skill)
-    assert.is_not_nil(find_pickup(sim:snapshot(), gold_id))
-    assert.is_not_nil(find_pickup(sim:snapshot(), food_id))
-    local gold_distance_m = math.sqrt(
-      (gold_x_m - npc23.x_m) ^ 2 + (gold_y_m - npc23.y_m) ^ 2
-    )
-    local food_distance_m = math.sqrt(
-      (food_x_m - npc23.x_m) ^ 2 + (food_y_m - npc23.y_m) ^ 2
-    )
-    assert.is_true(
-      gold_distance_m < food_distance_m,
-      "夹具需保证被屏蔽的技能道具更近"
-    )
-
-    assert.are.equal(24, sim:step())
-    assert.is_true(is_decision_tick(24))
-    local npc24 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_food_24 = direction_angle(npc24.x_m, npc24.y_m, food_x_m, food_y_m)
-    local to_gold_24 = direction_angle(npc24.x_m, npc24.y_m, gold_x_m, gold_y_m)
-    assert.is_true(angle_delta(npc24.heading_rad, to_food_24) > 0)
-    assert.is_true(angle_delta(npc24.heading_rad, to_gold_24) < 0)
-    assert.are.equal(25, sim:step())
-    local npc25 = assert(find_snake(sim:snapshot(), npc_id))
-    local to_food_25 = direction_angle(npc25.x_m, npc25.y_m, food_x_m, food_y_m)
-    assert.is_true(
-      math.abs(angle_delta(npc25.heading_rad, to_food_25))
-        < math.abs(angle_delta(npc24.heading_rad, to_food_24)),
-      "应改选并转向合法目标：" .. kind
-    )
-    assert.is_not_nil(find_pickup(sim:snapshot(), gold_id))
-    assert.is_not_nil(find_pickup(sim:snapshot(), food_id))
-    assert.are.equal(Protocol.SKILLS.FIRE_RING, npc25.held_skill)
-  end
 
   it("固定种子脚本化：持有技能时跳过更近的 SkillPickup，改选合法目标", function()
     for _, row in ipairs({
-      { FOOD1_ROLL, Protocol.PICKUP_KINDS.FOOD1 },
-      { 550, Protocol.PICKUP_KINDS.FOOD3 },
-      { 650, Protocol.PICKUP_KINDS.FOOD5 },
-      { 700, Protocol.PICKUP_KINDS.SPEED_PICKUP },
-      { 750, Protocol.PICKUP_KINDS.SIZE_PICKUP },
-      { 800, Protocol.PICKUP_KINDS.MAGNET_PICKUP },
+      { FOOD1_ROLL, Protocol.PICKUP_KINDS.FOOD1 }, { 550, Protocol.PICKUP_KINDS.FOOD3 },
+      { 650, Protocol.PICKUP_KINDS.FOOD5 }, { 700, Protocol.PICKUP_KINDS.SPEED_PICKUP },
+      { 750, Protocol.PICKUP_KINDS.SIZE_PICKUP }, { 800, Protocol.PICKUP_KINDS.MAGNET_PICKUP },
     }) do
-      prefer_legal_pickup(row[1], row[2])
+      local sim, rng, npc = setup_sim(FIXED_SEED, 25, 25, FOOD1_ROLL, 830)
+      local id, p_evs = npc.entity_id, H.events_of_type(sim:drain_events(), EV.PICKUP)
+      assert.are.equal(1, #p_evs)
+      H.assert_fields(p_evs[1], { entity_id = id, pickup_kind = SK.FIRE_RING })
+      H.step_to(sim, 11)
+      local gold = spawn_rel(sim, rng, id, H.ROLLS.GOLDEN_BELL, 3, -math.pi / 2, 12)
+      goto_tick(sim, 17)
+      local food = spawn_rel(sim, rng, id, row[1], 10, math.pi / 2, 18)
+      assert.are.equal(row[2], food.pickup_kind)
+      goto_tick(sim, 23)
+      local n23 = snk(sim, id)
+      assert.is_true(n23.held_skill == SK.FIRE_RING and dist(n23, gold) < dist(n23, food))
+      step_evs(sim, 24)
+      local n24 = snk(sim, id)
+      assert.is_true(is_decision_tick(24)
+        and H.normalize_angle(math.atan(food.y_m - n24.y_m, food.x_m - n24.x_m) - n24.heading_rad) > 0
+        and H.normalize_angle(math.atan(gold.y_m - n24.y_m, gold.x_m - n24.x_m) - n24.heading_rad) < 0)
+      step_evs(sim, 25)
+      local n25 = snk(sim, id)
+      assert.is_true(aim_err(n25, food.x_m, food.y_m) < aim_err(n24, food.x_m, food.y_m))
+      assert.is_true(n25.held_skill == SK.FIRE_RING and find_p(sim:snapshot(), gold.entity_id) ~= nil
+        and find_p(sim:snapshot(), food.entity_id) ~= nil)
     end
   end)
 
   it("固定种子脚本化：其他 NPC 将敌方 DisguiseMine 当作可追逐目标", function()
-    local function after_cast(roll)
-      local rng = new_script_rng()
-      local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-      spawn_observer(sim, rng)
-      step_to(sim, 5)
-      local placer = assert(find_isolated_npc(sim:snapshot(), 20, 25))
-      rng:push_int(roll)
-      rng:push_float(unit_for_natural_x(placer.x_m + math.cos(placer.heading_rad) * BASE_STEP_M))
-      rng:push_float(unit_for_natural_y(placer.y_m + math.sin(placer.heading_rad) * BASE_STEP_M))
-      step_to(sim, 7)
-      local pickups = collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.PICKUP)
-      assert.are.equal(1, #pickups)
-      assert.are.equal(placer.entity_id, pickups[1].entity_id)
-      return sim, placer.entity_id
-    end
-
-    local sim, placer_id = after_cast(990)
-
-    local snapshot7 = sim:snapshot()
-    local mine = nil
-    for _, placed in ipairs(snapshot7.placed) do
-      if placed.kind == Protocol.PLACED_KINDS.DISGUISE_MINE
-        and placed.owner_id == placer_id
-      then
-        mine = placed
-        break
-      end
-    end
-    assert.is_not_nil(mine, "应放置敌方 DisguiseMine")
+    local sim, _, placer = setup_sim(FIXED_SEED, 20, 25, FOOD1_ROLL, 990)
+    local pid = placer.entity_id
+    assert.are.equal(1, #H.events_of_type(sim:drain_events(), EV.PICKUP))
+    local snap7 = sim:snapshot()
+    local mine = assert(find_match(snap7.placed, { kind = Protocol.PLACED_KINDS.DISGUISE_MINE, owner_id = pid }))
     assert.are.equal(Protocol.PICKUP_KINDS.FOOD5, mine.disguise_as)
-
-    local chaser = nil
-    local best_boundary = -1
-    for _, candidate in ipairs(snapshot7.snakes) do
-      if candidate.kind == Protocol.ENTITY_KINDS.NPC
-        and candidate.entity_id ~= placer_id
-      then
-        local distance_m = boundary_distance(candidate)
-        if distance_m > best_boundary then
-          best_boundary = distance_m
-          chaser = candidate
-        end
+    local chaser, best_b = nil, -1
+    for _, s in ipairs(snap7.snakes) do
+      if s.kind == Protocol.ENTITY_KINDS.NPC and s.entity_id ~= pid and H.boundary_dist(s) > best_b then
+        chaser, best_b = s, H.boundary_dist(s)
       end
     end
-    assert.is_not_nil(chaser)
-    local chaser_id = chaser.entity_id
-
-    step_to(sim, 9)
-    sim:drain_events()
-    local chaser9 = assert(find_snake(sim:snapshot(), chaser_id))
-    local to_mine_9 = direction_angle(chaser9.x_m, chaser9.y_m, mine.x_m, mine.y_m)
-    assert.are.equal(10, sim:step())
-    sim:drain_events()
-    local chaser10 = assert(find_snake(sim:snapshot(), chaser_id))
-    local to_mine_10 = direction_angle(chaser10.x_m, chaser10.y_m, mine.x_m, mine.y_m)
-    assert.is_true(
-      math.abs(angle_delta(chaser10.heading_rad, to_mine_10))
-        < math.abs(angle_delta(chaser9.heading_rad, to_mine_9)),
-      "NPC 应转向追逐敌方 DisguiseMine"
-    )
-    step_to(sim, 15)
-    local owner = assert(find_snake(sim:snapshot(), placer_id))
-    local control, control_id = after_cast(870)
-    assert.are.equal(Protocol.PLACED_KINDS.AUTO_TURRET, control:snapshot().placed[1].kind)
-    step_to(control, 15)
-    local control_owner = assert(find_snake(control:snapshot(), control_id))
-    assert.is_near(control_owner.heading_rad, owner.heading_rad, 1e-9, "放置者不应追逐自身地雷")
-    assert.is_near(control_owner.x_m, owner.x_m, 1e-9)
-    assert.is_near(control_owner.y_m, owner.y_m, 1e-9)
-    local still_there = false
-    for _, placed in ipairs(sim:snapshot().placed) do
-      if placed.entity_id == mine.entity_id then
-        still_there = true
-        break
-      end
-    end
-    assert.is_true(still_there)
+    local cid = assert(chaser).entity_id
+    goto_tick(sim, 9)
+    local c9 = snk(sim, cid)
+    step_evs(sim, 10)
+    assert.is_true(aim_err(snk(sim, cid), mine.x_m, mine.y_m) < aim_err(c9, mine.x_m, mine.y_m))
+    H.step_to(sim, 15)
+    local ctrl, _, ctrl_npc = setup_sim(FIXED_SEED, 20, 25, FOOD1_ROLL, 870)
+    assert.are.equal(Protocol.PLACED_KINDS.AUTO_TURRET, ctrl:snapshot().placed[1].kind)
+    H.step_to(ctrl, 15)
+    local co = snk(ctrl, ctrl_npc.entity_id)
+    H.assert_fields(snk(sim, pid), { heading_rad = H.near(co.heading_rad), x_m = H.near(co.x_m), y_m = H.near(co.y_m) })
+    assert.is_not_nil(H.find_placed(sim:snapshot(), mine.entity_id))
   end)
 
   it("炮台受击的 NPC 拒追自己的冷却 Food10，而持攻击技能的非受害者 NPC 在决策拍转向同一 Food10", function()
-    local rng = new_script_rng()
-    rng.int_default = 830
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-    local npc = assert(find_isolated_npc(sim:snapshot(), 25, 25))
+    local sim, rng, npc = setup_sim(FIXED_SEED, 25, 25, 830, 830)
     local peer_id = 43
-    for _, feed in ipairs({ { tick = 6, roll = 830 }, { tick = 18, roll = 650 }, { tick = 24, roll = 650 } }) do
-      step_to(sim, feed.tick - 1)
-      local snake = assert(find_snake(sim:snapshot(), npc.entity_id))
-      rng:push_int(feed.roll)
-      rng:push_float(unit_for_natural_x(snake.x_m + math.cos(snake.heading_rad) * BASE_STEP_M))
-      rng:push_float(unit_for_natural_y(snake.y_m + math.sin(snake.heading_rad) * BASE_STEP_M))
-      step_to(sim, feed.tick + 1)
+    for _, f in ipairs({ { 18, 650, npc.entity_id, 1 }, { 24, 650, npc.entity_id, 1 }, { 84, 890, peer_id, 2 } }) do
+      H.step_to(sim, f[1] - 1)
+      spawn_rel(sim, rng, f[3], f[2], BASE_STEP_M * f[4], 0, f[1])
+      assert.are.equal(f[1] + 1, sim:step())
     end
-    -- 第 84 拍让另一条 NPC 真实拾取攻击技能 Scalpel，第 90 拍在其反方向刷普通食物作竞争者。
-    step_to(sim, 83)
-    local peer83 = assert(find_snake(sim:snapshot(), peer_id))
-    rng:push_int(890)
-    rng:push_float(unit_for_natural_x(peer83.x_m + math.cos(peer83.heading_rad) * BASE_STEP_M * 2))
-    rng:push_float(unit_for_natural_y(peer83.y_m + math.sin(peer83.heading_rad) * BASE_STEP_M * 2))
-    step_to(sim, 85)
-    assert.are.equal(Protocol.SKILLS.SCALPEL, assert(find_snake(sim:snapshot(), peer_id)).held_skill)
-
-    step_to(sim, 89)
-    local peer89 = assert(find_snake(sim:snapshot(), peer_id))
-    local rival_x_m = peer89.x_m - 12
-    local rival_y_m = peer89.y_m + 2
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(rival_x_m))
-    rng:push_float(unit_for_natural_y(rival_y_m))
-    step_to(sim, 91)
-    sim:drain_events()
-    local before = assert(find_snake(sim:snapshot(), npc.entity_id))
+    assert.are.equal(SK.SCALPEL, snk(sim, peer_id).held_skill)
+    H.step_to(sim, 89)
+    local p89 = snk(sim, peer_id)
+    local rival = spawn_nat(sim, rng, FOOD1_ROLL, p89.x_m - 12, p89.y_m + 2, 90)
+    goto_tick(sim, 91)
+    local before = snk(sim, npc.entity_id)
     assert.are.equal(20, before.score)
     spawn_player_at(sim, rng, "turret_owner", 92, before.x_m + 7, before.y_m, math.pi)
-    step_to(sim, 95)
-    rng:push_int(870)
-    rng:push_float(unit_for_natural_x(before.x_m + 7 - BASE_STEP_M * 5))
-    rng:push_float(unit_for_natural_y(before.y_m))
-    step_to(sim, 97)
-    local turret_owner = assert(sim:snapshot("turret_owner").local_player)
-    assert.are.equal(Protocol.SKILLS.AUTO_TURRET,
-      assert(find_snake(sim:snapshot(), turret_owner.entity_id)).held_skill)
-    assert.is_true(sim:submit("turret_owner", Protocol.new_message(Protocol.MESSAGE_TYPES.CAST_SKILL, 3, {
-      request_id = "turret_owner:cast",
-      skill = Protocol.SKILLS.AUTO_TURRET,
-    }), 98))
-    step_to(sim, 99)
-    local snapshot = sim:snapshot()
-    local victim = assert(find_snake(snapshot, npc.entity_id))
-    local peer = assert(find_snake(snapshot, peer_id))
-    assert.are.equal(10, victim.score)
-    assert.are.equal(Protocol.SKILLS.SCALPEL, peer.held_skill)
-    local drop
-    local rival
-    for _, pickup in ipairs(snapshot.pickups) do
-      if pickup.cooldown_entity_id == npc.entity_id then drop = pickup end
-      if pickup.pickup_kind == Protocol.PICKUP_KINDS.FOOD1
-        and math.abs(pickup.x_m - rival_x_m) < 1e-6
-        and math.abs(pickup.y_m - rival_y_m) < 1e-6
-      then
-        rival = pickup
-      end
-    end
-    assert.is_not_nil(drop)
-    assert.is_not_nil(rival)
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop.pickup_kind)
-    assert.are.equal(29, drop.cooldown_ticks)
-    local victim_drop_dist_m = math.sqrt((drop.x_m - victim.x_m)^2 + (drop.y_m - victim.y_m)^2)
-    local peer_drop_dist_m = math.sqrt((drop.x_m - peer.x_m)^2 + (drop.y_m - peer.y_m)^2)
-    local peer_rival_dist_m = math.sqrt((rival.x_m - peer.x_m)^2 + (rival.y_m - peer.y_m)^2)
-    assert.is_true(peer_drop_dist_m < peer_rival_dist_m, "冷却 Food10 应比反方向普通食物竞争者更近")
-    for _, pickup in ipairs(snapshot.pickups) do
-      if pickup.entity_id ~= drop.entity_id then
-        assert.is_true((pickup.x_m - victim.x_m)^2 + (pickup.y_m - victim.y_m)^2 > victim_drop_dist_m^2)
-        assert.is_true((pickup.x_m - peer.x_m)^2 + (pickup.y_m - peer.y_m)^2 > peer_drop_dist_m^2)
-      end
-    end
-    local peer_to_drop_99 = direction_angle(peer.x_m, peer.y_m, drop.x_m, drop.y_m)
-    local peer_to_rival_99 = direction_angle(peer.x_m, peer.y_m, rival.x_m, rival.y_m)
-    assert.is_near(0, math.abs(angle_delta(peer.heading_rad, peer_to_rival_99)), 1e-6)
-    assert.is_true(math.abs(angle_delta(peer.heading_rad, peer_to_drop_99)) > math.rad(170))
+    H.step_to(sim, 95)
+    spawn_nat(sim, rng, 870, before.x_m + 7 - BASE_STEP_M * 5, before.y_m, 96)
+    assert.are.equal(97, sim:step())
+    assert.are.equal(SK.AUTO_TURRET, psnk(sim, "turret_owner").held_skill)
+    assert.is_true(H.submit_cast(sim, "turret_owner", 3, SK.AUTO_TURRET, 98, "turret_owner:cast"))
+    H.step_to(sim, 99)
 
+    local snap99, victim, peer = sim:snapshot(), snk(sim, npc.entity_id), snk(sim, peer_id)
+    local drop = assert(find_match(snap99.pickups, { cooldown_entity_id = npc.entity_id }))
+    assert.is_true(victim.score == 10 and peer.held_skill == SK.SCALPEL)
+    H.assert_fields(drop, { pickup_kind = Protocol.PICKUP_KINDS.FOOD10, cooldown_ticks = 29 })
+    local vd, pd, err99 = dist(drop, victim), dist(drop, peer), aim_err(peer, drop.x_m, drop.y_m)
+    assert.is_true(pd < dist(rival, peer) and err99 > math.rad(170))
+    for _, p in ipairs(snap99.pickups) do
+      if p.entity_id ~= drop.entity_id then assert.is_true(dist(p, victim) > vd and dist(p, peer) > pd) end
+    end
+    assert.is_near(0, aim_err(peer, rival.x_m, rival.y_m), 1e-6)
     assert.are.equal(100, sim:step())
-    local snap100 = sim:snapshot()
-    local victim100 = assert(find_snake(snap100, npc.entity_id))
-    local peer100 = assert(find_snake(snap100, peer_id))
-    local victim_to_drop = direction_angle(victim100.x_m, victim100.y_m, drop.x_m, drop.y_m)
-    assert.is_near(0, math.abs(angle_delta(victim.heading_rad, victim100.heading_rad)), 1e-6)
-    assert.is_true(math.abs(angle_delta(victim100.heading_rad, victim_to_drop)) > math.rad(170))
-
-    local peer_to_drop_100 = direction_angle(peer100.x_m, peer100.y_m, drop.x_m, drop.y_m)
-    local peer_to_rival_100 = direction_angle(peer100.x_m, peer100.y_m, rival.x_m, rival.y_m)
-    assert.are.equal(Protocol.SKILLS.SCALPEL, peer100.held_skill)
-    assert.is_near(math.rad(12), math.abs(angle_delta(peer.heading_rad, peer100.heading_rad)), 1e-6)
-    assert.is_true(
-      math.abs(angle_delta(peer100.heading_rad, peer_to_drop_100))
-        < math.abs(angle_delta(peer.heading_rad, peer_to_drop_99)) - math.rad(10),
-      "持攻击技能的非受害者 NPC 应在决策拍转向冷却中的他人 Food10"
-    )
-    assert.is_true(
-      math.abs(angle_delta(peer100.heading_rad, peer_to_rival_100)) > math.rad(10),
-      "持攻击技能的非受害者 NPC 应放弃反方向普通食物竞争者"
-    )
-    assert.are.equal(28, assert(find_pickup(snap100, drop.entity_id)).cooldown_ticks)
+    local v100, p100 = snk(sim, npc.entity_id), snk(sim, peer_id)
+    assert.is_near(0, math.abs(H.normalize_angle(v100.heading_rad - victim.heading_rad)), 1e-6)
+    assert.is_near(math.rad(12), math.abs(H.normalize_angle(p100.heading_rad - peer.heading_rad)), 1e-6)
+    assert.is_true(aim_err(v100, drop.x_m, drop.y_m) > math.rad(170) and p100.held_skill == SK.SCALPEL)
+    assert.is_true(aim_err(p100, drop.x_m, drop.y_m) < err99 - math.rad(10)
+      and aim_err(p100, rival.x_m, rival.y_m) > math.rad(10))
+    assert.are.equal(28, assert(find_p(sim:snapshot(), drop.entity_id)).cooldown_ticks)
   end)
-end)
 
-describe("server.arena 公开门面：NPC AI 不做高级避蛇", function()
   it("固定种子脚本化：蛇身横在路径上时 NPC 仍保持直线追逐目标", function()
-    local rng = new_script_rng()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-
-    local snapshot5 = sim:snapshot()
-    local npc = assert(find_isolated_npc(snapshot5, 20, 25))
-    local npc_id = npc.entity_id
-    local target_x_m = npc.x_m + math.cos(npc.heading_rad) * 15
-    local target_y_m = npc.y_m + math.sin(npc.heading_rad) * 15
-    rng:push_int(FOOD1_ROLL)
-    rng:push_float(unit_for_natural_x(target_x_m))
-    rng:push_float(unit_for_natural_y(target_y_m))
-    assert.are.equal(6, sim:step())
-    local target_id = nil
-    for _, pickup in ipairs(sim:snapshot().pickups) do
-      if math.abs(pickup.x_m - target_x_m) < 1e-6
-        and math.abs(pickup.y_m - target_y_m) < 1e-6
-      then
-        target_id = pickup.entity_id
-        break
-      end
-    end
-    assert.is_not_nil(target_id)
-    step_to(sim, 9)
-    sim:drain_events()
-
-    local previous_actor = assert(find_snake(sim:snapshot(), npc_id))
-    local spawn_tick = nil
+    local sim, rng, npc = setup_sim(FIXED_SEED, 20, 25)
+    local id = npc.entity_id
+    local target = spawn_rel(sim, rng, id, FOOD1_ROLL, 15, 0, 6)
+    local tx, ty, spawn_tick = target.x_m, target.y_m, nil
+    goto_tick(sim, 9)
+    local prev = snk(sim, id)
     for tick = 10, 50 do
-      assert.are.equal(tick, sim:step())
-      sim:drain_events()
-      local snapshot = sim:snapshot()
-      local actor = assert(find_snake(snapshot, npc_id))
-      local to_target = direction_angle(actor.x_m, actor.y_m, target_x_m, target_y_m)
-      local aligned = math.abs(angle_delta(actor.heading_rad, to_target)) < 0.05
-      local stable = math.abs(angle_delta(
-        previous_actor.heading_rad,
-        actor.heading_rad
-      )) < 1e-9
-      local remaining_m = math.sqrt(
-        (target_x_m - actor.x_m) ^ 2 + (target_y_m - actor.y_m) ^ 2
-      )
-      if aligned and stable and remaining_m > 6 then
-        local forked_angle = actor.heading_rad + math.pi / 2
-        local perp_x = math.cos(forked_angle)
-        local perp_y = math.sin(forked_angle)
-        local head_x_m = actor.x_m + math.cos(actor.heading_rad) * 6 + perp_x * 3
-        local head_y_m = actor.y_m + math.sin(actor.heading_rad) * 6 + perp_y * 3
-        local candidate_heading = math.atan(perp_y, perp_x)
-        if is_safe_spawn_point(snapshot, head_x_m, head_y_m, candidate_heading, 5.01) then
+      step_evs(sim, tick)
+      local snap, a = sim:snapshot(), snk(sim, id)
+      if aim_err(a, tx, ty) < 0.05 and math.abs(H.normalize_angle(a.heading_rad - prev.heading_rad)) < 1e-9
+        and dist(a, target) > 6
+      then
+        local px, py = math.cos(a.heading_rad + math.pi / 2), math.sin(a.heading_rad + math.pi / 2)
+        local hx, hy = a.x_m + math.cos(a.heading_rad) * 6 + px * 3, a.y_m + math.sin(a.heading_rad) * 6 + py * 3
+        local ch, sp = math.atan(py, px), Config.SNAKE.BASE_FOLLOW_SPACING_M
+        if hx >= SAFE_MIN_X and hx <= SAFE_MAX_X and hy >= SAFE_MIN_Y and hy <= SAFE_MAX_Y
+          and point_clearance(snap, hx, hy) >= 5.01
+          and point_clearance(snap, hx - math.cos(ch) * sp, hy - math.sin(ch) * sp) >= 5.01
+        then
           assert.is_true(sim:set_account_context("enemy", { permanent_levels = { SNAKE_BODY = 10 } }))
-          spawn_player_at(
-            sim,
-            rng,
-            "enemy",
-            tick + 1,
-            head_x_m,
-            head_y_m,
-            candidate_heading
-          )
+          spawn_player_at(sim, rng, "enemy", tick + 1, hx, hy, ch)
           spawn_tick = tick + 1
           break
         end
       end
-      previous_actor = actor
+      prev = a
     end
-    assert.is_not_nil(spawn_tick, "应找到可横置敌方蛇身的直线路径")
-
-    assert.are.equal(spawn_tick, sim:step())
-    sim:drain_events()
-    local spawn_snapshot = sim:snapshot()
-    local actor_at_spawn = assert(find_snake(spawn_snapshot, npc_id))
-    local enemy_at_spawn = nil
-    for _, snake in ipairs(spawn_snapshot.snakes) do
-      if snake.account_id == "enemy" then
-        enemy_at_spawn = snake
+    step_evs(sim, assert(spawn_tick))
+    local a0, e0 = snk(sim, id), assert(H.find_snake(sim:snapshot(), "enemy"))
+    local pdx, pdy, crosses = math.cos(a0.heading_rad), math.sin(a0.heading_rad), false
+    for _, seg in ipairs(e0.segments) do
+      local dx, dy = seg.x_m - a0.x_m, seg.y_m - a0.y_m
+      if dx * pdx + dy * pdy > 0 and math.abs(dy * pdx - dx * pdy) <= 0.5 then
+        crosses = true
         break
       end
     end
-    assert.is_not_nil(enemy_at_spawn)
-    assert.are.equal(11, #enemy_at_spawn.segments)
-
-    local path_dir_x = math.cos(actor_at_spawn.heading_rad)
-    local path_dir_y = math.sin(actor_at_spawn.heading_rad)
-    local body_crosses_path = false
-    for _, segment in ipairs(enemy_at_spawn.segments) do
-      local dx_m = segment.x_m - actor_at_spawn.x_m
-      local dy_m = segment.y_m - actor_at_spawn.y_m
-      local forward_m = dx_m * path_dir_x + dy_m * path_dir_y
-      local lateral_m = dy_m * path_dir_x - dx_m * path_dir_y
-      if forward_m > 0 and math.abs(lateral_m) <= 0.5 then
-        body_crosses_path = true
-        break
-      end
+    assert.is_true(#e0.segments == 11 and crosses)
+    local prev_h = a0.heading_rad
+    for i = 1, 8 do
+      step_evs(sim, spawn_tick + i)
+      local a = snk(sim, id)
+      assert.is_true(aim_err(a, tx, ty) < 0.06 and math.abs(H.normalize_angle(a.heading_rad - prev_h)) < 1e-9)
+      prev_h = a.heading_rad
     end
-    assert.is_true(body_crosses_path, "敌方蛇身应横跨 NPC 直线路径")
-
-    local heading_at_spawn = actor_at_spawn.heading_rad
-    local previous_heading = heading_at_spawn
-    for step_index = 1, 8 do
-      local expected_tick = spawn_tick + step_index
-      assert.are.equal(expected_tick, sim:step())
-      sim:drain_events()
-      local snapshot = sim:snapshot()
-      local actor = assert(find_snake(snapshot, npc_id))
-      local to_target = direction_angle(actor.x_m, actor.y_m, target_x_m, target_y_m)
-      assert.is_true(
-        math.abs(angle_delta(actor.heading_rad, to_target)) < 0.06,
-        "NPC 不应为蛇身绕障偏航"
-      )
-      assert.is_true(
-        math.abs(angle_delta(previous_heading, actor.heading_rad)) < 1e-9,
-        "无避蛇逻辑时航向应保持直线"
-      )
-      previous_heading = actor.heading_rad
-    end
-    assert.is_not_nil(find_pickup(sim:snapshot(), target_id))
+    assert.is_not_nil(find_p(sim:snapshot(), target.entity_id))
   end)
-end)
 
-describe("server.arena 公开门面：NPC AI 拾取即用技能", function()
-  local immediate_skills = {
-    { skill = Protocol.SKILLS.GOLDEN_BELL, roll = 901, buff = "golden_bell_ticks" },
-    { skill = Protocol.SKILLS.VACUUM, roll = 921, buff = "vacuum_ticks" },
-    { skill = Protocol.SKILLS.SPEED_BOOTS, roll = 941, buff = "speed_boots_ticks" },
-    { skill = Protocol.SKILLS.GIANTIZE, roll = 961, buff = "giantize_ticks" },
-    { skill = Protocol.SKILLS.AUTO_TURRET, roll = 870, placed = Protocol.PLACED_KINDS.AUTO_TURRET },
-    { skill = Protocol.SKILLS.DISGUISE_MINE, roll = 990, placed = Protocol.PLACED_KINDS.DISGUISE_MINE },
-  }
-
-  for _, case in ipairs(immediate_skills) do
-    it("拾取 " .. case.skill .. " 当 tick 立即释放并消耗头顶技能", function()
-      local rng = new_script_rng()
-      local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = rng })
-      spawn_observer(sim, rng)
-      step_to(sim, 5)
-
-      local snapshot5 = sim:snapshot()
-      local npc = assert(find_isolated_npc(snapshot5, 6, 15))
-      local predicted_x_m = npc.x_m + math.cos(npc.heading_rad) * BASE_STEP_M
-      local predicted_y_m = npc.y_m + math.sin(npc.heading_rad) * BASE_STEP_M
-
-      rng:push_int(case.roll)
-      rng:push_float(unit_for_natural_x(predicted_x_m))
-      rng:push_float(unit_for_natural_y(predicted_y_m))
-      assert.are.equal(6, sim:step())
-      local spawned_pickup = nil
-      for _, pickup in ipairs(sim:snapshot().pickups) do
-        if math.abs(pickup.x_m - predicted_x_m) < 1e-6
-          and math.abs(pickup.y_m - predicted_y_m) < 1e-6
-        then
-          spawned_pickup = pickup
-          break
-        end
-      end
-      assert.is_not_nil(spawned_pickup)
-      assert.are.equal(case.skill, spawned_pickup.pickup_kind)
-
-      assert.are.equal(7, sim:step())
-      local events = sim:drain_events()
-      local pickups = collect_events_of_type(events, Protocol.EVENT_TYPES.PICKUP)
-      assert.are.equal(1, #pickups)
-      assert.are.equal(npc.entity_id, pickups[1].entity_id)
-      assert.are.equal(spawned_pickup.entity_id, pickups[1].pickup_id)
-      local casts = collect_events_of_type(events, Protocol.EVENT_TYPES.SKILL_CAST)
-      assert.are.equal(1, #casts)
-      assert.are.equal(npc.entity_id, casts[1].entity_id)
-      assert.are.equal(case.skill, casts[1].skill)
-      assert.are.equal(7, casts[1].tick)
-
-      local snapshot7 = sim:snapshot()
-      local actor = assert(find_snake(snapshot7, npc.entity_id))
-      assert.is_nil(actor.held_skill)
-      if case.buff ~= nil then
-        local full_ticks = Config.SKILLS[case.skill].DURATION_S * TICK_RATE
-        assert.are.equal(full_ticks, actor.buffs[case.buff])
-        assert.are.same({}, snapshot7.placed)
-      else
-        assert.are.equal(1, #snapshot7.placed)
-        assert.are.equal(case.placed, snapshot7.placed[1].kind)
-        assert.are.equal(npc.entity_id, snapshot7.placed[1].owner_id)
-        if case.skill == Protocol.SKILLS.DISGUISE_MINE then
-          assert.are.equal(Protocol.PICKUP_KINDS.FOOD5, snapshot7.placed[1].disguise_as)
-        end
-      end
-    end)
-  end
-end)
-
-describe("server.arena 公开门面：NPC 攻击技能决策拍几何边界", function()
-  local function polar(distance_m, angle_deg)
-    local angle_rad = math.rad(angle_deg)
-    return distance_m * math.cos(angle_rad), distance_m * math.sin(angle_rad)
-  end
-
-  local function prepare_boundary(group)
-    local rng = new_script_rng()
-    rng.int_default = 830
-    local sim = Core.Simulation.new({ seed = group.seed or FIXED_SEED, rng = rng })
-    spawn_observer(sim, rng)
-    step_to(sim, 5)
-    local npc = assert(find_isolated_npc(sim:snapshot(), 25, 25))
-    rng:push_int(group.roll)
-    rng:push_float(unit_for_natural_x(npc.x_m + math.cos(npc.heading_rad) * BASE_STEP_M))
-    rng:push_float(unit_for_natural_y(npc.y_m + math.sin(npc.heading_rad) * BASE_STEP_M))
-    step_to(sim, 7)
-    return sim, rng, npc
-  end
-
-  local function run_boundary(group, label, forward_m, lateral_m, expected, options)
-    options = options or {}
-    local sim, rng, npc = prepare_boundary(group)
-    step_to(sim, 17)
-    local actor = assert(find_snake(sim:snapshot(), npc.entity_id))
-    assert.are.equal(group.skill, actor.held_skill, label)
-    local dir_x, dir_y = math.cos(actor.heading_rad), math.sin(actor.heading_rad)
-    local at_x = actor.x_m + dir_x * BASE_STEP_M * 7
-    local at_y = actor.y_m + dir_y * BASE_STEP_M * 7
-    local target_x = at_x + dir_x * forward_m - dir_y * lateral_m
-    local target_y = at_y + dir_y * forward_m + dir_x * lateral_m
-    local heading = actor.heading_rad + (options.heading_offset or 0)
-    local moves = options.moves or 0
-    if 24 - moves <= 17 then sim, rng = prepare_boundary(group) end
-    if options.body then
-      assert.is_true(sim:set_account_context("target", { permanent_levels = { SNAKE_BODY = 10 } }))
-    end
-    step_to(sim, 23 - moves)
-    sim:drain_events()
-    spawn_player_at(sim, rng, "target", 24 - moves,
-      target_x - math.cos(heading) * BASE_STEP_M * moves,
-      target_y - math.sin(heading) * BASE_STEP_M * moves, heading)
-    step_to(sim, 23)
-    for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
-      assert.are_not.equal(npc.entity_id, event.entity_id, label)
-    end
-    assert.are.equal(24, sim:step())
-    local snapshot = sim:snapshot()
-    local caster = assert(find_snake(snapshot, npc.entity_id))
-    local target = assert(sim:snapshot("target").local_player)
-    local enemy = assert(find_snake(snapshot, target.entity_id))
-    assert.is_near(at_x, caster.x_m, 1e-8, label)
-    assert.is_near(at_y, caster.y_m, 1e-8, label)
-    assert.is_near(0, angle_delta(actor.heading_rad, caster.heading_rad), 1e-8, label)
-    assert.is_near(target_x, enemy.x_m, 1e-8, label)
-    assert.is_near(target_y, enemy.y_m, 1e-8, label)
-    local rel_dx = enemy.x_m - caster.x_m
-    local rel_dy = enemy.y_m - caster.y_m
-    assert.is_near(forward_m, rel_dx * dir_x + rel_dy * dir_y, 1e-8, label)
-    assert.is_near(lateral_m, -rel_dx * dir_y + rel_dy * dir_x, 1e-8, label)
-    if options.body then
-      assert.are.equal(11, #enemy.segments, label)
-      local tail = enemy.segments[#enemy.segments]
-      assert.is_true((tail.x_m - at_x) * dir_x + (tail.y_m - at_y) * dir_y < options.body, label)
-    end
-    local matched = false
-    for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
-      if event.entity_id == npc.entity_id then
-        assert.are.equal(group.skill, event.skill, label)
-        assert.are.equal(24, event.tick, label)
-        matched = true
-      end
-    end
-    assert.are.equal(expected, matched, label)
-    if expected then
-      assert.is_nil(caster.held_skill, label)
-    else
-      assert.are.equal(group.skill, caster.held_skill, label)
-    end
-  end
-
-  local function grid_cell_coords(x_m, y_m)
-    local cell_size_m = 10
-    local col = math.floor((x_m + HALF_WIDTH_M) / cell_size_m) + 1
-    local row = math.floor((y_m + HALF_HEIGHT_M) / cell_size_m) + 1
-    return row, col
-  end
-
-  local function run_skip_first_mismatch_head(group, label, hit_spec, miss_spec)
-    local sim, rng, npc = prepare_boundary(group)
-    step_to(sim, 17)
-    local actor = assert(find_snake(sim:snapshot(), npc.entity_id))
-    assert.are.equal(group.skill, actor.held_skill, label)
-    local dir_x, dir_y = math.cos(actor.heading_rad), math.sin(actor.heading_rad)
-    local at_x = actor.x_m + dir_x * BASE_STEP_M * 7
-    local at_y = actor.y_m + dir_y * BASE_STEP_M * 7
-
-    local function resolve_target_pos(spec)
-      if spec.world_dx ~= nil then
-        return at_x + spec.world_dx, at_y + spec.world_dy
-      end
-      return at_x + dir_x * spec.forward_m - dir_y * spec.lateral_m,
-        at_y + dir_y * spec.forward_m + dir_x * spec.lateral_m
-    end
-
-    local hit_x, hit_y = resolve_target_pos(hit_spec)
-    local miss_x, miss_y = resolve_target_pos(miss_spec)
-    local hit_heading = actor.heading_rad + (hit_spec.heading_offset or 0)
-    local miss_heading = actor.heading_rad + (miss_spec.heading_offset or 0)
-    local hit_moves = hit_spec.moves or 0
-    local miss_moves = miss_spec.moves or 0
-    local hit_spawn_tick = 24 - hit_moves
-    local miss_spawn_tick = 24 - miss_moves
-    assert.is_true(hit_spawn_tick <= miss_spawn_tick, "先生成合法目标、后生成不匹配候选以保证同格亦先扫不匹配候选")
-
-    local spawns = {
-      {
-        account = "target_hit",
-        tick = hit_spawn_tick,
-        x = hit_x - math.cos(hit_heading) * BASE_STEP_M * hit_moves,
-        y = hit_y - math.sin(hit_heading) * BASE_STEP_M * hit_moves,
-        heading = hit_heading,
-      },
-      {
-        account = "target_miss",
-        tick = miss_spawn_tick,
-        x = miss_x - math.cos(miss_heading) * BASE_STEP_M * miss_moves,
-        y = miss_y - math.sin(miss_heading) * BASE_STEP_M * miss_moves,
-        heading = miss_heading,
-      },
-    }
-    for _, entry in ipairs(spawns) do
-      step_to(sim, entry.tick - 1)
-      sim:drain_events()
-      spawn_player_at(sim, rng, entry.account, entry.tick, entry.x, entry.y, entry.heading)
-    end
-
-    step_to(sim, 23)
-    for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
-      assert.are_not.equal(npc.entity_id, event.entity_id, label)
-    end
-    assert.are.equal(24, sim:step())
-    local snapshot = sim:snapshot()
-    local caster = assert(find_snake(snapshot, npc.entity_id))
-    local hit_player = assert(sim:snapshot("target_hit").local_player)
-    local miss_player = assert(sim:snapshot("target_miss").local_player)
-    local hit_enemy = assert(find_snake(snapshot, hit_player.entity_id))
-    local miss_enemy = assert(find_snake(snapshot, miss_player.entity_id))
-    assert.is_near(at_x, caster.x_m, 1e-8, label)
-    assert.is_near(at_y, caster.y_m, 1e-8, label)
-    assert.is_near(hit_x, hit_enemy.x_m, 1e-8, label)
-    assert.is_near(hit_y, hit_enemy.y_m, 1e-8, label)
-    assert.is_near(miss_x, miss_enemy.x_m, 1e-8, label)
-    assert.is_near(miss_y, miss_enemy.y_m, 1e-8, label)
-
-    local min_row, min_col = grid_cell_coords(at_x - group.query_radius, at_y - group.query_radius)
-    local max_row, max_col = grid_cell_coords(at_x + group.query_radius, at_y + group.query_radius)
-    local miss_row, miss_col = grid_cell_coords(miss_enemy.x_m, miss_enemy.y_m)
-    local hit_row, hit_col = grid_cell_coords(hit_enemy.x_m, hit_enemy.y_m)
-    assert.is_true(
-      miss_row >= min_row and miss_row <= max_row and miss_col >= min_col and miss_col <= max_col,
-      label .. ": 不匹配候选必须位于网格查询格内"
-    )
-    assert.is_true(
-      miss_row < hit_row
-        or (miss_row == hit_row and miss_col < hit_col)
-        or (miss_row == hit_row and miss_col == hit_col and miss_enemy.entity_id > hit_enemy.entity_id),
-      label .. ": 不匹配候选必须在网格扫描顺序中先于合法目标"
-    )
-
-    local miss_dx = miss_enemy.x_m - caster.x_m
-    local miss_dy = miss_enemy.y_m - caster.y_m
-    local miss_dist = math.sqrt(miss_dx * miss_dx + miss_dy * miss_dy)
-    if group.skill == Protocol.SKILLS.FIRE_RING then
-      assert.is_true(miss_dist > 5 + 1e-6, label .. ": 不匹配候选应在 5 m 圆外")
-      local hit_dist = math.sqrt((hit_enemy.x_m - caster.x_m)^2 + (hit_enemy.y_m - caster.y_m)^2)
-      assert.is_true(hit_dist <= 5 + 1e-6, label .. ": 合法候选应在 5 m 圆内")
-    else
-      local miss_forward = miss_dx * dir_x + miss_dy * dir_y
-      assert.is_true(
-        miss_dist < 5 - 1e-6
-          or miss_dist > 15 + 1e-6
-          or miss_forward + 1e-6 < miss_dist * math.cos(math.rad(45)),
-        label .. ": 不匹配候选应在 MudSwamp 扇形外"
-      )
-    end
-
-    local matched = false
-    for _, event in ipairs(collect_events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.SKILL_CAST)) do
-      if event.entity_id == npc.entity_id then
-        assert.are.equal(group.skill, event.skill, label)
-        assert.are.equal(24, event.tick, label)
-        matched = true
-      end
-    end
-    assert.is_true(matched, label .. ": 跳过首个不匹配候选后必须对合法目标施放")
-    assert.is_nil(caster.held_skill, label)
-  end
-
-  for _, group in ipairs({
-    { skill = Protocol.SKILLS.INK_BOMB, roll = 810, seed = 20261229,
-      near = 15, far = 25, angle = 30, center = 20 },
-    { skill = Protocol.SKILLS.MUD_SWAMP, roll = 850,
-      near = 5, far = 15, angle = 45, center = 10 },
+  for _, c in ipairs({
+    { SK.GOLDEN_BELL, 901, "golden_bell_ticks" }, { SK.VACUUM, 921, "vacuum_ticks" },
+    { SK.SPEED_BOOTS, 941, "speed_boots_ticks" }, { SK.GIANTIZE, 961, "giantize_ticks" },
+    { SK.AUTO_TURRET, 870, nil, Protocol.PLACED_KINDS.AUTO_TURRET },
+    { SK.DISGUISE_MINE, 990, nil, Protocol.PLACED_KINDS.DISGUISE_MINE },
   }) do
-    it(group.skill .. " 扇形内外长宽边界由决策拍施放验证", function()
-      for _, row in ipairs({
-        { group.near, 0, true, { heading_offset = math.pi } },
-        { group.far, 0, true },
-        { group.near - 0.05, 0, false, { heading_offset = math.pi, moves = 3 } },
-        { group.far + 0.05, 0, false },
-        { group.center, group.angle, true },
-        { group.center, -group.angle, true },
-        { group.near, group.angle, true, { heading_offset = math.pi, moves = 3 } },
-        { group.center, group.angle + 0.5, false },
-        { group.center, -group.angle - 0.5, false },
-        { group.center, 150, false },
-      }) do
-        local forward_m, lateral_m = polar(row[1], row[2])
-        if row[1] == group.near and row[2] == group.angle then
-          assert.is_true(forward_m < group.near, "交点正例的前向投影必须严格小于最小半径")
-        end
-        run_boundary(group, row[1] .. " m / " .. row[2] .. "°", forward_m, lateral_m, row[3], row[4])
+    it("拾取 " .. c[1] .. " 当 tick 立即释放并消耗头顶技能", function()
+      local sim, _, npc, pickup = setup_sim(FIXED_SEED, 6, 15, FOOD1_ROLL, c[2])
+      local evs = sim:drain_events()
+      local p_evs, c_evs = H.events_of_type(evs, EV.PICKUP), H.events_of_type(evs, EV.SKILL_CAST)
+      assert.is_true(pickup.pickup_kind == c[1] and #p_evs == 1 and #c_evs == 1)
+      H.assert_fields(p_evs[1], { entity_id = npc.entity_id, pickup_id = pickup.entity_id })
+      H.assert_fields(c_evs[1], { entity_id = npc.entity_id, skill = c[1], tick = 7 })
+      local snap7, actor = sim:snapshot(), snk(sim, npc.entity_id)
+      assert.is_nil(actor.held_skill)
+      if c[3] ~= nil then
+        assert.is_true(actor.buffs[c[3]] == Config.SKILLS[c[1]].DURATION_S * TICK_RATE and #snap7.placed == 0)
+      else
+        local p1 = snap7.placed[1]
+        assert.are.equal(1, #snap7.placed)
+        H.assert_fields(p1, { kind = c[4], owner_id = npc.entity_id })
+        if c[1] == SK.DISGUISE_MINE then assert.are.equal(Protocol.PICKUP_KINDS.FOOD5, p1.disguise_as) end
       end
-      local body_group = { skill = group.skill, roll = group.roll, seed = 20261229 }
-      run_boundary(body_group, "仅蛇身进入扇形", group.far + 1, 0, false, { body = group.far })
     end)
   end
 
-  it("MudSwamp 网格扫描先遇查询格内扇形外敌方蛇头时跳过并命中后续合法蛇头", function()
-    local group = { skill = Protocol.SKILLS.MUD_SWAMP, roll = 850, query_radius = 15 }
-    run_skip_first_mismatch_head(
-      group,
-      "MudSwamp 跳过首个扇形外候选",
-      { forward_m = 10, lateral_m = 0 },
-      { world_dx = -10, world_dy = -10 }
-    )
-  end)
+  local function grid_cell(x_m, y_m)
+    return math.floor((y_m + HALF_H) / 10) + 1, math.floor((x_m + HALF_W) / 10) + 1
+  end
 
-  it("FireRing 只识别 5 m 闭圆内的敌方蛇头", function()
-    local group = { skill = Protocol.SKILLS.FIRE_RING, roll = 830 }
-    run_boundary(group, "正前方 5 m", 5, 0, true, { heading_offset = math.pi })
-    run_boundary(group, "侧方 5 m", 3, 4, true, { heading_offset = math.pi, moves = 3 })
-    run_boundary(group, "圈外 5.05 m", 5.05, 0, false, { heading_offset = math.pi })
-    run_boundary(group, "仅蛇身入圈", 6, 0, false, { body = 5 })
-  end)
-
-  it("FireRing 网格扫描先遇查询格内圈外敌方蛇头时跳过并命中后续合法蛇头", function()
-    local group = { skill = Protocol.SKILLS.FIRE_RING, roll = 830, query_radius = 5 }
-    run_skip_first_mismatch_head(
-      group,
-      "FireRing 跳过首个圈外候选",
-      { world_dx = 3.5, world_dy = 3.5, heading_offset = math.pi, moves = 2 },
-      { world_dx = -4.5, world_dy = -4.5 }
-    )
-  end)
-
-  it("Scalpel 识别闭矩形两侧边界与单独入界的敌方蛇身", function()
-    local group = { skill = Protocol.SKILLS.SCALPEL, roll = 890 }
-    for _, sign in ipairs({ -1, 1 }) do
-      run_boundary(group, "端点与侧边 " .. sign, 10, sign, true)
-      run_boundary(group, "侧边外 " .. sign, 10, sign * 1.05, false)
+  local function verify_cast_24(ctx, group, expected, label)
+    local cast = find_match(ctx.ev24, { event_type = EV.SKILL_CAST, entity_id = ctx.caster.entity_id })
+    assert.are.equal(expected, cast ~= nil, label)
+    if expected then
+      H.assert_fields(cast, { skill = group.skill, tick = 24 }, label)
+      assert.is_nil(ctx.caster.held_skill, label)
+    else
+      assert.are.equal(group.skill, ctx.caster.held_skill, label)
     end
-    run_boundary(group, "仅蛇身入界", 11.5, 0, true, { body = 10 })
-    run_boundary(group, "蛇头蛇身均在侧边外", 11.5, 1.05, false, { body = 10 })
-    run_boundary(group, "矩形后端闭边界", 0, 1, true, { heading_offset = -math.pi / 2, moves = 15 })
-    run_boundary(group, "矩形后端外", -0.05, 1, false, { heading_offset = -math.pi / 2, moves = 15 })
-    run_boundary(group, "矩形前端外", 10.05, 0, false, { heading_offset = math.pi })
+  end
+
+  local function run_boundary(group, label, fwd, lat, expected, opts)
+    opts = opts or {}
+    local tx, ty
+    local ctx = stage_decision_24(group, label, function(a, x0, y0, ux, uy)
+      tx, ty = x0 + ux * fwd - uy * lat, y0 + uy * fwd + ux * lat
+      return { mk_spawn("target", tx, ty, a.heading_rad + (opts.heading_offset or 0), opts.moves, opts.body) }
+    end)
+    local enemy = psnk(ctx.sim, "target")
+    assert.is_near(0, H.normalize_angle(ctx.caster.heading_rad - ctx.actor.heading_rad), 1e-8, label)
+    H.assert_fields(enemy, { x_m = H.near(tx, 1e-8), y_m = H.near(ty, 1e-8) }, label)
+    local rdx, rdy = enemy.x_m - ctx.caster.x_m, enemy.y_m - ctx.caster.y_m
+    assert.is_near(fwd, rdx * ctx.dx + rdy * ctx.dy, 1e-8, label)
+    assert.is_near(lat, -rdx * ctx.dy + rdy * ctx.dx, 1e-8, label)
+    if opts.body then
+      local tail = enemy.segments[#enemy.segments]
+      assert.is_true(#enemy.segments == 11 and (tail.x_m - ctx.ax) * ctx.dx + (tail.y_m - ctx.ay) * ctx.dy < opts.body)
+    end
+    verify_cast_24(ctx, group, expected, label)
+  end
+
+  local function run_skip_first_mismatch(group, label, hit_sp, miss_sp)
+    local hx, hy, mx, my
+    local ctx = stage_decision_24(group, label, function(a, x0, y0, ux, uy)
+      local function res(sp)
+        if sp.world_dx ~= nil then return x0 + sp.world_dx, y0 + sp.world_dy end
+        return x0 + ux * sp.forward_m - uy * sp.lateral_m, y0 + uy * sp.forward_m + ux * sp.lateral_m
+      end
+      hx, hy = res(hit_sp)
+      mx, my = res(miss_sp)
+      local hm, mm = hit_sp.moves or 0, miss_sp.moves or 0
+      assert.is_true(24 - hm <= 24 - mm)
+      return {
+        mk_spawn("target_hit", hx, hy, a.heading_rad + (hit_sp.heading_offset or 0), hm),
+        mk_spawn("target_miss", mx, my, a.heading_rad + (miss_sp.heading_offset or 0), mm),
+      }
+    end)
+    local hit_e, miss_e = psnk(ctx.sim, "target_hit"), psnk(ctx.sim, "target_miss")
+    H.assert_fields(hit_e, { x_m = H.near(hx, 1e-8), y_m = H.near(hy, 1e-8) }, label)
+    H.assert_fields(miss_e, { x_m = H.near(mx, 1e-8), y_m = H.near(my, 1e-8) }, label)
+    local r0, c0 = grid_cell(ctx.ax - group.query_radius, ctx.ay - group.query_radius)
+    local r1, c1 = grid_cell(ctx.ax + group.query_radius, ctx.ay + group.query_radius)
+    local mr, mc = grid_cell(miss_e.x_m, miss_e.y_m)
+    local hr, hc = grid_cell(hit_e.x_m, hit_e.y_m)
+    assert.is_true(mr >= r0 and mr <= r1 and mc >= c0 and mc <= c1
+      and (mr < hr or (mr == hr and mc < hc) or (mr == hr and mc == hc and miss_e.entity_id > hit_e.entity_id)), label)
+    local md = dist(miss_e, ctx.caster)
+    if group.skill == SK.FIRE_RING then
+      assert.is_true(md > 5 + 1e-6 and dist(hit_e, ctx.caster) <= 5 + 1e-6, label)
+    else
+      local mf = (miss_e.x_m - ctx.caster.x_m) * ctx.dx + (miss_e.y_m - ctx.caster.y_m) * ctx.dy
+      assert.is_true(md < 5 - 1e-6 or md > 15 + 1e-6 or mf + 1e-6 < md * math.cos(math.rad(45)), label)
+    end
+    verify_cast_24(ctx, group, true, label)
+  end
+
+  for _, g in ipairs({
+    { skill = SK.INK_BOMB, roll = 810, seed = 20261229, near = 15, far = 25, angle = 30, center = 20 },
+    { skill = SK.MUD_SWAMP, roll = 850, near = 5, far = 15, angle = 45, center = 10 },
+  }) do
+    it(g.skill .. " 扇形内外长宽边界由决策拍施放验证", function()
+      for _, row in ipairs({
+        { g.near, 0, true, { heading_offset = math.pi } }, { g.far, 0, true },
+        { g.near - 0.05, 0, false, { heading_offset = math.pi, moves = 3 } }, { g.far + 0.05, 0, false },
+        { g.center, g.angle, true }, { g.center, -g.angle, true },
+        { g.near, g.angle, true, { heading_offset = math.pi, moves = 3 } },
+        { g.center, g.angle + 0.5, false }, { g.center, -g.angle - 0.5, false }, { g.center, 150, false },
+      }) do
+        local rad = math.rad(row[2])
+        local fwd, lat = row[1] * math.cos(rad), row[1] * math.sin(rad)
+        if row[1] == g.near and row[2] == g.angle then assert.is_true(fwd < g.near) end
+        run_boundary(g, row[1] .. " m / " .. row[2] .. "°", fwd, lat, row[3], row[4])
+      end
+      run_boundary({ skill = g.skill, roll = g.roll, seed = 20261229 }, "仅蛇身进入扇形",
+        g.far + 1, 0, false, { body = g.far })
+    end)
+  end
+
+  it("MudSwamp 与 FireRing 网格扫描先遇查询格内非法候选时跳过并命中后续合法蛇头", function()
+    for _, c in ipairs({
+      { { skill = SK.MUD_SWAMP, roll = 850, query_radius = 15 }, "MudSwamp 跳过首个扇形外候选",
+        { forward_m = 10, lateral_m = 0 }, { world_dx = -10, world_dy = -10 } },
+      { { skill = SK.FIRE_RING, roll = 830, query_radius = 5 }, "FireRing 跳过首个圈外候选",
+        { world_dx = 3.5, world_dy = 3.5, heading_offset = math.pi, moves = 2 }, { world_dx = -4.5, world_dy = -4.5 } },
+    }) do
+      run_skip_first_mismatch(c[1], c[2], c[3], c[4])
+    end
+  end)
+
+  it("FireRing 闭圆与 Scalpel 闭矩形边界（含单独入界蛇身）均由决策拍验证", function()
+    for _, blk in ipairs({
+      { { skill = SK.FIRE_RING, roll = 830 }, {
+        { "正前方 5 m", 5, 0, true, { heading_offset = math.pi } },
+        { "侧方 5 m", 3, 4, true, { heading_offset = math.pi, moves = 3 } },
+        { "圈外 5.05 m", 5.05, 0, false, { heading_offset = math.pi } },
+        { "仅蛇身入圈", 6, 0, false, { body = 5 } },
+      } },
+      { { skill = SK.SCALPEL, roll = 890 }, {
+        { "端点与侧边 -1", 10, -1, true }, { "侧边外 -1", 10, -1.05, false },
+        { "端点与侧边 1", 10, 1, true }, { "侧边外 1", 10, 1.05, false },
+        { "仅蛇身入界", 11.5, 0, true, { body = 10 } }, { "蛇头蛇身均在侧边外", 11.5, 1.05, false, { body = 10 } },
+        { "矩形后端闭边界", 0, 1, true, { heading_offset = -math.pi / 2, moves = 15 } },
+        { "矩形后端外", -0.05, 1, false, { heading_offset = -math.pi / 2, moves = 15 } },
+        { "矩形前端外", 10.05, 0, false, { heading_offset = math.pi } },
+      } },
+    }) do
+      for _, r in ipairs(blk[2]) do run_boundary(blk[1], r[1], r[2], r[3], r[4], r[5]) end
+    end
   end)
 end)
-

@@ -1,8 +1,8 @@
-local workspace = require("tools.eggy_workspace")
+local seam = require("tools.seam")
 
 describe("eggy_workspace", function()
   local function resolve_with(env_val, file_body)
-    return workspace.resolve({
+    return seam.resolve_workspace({
       env = function() return env_val end,
       read_file = function() return file_body end,
     })

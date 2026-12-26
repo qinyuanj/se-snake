@@ -57,7 +57,7 @@ Spoke 原语只能经唯一公开门面 `common.packages.spoke.api` 导入。白
 ### 战场视图与面板
 
 - `client.arena_view.api` 只公开 `ArenaView` 与共享 `Config`。`ArenaView` 统一接收下行消息：快照通过协议校验和单调序号/拍号门禁后才同时驱动实体与技能表现，事件不被快照门禁拦截；无渲染工厂时可纯数据运行。投影、插值、相机、外观、描述模型与渲染同步器均为模块内部实现，不再经 `client.gate.api` 或视图门面导出。
-- 保留两条独立渲染流。实体与相机消费接受后的快照和每帧时间差，技能表现消费快照与事件。两条流各自分配描述符 ID、持有 `Renderer` 和句柄表，仅共用由宿主注入的单一工厂与同一份已解析外观；描述符 ID 相同也不互相回收。渲染异常在视图内部隔离，会话销毁逐句柄释放两边句柄，失败句柄保留供幂等重试。见[深视图](../../client/arena_view/arena_view.lua)和[渲染器](../../client/arena_view/renderer.lua)。
+- 保留两条独立渲染流。实体与相机消费接受后的快照和每帧时间差，技能表现消费快照与事件。两条流各自分配描述符 ID、持有 `Renderer` 和句柄表，仅共用由宿主注入的单一工厂与同一份已解析外观；描述符 ID 相同也不互相回收。渲染异常在视图内部隔离，会话销毁逐句柄释放两边句柄，失败句柄保留供幂等重试。见[深视图](../../client/arena_view/arena_view.lua)。
 - `client.gate.api` 只保留 `Bootstrap` 与 `Input`。`Input` 是纯输入模块的公开门面（构造器、`REASONS` 与输入节流/意图接口），测试与外部调用方经它使用纯输入能力，不得绕过门面深引 `client.gate.input`。
 - 宿主通过 `Bootstrap.attach_visual_factory` 幂等挂接单一工厂，该动作只返回成功布尔值，不交出活动会话；通过 `Bootstrap.view()` 返回的复用只读快照观察实体、面板输入和相机目标。`Bootstrap.view()` 与 `Bootstrap.input()` 同时是实机冒烟工具的公开观察/挂载检查扩展点：`tools/smoke.lua` 的 `MOUNT_CODE` 与 `TICK_CODE` 字符串探针在编辑器内通过二者确认挂载并读取 `latest_tick`。因此即使仓库静态 Lua 直调看似只在测试中出现，也不得把它们当 test-only 导出删除。
 - `Bootstrap.init(options)` 的 `options` 是公开的宿主初始化配置边界，不是私有字段后门：`auto_mount` 决定是否立即挂载 UI 并发起入场；`local_account_id` 是可选显式本地账号种子，传入时经 `AccountToken.encode` 编码后用于 `ArenaView` 本地账号归属，缺省时走 `resolve_local_account_id()` 从宿主 `Players.LocalPlayer` 解析，并在后续 `FrameUpdate` 中补解析延迟就绪的账号，保留它可让宿主集成与隔离多账号宿主夹具在不改引擎玩家身份的前提下指定明确账号；`visual_config` 是可选外观/资源配置覆盖，原样传给 `ArenaView.new({ config = visual_config })`，用于自定义模型/资产映射与资源缺失回退验证，缺省使用视图共享默认配置。

@@ -1,226 +1,91 @@
+-- R5 技能与放置物节拍边界回归：炮台/地雷到期拍、待退场 NPC 触雷与阶段⑧金钟罩时长。
 local Core = require("server.arena.api")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
+local FakeRng = require("tests.support.fake_rng")
+local H = require("tests.support.arena_test_helpers")
 
-local Config = Kernel.Config
-local DevConfig = Kernel.DevConfig
-
-local FIXED_SEED = 20261220
-local TICK_RATE = Config.TICK_RATE
-local TWO_PI = math.pi * 2
-local BASE_STEP_M = Config.MOVEMENT.BASE_SPEED_MPS / TICK_RATE
+local Config, DevConfig, EV, SK = Kernel.Config, Kernel.DevConfig, Protocol.EVENT_TYPES, Protocol.SKILLS
+local FIXED_SEED, TICK_RATE, BASE_STEP_M = 20261220, Config.TICK_RATE, H.BASE_STEP_M
 local MAX_TURN_RAD = math.rad(Config.MOVEMENT.TURN_RATE_DEG_PER_S) / TICK_RATE
-local BASE_RADIUS_M = Config.SNAKE.BASE_COLLISION_RADIUS_M
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
-local SAFE_MIN_X_M = -HALF_WIDTH_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MAX_X_M = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MIN_Y_M = -HALF_HEIGHT_M + Config.SPAWN.BOUNDARY_MARGIN_M
-local SAFE_MAX_Y_M = HALF_HEIGHT_M - Config.SPAWN.BOUNDARY_MARGIN_M
-local NATURAL_MIN_X_M = -HALF_WIDTH_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MAX_X_M = HALF_WIDTH_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MIN_Y_M = -HALF_HEIGHT_M + Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local NATURAL_MAX_Y_M = HALF_HEIGHT_M - Config.NATURAL_SPAWN_POOL.BOUNDARY_MARGIN_M
-local PLACE_BEHIND_M = Config.SKILLS.DisguiseMine.PLACE_BEHIND_M
-local MINE_DURATION_TICKS = assert(math.tointeger(
-  Config.SKILLS.DisguiseMine.DURATION_S * TICK_RATE
-))
-local TURRET_DURATION_TICKS = assert(math.tointeger(
-  Config.SKILLS.AutoTurret.DURATION_S * TICK_RATE
-))
-local GOLDEN_BELL_DURATION_TICKS = assert(math.tointeger(
-  Config.SKILLS.GoldenBell.DURATION_S * TICK_RATE
-))
+local BASE_RADIUS_M, PLACE_BEHIND_M = Config.SNAKE.BASE_COLLISION_RADIUS_M, Config.SKILLS.DisguiseMine.PLACE_BEHIND_M
+local HALF_W, HALF_H, dist = Config.ARENA.WIDTH_M / 2, Config.ARENA.HEIGHT_M / 2, H.distance_between
+local MINE_TICKS = assert(math.tointeger(Config.SKILLS.DisguiseMine.DURATION_S * TICK_RATE))
+local TURRET_TICKS = assert(math.tointeger(Config.SKILLS.AutoTurret.DURATION_S * TICK_RATE))
+local GB_TICKS = assert(math.tointeger(Config.SKILLS.GoldenBell.DURATION_S * TICK_RATE))
 
-local function clamp(value, lower, upper)
-  if value < lower then
-    return lower
-  elseif value > upper then
-    return upper
-  end
-  return value
+local function make_driver(npc_enabled)
+  local rng = FakeRng.scripted()
+  return H.new_driver(Core.Simulation.new({ seed = FIXED_SEED, rng = rng, npc_enabled = npc_enabled }), rng)
 end
 
-local function normalize_angle(rad)
-  local normalized = rad % TWO_PI
-  if normalized > math.pi then
-    normalized = normalized - TWO_PI
-  end
-  return normalized
+local function step_one(drv)
+  assert.are.equal(drv.tick + 1, drv:step())
+  return drv.sim:snapshot(), drv.sim:drain_events()
 end
 
-local function boundary_dist(snake)
-  return math.min(
-    snake.x_m + HALF_WIDTH_M,
-    HALF_WIDTH_M - snake.x_m,
-    snake.y_m + HALF_HEIGHT_M,
-    HALF_HEIGHT_M - snake.y_m
-  )
-end
-
-local function to_unit(value, min_value, max_value)
-  return (value - min_value) / (max_value - min_value)
-end
-
-local function new_script_rng()
-  local rng = {
-    floats = {},
-    ints = {},
-    float_default = 0.005,
-    int_default = 1,
-  }
-  function rng:push_float(value)
-    self.floats[#self.floats + 1] = value
-  end
-  function rng:push_int(value)
-    self.ints[#self.ints + 1] = value
-  end
-  function rng:range_int(_min_value, _max_value)
-    if #self.ints > 0 then
-      return table.remove(self.ints, 1)
+local function find_match(list, pat)
+  for _, row in ipairs(list) do
+    local ok = true
+    for k, v in pairs(pat) do
+      if row[k] ~= v then
+        ok = false
+        break
+      end
     end
-    return self.int_default
-  end
-  function rng:range_float(min_value, max_value)
-    local unit = self.float_default
-    if #self.floats > 0 then
-      unit = table.remove(self.floats, 1)
-    end
-    return min_value + (max_value - min_value) * unit
-  end
-  return rng
-end
-
-local function push_player_spawn(rng, x_m, y_m, heading_rad)
-  rng:push_float(to_unit(heading_rad, -math.pi, math.pi))
-  rng:push_float(to_unit(x_m, SAFE_MIN_X_M, SAFE_MAX_X_M))
-  rng:push_float(to_unit(y_m, SAFE_MIN_Y_M, SAFE_MAX_Y_M))
-end
-
-local function new_driver(options)
-  return {
-    sim = Core.Simulation.new(options),
-    seqs = {},
-    rng = options ~= nil and options.rng or nil,
-    tick = 0,
-  }
-end
-
-local function next_seq(driver, account_id)
-  local seq = (driver.seqs[account_id] or 0) + 1
-  driver.seqs[account_id] = seq
-  return seq
-end
-
-local function send_protocol(driver, account_id, message_type, payload, tick, privileged)
-  local seq = next_seq(driver, account_id)
-  if message_type == Protocol.MESSAGE_TYPES.ENTER_ROOM
-    or message_type == Protocol.MESSAGE_TYPES.SELECT_COLOR
-    or message_type == Protocol.MESSAGE_TYPES.CAST_SKILL
-    or message_type == Protocol.MESSAGE_TYPES.GM_COMMAND
-  then
-    payload.request_id = string.format("%s:r:%d", account_id, seq)
-  end
-  local message = Protocol.new_message(message_type, seq, payload)
-  local ok, err
-  if privileged then
-    ok, err = driver.sim:submit_gm(account_id, message, tick)
-  else
-    ok, err = driver.sim:submit(account_id, message, tick)
-  end
-  assert.is_true(ok, tostring(err))
-end
-
-local function add_player_at(driver, account_id, color_index, tick)
-  send_protocol(driver, account_id, Protocol.MESSAGE_TYPES.ENTER_ROOM, {}, tick, false)
-  send_protocol(driver, account_id, Protocol.MESSAGE_TYPES.SELECT_COLOR, {
-    color_index = color_index,
-  }, tick, false)
-end
-
-local function submit_dir(driver, account_id, direction_x, direction_y, tick)
-  local length = math.sqrt(direction_x * direction_x + direction_y * direction_y)
-  if length < 1e-12 then
-    direction_x, direction_y = 1, 0
-  else
-    direction_x, direction_y = direction_x / length, direction_y / length
-  end
-  send_protocol(driver, account_id, Protocol.MESSAGE_TYPES.DIRECTION_INPUT, {
-    direction_x = direction_x,
-    direction_y = direction_y,
-  }, tick, false)
-end
-
-local function submit_cast(driver, account_id, skill, tick)
-  send_protocol(driver, account_id, Protocol.MESSAGE_TYPES.CAST_SKILL, {
-    skill = skill,
-  }, tick, false)
-end
-
-local function submit_gm(driver, account_id, action, fields, tick)
-  local payload = {
-    action = action,
-  }
-  for key, value in pairs(fields or {}) do
-    payload[key] = value
-  end
-  send_protocol(driver, account_id, Protocol.MESSAGE_TYPES.GM_COMMAND, payload, tick, true)
-end
-
-local function step_one(driver)
-  local expected = driver.tick + 1
-  assert.are.equal(expected, driver.sim:step())
-  driver.tick = expected
-  return driver.sim:snapshot(), driver.sim:drain_events()
-end
-
-local function find_snake_by_id(snapshot, entity_id)
-  for _, snake in ipairs(snapshot.snakes) do
-    if snake.entity_id == entity_id then
-      return snake
-    end
+    if ok then return row end
   end
   return nil
 end
 
-local function find_snake_by_account(snapshot, account_id)
-  for _, snake in ipairs(snapshot.snakes) do
-    if snake.account_id == account_id then
-      return snake
-    end
-  end
-  return nil
-end
-
-local function step_kinematics(x, y, heading, target_heading, step_m)
-  local delta = normalize_angle(target_heading - heading)
-  if delta > MAX_TURN_RAD then
-    heading = heading + MAX_TURN_RAD
-  elseif delta < -MAX_TURN_RAD then
-    heading = heading - MAX_TURN_RAD
-  else
-    heading = target_heading
-  end
-  heading = normalize_angle(heading)
-  return x + math.cos(heading) * step_m, y + math.sin(heading) * step_m, heading
-end
-
-local function homing_steps_to_mine(x, y, heading, mine_x, mine_y, radius_m, step_m)
-  for step_count = 1, 300 do
-    local nx, ny, nh = step_kinematics(
-      x,
-      y,
-      heading,
-      math.atan(mine_y - y, mine_x - x),
-      step_m
-    )
-    local dx, dy = nx - mine_x, ny - mine_y
-      if dx * dx + dy * dy <= radius_m * radius_m then
-      return step_count
-    end
-    x, y, heading = nx, ny, nh
+local function homing_steps(x, y, h, mx, my)
+  for n = 1, 300 do
+    h = H.normalize_angle(h + H.clamp(H.normalize_angle(math.atan(my - y, mx - x) - h), -MAX_TURN_RAD, MAX_TURN_RAD))
+    x, y = x + math.cos(h) * BASE_STEP_M, y + math.sin(h) * BASE_STEP_M
+    if dist(x, y, mx, my) <= BASE_RADIUS_M then return n end
   end
   return 999
+end
+
+local function is_clean(s, min_b)
+  local b = s.buffs
+  return s.in_use ~= false and b.protection_ticks == 0 and b.golden_bell_ticks == 0 and b.speed_boots_ticks == 0
+    and b.giantize_ticks == 0 and b.mud_slowed == false and s.attributes.size_tier == 0
+    and (min_b == nil or H.boundary_dist(s) >= min_b)
+end
+
+local function min_dist_in(list, snake, skip_id)
+  local best = math.huge
+  for _, item in ipairs(list) do
+    if item.entity_id ~= skip_id then best = math.min(best, dist(item, snake)) end
+  end
+  return best
+end
+
+local function find_isolated_npc(snap, min_b, min_sep, ref, filter_fn)
+  local best, best_sc = nil, ref ~= nil and math.huge or -1
+  for _, s in ipairs(snap.snakes) do
+    if s.kind == Protocol.ENTITY_KINDS.NPC and H.boundary_dist(s) >= min_b and (filter_fn == nil or filter_fn(s)) then
+      local sep = min_dist_in(snap.snakes, s, s.entity_id)
+      if sep >= min_sep and (ref == nil or min_dist_in(snap.pickups, s) >= min_sep) then
+        local sc = ref ~= nil and dist(ref, s) or sep
+        if (ref ~= nil and sc < best_sc) or (ref == nil and sc > best_sc) then best, best_sc = s, sc end
+      end
+    end
+  end
+  return best
+end
+
+local function spawn_pair(ca, va, cx, cy, ch, vx, vy, vh, skill)
+  local drv = make_driver(false)
+  drv:push_spawn(cx, cy, ch)
+  drv:push_spawn(vx, vy, vh)
+  drv:spawn(ca, 1, 1)
+  drv:spawn(va, 2, 1)
+  local snap1 = step_one(drv)
+  drv:gm(ca, "immortal.on", { value = 300 }, 2)
+  drv:gm(ca, "skill.grant", { skill = skill }, 2)
+  return drv, snap1, H.find_snake(snap1, ca).entity_id, H.find_snake(snap1, va).entity_id
 end
 
 describe("R5技能与放置物节拍边界", function()
@@ -236,656 +101,244 @@ describe("R5技能与放置物节拍边界", function()
   end)
 
   it("R5炮台到期边界：AutoTurret 第 899 拍后到期拍不再打出第 121 枪并按时移除", function()
-    local rng = new_script_rng()
-    push_player_spawn(rng, 0, 0, 0)
-    push_player_spawn(rng, 8, 0, 0)
-    local driver = new_driver({ seed = FIXED_SEED, rng = rng, npc_enabled = false })
-    add_player_at(driver, "r5-turret-caster", 1, 1)
-    add_player_at(driver, "r5-turret-victim", 2, 1)
-    local snap1 = step_one(driver)
-    local caster_id = find_snake_by_account(snap1, "r5-turret-caster").entity_id
-    local victim_id = find_snake_by_account(snap1, "r5-turret-victim").entity_id
+    local drv, prev, cid, vid = spawn_pair("r5-turret-caster", "r5-turret-victim", 0, 0, 0, 8, 0, 0, SK.AUTO_TURRET)
+    drv:gm("r5-turret-victim", "score.set", { value = 300 }, 2)
+    drv:cast("r5-turret-caster", SK.AUTO_TURRET, 3)
 
-    submit_gm(driver, "r5-turret-caster", "immortal.on", { value = 300 }, 2)
-    submit_gm(driver, "r5-turret-caster", "skill.grant", {
-      skill = Protocol.SKILLS.AUTO_TURRET,
-    }, 2)
-    submit_gm(driver, "r5-turret-victim", "score.set", { value = 300 }, 2)
-    local cast_tick = 3
-    submit_cast(driver, "r5-turret-caster", Protocol.SKILLS.AUTO_TURRET, cast_tick)
-
-    local turret_id = nil
-    local turret_x, turret_y = nil, nil
-    local hits_before_expiry = 0
-    local last_hit_tick = nil
-    local cooldown_at_last_tick = nil
-    local remaining_at_last_tick = nil
-    local expiry_hits = {}
-    local expiry_events = {}
-    local turret_removed_at_expiry = false
-
-    local expiry_tick = cast_tick + TURRET_DURATION_TICKS
-    local prev_snap = snap1
-    for tick = 2, expiry_tick do
-      if tick > cast_tick and tick % 60 == 0 and tick < expiry_tick then
-        submit_gm(driver, "r5-turret-victim", "score.set", { value = 300 }, tick)
+    local exp_t, tid, tx0, ty0 = 3 + TURRET_TICKS, nil, nil, nil
+    local hits, last_hit, last_cd, last_rem, exp_hits, exp_evs, removed = 0, nil, nil, nil, 0, {}, false
+    for t = 2, exp_t do
+      if t > 3 and t % 60 == 0 and t < exp_t then drv:gm("r5-turret-victim", "score.set", { value = 300 }, t) end
+      local v, c = H.find_snake_by_id(prev, vid), H.find_snake_by_id(prev, cid)
+      if t <= 3 and v ~= nil then
+        drv:dir("r5-turret-victim", -1, 0, t)
+      elseif v ~= nil and tx0 ~= nil then
+        local ang = math.atan(v.y_m - ty0, v.x_m - tx0) + 0.85
+        drv:dir("r5-turret-victim", tx0 + 2.5 * math.cos(ang) - v.x_m, ty0 + 2.5 * math.sin(ang) - v.y_m, t)
       end
-      local victim = find_snake_by_id(prev_snap, victim_id)
-      local caster = find_snake_by_id(prev_snap, caster_id)
-      if tick <= cast_tick and victim ~= nil then
-        submit_dir(driver, "r5-turret-victim", -1, 0, tick)
-      elseif victim ~= nil and turret_x ~= nil then
-        local angle = math.atan(victim.y_m - turret_y, victim.x_m - turret_x)
-        local tx = turret_x + 2.5 * math.cos(angle + 0.85)
-        local ty = turret_y + 2.5 * math.sin(angle + 0.85)
-        submit_dir(driver, "r5-turret-victim", tx - victim.x_m, ty - victim.y_m, tick)
+      if c ~= nil and t > 3 then drv:dir("r5-turret-caster", -1, -1, t) end
+      local snap, evs = step_one(drv)
+      if t == 3 then
+        assert.are.equal(1, #snap.placed)
+        tid, tx0, ty0 = snap.placed[1].entity_id, snap.placed[1].x_m, snap.placed[1].y_m
       end
-      if caster ~= nil and tick > cast_tick then
-        submit_dir(driver, "r5-turret-caster", -1, -1, tick)
-      end
-
-      local snap, events = step_one(driver)
-      if tick == cast_tick then
-        assert.are.equal(1, #snap.placed, "施放拍应生成 1 座炮台")
-        turret_id = snap.placed[1].entity_id
-        turret_x, turret_y = snap.placed[1].x_m, snap.placed[1].y_m
-      end
-      for _, event in ipairs(events) do
-        if event.event_type == Protocol.EVENT_TYPES.SKILL_HIT
-          and event.skill == Protocol.SKILLS.AUTO_TURRET
-          and event.victim_id == victim_id
-        then
-          if tick == expiry_tick then
-            expiry_hits[#expiry_hits + 1] = event
-          elseif tick > cast_tick then
-            hits_before_expiry = hits_before_expiry + 1
-            last_hit_tick = tick
-          end
-        elseif event.event_type == Protocol.EVENT_TYPES.SKILL_EXPIRE and tick == expiry_tick then
-          expiry_events[#expiry_events + 1] = event
+      if find_match(evs, { event_type = EV.SKILL_HIT, skill = SK.AUTO_TURRET, victim_id = vid }) then
+        if t == exp_t then
+          exp_hits = exp_hits + 1
+        elseif t > 3 then
+          hits, last_hit = hits + 1, t
         end
       end
-      if tick == expiry_tick - 1 then
-        assert.are.equal(1, #snap.placed, "到期前一拍炮台仍应在场")
-        cooldown_at_last_tick = snap.placed[1].cooldown_ticks
-        remaining_at_last_tick = snap.placed[1].remaining_ticks
-      elseif tick == expiry_tick then
-        turret_removed_at_expiry = #snap.placed == 0
+      local eev = t == exp_t and find_match(evs, { event_type = EV.SKILL_EXPIRE }) or nil
+      if eev ~= nil then exp_evs[#exp_evs + 1] = eev end
+      if t == exp_t - 1 then
+        assert.are.equal(1, #snap.placed)
+        last_cd, last_rem = snap.placed[1].cooldown_ticks, snap.placed[1].remaining_ticks
+      elseif t == exp_t then
+        removed = #snap.placed == 0
       end
-      prev_snap = snap
+      prev = snap
     end
 
-    assert.is_true(cooldown_at_last_tick ~= nil and cooldown_at_last_tick <= 1,
-      "到期拍开始前炮台冷却必须已就绪，确保红测击中冷却与到期竞争根因")
-    assert.are.equal(1, remaining_at_last_tick)
-    assert.is_true(hits_before_expiry >= 80,
-      "到期前受害蛇应持续处于炮台射程内并承受真实命中，实际命中 " .. tostring(hits_before_expiry))
-    assert.is_true(last_hit_tick ~= nil and expiry_tick - last_hit_tick <= 8,
-      "到期前最后一个攻击周期内必须仍有真实命中，证明目标未脱离射程")
-    assert.are.equal(0, #expiry_hits, "AutoTurret 30s 到期拍不得多打第 121 枪")
-    assert.is_true(turret_removed_at_expiry, "AutoTurret 应在到期拍快照移除")
-    assert.are.equal(1, #expiry_events, "AutoTurret 到期拍应产生唯一 skill_expire 事件")
-    assert.are.equal(turret_id, expiry_events[1].entity_id)
+    assert.is_true(last_cd ~= nil and last_cd <= 1 and last_rem == 1 and removed)
+    assert.is_true(hits >= 80 and last_hit ~= nil and exp_t - last_hit <= 8)
+    assert.is_true(exp_hits == 0 and #exp_evs == 1 and exp_evs[1].entity_id == tid)
   end)
 
-  local function simulate_mine_run(target_tick, orbit_gain, orbit_radius)
-    local rng = new_script_rng()
-    push_player_spawn(rng, -40, -40, 0)
-    push_player_spawn(rng, 40, 40, math.pi)
-    local driver = new_driver({ seed = FIXED_SEED, rng = rng, npc_enabled = false })
-    add_player_at(driver, "r5-mine-caster", 1, 1)
-    add_player_at(driver, "r5-mine-victim", 2, 1)
-    local snap1 = step_one(driver)
-    local caster_id = find_snake_by_account(snap1, "r5-mine-caster").entity_id
-    local victim_id = find_snake_by_account(snap1, "r5-mine-victim").entity_id
-
-    submit_gm(driver, "r5-mine-caster", "immortal.on", { value = 300 }, 2)
-    submit_gm(driver, "r5-mine-caster", "skill.grant", {
-      skill = Protocol.SKILLS.DISGUISE_MINE,
-    }, 2)
-    local cast_tick = 20
-
-    local mine_id, mine_x, mine_y = nil, nil, nil
-    local mine_hits = {}
-    local death_event = nil
-    local expire_ticks = {}
-    local clean_attributes = true
-    local victim_alive_at_end = false
-    local final_victim_dist = nil
-    local touch_tick = nil
-    local committed = false
-
-    local prev_snap = snap1
-    for tick = 2, target_tick do
-      local prev_tick = prev_snap.tick
-      local caster = find_snake_by_id(prev_snap, caster_id)
-      local victim = find_snake_by_id(prev_snap, victim_id)
-      if caster ~= nil then
-        if tick <= cast_tick then
-          submit_dir(driver, "r5-mine-caster", 1, 0, tick)
-        else
-          submit_dir(driver, "r5-mine-caster", -1, -1, tick)
-        end
-        if tick == cast_tick then
-          submit_cast(driver, "r5-mine-caster", Protocol.SKILLS.DISGUISE_MINE, tick)
-        end
-      end
-      if victim ~= nil and tick > cast_tick and mine_x ~= nil then
-        if tick > 100 and (victim.attributes.size_tier ~= 0
-            or victim.buffs.giantize_ticks ~= 0
-            or victim.buffs.speed_boots_ticks ~= 0
-            or victim.buffs.mud_slowed
-            or victim.buffs.protection_ticks > 0)
-        then
-          clean_attributes = false
-        end
-        local dir_x, dir_y
-        if committed then
-          dir_x, dir_y = mine_x - victim.x_m, mine_y - victim.y_m
-        else
-          local eta = homing_steps_to_mine(
-            victim.x_m,
-            victim.y_m,
-            victim.heading_rad,
-            mine_x,
-            mine_y,
-            BASE_RADIUS_M,
-            BASE_STEP_M
-          )
-          if prev_tick + eta >= target_tick then
-            committed = true
-            dir_x, dir_y = mine_x - victim.x_m, mine_y - victim.y_m
-          else
-            local angle = math.atan(victim.y_m - mine_y, victim.x_m - mine_x)
-            local tx = mine_x + orbit_radius * math.cos(angle + orbit_gain)
-            local ty = mine_y + orbit_radius * math.sin(angle + orbit_gain)
-            dir_x, dir_y = tx - victim.x_m, ty - victim.y_m
-          end
-        end
-        submit_dir(driver, "r5-mine-victim", dir_x, dir_y, tick)
-      end
-
-      local snap, events = step_one(driver)
-      if tick == cast_tick then
-        assert.are.equal(1, #snap.placed, "施放拍应生成 1 颗地雷")
-        mine_id = snap.placed[1].entity_id
-        mine_x, mine_y = snap.placed[1].x_m, snap.placed[1].y_m
-      end
-      local victim_after_step = find_snake_by_id(snap, victim_id)
-      if touch_tick == nil and tick > cast_tick and mine_x ~= nil and victim_after_step ~= nil then
-        local dx, dy = victim_after_step.x_m - mine_x, victim_after_step.y_m - mine_y
-        if dx * dx + dy * dy <= BASE_RADIUS_M * BASE_RADIUS_M then
-          touch_tick = tick
-        end
-      end
-      for _, event in ipairs(events) do
-        if event.event_type == Protocol.EVENT_TYPES.SKILL_HIT
-          and event.skill == Protocol.SKILLS.DISGUISE_MINE
-          and event.victim_id == victim_id
-        then
-          mine_hits[#mine_hits + 1] = event.tick
-          if touch_tick == nil then
-            touch_tick = event.tick
-          end
-        elseif event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == victim_id then
-          death_event = { tick = event.tick, cause = event.cause }
-        elseif event.event_type == Protocol.EVENT_TYPES.SKILL_EXPIRE
-          and event.entity_id == mine_id
-        then
-          expire_ticks[#expire_ticks + 1] = event.tick
-        end
-      end
-      if tick == target_tick then
-        local victim_after = find_snake_by_id(snap, victim_id)
-        victim_alive_at_end = victim_after ~= nil
-        if victim_after ~= nil then
-          final_victim_dist = math.sqrt(
-            (victim_after.x_m - mine_x) ^ 2 + (victim_after.y_m - mine_y) ^ 2
-          )
-        end
-      end
-      prev_snap = snap
-    end
-
-    return {
-      touch_tick = touch_tick,
-      mine_hits = mine_hits,
-      death_event = death_event,
-      expire_ticks = expire_ticks,
-      clean_attributes = clean_attributes,
-      victim_alive_at_end = victim_alive_at_end,
-      final_victim_dist = final_victim_dist,
-      victim_radius = BASE_RADIUS_M,
-    }
-  end
-
-  local function run_mine_touch_case(target_tick)
-    local gains = { 0.6, 0.5, 0.7, 0.4, 0.8, 0.9, 0.3 }
-    local radii = { 24, 30, 20, 36 }
+  local function run_mine_touch(target_tick)
     local first_run = nil
-    for _, radius in ipairs(radii) do
-      for _, gain in ipairs(gains) do
-        local run = simulate_mine_run(target_tick, gain, radius)
-        first_run = first_run or run
-        if run.touch_tick == target_tick and run.clean_attributes then
-          return run
+    for _, radius in ipairs({ 24, 30, 20, 36 }) do
+      for _, gain in ipairs({ 0.6, 0.5, 0.7, 0.4, 0.8, 0.9, 0.3 }) do
+        local drv, prev, cid, vid = spawn_pair(
+          "r5-mine-caster", "r5-mine-victim", -40, -40, 0, 40, 40, math.pi, SK.DISGUISE_MINE
+        )
+        local mine_id, mx, my, death_ev, final_dist, touch_t = nil, nil, nil, nil, nil, nil
+        local mine_hits, exp_ticks, clean, alive_end, committed = {}, {}, true, false, false
+        for t = 2, target_tick do
+          local c, v = H.find_snake_by_id(prev, cid), H.find_snake_by_id(prev, vid)
+          if c ~= nil then
+            drv:dir("r5-mine-caster", t <= 20 and 1 or -1, t <= 20 and 0 or -1, t)
+            if t == 20 then drv:cast("r5-mine-caster", SK.DISGUISE_MINE, t) end
+          end
+          if v ~= nil and t > 20 and mx ~= nil then
+            if t > 100 and not is_clean(v) then clean = false end
+            local dx, dy
+            if committed or prev.tick + homing_steps(v.x_m, v.y_m, v.heading_rad, mx, my) >= target_tick then
+              committed, dx, dy = true, mx - v.x_m, my - v.y_m
+            else
+              local ang = math.atan(v.y_m - my, v.x_m - mx) + gain
+              dx, dy = mx + radius * math.cos(ang) - v.x_m, my + radius * math.sin(ang) - v.y_m
+            end
+            drv:dir("r5-mine-victim", dx, dy, t)
+          end
+          local snap, evs = step_one(drv)
+          if t == 20 then
+            assert.are.equal(1, #snap.placed)
+            mine_id, mx, my = snap.placed[1].entity_id, snap.placed[1].x_m, snap.placed[1].y_m
+          end
+          local va = H.find_snake_by_id(snap, vid)
+          if touch_t == nil and t > 20 and mx ~= nil and va ~= nil
+            and dist(va.x_m, va.y_m, mx, my) <= BASE_RADIUS_M
+          then
+            touch_t = t
+          end
+          local hit = find_match(evs, { event_type = EV.SKILL_HIT, skill = SK.DISGUISE_MINE, victim_id = vid })
+          if hit ~= nil then mine_hits[#mine_hits + 1], touch_t = hit.tick, touch_t or hit.tick end
+          local dev = find_match(evs, { event_type = EV.DEATH, entity_id = vid })
+          if dev ~= nil then death_ev = { tick = dev.tick, cause = dev.cause } end
+          local exp = find_match(evs, { event_type = EV.SKILL_EXPIRE, entity_id = mine_id })
+          if exp ~= nil then exp_ticks[#exp_ticks + 1] = exp.tick end
+          if t == target_tick then
+            alive_end, final_dist = va ~= nil, va ~= nil and dist(va.x_m, va.y_m, mx, my) or nil
+          end
+          prev = snap
         end
+        local run = {
+          touch_tick = touch_t, mine_hits = mine_hits, death_event = death_ev,
+          expire_ticks = exp_ticks, clean = clean, alive_end = alive_end, final_dist = final_dist,
+        }
+        first_run = first_run or run
+        if run.touch_tick == target_tick and run.clean then return run end
       end
     end
-    error("地雷夹具未能在目标拍首次触达地雷：target_tick=" .. tostring(target_tick)
-      .. " observed_touch_tick=" .. tostring(first_run.touch_tick)
-      .. " clean=" .. tostring(first_run.clean_attributes))
+    error("地雷夹具未触达 target=" .. tostring(target_tick) .. " observed=" .. tostring(first_run.touch_tick))
   end
 
   it("R5地雷到期边界：60s 最后一有效拍触雷仍引爆，第 1800 拍到期拍触雷不再引爆且按时到期", function()
-    local last_valid_target = 20 + MINE_DURATION_TICKS - 1
-    local control = run_mine_touch_case(last_valid_target)
-    assert.is_true(control.clean_attributes, "地雷夹具受害蛇不得拾取改变速度/体型/无敌的道具")
-    assert.are.same({ last_valid_target }, control.mine_hits, "最后一有效拍触雷必须真实引爆")
-    assert.is_not_nil(control.death_event)
-    assert.are.equal(last_valid_target, control.death_event.tick)
-    assert.are.equal(Protocol.DEATH_CAUSES.DISGUISE_MINE, control.death_event.cause)
-    assert.is_false(control.victim_alive_at_end)
-    assert.are.same({}, control.expire_ticks, "触雷引爆的地雷不应再走自然到期事件")
-
-    local expiry_target = 20 + MINE_DURATION_TICKS
-    local boundary = run_mine_touch_case(expiry_target)
-    assert.is_true(boundary.clean_attributes, "到期边界夹具受害蛇属性应保持基准")
-    assert.are.same({}, boundary.mine_hits, "伪装地雷 60s 到期拍不得再触发击杀引爆")
-    assert.is_true(boundary.victim_alive_at_end, "到期拍踏入地雷的敌方蛇头应安全存活")
-    assert.is_not_nil(boundary.final_victim_dist)
-    assert.is_true(
-      boundary.final_victim_dist <= boundary.victim_radius + 1e-6,
-      "到期拍受害蛇头必须确实踏入地雷触发半径，实测距离 " .. tostring(boundary.final_victim_dist)
-    )
-    assert.are.same({ expiry_target }, boundary.expire_ticks)
+    local last_v, exp_t = 20 + MINE_TICKS - 1, 20 + MINE_TICKS
+    H.assert_fields(run_mine_touch(last_v), {
+      clean = true, mine_hits = { last_v }, alive_end = false, expire_ticks = {},
+      death_event = { tick = last_v, cause = Protocol.DEATH_CAUSES.DISGUISE_MINE },
+    }, "最后有效拍触雷对照")
+    local b = run_mine_touch(exp_t)
+    H.assert_fields(b, { clean = true, mine_hits = {}, alive_end = true, expire_ticks = { exp_t } }, "到期拍触雷边界")
+    assert.is_true(b.final_dist ~= nil and b.final_dist <= BASE_RADIUS_M + 1e-6)
   end)
 
-  local function is_clean_target_snake(snake)
-    return snake.in_use ~= false
-      and snake.buffs.protection_ticks == 0
-      and snake.buffs.golden_bell_ticks == 0
-      and snake.buffs.speed_boots_ticks == 0
-      and snake.buffs.giantize_ticks == 0
-      and snake.buffs.mud_slowed == false
-      and snake.attributes.size_tier == 0
-      and boundary_dist(snake) >= 12
-  end
-
-  local function pick_isolated_target(snapshot, caster_id, want_leaving)
-    local best, best_dist_sq = nil, math.huge
-    local caster = find_snake_by_id(snapshot, caster_id)
-    for _, snake in ipairs(snapshot.snakes) do
-      if snake.kind == Protocol.ENTITY_KINDS.NPC
-        and snake.leaving == want_leaving
-        and is_clean_target_snake(snake)
-      then
-        local isolated = true
-        for _, pickup in ipairs(snapshot.pickups) do
-          local dx, dy = pickup.x_m - snake.x_m, pickup.y_m - snake.y_m
-          if dx * dx + dy * dy < 36 then
-            isolated = false
-            break
-          end
-        end
-        if isolated then
-          for _, other in ipairs(snapshot.snakes) do
-            if other.entity_id ~= snake.entity_id then
-              local dx, dy = other.x_m - snake.x_m, other.y_m - snake.y_m
-              if dx * dx + dy * dy < 36 then
-                isolated = false
-                break
-              end
-            end
-          end
-        end
-        if isolated and caster ~= nil then
-          local dx, dy = caster.x_m - snake.x_m, caster.y_m - snake.y_m
-          local dist_sq = dx * dx + dy * dy
-          if dist_sq < best_dist_sq then
-            best, best_dist_sq = snake, dist_sq
-          end
-        end
-      end
-    end
-    return best
-  end
-
-  local function try_mine_on_leaving_mode(driver, caster_account, caster_id, want_leaving, max_ticks)
-    local attempts = 0
-    local cast_count = 0
-    local global_min_dist = math.huge
-    local tick = driver.tick
-    local current_snap = nil
-    while tick < max_ticks do
-      local snap = current_snap or driver.sim:snapshot()
-      current_snap = nil
-      local caster = find_snake_by_id(snap, caster_id)
-      assert.is_not_nil(caster, "布雷者必须存活")
-      local target = pick_isolated_target(snap, caster_id, want_leaving)
+  local function try_mine_on_leaving(drv, acc, cid, want_leaving, max_ticks)
+    local attempts, min_dist, snap = 0, math.huge, drv.sim:snapshot()
+    while drv.tick < max_ticks and attempts < 8 do
+      local caster = assert(H.find_snake_by_id(snap, cid))
+      local target = find_isolated_npc(snap, 12, 6, caster, function(s)
+        return s.leaving == want_leaving and is_clean(s, 12)
+      end)
       if target == nil then
-        submit_dir(driver, caster_account, -caster.x_m, -caster.y_m, tick + 1)
-        local next_snap = step_one(driver)
-        current_snap = next_snap
-        tick = tick + 1
+        drv:dir(acc, -caster.x_m, -caster.y_m, drv.tick + 1)
+        snap = step_one(drv)
       else
         attempts = attempts + 1
-        local target_id = target.entity_id
-        local placed_mine_id = nil
-        local killed_by_mine = false
-        local cast_done = false
-        local window_end = math.min(max_ticks, tick + 80)
-        local before = snap
-        for next_tick = tick + 1, window_end do
-          tick = before.tick
-          local caster_now = find_snake_by_id(before, caster_id)
-          local target_now = find_snake_by_id(before, target_id)
-          if target_now == nil or caster_now == nil then
+        local tid, mine_id, cast_done = target.entity_id, nil, false
+        for t = drv.tick + 1, math.min(max_ticks, drv.tick + 80) do
+          local cn, tn = H.find_snake_by_id(snap, cid), H.find_snake_by_id(snap, tid)
+          if cn == nil or tn == nil then break end
+          if not cast_done then
+            local lx, ly = tn.x_m + math.cos(tn.heading_rad) * 1.5, tn.y_m + math.sin(tn.heading_rad) * 1.5
+            drv:dir(acc, lx - cn.x_m, ly - cn.y_m, t)
+            local mx = H.clamp(cn.x_m - math.cos(cn.heading_rad) * PLACE_BEHIND_M, -HALF_W, HALF_W)
+            local my = H.clamp(cn.y_m - math.sin(cn.heading_rad) * PLACE_BEHIND_M, -HALF_H, HALF_H)
+            if dist(mx, my, tn.x_m, tn.y_m) <= 2.5 then
+              drv:gm(acc, "skill.grant", { skill = SK.DISGUISE_MINE }, t)
+              drv:cast(acc, SK.DISGUISE_MINE, t)
+              cast_done = true
+            end
+          else
+            drv:dir(acc, -cn.x_m, -cn.y_m, t)
+          end
+          local after, evs = step_one(drv)
+          snap = after
+          local ta, mp = H.find_snake_by_id(after, tid), find_match(after.placed, {
+            kind = Protocol.PLACED_KINDS.DISGUISE_MINE, owner_id = cid,
+          })
+          if cast_done and ta ~= nil and mp ~= nil then min_dist = math.min(min_dist, dist(mp, ta)) end
+          local cast_ev = find_match(evs, { event_type = EV.SKILL_CAST, entity_id = cid, skill = SK.DISGUISE_MINE })
+          if cast_ev ~= nil and mp ~= nil then mine_id = mp.entity_id end
+          if find_match(evs, { event_type = EV.SKILL_HIT, skill = SK.DISGUISE_MINE, victim_id = tid }) then
+            assert.is_nil(H.find_snake_by_id(after, tid))
+            return true, 0
+          end
+          if (not is_clean(tn, 12) and not tn.leaving)
+            or (cast_done and mine_id ~= nil and H.find_placed(after, mine_id) == nil)
+          then
             break
           end
-          if caster_now ~= nil then
-            if target_now ~= nil and not cast_done then
-              local lead_x = target_now.x_m + math.cos(target_now.heading_rad) * 1.5
-              local lead_y = target_now.y_m + math.sin(target_now.heading_rad) * 1.5
-              submit_dir(driver, caster_account, lead_x - caster_now.x_m, lead_y - caster_now.y_m, next_tick)
-              local mine_x = clamp(
-                caster_now.x_m - math.cos(caster_now.heading_rad) * PLACE_BEHIND_M,
-                -HALF_WIDTH_M,
-                HALF_WIDTH_M
-              )
-              local mine_y = clamp(
-                caster_now.y_m - math.sin(caster_now.heading_rad) * PLACE_BEHIND_M,
-                -HALF_HEIGHT_M,
-                HALF_HEIGHT_M
-              )
-              local dx, dy = mine_x - target_now.x_m, mine_y - target_now.y_m
-              if dx * dx + dy * dy <= 2.5 * 2.5 then
-                submit_gm(driver, caster_account, "skill.grant", {
-                  skill = Protocol.SKILLS.DISGUISE_MINE,
-                }, next_tick)
-                submit_cast(driver, caster_account, Protocol.SKILLS.DISGUISE_MINE, next_tick)
-                cast_done = true
-                cast_count = cast_count + 1
-              end
-            else
-              submit_dir(driver, caster_account, -caster_now.x_m, -caster_now.y_m, next_tick)
-            end
-          end
-          local after, events = step_one(driver)
-          tick = next_tick
-          before = after
-          if target_now ~= nil and cast_done then
-            for _, placed in ipairs(after.placed) do
-              if placed.kind == Protocol.PLACED_KINDS.DISGUISE_MINE and placed.owner_id == caster_id then
-                local target_after = find_snake_by_id(after, target_id)
-                if target_after ~= nil then
-                  local mdx, mdy = placed.x_m - target_after.x_m, placed.y_m - target_after.y_m
-                  local mdist = math.sqrt(mdx * mdx + mdy * mdy)
-                  if mdist < global_min_dist then
-                    global_min_dist = mdist
-                  end
-                end
-              end
-            end
-          end
-          for _, event in ipairs(events) do
-            if event.event_type == Protocol.EVENT_TYPES.SKILL_CAST
-              and event.entity_id == caster_id
-              and event.skill == Protocol.SKILLS.DISGUISE_MINE
-            then
-              for _, placed in ipairs(after.placed) do
-                if placed.owner_id == caster_id then
-                  placed_mine_id = placed.entity_id
-                end
-              end
-            elseif event.event_type == Protocol.EVENT_TYPES.SKILL_HIT
-              and event.skill == Protocol.SKILLS.DISGUISE_MINE
-              and event.victim_id == target_id
-            then
-              killed_by_mine = true
-            end
-          end
-          if killed_by_mine then
-            assert.is_nil(find_snake_by_id(after, target_id), "被地雷引爆击杀的 NPC 当拍应离场")
-            return true, attempts, 0
-          end
-          if target_now ~= nil and not is_clean_target_snake(target_now) and not target_now.leaving then
-            break
-          end
-          if cast_done and placed_mine_id ~= nil then
-            local mine_still_present = false
-            for _, placed in ipairs(after.placed) do
-              if placed.entity_id == placed_mine_id then
-                mine_still_present = true
-                break
-              end
-            end
-            if not mine_still_present then
-              break
-            end
-          end
-        end
-        if attempts >= 8 then
-          break
         end
       end
     end
-    return false, string.format(
-      "attempts=%d casts=%d min_dist=%.3f",
-      attempts,
-      cast_count,
-      global_min_dist
-    ), global_min_dist
+    return false, min_dist
   end
 
   it("R5地雷与待退场 NPC：敌方待退场 NPC 触碰伪装地雷同样引爆击杀，不享触雷豁免", function()
-    local rng = new_script_rng()
-    push_player_spawn(rng, 0, 0, 0)
-    local driver = new_driver({ seed = FIXED_SEED, rng = rng, npc_enabled = true })
-    add_player_at(driver, "r5-leave-caster", 1, 1)
-    local snap1 = step_one(driver)
-    local caster_id = find_snake_by_account(snap1, "r5-leave-caster").entity_id
-
-    submit_gm(driver, "r5-leave-caster", "immortal.on", { value = 300 }, 2)
-    submit_gm(driver, "r5-leave-caster", "attr.speed.max", {}, 2)
-    local pre_snap = snap1
-    for tick = 2, 95 do
-      local snap = pre_snap
-      local caster = find_snake_by_id(snap, caster_id)
-      if caster ~= nil then
-        local angle = math.atan(caster.y_m, caster.x_m) + 0.35
-        submit_dir(driver, "r5-leave-caster", math.cos(angle) * 20 - caster.x_m,
-          math.sin(angle) * 20 - caster.y_m, tick)
+    local drv = make_driver(true)
+    drv:push_spawn(0, 0, 0)
+    drv:spawn("r5-leave-caster", 1, 1)
+    local snap = step_one(drv)
+    local cid = H.find_snake(snap, "r5-leave-caster").entity_id
+    drv:gm("r5-leave-caster", "immortal.on", { value = 300 }, 2)
+    drv:gm("r5-leave-caster", "attr.speed.max", {}, 2)
+    for t = 2, 95 do
+      local c = H.find_snake_by_id(snap, cid)
+      if c ~= nil then
+        local ang = math.atan(c.y_m, c.x_m) + 0.35
+        drv:dir("r5-leave-caster", math.cos(ang) * 20 - c.x_m, math.sin(ang) * 20 - c.y_m, t)
       end
-      pre_snap = step_one(driver)
+      snap = step_one(drv)
     end
-
-    local control_ok, control_attempts, control_min_dist = try_mine_on_leaving_mode(
-      driver,
-      "r5-leave-caster",
-      caster_id,
-      false,
-      260
-    )
-    assert.is_true(control_min_dist <= BASE_RADIUS_M,
-      "活跃对照必须实际触达地雷半径内，实测最小距离 " .. tostring(control_min_dist))
-    assert.is_true(control_ok, "活跃非待退场对照 NPC 必须能被同一布雷流程触雷击杀，尝试次数 "
-      .. tostring(control_attempts))
-
-    local add_tick = driver.tick + 1
-    for index = 2, 50 do
-      local account_id = "r5-extra-player-" .. tostring(index)
-      add_player_at(driver, account_id, (index % 12) + 1, add_tick)
-    end
-    local after_add = step_one(driver)
-    local leaving_count = 0
-    for _, snake in ipairs(after_add.snakes) do
-      if snake.kind == Protocol.ENTITY_KINDS.NPC and snake.leaving then
-        leaving_count = leaving_count + 1
-      end
-    end
-    assert.is_true(leaving_count >= 1, "真人跨档后必须存在待退场 NPC")
-
-    local leaving_ok, leaving_attempts, leaving_min_dist = try_mine_on_leaving_mode(
-      driver,
-      "r5-leave-caster",
-      caster_id,
-      true,
-      after_add.tick + 900
-    )
-    assert.is_true(leaving_min_dist <= BASE_RADIUS_M,
-      "待退场夹具目标 NPC 蛇头必须实际踏入地雷触发半径，实测最小距离 " .. tostring(leaving_min_dist))
-    assert.is_true(leaving_ok,
-      "待退场 NPC 作为敌方蛇头触碰非己地雷应按规格 1.3/4.2 自然阵亡并引爆地雷；规格与术语均未给予地雷触雷豁免，尝试次数 "
-        .. tostring(leaving_attempts))
+    local ok_ctrl, dist_ctrl = try_mine_on_leaving(drv, "r5-leave-caster", cid, false, 260)
+    assert.is_true(ok_ctrl and dist_ctrl <= BASE_RADIUS_M)
+    for i = 2, 50 do drv:spawn("r5-extra-player-" .. i, (i % 12) + 1, drv.tick + 1) end
+    local after_add = step_one(drv)
+    assert.is_not_nil(find_match(after_add.snakes, { kind = Protocol.ENTITY_KINDS.NPC, leaving = true }))
+    local ok_lv, dist_lv = try_mine_on_leaving(drv, "r5-leave-caster", cid, true, after_add.tick + 900)
+    assert.is_true(ok_lv and dist_lv <= BASE_RADIUS_M)
   end)
 
   it("R5 NPC 金钟罩时长：阶段⑧拾取即放的 10s 金钟罩在第 300 拍仍免伤、第 301 拍解除", function()
-    local function build_buff_sim()
-      local rng = new_script_rng()
-      local driver = new_driver({ seed = FIXED_SEED, rng = rng, npc_enabled = true })
-      add_player_at(driver, "r5-gb-caster", 3, 1)
-      step_one(driver)
-      submit_gm(driver, "r5-gb-caster", "immortal.on", { value = 300 }, 2)
-      submit_gm(driver, "r5-gb-caster", "attr.speed.max", {}, 2)
-      return driver
+    local drivers, fire_r = {}, Config.SKILLS.FireRing.RADIUS_M
+    for i = 1, 3 do
+      local drv = make_driver(true)
+      drv:spawn("r5-gb-caster", 3, 1)
+      step_one(drv)
+      drv:gm("r5-gb-caster", "immortal.on", { value = 300 }, 2)
+      drv:gm("r5-gb-caster", "attr.speed.max", {}, 2)
+      for _ = 2, 5 do step_one(drv) end
+      drivers[i] = drv
+    end
+    local best = assert(find_isolated_npc(drivers[1].sim:snapshot(), 20, 20))
+    local npc_id, tx, ty = best.entity_id, best.x_m + math.cos(best.heading_rad) * BASE_STEP_M,
+      best.y_m + math.sin(best.heading_rad) * BASE_STEP_M
+    for _, drv in ipairs(drivers) do
+      drv:push_natural(tx, ty, H.ROLLS.GOLDEN_BELL)
+      step_one(drv)
+      local _, ev7 = step_one(drv)
+      local p_ev = find_match(ev7, { event_type = EV.PICKUP, entity_id = npc_id, pickup_kind = SK.GOLDEN_BELL })
+      local c_ev = find_match(ev7, { event_type = EV.SKILL_CAST, entity_id = npc_id, skill = SK.GOLDEN_BELL })
+      assert.is_true(p_ev ~= nil and c_ev ~= nil)
     end
 
-    local drivers = { build_buff_sim(), build_buff_sim(), build_buff_sim() }
-    for _ = 1, 4 do
-      for _, driver in ipairs(drivers) do
-        step_one(driver)
-      end
-    end
-    local base_snap = drivers[1].sim:snapshot()
-    assert.are.equal(5, base_snap.tick)
-    local best, best_min_sq = nil, -1
-    for _, snake in ipairs(base_snap.snakes) do
-      if snake.kind == Protocol.ENTITY_KINDS.NPC and boundary_dist(snake) >= 20 then
-        local min_sq = math.huge
-        for _, other in ipairs(base_snap.snakes) do
-          if other.entity_id ~= snake.entity_id then
-            local dx, dy = other.x_m - snake.x_m, other.y_m - snake.y_m
-            min_sq = math.min(min_sq, dx * dx + dy * dy)
-          end
-        end
-        if min_sq >= 400 and min_sq > best_min_sq then
-          best, best_min_sq = snake, min_sq
-        end
-      end
-    end
-    assert.is_not_nil(best, "应找到场内隔离 NPC 作为技能时长观测对象")
-    local npc_id = best.entity_id
-    local target_x_m = best.x_m + math.cos(best.heading_rad) * BASE_STEP_M
-    local target_y_m = best.y_m + math.sin(best.heading_rad) * BASE_STEP_M
-
-    for _, driver in ipairs(drivers) do
-      driver.rng:push_int(901)
-      driver.rng:push_float(to_unit(target_x_m, NATURAL_MIN_X_M, NATURAL_MAX_X_M))
-      driver.rng:push_float(to_unit(target_y_m, NATURAL_MIN_Y_M, NATURAL_MAX_Y_M))
-    end
-    for tick = 6, 7 do
-      for _, driver in ipairs(drivers) do
-        assert.are.equal(tick - 1, driver.sim:snapshot().tick)
-        local _, events = step_one(driver)
-        if tick == 7 then
-          local saw_pickup = false
-          local saw_cast = false
-          for _, event in ipairs(events) do
-            if event.event_type == Protocol.EVENT_TYPES.PICKUP
-              and event.entity_id == npc_id
-              and event.pickup_kind == Protocol.SKILLS.GOLDEN_BELL
-            then
-              saw_pickup = true
-            elseif event.event_type == Protocol.EVENT_TYPES.SKILL_CAST
-              and event.entity_id == npc_id
-              and event.skill == Protocol.SKILLS.GOLDEN_BELL
-            then
-              saw_cast = true
-            end
-          end
-          assert.is_true(saw_pickup and saw_cast, "目标 NPC 必须在第 7 拍合法拾取并在阶段⑧释放金钟罩")
-        end
-      end
-    end
-
-    local cast_tick = 7
-    local function run_fire_at(driver, fire_tick)
-      local npc_death = nil
-      local cast_event_tick = nil
-      local caster_npc_dist_at_cast = nil
-      local before = driver.sim:snapshot()
-      local caster_entity_id = find_snake_by_account(before, "r5-gb-caster").entity_id
-      for next_tick = cast_tick + 1, fire_tick do
-        assert.are.equal(next_tick - 1, before.tick)
-        local npc = find_snake_by_id(before, npc_id)
-        local caster_row = find_snake_by_account(before, "r5-gb-caster")
-        if next_tick == fire_tick then
-          assert.is_not_nil(caster_row, "释放火环的 caster 在释放拍必须存活")
-          assert.is_not_nil(npc, "火环结算前目标 NPC 应仍存活至本拍判定")
-          caster_npc_dist_at_cast = math.sqrt(
-            (caster_row.x_m - npc.x_m) ^ 2 + (caster_row.y_m - npc.y_m) ^ 2
-          )
-        end
-        if npc ~= nil and caster_row ~= nil then
-          submit_dir(driver, "r5-gb-caster", npc.x_m - caster_row.x_m, npc.y_m - caster_row.y_m, next_tick)
-        end
-        if next_tick == fire_tick - 1 then
-          submit_gm(driver, "r5-gb-caster", "skill.grant", {
-            skill = Protocol.SKILLS.FIRE_RING,
-          }, next_tick)
-        elseif next_tick == fire_tick then
-          submit_cast(driver, "r5-gb-caster", Protocol.SKILLS.FIRE_RING, next_tick)
-        end
-        local after, events = step_one(driver)
+    for _, c in ipairs({ { 1, 7 + GB_TICKS - 1, false }, { 2, 7 + GB_TICKS, false }, { 3, 7 + GB_TICKS + 1, true } }) do
+      local drv = drivers[c[1]]
+      local before = drv.sim:snapshot()
+      local cid, npc_death, cast_tick, d = H.find_snake(before, "r5-gb-caster").entity_id, nil, nil, nil
+      for t = 8, c[2] do
+        local npc, caster = H.find_snake_by_id(before, npc_id), H.find_snake(before, "r5-gb-caster")
+        if t == c[2] then d = dist(assert(caster), assert(npc)) end
+        if npc ~= nil and caster ~= nil then drv:dir("r5-gb-caster", npc.x_m - caster.x_m, npc.y_m - caster.y_m, t) end
+        if t == c[2] - 1 then drv:gm("r5-gb-caster", "skill.grant", { skill = SK.FIRE_RING }, t) end
+        if t == c[2] then drv:cast("r5-gb-caster", SK.FIRE_RING, t) end
+        local after, evs = step_one(drv)
         before = after
-        for _, event in ipairs(events) do
-          if event.event_type == Protocol.EVENT_TYPES.SKILL_CAST
-            and event.entity_id == caster_entity_id
-            and event.skill == Protocol.SKILLS.FIRE_RING
-          then
-            cast_event_tick = event.tick
-          elseif event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == npc_id then
-            npc_death = { tick = event.tick, cause = event.cause }
-          end
-        end
+        local cev = find_match(evs, { event_type = EV.SKILL_CAST, entity_id = cid, skill = SK.FIRE_RING })
+        if cev ~= nil then cast_tick = cev.tick end
+        local dev = find_match(evs, { event_type = EV.DEATH, entity_id = npc_id })
+        if dev ~= nil then npc_death = { tick = dev.tick, cause = dev.cause } end
       end
-      return {
-        npc_death = npc_death,
-        cast_event_tick = cast_event_tick,
-        caster_npc_dist_at_cast = caster_npc_dist_at_cast,
-        npc_alive_after = find_snake_by_id(driver.sim:snapshot(), npc_id) ~= nil,
-      }
+      local alive = H.find_snake_by_id(drv.sim:snapshot(), npc_id) ~= nil
+      assert.is_true(cast_tick == c[2] and d <= fire_r - 0.5 and alive == (not c[3]))
+      if c[3] then
+        assert.are.same({ tick = c[2], cause = Protocol.DEATH_CAUSES.FIRE_RING }, npc_death)
+      else
+        assert.is_nil(npc_death)
+      end
     end
-    local fire_radius = Config.SKILLS.FireRing.RADIUS_M
-
-    local before_expiry_tick = cast_tick + GOLDEN_BELL_DURATION_TICKS - 1
-    local before_expiry = run_fire_at(drivers[1], before_expiry_tick)
-    assert.are.equal(before_expiry_tick, before_expiry.cast_event_tick, "前置对照火环必须真实释放")
-    assert.is_true(before_expiry.caster_npc_dist_at_cast <= fire_radius - 0.5,
-      "前置对照释放火环时目标 NPC 必须处于半径内，实测距离 "
-        .. tostring(before_expiry.caster_npc_dist_at_cast))
-    assert.is_nil(before_expiry.npc_death, "金钟罩第 299 拍必须免疫火环")
-    assert.is_true(before_expiry.npc_alive_after)
-
-    local boundary_tick = cast_tick + GOLDEN_BELL_DURATION_TICKS
-    local boundary = run_fire_at(drivers[2], boundary_tick)
-    assert.are.equal(boundary_tick, boundary.cast_event_tick, "到期边界火环必须真实释放")
-    assert.is_true(boundary.caster_npc_dist_at_cast <= fire_radius - 0.5,
-      "到期边界释放火环时目标 NPC 必须处于半径内，实测距离 "
-        .. tostring(boundary.caster_npc_dist_at_cast))
-    assert.is_nil(boundary.npc_death, "NPC 在阶段⑧释放的 10s 金钟罩应完整覆盖第 300 个有效拍")
-    assert.is_true(boundary.npc_alive_after, "金钟罩第 300 拍目标 NPC 不应被火环击杀")
-
-    local after_expiry_tick = cast_tick + GOLDEN_BELL_DURATION_TICKS + 1
-    local after_expiry = run_fire_at(drivers[3], after_expiry_tick)
-    assert.are.equal(after_expiry_tick, after_expiry.cast_event_tick, "到期后对照火环必须真实释放")
-    assert.is_true(after_expiry.caster_npc_dist_at_cast <= fire_radius - 0.5,
-      "到期后对照释放火环时目标 NPC 必须处于半径内，实测距离 "
-        .. tostring(after_expiry.caster_npc_dist_at_cast))
-    assert.is_not_nil(after_expiry.npc_death, "金钟罩满 300 拍后第 301 拍必须已解除无敌")
-    assert.are.equal(after_expiry_tick, after_expiry.npc_death.tick)
-    assert.are.equal(Protocol.DEATH_CAUSES.FIRE_RING, after_expiry.npc_death.cause)
-    assert.is_false(after_expiry.npc_alive_after)
   end)
 end)

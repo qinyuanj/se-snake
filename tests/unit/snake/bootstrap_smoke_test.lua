@@ -1,183 +1,106 @@
-local ServerApp = require("server.gate.api")
-local ClientApp = require("client.gate.api")
-local ArenaViewApi = require("client.arena_view.api")
+local SA = require("server.gate.api")
+local CA = require("client.gate.api")
+local AV = require("client.arena_view.api")
 local Spoke = require("common.packages.spoke.api")
 
-local FACADE_MODULES = {
-  "common.arena_rules.api",
-  "common.arena_messages.api",
-  "server.gate.api",
-  "server.arena.api",
-  "client.gate.api",
-  "client.arena_view.api",
-  "client.arena_panels.api",
-  "common.packages.spoke.api",
+local MODULE_CHECKS = {
+  { true, function() return require("common.arena_rules.api") end },
+  { true, function() return require("common.arena_messages.api") end },
+  { true, function() return require("server.gate.api") end },
+  { true, function() return require("server.arena.api") end },
+  { true, function() return require("client.gate.api") end },
+  { true, function() return require("client.arena_view.api") end },
+  { true, function() return require("client.arena_panels.api") end },
+  { true, function() return require("common.packages.spoke.api") end },
+  { false, function() return require("server.main") end },
+  { false, function() return require("client.main") end },
 }
 
+local EXPORT_CHECKS = {
+  { SA, { "Host" }, nil, { "Purchase", "Persistence" } },
+  { SA.Host, nil, { "mount", "dispose" }, { "StaticScope" } },
+  { CA, { "Bootstrap", "Input" }, nil, { "Projection", "Interpolation", "Camera" } },
+  { CA.Bootstrap, nil, { "init", "dispose", "view", "attach_visual_factory" },
+    { "StaticScope", "projection", "visual_model", "create_visual_renderer" } },
+  { AV, { "ArenaView", "Config" }, nil, { "Appearance", "EntityModel", "Model", "Renderer" } },
+  { AV.ArenaView, nil, { "new" }, nil },
+}
+
+local function spawn_root(name, init_fn, opts)
+  return Spoke.SpokeTree.spawn_manual(Spoke.Epoch.extend(name, { init = init_fn }).new(), nil, opts)
+end
+
 describe("bootstrap smoke", function()
-  it("八个公开 api.lua 门面可加载，两端入口在无宿主环境下显式报错", function()
-    for _, name in ipairs(FACADE_MODULES) do
-      local ok, mod = pcall(require, name)
-      assert.is_true(ok, name .. ": " .. tostring(mod))
-      assert.is_table(mod, name)
+  it("八个公开门面加载、无宿主入口报错与导出白名单守卫", function()
+    for i, item in ipairs(MODULE_CHECKS) do
+      local ok, res = pcall(item[2])
+      assert.are.equal(item[1], ok, "mod#" .. i .. ": " .. tostring(res))
+      if item[1] then assert.is_table(res, "mod#" .. i) end
+      if not item[1] then assert.matches("host_unavailable", tostring(res), 1, true) end
     end
-    local okServer, serverMain = pcall(require, "server.main")
-    assert.is_false(okServer)
-    assert.matches("host_unavailable", tostring(serverMain), 1, true)
-    local okClient, clientMain = pcall(require, "client.main")
-    assert.is_false(okClient)
-    assert.matches("host_unavailable", tostring(clientMain), 1, true)
+    for _, s in ipairs(EXPORT_CHECKS) do
+      for _, k in ipairs(s[2] or {}) do assert.is_table(s[1][k], k) end
+      for _, k in ipairs(s[3] or {}) do assert.is_function(s[1][k], k) end
+      for _, k in ipairs(s[4] or {}) do assert.is_nil(s[1][k], k) end
+    end
   end)
 
-  it("客户端门面仅暴露深视图、视觉配置与宿主接入能力", function()
-    assert.is_table(ServerApp.Host)
-    assert.is_function(ServerApp.Host.mount)
-    assert.is_function(ServerApp.Host.dispose)
-    assert.is_nil(ServerApp.Host.StaticScope)
-    assert.is_nil(ServerApp.Purchase)
-    assert.is_nil(ServerApp.Persistence)
-    assert.is_table(ClientApp.Bootstrap)
-    assert.is_function(ClientApp.Bootstrap.init)
-    assert.is_function(ClientApp.Bootstrap.dispose)
-    assert.is_function(ClientApp.Bootstrap.view)
-    assert.is_function(ClientApp.Bootstrap.attach_visual_factory)
-    assert.is_nil(ClientApp.Bootstrap.StaticScope)
-    assert.is_table(ClientApp.Input)
-    assert.is_nil(ClientApp.Projection)
-    assert.is_nil(ClientApp.Interpolation)
-    assert.is_nil(ClientApp.Camera)
-    assert.is_nil(ClientApp.Bootstrap.projection)
-    assert.is_nil(ClientApp.Bootstrap.visual_model)
-    assert.is_nil(ClientApp.Bootstrap.create_visual_renderer)
+  it("Spoke 公开原语：启动回滚、options 校验、Tick 封存与零脏冲刷堆预算", function()
+    local events, captured, noop = {}, nil, function() end
 
-    assert.is_table(ArenaViewApi.ArenaView)
-    assert.is_function(ArenaViewApi.ArenaView.new)
-    assert.is_table(ArenaViewApi.Config)
-    assert.is_nil(ArenaViewApi.Appearance)
-    assert.is_nil(ArenaViewApi.EntityModel)
-    assert.is_nil(ArenaViewApi.Model)
-    assert.is_nil(ArenaViewApi.Renderer)
-  end)
+    local function on_tick(ts) captured = ts end
 
-  it("Spoke 公开原语：rollback_on_error 在 Init 失败时按 LIFO 回收已挂载资源且 dispose 幂等", function()
-    local events = {}
-    local function tracked_resource(name)
-      return {
-        dispose = function()
-          events[#events + 1] = name
-        end,
-      }
+    local tree, err = spawn_root("RollbackSmokeRoot", function(_, s)
+      s:use({ dispose = function() events[#events + 1] = "res1" end })
+      s:on_cleanup(function() events[#events + 1] = "cleanup" end)
+      s:use({ dispose = function() events[#events + 1] = "res2" end })
+      error("smoke-root-boot-boom")
+    end, { rollback_on_error = true })
+    assert.is_true(type(tree) == "table" and type(err) == "table" and err == tree.fault
+      and tree.is_detached and tree.main.is_detached and tostring(err):find("smoke-root-boot-boom", 1, true) ~= nil)
+    for _ = 1, 2 do
+      assert.are.same({ "res2", "cleanup", "res1" }, events)
+      tree:dispose()
     end
-    local FailingRoot = Spoke.Epoch.extend("RollbackSmokeRoot", {
-      init = function(_, s)
-        s:use(tracked_resource("res1"))
-        s:on_cleanup(function()
-          events[#events + 1] = "cleanup"
-        end)
-        s:use(tracked_resource("res2"))
-        error("smoke-root-boot-boom")
-      end,
-    })
-
-    local tree, err = Spoke.SpokeTree.spawn_manual(FailingRoot.new(), nil, { rollback_on_error = true })
-
-    assert.is_table(tree)
-    assert.is_table(err)
-    assert.is_true(err == tree.fault)
-    assert.is_truthy(tostring(err):find("smoke-root-boot-boom", 1, true), tostring(err))
-    assert.is_true(tree.is_detached)
-    assert.is_true(tree.main.is_detached)
     assert.are.same({ "res2", "cleanup", "res1" }, events)
 
-    tree:dispose()
-    tree:dispose()
-    assert.are.same({ "res2", "cleanup", "res1" }, events)
-  end)
+    local ok_opt, err_opt = pcall(spawn_root, "OptionsSmokeRoot", noop, "invalid-options")
+    assert.is_true(ok_opt == false and tostring(err_opt):find("options must be a table or nil", 1, true) ~= nil)
 
-  it("Spoke 公开原语：非 table 的 options 在 bootstrap 前报参数类型错误", function()
-    local Root = Spoke.Epoch.extend("OptionsSmokeRoot", {
-      init = function() end,
-    })
-    local ok, err = pcall(function()
-      return Spoke.SpokeTree.spawn_manual(Root.new(), nil, "invalid-options")
+    local sealed = spawn_root("SealedTickBuilderRoot", function() return on_tick end)
+    sealed:flush()
+    assert.is_table(captured)
+    for _, m in ipairs({ "on_cleanup", "use" }) do
+      local ok, m_err = pcall(function() captured[m](captured, noop) end)
+      assert.is_true(ok == false and tostring(m_err):find("sealed for further changes", 1, true) ~= nil, m)
+    end
+    sealed:dispose()
+
+    local trigger, runs, samples = Spoke.Trigger.new(), 0, 5000
+    local ztree = spawn_root("ZeroDirtyManualFlushRoot", function(_, s)
+      s:call(Spoke.Reaction.new(function() runs = runs + 1 end, trigger))
     end)
-    assert.is_false(ok)
-    assert.is_truthy(tostring(err):find("options must be a table or nil", 1, true), tostring(err))
-  end)
 
-  it("Spoke 公开原语：零脏手动冲刷稳态零新增堆分配且 Reaction 仅由静态触发器首跑", function()
-    local trigger = Spoke.Trigger.new()
-    local runs = 0
-    local Root = Spoke.Epoch.extend("ZeroDirtyManualFlushRoot", {
-      init = function(_, s)
-        s:call(Spoke.Reaction.new(function()
-          runs = runs + 1
-        end, trigger))
-      end,
-    })
-    local tree = Spoke.SpokeTree.spawn_manual(Root.new())
-    tree:flush()
-    assert.are.equal(0, runs)
-    assert.is_false(tree:has_pending())
-
-    local function step()
-      trigger:invoke()
-      tree:flush()
+    local function step(n)
+      for _ = 1, n do
+        trigger:invoke()
+        ztree:flush()
+      end
     end
 
-    local ZERO_DIRTY_FLUSH_KB_PER_OP_LIMIT = 0.01
-    local warmup, samples = 500, 5000
-    for _ = 1, warmup do
-      step()
-    end
+    ztree:flush()
+    assert.is_true(runs == 0 and not ztree:has_pending())
+    step(500)
     collectgarbage("collect")
     collectgarbage("collect")
-    for _ = 1, 100 do
-      step()
-    end
+    step(100)
     collectgarbage("stop")
     local before_kb = collectgarbage("count")
-    for _ = 1, samples do
-      step()
-    end
-    local after_kb = collectgarbage("count")
+    step(samples)
+    local kb_per_op = (collectgarbage("count") - before_kb) / samples
     collectgarbage("restart")
-    local kb_per_op = (after_kb - before_kb) / samples
-
-    assert.are.equal(warmup + 100 + samples, runs)
-    assert.is_false(tree:has_pending())
-    assert.is_nil(tree.fault)
-    assert.is_true(
-      kb_per_op <= ZERO_DIRTY_FLUSH_KB_PER_OP_LIMIT,
-      string.format("零脏手动冲刷新增堆 %.6f KB/op 超出 %.2f KB/op", kb_per_op, ZERO_DIRTY_FLUSH_KB_PER_OP_LIMIT)
-    )
-    tree:dispose()
-  end)
-
-  it("Spoke 公开原语：Tick builder 引用在 Tick 结束后被封存，不可跨非嵌套 Tick 复用", function()
-    local captured
-    local Root = Spoke.Epoch.extend("SealedTickBuilderRoot", {
-      init = function()
-        return function(tick_s)
-          captured = tick_s
-        end
-      end,
-    })
-    local tree = Spoke.SpokeTree.spawn_manual(Root.new())
-    tree:flush()
-    assert.is_table(captured)
-
-    local ok_cleanup, cleanup_err = pcall(function()
-      captured:on_cleanup(function() end)
-    end)
-    local ok_use, use_err = pcall(function()
-      captured:use(function() end)
-    end)
-
-    assert.is_false(ok_cleanup)
-    assert.is_truthy(tostring(cleanup_err):find("sealed for further changes", 1, true), tostring(cleanup_err))
-    assert.is_false(ok_use)
-    assert.is_truthy(tostring(use_err):find("sealed for further changes", 1, true), tostring(use_err))
-    tree:dispose()
+    assert.is_true(runs == 600 + samples and not ztree:has_pending() and ztree.fault == nil)
+    assert.is_true(kb_per_op <= 0.01, string.format("零脏手动冲刷新增堆 %.6f KB/op 超出 0.01 KB/op", kb_per_op))
+    ztree:dispose()
   end)
 end)

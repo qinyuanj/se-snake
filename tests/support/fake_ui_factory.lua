@@ -1,403 +1,200 @@
--- 离线 UI 节点工厂替身：支持真实父子嵌套、九宫格钳制、触控状态与引擎左下角坐标换算校验。
+-- 离线 UI 节点工厂替身：支持父子嵌套、九宫格钳制、触控状态与左下角坐标换算。
 local Signal = require("tests.support.fake_services").Signal
 
-local FakeNode = {}
-FakeNode.__index = FakeNode
+local function rgba_table(rgba) return { r = rgba[1], g = rgba[2], b = rgba[3], a = rgba[4] or 255 } end
 
 local function safe_stretch(stretch, width, height)
-  if type(stretch) ~= "table" then
-    return nil
-  end
-  local max_v = math.max(0, math.floor(height * 0.4))
-  local max_h = math.max(0, math.floor(width * 0.4))
+  if type(stretch) ~= "table" then return nil end
+  local max_v, max_h = math.max(0, math.floor(height * 0.4)), math.max(0, math.floor(width * 0.4))
   return {
-    top = math.min(stretch.top or 0, max_v),
-    bottom = math.min(stretch.bottom or 0, max_v),
-    left = math.min(stretch.left or 0, max_h),
-    right = math.min(stretch.right or 0, max_h),
+    top = math.min(stretch.top or 0, max_v), bottom = math.min(stretch.bottom or 0, max_v),
+    left = math.min(stretch.left or 0, max_h), right = math.min(stretch.right or 0, max_h),
   }
 end
 
-local function new_node(factory, kind, name, parent)
-  local node = setmetatable({
-    _factory = factory,
-    kind = kind,
-    name = name,
-    parent = parent,
-    children = {},
-    Text = "",
-    ButtonText = "",
-    Image = "",
-    NormalImage = "",
-    PressImage = "",
-    DisableImage = "",
-    Visible = false,
-    Disabled = false,
-    TouchEnabled = false,
-    SwallowTouchEnabled = false,
-    Opacity = 1.0,
-    LocalZOrder = 0,
-    FontSize = 0,
-    ButtonTextFontSize = 0,
-    TextHorizontalAlignment = "left",
-    TextVerticalAlignment = "center",
-    StretchArea = nil,
-    _raw_stretch = nil,
-    Position = { x = 0, y = 0 },
-    Size = { width = 0, height = 0 },
-    Color = { r = 255, g = 255, b = 255, a = 255 },
-    TextColor = { 255, 255, 255, 255 },
-    set_text_calls = 0,
-    set_image_calls = 0,
-    set_color_calls = 0,
-    set_visible_calls = 0,
-    set_disabled_calls = 0,
-    set_position_calls = 0,
-    set_size_calls = 0,
-    set_font_size_calls = 0,
-    disposed = false,
-  }, FakeNode)
-  if parent ~= nil then
-    parent.children[#parent.children + 1] = node
-  end
-  return node
-end
-
-function FakeNode:set_text(text)
-  if self._label ~= nil then
-    self._label:set_text(text)
-    self.set_text_calls = self.set_text_calls + 1
-    return
-  end
-  self.Text = text
-  if self.kind == "EUIButton" then
-    self.ButtonText = text
-  end
-  self.set_text_calls = self.set_text_calls + 1
-end
-
-function FakeNode:set_image(image)
-  self.Image = image
-  self.set_image_calls = self.set_image_calls + 1
-end
-
-function FakeNode:set_color(r, g, b)
-  self.Color.r = r
-  self.Color.g = g
-  self.Color.b = b
-  self.set_color_calls = self.set_color_calls + 1
-end
-
-function FakeNode:set_rgba(rgba)
-  if type(rgba) ~= "table" then
-    return
-  end
-  self.Color = {
-    r = rgba[1],
-    g = rgba[2],
-    b = rgba[3],
-    a = rgba[4] or 255,
-  }
-  self.set_color_calls = self.set_color_calls + 1
-end
-
-function FakeNode:set_text_color(rgba)
-  if self._label ~= nil then
-    self._label:set_text_color(rgba)
-    self.set_color_calls = self.set_color_calls + 1
-    return
-  end
-  if type(rgba) ~= "table" then
-    return
-  end
-  self.TextColor = rgba
-  self.set_color_calls = self.set_color_calls + 1
-end
-
-function FakeNode:set_opacity(opacity)
-  if type(opacity) == "number" then
-    self.Opacity = opacity
+local function label_proxy(method, field, button_field, counter, require_table)
+  return function(self, value)
+    if self._label ~= nil then
+      self._label[method](self._label, value)
+      self[counter] = self[counter] + 1
+      return
+    end
+    if require_table and type(value) ~= "table" then return end
+    self[field] = value
+    if button_field ~= nil and self.kind == "EUIButton" then self[button_field] = value end
+    self[counter] = self[counter] + 1
   end
 end
 
-function FakeNode:set_z_order(z_order)
-  if type(z_order) == "number" then
-    self.LocalZOrder = z_order
-  end
+local function engine_y(n, h) return (n.parent and n.parent.Size.height or h) - n.Position.y - n.Size.height end
+
+local Node = {}
+Node.__index = Node
+
+Node.set_text = label_proxy("set_text", "Text", "ButtonText", "set_text_calls", false)
+Node.set_font_size = label_proxy("set_font_size", "FontSize", "ButtonTextFontSize", "set_font_size_calls", false)
+Node.set_text_color = label_proxy("set_text_color", "TextColor", nil, "set_color_calls", true)
+
+function Node:set_image(image) self.Image = image end
+
+function Node:set_color(r, g, b)
+  self.Color.r, self.Color.g, self.Color.b, self.set_color_calls = r, g, b, self.set_color_calls + 1
 end
 
-function FakeNode:set_stretch(stretch)
-  self._raw_stretch = stretch
-  self.StretchArea = safe_stretch(stretch, self.Size.width, self.Size.height)
+function Node:set_rgba(rgba)
+  if type(rgba) ~= "table" then return end
+  self.Color, self.set_color_calls = rgba_table(rgba), self.set_color_calls + 1
 end
 
-function FakeNode:set_visible(visible)
+function Node:set_visible(visible)
   self.Visible = visible
-  if self._label ~= nil then
-    self._label:set_visible(visible)
-  end
+  if self._label ~= nil then self._label:set_visible(visible) end
   self.set_visible_calls = self.set_visible_calls + 1
 end
 
-function FakeNode:set_disabled(disabled)
-  local is_disabled = disabled == true
-  self.Disabled = is_disabled
-  self.TouchEnabled = not is_disabled
+function Node:set_disabled(disabled)
+  local off = disabled == true
+  self.Disabled, self.TouchEnabled, self.set_disabled_calls = off, not off, self.set_disabled_calls + 1
   if self._disable_color ~= nil then
-    self.Color = is_disabled and self._disable_color or (self._normal_color or self.Color)
+    self.Color = off and self._disable_color or (self._normal_color or self.Color)
   end
-  self.set_disabled_calls = self.set_disabled_calls + 1
 end
 
-function FakeNode:set_position(x, y)
-  self.Position.x = x
-  self.Position.y = y
-  self.set_position_calls = self.set_position_calls + 1
+function Node:set_position(x, y)
+  self.Position.x, self.Position.y, self.set_position_calls = x, y, self.set_position_calls + 1
 end
 
-function FakeNode:set_size(width, height)
-  self.Size.width = width
-  self.Size.height = height
-  if self._raw_stretch ~= nil then
-    self.StretchArea = safe_stretch(self._raw_stretch, width, height)
-  end
+function Node:set_size(w, h)
+  self.Size.width, self.Size.height, self.set_size_calls = w, h, self.set_size_calls + 1
+  if self._raw_stretch ~= nil then self.StretchArea = safe_stretch(self._raw_stretch, w, h) end
   -- 铺满父容器的文字子标签必须跟随按钮尺寸，与宿主 _fill_parent 传播一致。
-  if self._label ~= nil then
-    self._label:set_size(width, height)
-  end
-  self.set_size_calls = self.set_size_calls + 1
+  if self._label ~= nil then self._label:set_size(w, h) end
 end
 
-function FakeNode:set_font_size(size)
-  if self._label ~= nil then
-    self._label:set_font_size(size)
-    self.set_font_size_calls = self.set_font_size_calls + 1
-    return
-  end
-  self.FontSize = size
-  if self.kind == "EUIButton" then
-    self.ButtonTextFontSize = size
-  end
-  self.set_font_size_calls = self.set_font_size_calls + 1
-end
-
-function FakeNode:on_click(callback)
-  if self.OnClicked == nil then self.OnClicked = Signal.new() end
+function Node:on_click(callback)
+  self.OnClicked = self.OnClicked or Signal.new()
   self.OnClicked:Connect(callback)
   return true
 end
 
-function FakeNode:is_effectively_visible()
-  local current = self
-  while current ~= nil do
-    if current.Visible ~= true or current.disposed == true then
-      return false
-    end
-    current = current.parent
+function Node:is_effectively_visible()
+  local cur = self
+  while cur ~= nil do
+    if cur.Visible ~= true or cur.disposed == true then return false end
+    cur = cur.parent
   end
   return true
 end
 
----返回该节点相对屏幕左上角的逻辑世界矩形。
-function FakeNode:world_rect()
-  local x = self.Position.x
-  local y = self.Position.y
-  local current = self.parent
-  while current ~= nil do
-    x = x + current.Position.x
-    y = y + current.Position.y
-    current = current.parent
-  end
+function Node:world_rect()
+  local x, y, cur = self.Position.x, self.Position.y, self.parent
+  while cur ~= nil do x, y, cur = x + cur.Position.x, y + cur.Position.y, cur.parent end
   return { x = x, y = y, w = self.Size.width, h = self.Size.height }
 end
 
----模拟 bootstrap.lua 换算后的引擎左下原点局部与世界坐标。
-function FakeNode:engine_rect(screen_height)
-  local local_container_h = self.parent ~= nil and self.parent.Size.height or screen_height
-  local local_y = local_container_h - self.Position.y - self.Size.height
-  local world_x = self.Position.x
-  local world_y = local_y
-  local current = self.parent
-  while current ~= nil do
-    local parent_h = current.parent ~= nil and current.parent.Size.height or screen_height
-    world_x = world_x + current.Position.x
-    world_y = world_y + (parent_h - current.Position.y - current.Size.height)
-    current = current.parent
-  end
-  return {
-    local_x = self.Position.x,
-    local_y = local_y,
-    x = world_x,
-    y = world_y,
-    w = self.Size.width,
-    h = self.Size.height,
-  }
+function Node:engine_rect(screen_height)
+  local ly = engine_y(self, screen_height)
+  local wx, wy, cur = self.Position.x, ly, self.parent
+  while cur ~= nil do wx, wy, cur = wx + cur.Position.x, wy + engine_y(cur, screen_height), cur.parent end
+  return { local_x = self.Position.x, local_y = ly, x = wx, y = wy, w = self.Size.width, h = self.Size.height }
 end
 
-function FakeNode:simulate_click()
-  if self.Disabled or not self.TouchEnabled or not self:is_effectively_visible() then
+function Node:simulate_click()
+  if self.Disabled or not self.TouchEnabled or not self:is_effectively_visible() or self.OnClicked == nil then
     return false
   end
-  if self.OnClicked ~= nil then
-    self.OnClicked:Fire()
-    return true
-  end
-  return false
-end
-
-function FakeNode:FindFirstChild(name)
-  error("HUD 热路径禁止 FindFirstChild: " .. tostring(name), 2)
-end
-
-local FakeUiFactory = {}
-FakeUiFactory.__index = FakeUiFactory
-
-function FakeUiFactory.new()
-  return setmetatable({
-    create_count = 0,
-    nodes = {},
-    order = {},
-    text_nodes = {},
-    layout_width = 0,
-    layout_height = 0,
-  }, FakeUiFactory)
-end
-
-function FakeUiFactory:set_layout_size(sw, sh)
-  self.layout_width = sw
-  self.layout_height = sh
-end
-
-function FakeUiFactory:_create(kind, name, parent)
-  local node = new_node(self, kind, name, parent)
-  self.create_count = self.create_count + 1
-  self.nodes[name] = node
-  self.order[#self.order + 1] = node
-  return node
-end
-
-function FakeUiFactory:create_container(name, options)
-  local opts = type(options) == "table" and options or {}
-  local node = self:_create("EUILayout", name, opts.parent)
-  node.LocalZOrder = opts.z_order or 0
-  return node
-end
-
-function FakeUiFactory:create_label(name, options)
-  local opts = type(options) == "table" and options or {}
-  local node = self:_create("EUITextLabel", name, opts.parent)
-  self.text_nodes[#self.text_nodes + 1] = node
-  if opts.text ~= nil then
-    node.Text = opts.text
-  end
-  if opts.color ~= nil then
-    node.TextColor = opts.color
-  end
-  if opts.font_size ~= nil then
-    node.FontSize = opts.font_size
-  end
-  if opts.align_h ~= nil then
-    node.TextHorizontalAlignment = opts.align_h
-  end
-  if opts.align_v ~= nil then
-    node.TextVerticalAlignment = opts.align_v
-  end
-  if type(opts.z_order) == "number" then
-    node.LocalZOrder = opts.z_order
-  end
-  node.TouchEnabled = false
-  node.SwallowTouchEnabled = false
-  return node
-end
-
-function FakeUiFactory:create_image(name, options)
-  local opts = type(options) == "table" and options or {}
-  local node = self:_create("EUIImage", name, opts.parent)
-  if opts.image ~= nil then
-    node.Image = opts.image
-  end
-  if opts.color ~= nil then
-    node:set_rgba(opts.color)
-  end
-  if type(opts.opacity) == "number" then
-    node.Opacity = opts.opacity
-  end
-  if type(opts.z_order) == "number" then
-    node.LocalZOrder = opts.z_order
-  end
-  if opts.stretch ~= nil then
-    node._raw_stretch = opts.stretch
-    node.StretchArea = safe_stretch(opts.stretch, 0, 0)
-  end
-  if opts.touch_enabled == true then
-    node.TouchEnabled = true
-    node.SwallowTouchEnabled = opts.swallow_touch ~= false
-  end
-  return node
-end
-
-function FakeUiFactory:create_button(name, options)
-  local opts = type(options) == "table" and options or {}
-  -- 与宿主一致：按钮是「EUIImage 色块 + 子 EUITextLabel」，文字由子标签承载。
-  local node = self:_create("EUIImage", name, opts.parent)
-  local normal_image = opts.image or "official://image/11081"
-  node.Image = normal_image
-  node.NormalImage = normal_image
-  node.PressImage = opts.press_image or normal_image
-  node.DisableImage = opts.disable_image or normal_image
-  if opts.color ~= nil then
-    node:set_rgba(opts.color)
-    node._normal_color = {
-      r = opts.color[1],
-      g = opts.color[2],
-      b = opts.color[3],
-      a = opts.color[4] or 255,
-    }
-  end
-  if opts.disable_color ~= nil then
-    node._disable_color = {
-      r = opts.disable_color[1],
-      g = opts.disable_color[2],
-      b = opts.disable_color[3],
-      a = opts.disable_color[4] or 255,
-    }
-  end
-  if type(opts.z_order) == "number" then
-    node.LocalZOrder = opts.z_order
-  end
-  if opts.stretch ~= nil then
-    node._raw_stretch = opts.stretch
-    node.StretchArea = safe_stretch(opts.stretch, 0, 0)
-  elseif normal_image == "official://image/11081" then
-    node._raw_stretch = { top = 16, bottom = 16, left = 16, right = 16 }
-  end
-  local disabled = opts.disabled == true
-  node.Disabled = disabled
-  node.TouchEnabled = not disabled
-  node.SwallowTouchEnabled = true
-  local label = self:create_label(name .. "_text", {
-    parent = node,
-    text = opts.text or "",
-    color = opts.text_color,
-    font_size = opts.font_size,
-    align_h = "center",
-    align_v = "center",
-    z_order = opts.z_order,
-  })
-  node._label = label
-  node.is_button = true
-  return node
-end
-
-function FakeUiFactory:dispose()
-  for i = #self.order, 1, -1 do
-    self.order[i].disposed = true
-    self.order[i].Visible = false
-  end
-  self.order = {}
-  self.nodes = {}
-  self.text_nodes = {}
+  self.OnClicked:Fire()
   return true
 end
 
-return FakeUiFactory
+function Node:FindFirstChild(name) error("HUD 热路径禁止 FindFirstChild: " .. tostring(name), 2) end
+
+local function new_node(factory, kind, name, parent)
+  local node = setmetatable({
+    _factory = factory, kind = kind, name = name, parent = parent, children = {},
+    Text = "", ButtonText = "", Image = "", Visible = false, Disabled = false, TouchEnabled = false,
+    SwallowTouchEnabled = false, Opacity = 1.0, LocalZOrder = 0, FontSize = 0, ButtonTextFontSize = 0,
+    TextHorizontalAlignment = "left", TextVerticalAlignment = "center", disposed = false,
+    Position = { x = 0, y = 0 }, Size = { width = 0, height = 0 },
+    Color = { r = 255, g = 255, b = 255, a = 255 }, TextColor = { 255, 255, 255, 255 },
+    set_text_calls = 0, set_color_calls = 0, set_visible_calls = 0, set_disabled_calls = 0,
+    set_position_calls = 0, set_size_calls = 0, set_font_size_calls = 0,
+  }, Node)
+  if parent ~= nil then parent.children[#parent.children + 1] = node end
+  return node
+end
+
+local LABEL_OPTS = {
+  text = "Text", color = "TextColor", font_size = "FontSize",
+  align_h = "TextHorizontalAlignment", align_v = "TextVerticalAlignment",
+}
+
+local Factory = {}
+Factory.__index = Factory
+
+function Factory.new()
+  return setmetatable({
+    create_count = 0, nodes = {}, order = {}, text_nodes = {}, layout_width = 0, layout_height = 0,
+  }, Factory)
+end
+
+function Factory:set_layout_size(sw, sh) self.layout_width, self.layout_height = sw, sh end
+
+function Factory:_create(kind, name, opts)
+  opts = type(opts) == "table" and opts or {}
+  local node = new_node(self, kind, name, opts.parent)
+  self.create_count, self.nodes[name], self.order[#self.order + 1] = self.create_count + 1, node, node
+  if type(opts.z_order) == "number" then node.LocalZOrder = opts.z_order end
+  if opts.stretch ~= nil then node._raw_stretch, node.StretchArea = opts.stretch, safe_stretch(opts.stretch, 0, 0) end
+  return node, opts
+end
+
+function Factory:create_container(name, options) return (self:_create("EUILayout", name, options)) end
+
+function Factory:create_label(name, options)
+  local node, opts = self:_create("EUITextLabel", name, options)
+  self.text_nodes[#self.text_nodes + 1] = node
+  for k, f in pairs(LABEL_OPTS) do
+    if opts[k] ~= nil then node[f] = opts[k] end
+  end
+  return node
+end
+
+function Factory:create_image(name, options)
+  local node, opts = self:_create("EUIImage", name, options)
+  if opts.image ~= nil then node.Image = opts.image end
+  if opts.color ~= nil then node:set_rgba(opts.color) end
+  if type(opts.opacity) == "number" then node.Opacity = opts.opacity end
+  if opts.touch_enabled == true then node.TouchEnabled, node.SwallowTouchEnabled = true, opts.swallow_touch ~= false end
+  return node
+end
+
+-- 与宿主一致：按钮是「EUIImage 色块 + 子 EUITextLabel」，文字由子标签承载。
+function Factory:create_button(name, options)
+  local node, opts = self:_create("EUIImage", name, options)
+  local img = opts.image or "official://image/11081"
+  node.Image, node.is_button = img, true
+  if opts.color ~= nil then
+    node:set_rgba(opts.color)
+    node._normal_color = rgba_table(opts.color)
+  end
+  if opts.disable_color ~= nil then node._disable_color = rgba_table(opts.disable_color) end
+  if opts.stretch == nil and img == "official://image/11081" then
+    node._raw_stretch = { top = 16, bottom = 16, left = 16, right = 16 }
+  end
+  local off = opts.disabled == true
+  node.Disabled, node.TouchEnabled, node.SwallowTouchEnabled = off, not off, true
+  node._label = self:create_label(name .. "_text", {
+    parent = node, text = opts.text or "", color = opts.text_color, font_size = opts.font_size,
+    align_h = "center", align_v = "center", z_order = opts.z_order,
+  })
+  return node
+end
+
+function Factory:dispose()
+  for i = #self.order, 1, -1 do self.order[i].disposed, self.order[i].Visible = true, false end
+  self.order, self.nodes, self.text_nodes = {}, {}, {}
+  return true
+end
+
+return Factory

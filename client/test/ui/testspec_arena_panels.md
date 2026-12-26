@@ -5,8 +5,8 @@
 - 模块名：`client.arena_panels`（选色 / 战斗 HUD / 榜单 / 复活与复活商城 / 开发期 GM 抽屉）
 - 所在端：客户端（`client/`）
 - 运行时入口：地图 `client/main.lua` 启动时经 `client/gate/bootstrap.lua` 装配并创建面板节点
-- 面板模型：`client/arena_panels/{color,hud,leaderboard,revive,gm}_model.lua`
-- 面板视图：`client/arena_panels/{color,hud,leaderboard,revive,gm}_panel.lua`
+- 面板实现：`client/arena_panels/{color,hud,leaderboard,revive,gm}_panel.lua`（自包含状态模型与视图）
+- 面板基座：`client/arena_panels/panel_base.lua`（公共投影调度、写槽重试与技能名真源）
 - 视觉真源：`client/arena_panels/ui_tokens.lua`（资源 URI、字号、Z 层、圆角九宫格、配色）
 - 几何真源：`client/arena_panels/ui_layout.lua`（多画幅双轴缩放、安全区、HUD/控件矩形）
 

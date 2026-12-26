@@ -1,212 +1,156 @@
+-- 工具层唯一平台接缝：路径归一、文件系统、进程执行、睡眠/等待、工作区解析与统一退出码。
 local lfs = require("lfs")
 
-local M = {}
+local M = {
+  EDITOR_CLI_ENV = "EGGITOR_CLI", EDITOR_CLI_REL = ".eggitor/cli/editor-cli.exe",
+  WORKSPACE_CONFIG = ".eggy-workspace",
+}
+M.EDITOR_CLI_HINT = "启动一次蛋仔 PC 编辑器以准备 CLI，或设置环境变量 " .. M.EDITOR_CLI_ENV .. " 指向 editor-cli.exe"
 
-local BACKSLASH = string.char(92)
-local DQUOTE = string.char(34)
+local IS_POSIX = package.config:sub(1, 1) == "/"
+local BACKSLASH, DQUOTE = string.char(92), string.char(34)
+local CMD_LINE_LIMIT, RETRY_TIMES, RETRY_MS, SHORT_SLEEP_MS, POLL_SLICE_MS = 8191, 5, 50, 20, 50
+local sys_cache, ps_cache, dir_counter, which_cache = nil, nil, 0, {}
 
-local EDITOR_CLI_ENV = "EGGITOR_CLI"
-local EDITOR_CLI_REL = ".eggitor/cli/editor-cli.exe"
-local EDITOR_CLI_HINT = "启动一次蛋仔 PC 编辑器以准备 CLI，或设置环境变量 " .. EDITOR_CLI_ENV
-  .. " 指向 editor-cli.exe"
-
-local CMD_LINE_LIMIT = 8191
--- Windows 上编辑器或杀软会短暂持有文件句柄，写入与删除遇锁时按此退避重试。
-local RETRY_TIMES = 5
-local RETRY_MS = 50
--- 短于等于 20ms 的临界区保留自旋精度；更长的等待必须让出 CPU。
-local SHORT_SLEEP_MS = 20
-local POLL_SLICE_MS = 50
-
-local native_sleep_cache = nil
-local function native_sleep_fn()
-  if native_sleep_cache == nil then
-    local ok, sys = pcall(require, "system")
-    if ok and type(sys) == "table" and type(sys.sleep) == "function" then
-      native_sleep_cache = sys.sleep
-    else
-      native_sleep_cache = false
-    end
+local exit_code = { OK = 0, FAILURE = 1, USAGE = 2, UNAVAILABLE = 3 }
+function exit_code.unavailable(msg) error({ code = exit_code.UNAVAILABLE, msg = msg }, 0) end
+function exit_code.protect(fn, ...)
+  local ok, res = pcall(fn, ...)
+  if not ok then
+    local u = type(res) == "table" and res.code == exit_code.UNAVAILABLE
+    io.stderr:write(tostring(u and res.msg or res) .. "\n")
+    return u and exit_code.UNAVAILABLE or exit_code.FAILURE
   end
-  return native_sleep_cache or nil
+  return type(res) == "number" and res or exit_code.OK
+end
+M.exit_code = exit_code
+
+local function load_system()
+  if sys_cache == nil then
+    local ok, s = pcall(require, "system")
+    sys_cache = (ok and type(s) == "table") and s or false
+  end
+  return sys_cache or nil
 end
 
--- 单调墙钟（秒）：优先 luasystem system.monotime()，缺失时回退 os.time() 墙钟秒；用于超时预算。
-local monotime_fn_cache = nil
-local function wall_time()
-  if monotime_fn_cache == nil then
-    local ok, sys = pcall(require, "system")
-    if ok and type(sys) == "table" and type(sys.monotime) == "function" then
-      monotime_fn_cache = sys.monotime
-    else
-      monotime_fn_cache = false
-    end
-  end
-  if monotime_fn_cache then
-    local ok, now = pcall(monotime_fn_cache)
-    if ok and type(now) == "number" then return now end
-  end
-  return os.time()
-end
-M.wall_time = wall_time
+local function attr(p, f) return p ~= nil and lfs.attributes(tostring(p), f) or nil end
+local function is_file(p) return attr(p, "mode") == "file" end
+local function sh_bin() return is_file("/bin/sh") and "/bin/sh" or "sh" end
 
-local ps_exe_cache = nil
-local function powershell_exe()
-  if ps_exe_cache == nil then
-    local found = M.find_on_path({ "powershell.exe", "pwsh.exe" })
-    ps_exe_cache = found[1] or false
+local function ps_exe()
+  if ps_cache == nil then
+    ps_cache = M.find_on_path(IS_POSIX and { "pwsh" } or { "powershell.exe", "pwsh.exe" })[1] or false
   end
-  return ps_exe_cache or nil
+  return ps_cache or nil
 end
 
-function M.normalize(path)
-  if path == nil then return nil end
-  return (tostring(path):gsub(BACKSLASH, "/"))
+local function run_ps(extra)
+  local exe = ps_exe()
+  if not exe then return nil end
+  local argv = { exe, "-NoProfile", "-NonInteractive" }
+  for _, a in ipairs(extra) do argv[#argv + 1] = a end
+  return M.spawn({ argv = argv })
 end
 
-function M.is_absolute(path)
-  if path == nil then return false end
-  local p = M.normalize(path)
-  return p:match("^%a:/") ~= nil or p:sub(1, 2) == "//"
+function M.wall_time()
+  local s, ok, now = load_system(), false, nil
+  if s and type(s.monotime) == "function" then ok, now = pcall(s.monotime) end
+  return (ok and type(now) == "number") and now or os.time()
 end
 
-local function collapse(path)
-  local unc = path:sub(1, 2) == "//"
-  local leading = path:sub(1, 1) == "/"
-  local segs = {}
-  for seg in path:gmatch("[^/]+") do
-    if seg == ".." then
-      if #segs > 0 and segs[#segs] ~= ".." then
-        segs[#segs] = nil
-      elseif not leading then
-        segs[#segs + 1] = ".."
-      end
-    elseif seg ~= "." then
-      segs[#segs + 1] = seg
-    end
-  end
-  local body = table.concat(segs, "/")
-  if unc then return "//" .. body end
-  -- 盘符根的尾斜杠不能丢：Windows 上 "C:" 是「该盘的当前目录」，不是根。
-  if body:match("^%a:$") then return body .. "/" end
-  return body
+function M.normalize(p) return p ~= nil and (tostring(p):gsub(BACKSLASH, "/")) or nil end
+function M.strip_utf8_bom(t) return type(t) == "string" and (t:gsub("^\239\187\191", "")) or t end
+function M.exists(p) return attr(p) ~= nil end
+function M.is_dir(p) return attr(p, "mode") == "directory" end
+function M.size(p) return attr(p, "size") end
+function M.mtime(p) return attr(p, "modification") end
+function M.windows_env(n) return M.normalize(os.getenv(n)) end
+
+function M.is_absolute(p)
+  p = p ~= nil and M.normalize(p) or nil
+  return p ~= nil and (p:match("^%a:/") ~= nil or (IS_POSIX and p:sub(1, 1) == "/")
+    or (not IS_POSIX and p:sub(1, 2) == "//"))
 end
 
 function M.absolute(path)
-  if path == nil then return nil, "路径为空" end
-  local p = M.normalize(tostring(path))
+  local p = path ~= nil and M.normalize(tostring(path)) or ""
   if p == "" then return nil, "路径为空" end
   if not M.is_absolute(p) then
     local cwd = lfs.currentdir()
     if not cwd then return nil, "无法读取当前工作目录" end
     p = M.normalize(cwd) .. "/" .. p
   end
-  return collapse(p)
-end
-
-function M.strip_utf8_bom(text)
-  if type(text) ~= "string" then return text end
-  return (text:gsub("^\239\187\191", ""))
-end
-
-function M.exists(path)
-  if path == nil then return false end
-  return lfs.attributes(tostring(path)) ~= nil
-end
-
-function M.is_dir(path)
-  if path == nil then return false end
-  return lfs.attributes(tostring(path), "mode") == "directory"
-end
-
-local function is_file(path)
-  return lfs.attributes(tostring(path), "mode") == "file"
-end
-
-function M.size(path)
-  if path == nil then return nil end
-  return lfs.attributes(tostring(path), "size")
-end
-
-function M.mtime(path)
-  if path == nil then return nil end
-  return lfs.attributes(tostring(path), "modification")
-end
-
-local function open_dir(path)
-  local ok, iter, state, ctrl = pcall(lfs.dir, path)
-  if not ok then
-    error(string.format("seam: 读取目录失败 %s（lfs.dir 报错：%s）",
-      tostring(path), tostring(iter)), 0)
+  local unc, lead, segs = p:sub(1, 2) == "//", p:sub(1, 1) == "/", {}
+  for seg in p:gmatch("[^/]+") do
+    if seg == ".." and #segs > 0 and segs[#segs] ~= ".." then segs[#segs] = nil
+    elseif seg ~= "." and not (seg == ".." and lead) then segs[#segs + 1] = seg end
   end
-  return iter, state, ctrl
+  local body = table.concat(segs, "/")
+  if unc then return "//" .. body end
+  return (IS_POSIX and lead) and ("/" .. body) or (body:match("^%a:$") and (body .. "/") or body)
+end
+
+local function dir_names(path, strict)
+  local ok, iter, st, ctrl = pcall(lfs.dir, path)
+  if not ok then
+    if strict then error("seam: 读取目录失败 " .. tostring(path) .. "（" .. tostring(iter) .. "）", 0) end
+    return {}
+  end
+  local names = {}
+  for n in iter, st, ctrl do
+    if n ~= "." and n ~= ".." then names[#names + 1] = n end
+  end
+  return names
 end
 
 function M.list_entries(dir)
+  if not M.is_dir(dir) then return {} end
   local out = {}
-  if not M.is_dir(dir) then return out end
-  local iter, state, ctrl = open_dir(dir)
-  for name in iter, state, ctrl do
-    if name ~= "." and name ~= ".." then
-      out[#out + 1] = { name = name, dir = M.is_dir(dir .. "/" .. name) }
-    end
-  end
+  for _, n in ipairs(dir_names(dir, true)) do out[#out + 1] = { name = n, dir = M.is_dir(dir .. "/" .. n) } end
   table.sort(out, function(a, b) return a.name < b.name end)
   return out
-end
-
-local function walk_files(dir, prefix, acc)
-  local iter, state, ctrl = open_dir(dir)
-  for name in iter, state, ctrl do
-    if name ~= "." and name ~= ".." then
-      local full = dir .. "/" .. name
-      local mode = lfs.attributes(full, "mode")
-      if mode == "directory" then
-        walk_files(full, prefix .. name .. "/", acc)
-      elseif mode == "file" then
-        acc[#acc + 1] = prefix .. name
-      end
-    end
-  end
 end
 
 function M.list_files(dir)
   if not M.is_dir(dir) then return nil end
   local acc = {}
-  walk_files(tostring(dir), "", acc)
+  local function walk(cur, pfx)
+    for _, n in ipairs(dir_names(cur, true)) do
+      local full, mode = cur .. "/" .. n, lfs.attributes(cur .. "/" .. n, "mode")
+      if mode == "directory" then walk(full, pfx .. n .. "/")
+      elseif mode == "file" then acc[#acc + 1] = pfx .. n end
+    end
+  end
+  walk(tostring(dir), "")
   table.sort(acc)
   return acc
 end
 
 function M.ensure_dir(path)
   path = M.normalize(path)
-  if path == "" then return end
-  if M.is_dir(path) then return end
-  if path:match("^%a:/?$") then return end
+  if path == "" or M.is_dir(path) or path:match("^%a:/?$") then return end
   local parent = path:match("^(.*)/[^/]*$")
-  if parent and parent ~= "" and parent ~= path then
-    M.ensure_dir(parent)
-  end
+  if parent and parent ~= "" and parent ~= path then M.ensure_dir(parent) end
   lfs.mkdir(path)
 end
 
 function M.read_file(path)
   if path == nil then return nil, "路径为空" end
-  local file, err = io.open(tostring(path), "rb")
-  if not file then return nil, err end
-  local body = file:read("a") or ""
-  file:close()
+  local f, err = io.open(tostring(path), "rb")
+  if not f then return nil, err end
+  local body = f:read("a") or ""
+  f:close()
   return body
 end
 
-local function try_write(path, body)
-  local file, err = io.open(path, "wb")
-  if not file then return nil, err end
-  local ok, write_err = file:write(body)
-  local closed, close_err = file:close()
-  if not ok then return nil, write_err end
-  if not closed then return nil, close_err end
-  return true
+local function retry(times, delay_ms, fn)
+  local ok, err
+  for i = 1, times do
+    ok, err = fn()
+    if ok then return true end
+    if i < times then M.sleep(delay_ms) end
+  end
+  return false, err
 end
 
 function M.write_file(path, body, opts)
@@ -215,45 +159,25 @@ function M.write_file(path, body, opts)
   local dir = path:match("^(.*)/[^/]*$")
   if dir and dir ~= "" then M.ensure_dir(dir) end
   local tries = (opts and opts.retries) or RETRY_TIMES
-  local err
-  for i = 1, tries do
-    local ok
-    ok, err = try_write(path, body)
-    if ok then return true end
-    if i < tries then M.sleep(RETRY_MS) end
-  end
+  local ok, err = retry(tries, RETRY_MS, function()
+    local f, oerr = io.open(path, "wb")
+    if not f then return nil, oerr end
+    local wok, werr = f:write(body)
+    local cok, cerr = f:close()
+    return (wok and cok) or nil, wok and cerr or werr
+  end)
+  if ok then return true end
   return nil, string.format("写入 %s 失败（已试 %d 次）：%s", path, tries, tostring(err))
 end
 
-local function remove_file(path)
-  for i = 1, RETRY_TIMES do
-    if os.remove(path) or not M.exists(path) then return end
-    if i < RETRY_TIMES then M.sleep(RETRY_MS) end
-  end
-end
-
--- 符号链接只删链接本身不进目录；symlinkattributes 在部分 Windows lfs 构建上对目录会抛错，回退到 attributes。
-local function path_mode(path)
-  local ok, mode = pcall(lfs.symlinkattributes, path, "mode")
-  if ok and mode ~= nil then return mode end
-  return lfs.attributes(path, "mode")
-end
-
 local function rmrf(path)
-  local mode = path_mode(path)
-  if mode == nil then return end
+  local ok_s, mode = pcall(lfs.symlinkattributes, path, "mode")
+  if not ok_s or mode == nil then mode = lfs.attributes(path, "mode") end
   if mode == "directory" then
-    local names = {}
-    local ok, iter, state, ctrl = pcall(lfs.dir, path)
-    if ok then
-      for name in iter, state, ctrl do
-        if name ~= "." and name ~= ".." then names[#names + 1] = name end
-      end
-    end
-    for _, name in ipairs(names) do rmrf(path .. "/" .. name) end
+    for _, n in ipairs(dir_names(path, false)) do rmrf(path .. "/" .. n) end
     lfs.rmdir(path)
-  else
-    remove_file(path)
+  elseif mode ~= nil then
+    retry(RETRY_TIMES, RETRY_MS, function() return os.remove(path) or not M.exists(path) end)
   end
 end
 
@@ -272,43 +196,52 @@ function M.rmdir(path)
 end
 
 function M.find_on_path(names, env_fn, exists_fn)
-  if type(names) == "string" then names = { names } end
-  local env = env_fn or os.getenv
-  local exists = exists_fn or is_file
-  local result = {}
+  names = type(names) == "string" and { names } or names
+  local env, exists, res = env_fn or os.getenv, exists_fn or is_file, {}
   local raw = env("PATH") or ""
-  for entry in (raw .. ";"):gmatch("([^;]*);") do
-    entry = entry:gsub("^" .. DQUOTE, ""):gsub(DQUOTE .. "$", "")
-    if entry ~= "" then
-      local dir = M.normalize(entry):gsub("/+$", "")
-      for _, name in ipairs(names) do
-        local full = dir .. "/" .. name
-        if exists(full) then result[#result + 1] = full end
-      end
+  local is_win = raw:match('^;*"?%a:[\\/]') ~= nil or raw:match(';"?%a:\\') ~= nil
+    or (env_fn ~= nil and not raw:match("^/") and raw:find(";", 1, true) ~= nil and raw:find(":", 1, true) == nil)
+  local sep = (IS_POSIX and not is_win) and ":" or ";"
+  for entry in (raw .. sep):gmatch("([^" .. sep .. "]*)" .. sep) do
+    local dir = M.normalize(entry:gsub("^" .. DQUOTE, ""):gsub(DQUOTE .. "$", "")):gsub("/+$", "")
+    for _, name in ipairs(dir ~= "" and names or {}) do
+      if exists(dir .. "/" .. name) then res[#res + 1] = dir .. "/" .. name end
     end
   end
-  return result
+  return res
 end
 
--- 对尾随反斜杠加倍：CRT 会把引号前的反斜杠当转义，尾随反斜杠跟着闭合引号会被吃掉。
-local function double_trailing_backslashes(s)
-  local n = #s
-  local i = n
-  while i >= 1 and s:sub(i, i) == BACKSLASH do i = i - 1 end
-  local trailing = n - i
-  if trailing > 0 then return s .. string.rep(BACKSLASH, trailing) end
-  return s
+-- POSIX sh 单引号转义；Windows cmd 双引号 + 尾随反斜杠加倍（规避 CRT 引号吞尾杠）。
+local function quote_arg(value)
+  if IS_POSIX then return "'" .. tostring(value):gsub("'", "'\\''") .. "'" end
+  local s = tostring(value):gsub(DQUOTE, DQUOTE .. DQUOTE)
+  local tail = s:match(BACKSLASH .. "+$")
+  return DQUOTE .. (tail and (s .. tail) or s) .. DQUOTE
 end
 
--- cmd 语法引用：整段双引号包裹，内部引号双写成 ""（cmd + CRT 两层都能还原）。
--- 始终加引号还能让 & | < > ( ) 等 cmd 元字符在引号内保持字面。
-local function quote(value)
-  local s = tostring(value)
-  s = s:gsub(DQUOTE, DQUOTE .. DQUOTE)
-  s = double_trailing_backslashes(s)
-  return DQUOTE .. s .. DQUOTE
+local function cd_cmd(cwd) return (IS_POSIX and "cd " or "cd /d ") .. quote_arg(cwd) end
+
+local function env_assignments(env)
+  local parts, keys = {}, {}
+  for k in pairs(env or {}) do keys[#keys + 1] = k end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    local key = tostring(k)
+    if IS_POSIX then
+      assert(key:match("^[%a_][%w_]*$") ~= nil, "seam: 非法环境变量名: " .. key)
+      parts[#parts + 1] = "export " .. key .. "=" .. quote_arg(env[k])
+    else
+      parts[#parts + 1] = "set " .. quote_arg(key .. "=" .. tostring(env[k]))
+    end
+  end
+  return parts
 end
-local dir_counter = 0
+
+local function render_argv(argv)
+  local out = {}
+  for i = 1, #argv do out[i] = quote_arg(argv[i]) end
+  return table.concat(out, " ")
+end
 
 local function unique_dir(base, prefix, label)
   for _ = 1, 1000 do
@@ -316,575 +249,281 @@ local function unique_dir(base, prefix, label)
     local dir = string.format("%s/%s-%d-%06d", base, prefix, os.time(), dir_counter)
     if lfs.mkdir(dir) then return dir end
   end
-  error(string.format("%s: 无法在 %s 下创建临时目录", label, base), 0)
+  error(label .. ": 无法在 " .. base .. " 下创建临时目录", 0)
 end
 
-local function capture_dir(spec, label)
+local function capture_impl(spec, split)
+  local label = split and "seam.capture_split" or "seam.capture"
   assert(type(spec) == "table", label .. " 需要一个 table 参数")
-  local base, base_err = M.absolute(spec.tmp_dir or "tmp")
-  assert(base, label .. ".tmp_dir 无效: " .. tostring(base_err))
+  local base, berr = M.absolute(spec.tmp_dir or "tmp")
+  assert(base, label .. ".tmp_dir 无效: " .. tostring(berr))
   M.ensure_dir(base)
-  return unique_dir(base, "seam-capture", label)
-end
-
-function M.capture(spec)
-  local dir = capture_dir(spec, "seam.capture")
-  local out = dir .. "/out.log"
-  local code = M.spawn({ argv = spec.argv, cwd = spec.cwd, env = spec.env, stdout = out, stderr = out })
-  local body = M.read_file(out) or ""
+  local dir = unique_dir(base, "seam-capture", label)
+  local out, err_p = dir .. "/out.log", split and (dir .. "/err.log") or (dir .. "/out.log")
+  local ok, res = pcall(M.spawn, { argv = spec.argv, cwd = spec.cwd, env = spec.env, stdout = out, stderr = err_p })
+  local so, se = ok and (M.read_file(out) or "") or nil, (ok and split) and (M.read_file(err_p) or "") or nil
   M.remove(dir)
-  return code, body
+  if not ok then error(res, 0) end
+  if split then return res, so, se end
+  return res, so
 end
 
-function M.capture_split(spec)
-  local dir = capture_dir(spec, "seam.capture_split")
-  local out, err = dir .. "/out.log", dir .. "/err.log"
-  local code = M.spawn({ argv = spec.argv, cwd = spec.cwd, env = spec.env, stdout = out, stderr = err })
-  local stdout, stderr = M.read_file(out) or "", M.read_file(err) or ""
-  M.remove(dir)
-  return code, stdout, stderr
-end
-
-local function has_output(text)
-  return (text:gsub("%s", "")) ~= ""
-end
-
--- 一次真实调用验证：--version 有非空输出且退 0；Lua 5.4 只认 -v，故回退 -v。
--- 两者都不满足即判不可用（防止 0 字节假壳 python3）。
-local function version_ok(exe)
-  local code, out = M.capture({ argv = { exe, "--version" } })
-  if code == 0 and has_output(out) then return true end
-  code, out = M.capture({ argv = { exe, "-v" } })
-  return code == 0 and has_output(out)
-end
-
-local which_cache = {}
+function M.capture(spec) return capture_impl(spec, false) end
+function M.capture_split(spec) return capture_impl(spec, true) end
 
 function M.which(name)
-  local cache_key = tostring(name) .. "\0" .. (os.getenv("PATH") or "")
-  local cached = which_cache[cache_key]
-  if cached ~= nil and M.exists(cached) then return cached end
-  local names
-  if name:match("%.[%a]+$") then
-    names = { name }
-  else
-    names = { name .. ".exe", name .. ".bat" }
-  end
+  local key = tostring(name) .. "\0" .. (os.getenv("PATH") or "")
+  if which_cache[key] and M.exists(which_cache[key]) then return which_cache[key] end
+  local names = (IS_POSIX or name:match("%.[%a]+$")) and { name } or { name .. ".exe", name .. ".bat" }
   for _, exe in ipairs(M.find_on_path(names, nil, M.exists)) do
-    if version_ok(exe) then
-      which_cache[cache_key] = exe
-      return exe
+    for _, flag in ipairs({ "--version", "-v" }) do
+      local code, out = M.capture({ argv = { exe, flag } })
+      if code == 0 and (out:gsub("%s", "")) ~= "" then
+        which_cache[key] = exe
+        return exe
+      end
     end
   end
-  return nil
-end
-
-local function env_assignments(env)
-  local parts = {}
-  if not env then return parts end
-  local keys = {}
-  for k in pairs(env) do keys[#keys + 1] = k end
-  table.sort(keys)
-  for _, k in ipairs(keys) do
-    parts[#parts + 1] = "set " .. quote(tostring(k) .. "=" .. tostring(env[k]))
-  end
-  return parts
-end
-
-local function render_argv(argv)
-  local rendered = {}
-  for i = 1, #argv do rendered[i] = quote(argv[i]) end
-  return table.concat(rendered, " ")
 end
 
 local function assert_line_limit(text, label)
   if #text > CMD_LINE_LIMIT then
-    error(string.format("%s：命令行超过 cmd %d 字符上限（实际 %d 字符）：%s...",
+    error(string.format("%s：命令行超过 cmd %d 字符上限（实际 %d）：%s...",
       label, CMD_LINE_LIMIT, #text, text:sub(1, 160)), 0)
   end
 end
 
-local function resolve_redirect_path(path, label)
-  if not path then return nil end
-  local abs_path, err = M.absolute(path)
-  if not abs_path then error(label .. " 无效: " .. tostring(err), 0) end
-  return abs_path
-end
-
 function M.spawn(spec)
-  assert(type(spec) == "table", "spawn 需要一个 table 参数")
-  local argv = spec.argv
-  assert(type(argv) == "table" and #argv > 0, "spawn.argv 必须是非空字符串数组")
-
-  local stdout_path = resolve_redirect_path(spec.stdout, "spawn.stdout")
-  local stderr_path = resolve_redirect_path(spec.stderr, "spawn.stderr")
-
-  local parts = {}
-  if spec.cwd then
-    parts[#parts + 1] = "cd /d " .. quote(spec.cwd) .. " &&"
+  assert(type(spec) == "table" and type(spec.argv) == "table" and #spec.argv > 0, "spawn.argv 必须是非空字符串数组")
+  local redir, parts = {}, {}
+  for _, k in ipairs({ "stdout", "stderr" }) do
+    if spec[k] then
+      local p, err = M.absolute(spec[k])
+      if not p then error("spawn." .. k .. " 无效: " .. tostring(err), 0) end
+      redir[k] = p
+    end
   end
-  for _, assign in ipairs(env_assignments(spec.env)) do parts[#parts + 1] = assign .. " &&" end
-
-  local command = render_argv(argv)
-
-  if stdout_path and stderr_path and stdout_path == stderr_path then
-    command = command .. " > " .. quote(stdout_path) .. " 2>&1"
+  if spec.cwd then parts[#parts + 1] = cd_cmd(spec.cwd) .. " &&" end
+  for _, a in ipairs(env_assignments(spec.env)) do parts[#parts + 1] = a .. " &&" end
+  local cmd, so, se = render_argv(spec.argv), redir.stdout, redir.stderr
+  if so and so == se then cmd = cmd .. " > " .. quote_arg(so) .. " 2>&1"
   else
-    if stdout_path then command = command .. " > " .. quote(stdout_path) end
-    if stderr_path then command = command .. " 2> " .. quote(stderr_path) end
+    if so then cmd = cmd .. " > " .. quote_arg(so) end
+    if se then cmd = cmd .. " 2> " .. quote_arg(se) end
   end
-  parts[#parts + 1] = command
-
-  local line = "@" .. table.concat(parts, " ")
-  assert_line_limit(line, "seam.spawn")
-  local _, _, code = os.execute(line)
-  return tonumber(code) or 1
-end
-
--- 目标是不是「cmd 会把控制权交给它」的那种：批处理要 call，否则 run.cmd 后面的退出码与
--- 完成标记一行都不会执行；没有扩展名的命令同样要 call（PATH 上命中的往往正是 .bat）。
-local function needs_call(cmd)
-  if cmd:match("%.[Bb][Aa][Tt]$") or cmd:match("%.[Cc][Mm][Dd]$") then return true end
-  return not cmd:match("%.[%w]+$")
+  parts[#parts + 1] = cmd
+  local line = (IS_POSIX and "" or "@") .. table.concat(parts, " ")
+  if not IS_POSIX then assert_line_limit(line, "seam.spawn") end
+  return tonumber(select(3, os.execute(line))) or 1
 end
 
 local function prepare_bg_handle(spec)
-  assert(type(spec) == "table", "spawn_bg 需要一个 table 参数")
-  local argv = spec.argv
-  assert(type(argv) == "table" and #argv > 0, "spawn_bg.argv 必须是非空字符串数组")
-
-  -- Windows cmd 的 start 传相对路径不会查当前目录而会静默退 0，且 run.cmd 会先 cd /d spec.cwd，故临时目录须先绝对化。
-  local base, base_err = M.absolute(spec.tmp_dir or "tmp")
-  assert(base, "spawn_bg.tmp_dir 无效: " .. tostring(base_err))
+  assert(type(spec) == "table" and type(spec.argv) == "table" and #spec.argv > 0, "spawn_bg.argv 必须是非空字符串数组")
+  local envs, base, berr = env_assignments(spec.env), M.absolute(spec.tmp_dir or "tmp")
+  assert(base, "spawn_bg.tmp_dir 无效: " .. tostring(berr))
   M.ensure_dir(base)
   local dir = unique_dir(base, "seam-bg", "seam.spawn_bg")
-
-  local handle = {
-    dir = dir,
-    cmd = dir .. "/run.cmd",
-    out = dir .. "/out.log",
-    code = dir .. "/code.txt",
-    done = dir .. "/done.txt",
-    pid_file = dir .. "/pid.txt",
-  }
-
-  local command = render_argv(argv)
-
-  local lines = { "@echo off" }
-  for _, assign in ipairs(env_assignments(spec.env)) do lines[#lines + 1] = assign end
-  local lead = needs_call(argv[1]) and "call " or ""
-  local prefix = ""
-  if spec.cwd then prefix = "cd /d " .. quote(spec.cwd) .. " && " end
-  lines[#lines + 1] = prefix .. lead .. command .. " > " .. quote(handle.out) .. " 2>&1"
-  lines[#lines + 1] = ">" .. quote(handle.code) .. " echo %ERRORLEVEL%"
-  lines[#lines + 1] = ">" .. quote(handle.done) .. " echo ok"
-  lines[#lines + 1] = "exit"
-
-  local longest = ""
-  for _, text in ipairs(lines) do
-    if #text > #longest then longest = text end
+  local h = { dir = dir, cmd = dir .. (IS_POSIX and "/run.sh" or "/run.cmd"),
+    out = dir .. "/out.log", code = dir .. "/code.txt", done = dir .. "/done.txt", pid_file = dir .. "/pid.txt" }
+  local cmd, eol = render_argv(spec.argv), IS_POSIX and "\n" or "\r\n"
+  local lines = IS_POSIX and { "#!/bin/sh", "printf '%s\\n' \"$$\" > " .. quote_arg(h.pid_file) } or { "@echo off" }
+  for _, a in ipairs(envs) do lines[#lines + 1] = a end
+  local tail
+  if IS_POSIX then
+    local body = spec.cwd and (cd_cmd(spec.cwd) .. " || exit 127; " .. cmd) or cmd
+    tail = { "(" .. body .. ") > " .. quote_arg(h.out) .. " 2>&1",
+      "rc=$?; printf '%s\\n' \"$rc\" > " .. quote_arg(h.code),
+      "printf 'ok\\n' > " .. quote_arg(h.done) .. "; exit 0" }
+  else
+    local hd, pfx = spec.argv[1], spec.cwd and (cd_cmd(spec.cwd) .. " && ") or ""
+    local call_s = (hd:match("%.[Bb][Aa][Tt]$") or hd:match("%.[Cc][Mm][Dd]$") or not hd:match("%.[%w]+$"))
+      and "call " or ""
+    tail = { pfx .. call_s .. cmd .. " > " .. quote_arg(h.out) .. " 2>&1",
+      ">" .. quote_arg(h.code) .. " echo %ERRORLEVEL%", ">" .. quote_arg(h.done) .. " echo ok", "exit" }
   end
-  if #longest > CMD_LINE_LIMIT then
+  for _, l in ipairs(tail) do lines[#lines + 1] = l end
+  for _, t in ipairs(not IS_POSIX and lines or {}) do
+    if #t > CMD_LINE_LIMIT then
+      rmrf(dir)
+      assert_line_limit(t, "seam.spawn_bg")
+    end
+  end
+  if not M.write_file(h.cmd, table.concat(lines, eol) .. eol, { retries = 1 }) then
     rmrf(dir)
-    assert_line_limit(longest, "seam.spawn_bg")
+    error(h.cmd .. " 建不出来", 0)
   end
-
-  local file = assert(io.open(handle.cmd, "wb"), handle.cmd .. " 建不出来")
-  file:write(table.concat(lines, "\r\n") .. "\r\n")
-  file:close()
-  return handle, base
+  return h
 end
 
-local function ps_single_quote(s)
-  return "'" .. tostring(s):gsub("'", "''") .. "'"
-end
-
--- 批量启动后台子进程：单个短命 PowerShell 启动器一次性发射全部 cmd，记录 PID 后立即退出，
--- 避免多路分片串行冷启动多个常驻 PowerShell。
+-- 批量启动后台子进程：POSIX 优先 setsid 建独立进程组，Windows 用单次短命 PowerShell 启动器发射。
 function M.spawn_bg_batch(specs)
   assert(type(specs) == "table", "spawn_bg_batch 需要一个 spec 数组")
   if #specs == 0 then return {} end
-
   local handles = {}
-  local first_base = nil
-  local ok_prep, prep_err = pcall(function()
-    for i = 1, #specs do
-      local h, base = prepare_bg_handle(specs[i])
-      handles[i] = h
-      if not first_base then first_base = base end
-    end
-  end)
-  if not ok_prep then
+  local function fail_clean(msg)
     for i = 1, #handles do rmrf(handles[i].dir) end
-    error(prep_err, 0)
+    error(msg, 0)
   end
-
-  local exe = powershell_exe()
-  if exe then
-    dir_counter = dir_counter + 1
-    local ps_path = string.format("%s/seam-launch-batch-%d-%06d.ps1", first_base, os.time(), dir_counter)
-    local ps_lines = {
-      "$comspec = $env:ComSpec",
-      "if (-not $comspec) { $comspec = 'cmd.exe' }",
-    }
-    for i = 1, #handles do
-      local h = handles[i]
-      local cmd_win = M.normalize(h.cmd):gsub("/", BACKSLASH)
-      local pid_win = M.normalize(h.pid_file):gsub("/", BACKSLASH)
-      ps_lines[#ps_lines + 1] = "$psi = [System.Diagnostics.ProcessStartInfo]::new()"
-      ps_lines[#ps_lines + 1] = "$psi.FileName = $comspec"
-      ps_lines[#ps_lines + 1] = "$psi.Arguments = '/d /c \"' + " .. ps_single_quote(cmd_win) .. " + '\"'"
-      ps_lines[#ps_lines + 1] = "$psi.UseShellExecute = $false"
-      ps_lines[#ps_lines + 1] = "$psi.CreateNoWindow = $true"
-      ps_lines[#ps_lines + 1] = "$p = [System.Diagnostics.Process]::Start($psi)"
-      ps_lines[#ps_lines + 1] = "[System.IO.File]::WriteAllText(" .. ps_single_quote(pid_win) .. ", [string]$p.Id)"
-      ps_lines[#ps_lines + 1] = "$p.Dispose()"
-    end
-    local ok_w, err_w = M.write_file(ps_path, table.concat(ps_lines, "\n") .. "\n")
-    if not ok_w then
-      for i = 1, #handles do rmrf(handles[i].dir) end
-      error("写 spawn_bg_batch 启动脚本失败: " .. tostring(err_w), 0)
-    end
-    -- 重定向到 nul 防止子进程继承外层管道句柄导致 capture 阻塞。
-    local _, _, lcode = os.execute("@" .. quote(exe)
-      .. " -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "
-      .. quote(ps_path) .. " > nul 2>&1")
-    M.remove(ps_path)
-    if lcode ~= 0 then
-      local details = {}
-      for i = 1, #handles do
-        details[#details + 1] = handles[i].cmd .. "\n" .. (M.read_file(handles[i].out) or "")
-        rmrf(handles[i].dir)
-      end
-      error(string.format("seam.spawn_bg: 子进程启动失败（退出码 %s）: %s",
-        tostring(lcode), table.concat(details, "\n")), 0)
-    end
+  for i = 1, #specs do
+    local ok_p, h = pcall(prepare_bg_handle, specs[i])
+    if not ok_p then fail_clean(h) end
+    handles[i] = h
+  end
+  if IS_POSIX then
+    local sid = M.find_on_path({ "setsid" })[1]
+    local pfx, parts = (sid and (quote_arg(sid) .. " ") or "") .. quote_arg(sh_bin()) .. " ", {}
+    for i, h in ipairs(handles) do parts[i] = pfx .. quote_arg(h.cmd) .. " </dev/null >/dev/null 2>&1 &" end
+    local lcode = select(3, os.execute(table.concat(parts, " ")))
+    if lcode ~= 0 then fail_clean("seam.spawn_bg: POSIX 启动失败（退出码 " .. tostring(lcode) .. "）") end
   else
-    for i = 1, #handles do
-      local h = handles[i]
-      local _, _, code = os.execute("@start /B " .. quote("") .. " cmd /c " .. quote(h.cmd) .. " > nul 2>&1")
-      if code ~= 0 then
-        local output = M.read_file(h.out) or ""
-        for j = 1, #handles do rmrf(handles[j].dir) end
-        error(string.format("seam.spawn_bg: 子进程启动失败: %s\n%s", h.cmd, output), 0)
-      end
+    local ps = {}
+    for i, h in ipairs(handles) do
+      local cw = M.normalize(h.cmd):gsub("/", BACKSLASH):gsub("'", "''")
+      local pw = M.normalize(h.pid_file):gsub("/", BACKSLASH):gsub("'", "''")
+      ps[i] = "@('" .. cw .. "','" .. pw .. "')"
     end
+    local sc = "$c=if($env:ComSpec){$env:ComSpec}else{'cmd.exe'};foreach($x in @(" .. table.concat(ps, ",")
+      .. ")){$i=[Diagnostics.ProcessStartInfo]::new($c,'/d /c \"'+$x[0]+'\"');$i.UseShellExecute=$false;"
+      .. "$i.CreateNoWindow=$true;$p=[Diagnostics.Process]::Start($i);"
+      .. "[IO.File]::WriteAllText($x[1],[string]$p.Id);$p.Dispose()}"
+    local lcode = run_ps({ "-WindowStyle", "Hidden", "-Command", sc })
+    if lcode ~= 0 then fail_clean("seam.spawn_bg: 子进程启动失败（退出码 " .. tostring(lcode) .. "）") end
   end
-
-  local BG_LAUNCH_POLL_MAX_ATTEMPTS = 2000
-  local BG_LAUNCH_POLL_INTERVAL_MS = 25
-  local BG_LAUNCH_TIMEOUT_MS = BG_LAUNCH_POLL_MAX_ATTEMPTS * BG_LAUNCH_POLL_INTERVAL_MS
-  -- start 找不到目标时退出码仍是 0（静默什么都不做），所以还要求证据：子进程一启动就建 out.log
-  -- （重定向在命令跑之前就建好）。窗口给到 50 秒：多路同起、叠上杀软扫描时宁可多等也别误判成没起来。
-  local started = {}
-  local ready_count = 0
-  for _ = 1, BG_LAUNCH_POLL_MAX_ATTEMPTS do
-    for i = 1, #handles do
-      if not started[i] then
-        local h = handles[i]
-        if M.exists(h.out) or M.exists(h.done) then
-          started[i] = true
-          ready_count = ready_count + 1
-        end
-      end
+  local missing
+  local ready = retry(2000, 25, function()
+    missing = nil
+    for _, h in ipairs(handles) do
+      if not M.exists(h.out) and not M.exists(h.done) then missing = h end
+      if missing then return false end
     end
-    if ready_count == #handles then return handles end
-    M.sleep(BG_LAUNCH_POLL_INTERVAL_MS)
-  end
-  for i = 1, #handles do
-    if not started[i] then
-      local h = handles[i]
-      error(string.format("seam.spawn_bg: start 之后 %g 秒内没有生成 %s，子进程没起来：%s",
-        BG_LAUNCH_TIMEOUT_MS / 1000, h.out, h.cmd), 0)
-    end
-  end
-  return handles
+    return true
+  end)
+  if ready then return handles end
+  error("seam.spawn_bg: 50 秒内未生成 " .. missing.out .. "：" .. missing.cmd, 0)
 end
 
-function M.spawn_bg(spec)
-  return M.spawn_bg_batch({ spec })[1]
+function M.spawn_bg(spec) return M.spawn_bg_batch({ spec })[1] end
+
+function M.bg_done(h)
+  assert(type(h) == "table" and h.done, "bg_done 需要一个 spawn_bg 返回的句柄")
+  return M.exists(h.done) and (tonumber(((M.read_file(h.code) or ""):gsub("%s", ""))) or 1) or nil
 end
 
-function M.bg_done(handle)
-  assert(type(handle) == "table" and handle.done, "bg_done 需要一个 spawn_bg 返回的句柄")
-  if not M.exists(handle.done) then return nil end
-  return tonumber(((M.read_file(handle.code) or ""):gsub("%s", ""))) or 1
+function M.bg_output(h)
+  assert(type(h) == "table" and h.out, "bg_output 需要一个 spawn_bg 返回的句柄")
+  return M.read_file(h.out) or ""
 end
 
-function M.bg_output(handle)
-  assert(type(handle) == "table" and handle.out, "bg_output 需要一个 spawn_bg 返回的句柄")
-  return M.read_file(handle.out) or ""
-end
+local POSIX_KILL_SCRIPT = [=[
+set -f; root=$1; kill -STOP "$root" 2>/dev/null || true
+ps_bin=$(command -v ps 2>/dev/null || { [ -x /usr/bin/ps ] && echo /usr/bin/ps; } || true)
+desc=''; if [ -n "$ps_bin" ]; then
+  tbl=$("$ps_bin" -eo pid=,ppid= 2>/dev/null); q="$root"; nl='
+'
+  while [ -n "$q" ]; do nx=''; for c in $q; do o=$IFS; IFS=$nl
+    for l in $tbl; do IFS=$o; set -- $l
+      [ "$2" = "$c" ] && [ -n "$1" ] && [ "$1" != "$$" ] && [ "$1" != "$root" ] && { desc="$1 $desc"; nx="$nx $1"; }
+    done; IFS=$o; done; q=$nx; done
+fi
+kill -KILL -"$root" 2>/dev/null || true; for p in $desc; do kill -KILL "$p" 2>/dev/null || true; done
+kill -KILL "$root" 2>/dev/null || true; true
+]=]
 
 -- 终止后台分片的整棵子进程树（保留日志目录与 out.log 供超时诊断）。
-function M.kill_bg(handle)
-  if type(handle) ~= "table" or type(handle.dir) ~= "string" then return false end
-  local pid_path = handle.pid_file or (handle.dir .. "/pid.txt")
-  local pid = nil
-  for _ = 1, 10 do
-    pid = tonumber((M.read_file(pid_path) or ""):match("%d+"))
-    if pid or not M.exists(handle.out) then break end
-    M.sleep(20)
-  end
+function M.kill_bg(h)
+  if type(h) ~= "table" or type(h.dir) ~= "string" then return false end
+  local pid_p, pid = h.pid_file or (h.dir .. "/pid.txt"), nil
+  retry(10, 20, function()
+    pid = tonumber((M.read_file(pid_p) or ""):match("%d+"))
+    return pid ~= nil or not M.exists(h.out)
+  end)
   if pid and pid > 0 then
-    local log_path = handle.dir .. "/kill.log"
-    M.spawn({
-      argv = { "taskkill", "/PID", tostring(math.floor(pid)), "/T", "/F" },
-      stdout = log_path, stderr = log_path,
-    })
+    local log_p, ps = h.dir .. "/kill.log", tostring(math.floor(pid))
+    local argv = IS_POSIX and { sh_bin(), "-c", POSIX_KILL_SCRIPT, "_", ps } or { "taskkill", "/PID", ps, "/T", "/F" }
+    M.spawn({ argv = argv, stdout = log_p, stderr = log_p })
   end
   return true
 end
 
--- 不能只删一次：完成标记由子进程最后一行写，我们读到时它往往还没退出，句柄没关，
--- 这时 lfs.dir 或 os.remove 会撞上共享冲突、整轮什么都没删掉（实测留下过完整的 run.cmd/out.log）。
--- 所以中间退避再试。
-function M.bg_close(handle)
-  if type(handle) ~= "table" or not handle.dir then return true end
-  for _ = 1, 10 do
-    rmrf(handle.dir)
-    if not M.exists(handle.dir) then return true end
-    M.sleep(50)
-  end
-  return false
+function M.bg_close(h)
+  if type(h) ~= "table" or not h.dir then return true end
+  return (retry(10, 50, function()
+    rmrf(h.dir)
+    return not M.exists(h.dir)
+  end))
 end
 
--- 分级睡眠：<=20ms 短临界区保留低延迟自旋；更长等待优先用 luasystem 原生 system.sleep，
--- 无 luasystem 时用 PowerShell [Thread]::Sleep 真睡眠兜底（严禁 timeout.exe / ping 回退与长自旋）。
+-- 分级睡眠：<=20ms 低延迟自旋；更长等待优先 luasystem，缺失时走 POSIX sleep 或 PowerShell 真睡眠。
 function M.sleep(ms)
-  local duration = tonumber(ms) or 0
-  if duration <= 0 then return end
-  if duration <= SHORT_SLEEP_MS then
-    local deadline = os.clock() + duration / 1000
-    while os.clock() < deadline do end
-    return
+  local d = tonumber(ms) or 0
+  if d <= 0 then return end
+  local sys = d > SHORT_SLEEP_MS and load_system() or nil
+  if sys and type(sys.sleep) == "function" and pcall(sys.sleep, d / 1000) then return end
+  if d > SHORT_SLEEP_MS then
+    if IS_POSIX and M.spawn({ argv = { "sleep", string.format("%.3f", d / 1000) } }) == 0 then return end
+    if run_ps({ "-Command", "[Threading.Thread]::Sleep(" .. math.floor(d) .. ")" }) == 0 then return end
   end
-  local n_sleep = native_sleep_fn()
-  if n_sleep and pcall(n_sleep, duration / 1000) then return end
-  local exe = powershell_exe()
-  if exe then
-    local code = M.spawn({
-      argv = { exe, "-NoProfile", "-NonInteractive", "-Command",
-        "[System.Threading.Thread]::Sleep(" .. math.floor(duration) .. ")" },
-    })
-    if code == 0 then return end
-  end
-  -- 极端无原生 sleep 且无 PowerShell 环境：短分片轮转到单调墙钟截止时间，避免 CPU 时钟冻结导致死循环。
-  local deadline = wall_time() + duration / 1000
-  while wall_time() < deadline do end
+  local clk = d <= SHORT_SLEEP_MS and os.clock or M.wall_time
+  local dl = clk() + d / 1000
+  while clk() < dl do end
 end
 
--- 阻塞等待任一后台分片句柄的 done 标记出现，最多等 max_ms 毫秒；有标记立即返回，等待期间不烧 CPU。
+-- 阻塞等待任一后台分片句柄的 done 标记出现，最多等 max_ms 毫秒；等待期间不烧 CPU。
 function M.wait_any_bg(handles, max_ms)
   assert(type(handles) == "table", "wait_any_bg 需要句柄数组")
-  local limit = tonumber(max_ms) or 0
+  local limit, paths = tonumber(max_ms) or 0, {}
   if limit <= 0 then return end
-  local paths = {}
   for _, h in ipairs(handles) do
-    local p = (type(h) == "table") and h.done or h
+    local p = type(h) == "table" and h.done or h
     if type(p) == "string" and p ~= "" then paths[#paths + 1] = p end
   end
-  local function any_done()
+  if #paths == 0 then return M.sleep(limit) end
+  local sys = load_system()
+  local has_sys = sys and type(sys.sleep) == "function"
+  local start, slept = has_sys and M.wall_time() or 0, 0
+  while true do
     for _, p in ipairs(paths) do
-      if M.exists(p) then return true end
+      if M.exists(p) then return end
     end
-    return false
+    local rem = limit - (has_sys and ((M.wall_time() - start) * 1000) or slept)
+    if rem <= 0 then return end
+    local sl = math.min(POLL_SLICE_MS, rem)
+    if has_sys then sys.sleep(sl / 1000) else M.sleep(sl) end
+    slept = slept + sl
   end
+end
 
-  if any_done() then return end
-
-  local n_sleep = native_sleep_fn()
-  if n_sleep or #paths == 0 then
-    local deadline = wall_time() + limit / 1000
-    while not any_done() do
-      local remain = (deadline - wall_time()) * 1000
-      if remain <= 0 then break end
-      if n_sleep then
-        n_sleep(math.min(POLL_SLICE_MS, remain) / 1000)
-      else
-        M.sleep(math.min(POLL_SLICE_MS, remain))
-      end
+-- 宿主路径解析：EGGY_WORKSPACE 环境变量 > .eggy-workspace，必须为绝对路径。
+function M.resolve_workspace(deps)
+  deps = deps or {}
+  local env, rd = deps.env or M.windows_env, deps.read_file or M.read_file
+  local cfg, src, cand = deps.config_path or M.WORKSPACE_CONFIG, "EGGY_WORKSPACE", env("EGGY_WORKSPACE")
+  if not cand or cand == "" then
+    cand, src = nil, cfg
+    for line in ((M.strip_utf8_bom(rd(cfg) or "")) .. "\n"):gmatch("(.-)\n") do
+      local t = line:match("^%s*(.-)%s*$")
+      if t ~= "" and t:sub(1, 1) ~= "#" then cand = t end
+      if cand then break end
     end
-    return
   end
-
-  -- 无 luasystem 时用单个 PowerShell 进程内部循环睡眠并轮询标记集合，只在有分片完成或超时时返回。
-  local exe = powershell_exe()
-  if exe then
-    local quoted = {}
-    for i, p in ipairs(paths) do
-      quoted[i] = "'" .. M.normalize(p):gsub("'", "''") .. "'"
-    end
-    local ms = math.max(1, math.floor(limit))
-    local script = "try { $end = [DateTime]::UtcNow.AddMilliseconds(" .. ms .. "); "
-      .. "$paths = @(" .. table.concat(quoted, ",") .. "); "
-      .. "while ([DateTime]::UtcNow -lt $end) { foreach ($p in $paths) { "
-      .. "if ([System.IO.File]::Exists($p)) { exit 0 } }; "
-      .. "[System.Threading.Thread]::Sleep(25) } } catch { }"
-    local code = M.spawn({ argv = { exe, "-NoProfile", "-NonInteractive", "-Command", script } })
-    if code == 0 then return end
-  end
-  local deadline = wall_time() + limit / 1000
-  while not any_done() and wall_time() < deadline do
-    M.sleep(math.min(POLL_SLICE_MS, (deadline - wall_time()) * 1000))
-  end
+  if not cand then return nil, "必须显式设置 EGGY_WORKSPACE 或在仓库根配置 " .. cfg .. " 为绝对路径" end
+  cand = M.normalize(cand)
+  if not M.is_absolute(cand) then return nil, src .. " 必须是绝对路径: " .. tostring(cand) end
+  return cand
 end
 
--- 子进程采样优先用 PowerShell 7（pwsh.exe）避免 Windows PowerShell 5.1 的环境键大小写兼容问题；
--- 参数经换行文件传入并由脚本内 CRT 引号规则拼接，规避 -ArgumentList 空格/引号拆坏。
-local measure_ps_cache = nil
-local function measure_powershell_exe()
-  if measure_ps_cache == nil then
-    local pwsh = M.find_on_path({ "pwsh.exe" })[1]
-    measure_ps_cache = pwsh or powershell_exe() or false
-  end
-  return measure_ps_cache or nil
-end
-
-local MEASURE_CHILD_PS = [=[
-param([string]$SpecFile, [int]$SampleMs, [string]$WorkDir, [string]$ReadyFile = "")
-
-function ConvertTo-CrtArg([string]$s) {
-  if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { return $s }
-  $e = [System.Text.RegularExpressions.Regex]::Replace($s, '(\\*)"', '$1$1\"')
-  $e = [System.Text.RegularExpressions.Regex]::Replace($e, '(\\+)$', '$1$1')
-  return '"' + $e + '"'
-}
-
-$lines = [System.IO.File]::ReadAllLines($SpecFile)
-$exe = $lines[0]
-$argList = @()
-for ($i = 1; $i -lt $lines.Length; $i++) {
-  $argList += (ConvertTo-CrtArg $lines[$i])
-}
-$argString = $argList -join ' '
-
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-if ($argList.Count -gt 0) {
-  $p = Start-Process -FilePath $exe -ArgumentList $argString -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
-} else {
-  $p = Start-Process -FilePath $exe -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
-}
-$baseCpuMs = 0.0
-if (-not [string]::IsNullOrEmpty($ReadyFile)) {
-  $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
-  while (-not [System.IO.File]::Exists($ReadyFile) -and -not $p.HasExited -and $waitSw.ElapsedMilliseconds -lt 10000) {
-    Start-Sleep -Milliseconds 10
-  }
-  try { $baseCpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0 } catch { $baseCpuMs = 0.0 }
-  $sw.Restart()
-}
-Start-Sleep -Milliseconds $SampleMs
-$cpuMs = -1.0
-try {
-  $curCpuMs = (Get-Process -Id $p.Id -ErrorAction Stop).CPU * 1000.0
-  $cpuMs = [Math]::Max(0.0, $curCpuMs - $baseCpuMs)
-} catch {}
-$p.WaitForExit()
-$sw.Stop()
-$inv = [System.Globalization.CultureInfo]::InvariantCulture
-$out = "cpu_ms=" + [string]::Format($inv, "{0:F1}", $cpuMs) + ";wall_ms=" + [string]::Format($inv, "{0}", $sw.ElapsedMilliseconds) + ";exit=" + [string]::Format($inv, "{0}", $p.ExitCode)
-Write-Output $out
-]=]
-
--- 以隐藏窗口启动子进程并在 sample_ms 时采样累计 CPU 毫秒数，随后等待子进程退出。
--- 实测约束（Issue #136）：Start-Process 不带 -WindowStyle Hidden 会经 ShellExecute 触发 Windows Terminal
--- 可见窗口委派；不用 -RedirectStandardOutput 是因为 NO_PROXY/no_proxy 并存时 ShellExecute 重定向抛异常，
--- 且 stdout/stderr 继承句柄不跨 ShellExecute 可靠传递。子进程输出由调用方自行落盘或外层 seam.capture 处理。
-function M.measure_child(spec)
-  assert(type(spec) == "table", "measure_child 需要一个 table 参数")
-  local argv = spec.argv
-  assert(type(argv) == "table" and #argv > 0, "measure_child.argv 必须是非空字符串数组")
-  for _, arg in ipairs(argv) do
-    assert(type(arg) == "string", "measure_child.argv 元素必须是字符串")
-    assert(arg:find("[\r\n]") == nil, "measure_child.argv 元素不得包含换行符")
-  end
-  local sample_ms = tonumber(spec.sample_ms)
-  assert(sample_ms ~= nil and sample_ms > 0, "measure_child.sample_ms 必须是正数毫秒")
-
-  local ps_exe = measure_powershell_exe()
-  assert(ps_exe, "measure_child: 找不到 PowerShell（pwsh.exe 或 powershell.exe）")
-
-  local work_dir = assert(M.absolute(spec.cwd or "."))
-  local base = assert(M.absolute(spec.tmp_dir or "tmp"))
-  M.ensure_dir(base)
-  local dir = unique_dir(base, "seam-measure", "seam.measure_child")
-
-  local spec_path = dir .. "/args.txt"
-  local ps_path = dir .. "/measure.ps1"
-  local ok_write, err_write = M.write_file(spec_path, table.concat(argv, "\n") .. "\n")
-  if not ok_write then
-    rmrf(dir)
-    return nil, err_write
-  end
-  ok_write, err_write = M.write_file(ps_path, MEASURE_CHILD_PS .. "\n")
-  if not ok_write then
-    rmrf(dir)
-    return nil, err_write
-  end
-
-  local ready_file = ""
-  if type(spec.ready_file) == "string" and spec.ready_file ~= "" then
-    ready_file = assert(M.absolute(spec.ready_file))
-  end
-  local ok, code, out = pcall(M.capture, {
-    argv = {
-      ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-      "-File", ps_path, spec_path, tostring(math.floor(sample_ms)), work_dir, ready_file,
-    },
-    cwd = work_dir,
-    tmp_dir = dir,
-  })
-  rmrf(dir)
-
-  if not ok then return nil, tostring(code) end
-  if code ~= 0 then
-    return nil, string.format("seam.measure_child PowerShell 采样失败（退出码 %s）: %s",
-      tostring(code), tostring(out))
-  end
-
-  out = tostring(out or "")
-  local cpu_ms = tonumber(out:match("cpu_ms=([%-%d%.]+)"))
-  local wall_ms = tonumber(out:match("wall_ms=(%d+)"))
-  local exit_code = tonumber(out:match("exit=(%-?%d+)"))
-  if not cpu_ms or not wall_ms or not exit_code then
-    return nil, "seam.measure_child 输出解析失败: " .. out
-  end
-  return { cpu_ms = cpu_ms, wall_ms = wall_ms, exit_code = exit_code }
-end
-
-function M.windows_env(name)
-  local value = os.getenv(name)
-  if value == nil then return nil end
-  return M.normalize(value)
-end
-
--- editor-cli 可执行文件解析顺序：环境变量 EGGITOR_CLI（存在且是文件）→
--- <USERPROFILE>/.eggitor/cli/editor-cli.exe → PATH 上的 editor-cli.exe / editor-cli。
--- 都找不到时返回 nil 与可操作原因。
-function M.editor_cli()
-  local env = os.getenv
-  local exists = is_file
-
-  local explicit = env(EDITOR_CLI_ENV)
-  if explicit and explicit ~= "" then
-    explicit = M.normalize(explicit)
-    if exists(explicit) then return explicit end
-  end
-
-  local home = env("USERPROFILE") or env("HOME")
-  local default
-  if home and home ~= "" then
-    default = M.normalize(home) .. "/" .. EDITOR_CLI_REL
-    if exists(default) then return default end
-  end
-
+-- editor-cli 定位：EGGITOR_CLI > <USERPROFILE|HOME>/.eggitor/cli/editor-cli.exe > PATH。
+function M.editor_cli(deps)
+  deps = deps or {}
+  local env, exists = deps.env or os.getenv, deps.exists or is_file
+  local exp, home = env(M.EDITOR_CLI_ENV), env("USERPROFILE") or env("HOME")
+  if exp and exp ~= "" and exists(M.normalize(exp)) then return M.normalize(exp) end
+  local def = (home and home ~= "") and (M.normalize(home):gsub("/+$", "") .. "/" .. M.EDITOR_CLI_REL) or nil
+  if def and exists(def) then return def end
   local found = M.find_on_path({ "editor-cli.exe", "editor-cli" }, env, exists)[1]
   if found then return found end
-
-  return nil, string.format(
-    "找不到 editor-cli（已查 EGGITOR_CLI、默认路径 %s、PATH）：%s",
-    default or "（USERPROFILE 未设置）", EDITOR_CLI_HINT)
+  return nil, string.format("找不到 editor-cli（已查 %s、默认路径 %s、PATH）：%s",
+    M.EDITOR_CLI_ENV, def or "（USERPROFILE 未设置）", M.EDITOR_CLI_HINT)
 end
 
 return M

@@ -1,5 +1,5 @@
-local core = require("tools.deploy_core")
 local deploy = require("tools.deploy")
+local core = deploy
 
 local ROOT = "/repo"
 local WS = "/host"
@@ -494,7 +494,7 @@ describe("deploy CLI 薄壳", function()
   end)
 
   it("apply 把计划删除传给 preflight；地图残留无授权时写宿主前即拒绝", function()
-    local finalize = require("tools.editor_finalize")
+    local finalize = require("tools.editor")
     local function wire_preflight(ctx, map_only)
       local seen = {}
       ctx.finalize.preflight = function(ws, o)

@@ -1,349 +1,160 @@
--- 战场视图内部投影：校验并消费归一化快照，原地写入单份只读插值视图与相机目标。
+-- 战场视图内部投影与相机目标：消费归一化快照，原地写入单份只读插值视图与 55° 俯视跟随相机。
 -- 上游 validate_message / decode 已为每条快照递归新建行表，插值槽直接持有其行引用而不二次深拷贝。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local Camera = require("client.arena_view.camera")
-local ReadOnly = require("client.arena_view.read_only")
 
-local Formulas = Kernel.Formulas
-local Config = Kernel.Config
-local ERRORS = Protocol.ERRORS
-local TWO_PI = math.pi * 2
-local TICK_RATE = Config.TICK_RATE
-local EMPTY = {}
+local Formulas, Config, freeze = Kernel.Formulas, Kernel.Config, Kernel.freeze
+local ERRORS, TWO_PI, TICK_RATE, EMPTY = Protocol.ERRORS, math.pi * 2, Config.TICK_RATE, {}
+local RO_PREFIX, PITCH_DEG = "视觉反馈只读视图，禁止修改字段: ", Config.CAMERA.PITCH_DEG
+-- 55° 俯视基准视距需覆盖 20 m 投掷落点，并为蛇体直径留出双倍余量。
+local BASE_DISTANCE_M = (Config.SKILLS.InkBomb.CAST_DISTANCE_M + Config.SNAKE.BASE_DIAMETER_M * 2)
+  / math.cos(PITCH_DEG * math.pi / 180)
+local SIZE_DISTANCE_GAIN, DISTANCE_SMOOTHING_RATE_PER_S, SNAP_EPSILON_M = 0.25, 6, 1e-4
 
 local UPGRADE_KEYS = {}
-for _, key in pairs(Protocol.UPGRADES) do
-  UPGRADE_KEYS[#UPGRADE_KEYS + 1] = key
-end
+for _, key in pairs(Protocol.UPGRADES) do UPGRADE_KEYS[#UPGRADE_KEYS + 1] = key end
 table.sort(UPGRADE_KEYS)
 
----@class ClientArenaProjection
----@field _camera ClientArenaCamera
----@field _latest_seq integer?
----@field _latest_tick integer?
----@field _local_account_id string?
----@field _local_entity_id integer?
----@field _local_player table
----@field _local_player_present boolean
----@field _prev table?
----@field _curr table?
----@field _slot_a table
----@field _slot_b table
----@field _render_tick number?
----@field _view_backing table
----@field _view table
----@field _snakes_backing table
----@field _pickups_backing table
----@field _out_snakes table[]
----@field _out_pickups table[]
----@field _out_snake_count integer
----@field _out_pickup_count integer
-local Projection = {}
-Projection.__index = Projection
-
-Projection.ERRORS = {
-  STALE_SNAPSHOT = "stale_snapshot",
+local LP_FIELDS = {
+  "entity_id", "account_id", "gold_beans", "paradise_coins", "lifetime_revive_count", "session_revive_count",
 }
+local SHOP_ITEM_FIELDS = { "level", "max_level", "price_gold_beans", "at_max_level", "unavailable" }
+local REVIVE_FIELDS = { "death_x_m", "death_y_m", "remaining_ticks", "total_ticks" }
+local SNAKE_FIELDS = { "entity_id", "kind", "account_id", "color_index", "score", "held_skill", "leaving" }
+local ATTR_FIELDS = { "speed_tier", "size_tier", "magnet_tier" }
+local BUFF_FIELDS = {
+  "speed_boots_ticks", "giantize_ticks", "vacuum_ticks", "golden_bell_ticks", "protection_ticks", "mud_slowed",
+}
+local PICKUP_FIELDS = { "entity_id", "pickup_kind", "pool", "expires_in_ticks", "cooldown_entity_id", "cooldown_ticks" }
+
+local function ro(t)
+  return freeze(t, RO_PREFIX, true)
+end
 
 local function clamp(value, lower, upper)
-  if value < lower then
-    return lower
-  end
-  if value > upper then
-    return upper
-  end
+  if value < lower then return lower end
+  if value > upper then return upper end
   return value
 end
 
-local function lerp(from_value, to_value, alpha)
-  return from_value + (to_value - from_value) * alpha
+local function is_valid_dt(dt)
+  return type(dt) == "number" and dt == dt and dt > 0 and dt ~= math.huge
 end
 
-local function lerp_angle(from_rad, to_rad, alpha)
-  local delta = (to_rad - from_rad + math.pi) % TWO_PI - math.pi
-  return (from_rad + delta * alpha + math.pi) % TWO_PI - math.pi
-end
-
-local function new_local_player_record()
-  local shop_backing = {}
-  local shop_item_backings = {}
-  for i = 1, #UPGRADE_KEYS do
-    local key = UPGRADE_KEYS[i]
-    local item_backing = {}
-    shop_item_backings[key] = item_backing
-    shop_backing[key] = ReadOnly.wrap(item_backing)
-  end
-  local backing = {}
-  local upgrades_backing = {}
-  local modes_backing = {}
-  local revive_backing = {}
-  local upgrades = ReadOnly.wrap(upgrades_backing)
-  local modes = ReadOnly.wrap(modes_backing)
-  local revive = ReadOnly.wrap(revive_backing)
-  local shop = ReadOnly.wrap(shop_backing)
-  backing.upgrades = upgrades
-  return {
-    backing = backing,
-    view = ReadOnly.wrap(backing),
-    upgrades_backing = upgrades_backing,
-    shop_backing = shop_backing,
-    shop_item_backings = shop_item_backings,
-    shop = shop,
-    revive_backing = revive_backing,
-    revive = revive,
-    modes_backing = modes_backing,
-    modes = modes,
-    mode_count = 0,
-  }
-end
-
-local function clear_local_shop(record)
-  record.backing.shop = nil
-  for i = 1, #UPGRADE_KEYS do
-    local item = record.shop_item_backings[UPGRADE_KEYS[i]]
-    item.level = nil
-    item.max_level = nil
-    item.price_gold_beans = nil
-    item.at_max_level = nil
-    item.unavailable = nil
-  end
-end
-
-local function clear_local_revive(record)
-  record.backing.revive = nil
-  local revive = record.revive_backing
-  revive.death_x_m = nil
-  revive.death_y_m = nil
-  revive.remaining_ticks = nil
-  revive.total_ticks = nil
-  revive.available_modes = nil
-  for i = 1, record.mode_count do
-    record.modes_backing[i] = nil
-  end
-  record.mode_count = 0
-end
-
-local function clear_local_player(record)
-  local backing = record.backing
-  backing.entity_id = nil
-  backing.account_id = nil
-  backing.gold_beans = nil
-  backing.paradise_coins = nil
-  backing.lifetime_revive_count = nil
-  backing.session_revive_count = nil
-  for i = 1, #UPGRADE_KEYS do
-    record.upgrades_backing[UPGRADE_KEYS[i]] = nil
-  end
-  clear_local_shop(record)
-  clear_local_revive(record)
-end
-
-local function write_local_player(record, source)
-  local backing = record.backing
-  backing.entity_id = source.entity_id
-  backing.account_id = source.account_id
-  backing.gold_beans = source.gold_beans
-  backing.paradise_coins = source.paradise_coins
-  backing.lifetime_revive_count = source.lifetime_revive_count
-  backing.session_revive_count = source.session_revive_count
-
-  local upgrades = source.upgrades
-  for i = 1, #UPGRADE_KEYS do
-    local key = UPGRADE_KEYS[i]
-    record.upgrades_backing[key] = upgrades[key]
-  end
-
-  local shop = source.shop
-  if shop ~= nil then
-    for i = 1, #UPGRADE_KEYS do
-      local key = UPGRADE_KEYS[i]
-      local src = shop[key]
-      local dst = record.shop_item_backings[key]
-      dst.level = src.level
-      dst.max_level = src.max_level
-      dst.price_gold_beans = src.price_gold_beans
-      dst.at_max_level = src.at_max_level
-      dst.unavailable = src.unavailable == true
-    end
-    backing.shop = record.shop
+local function copy_or_clear(dst, src, fields)
+  if src ~= nil then
+    for i = 1, #fields do dst[fields[i]] = src[fields[i]] end
   else
-    clear_local_shop(record)
+    for i = 1, #fields do dst[fields[i]] = nil end
   end
+end
 
-  local revive = source.revive
+local function index_by_id(list, map)
+  for id in pairs(map) do map[id] = nil end
+  for i = 1, #list do map[list[i].entity_id] = list[i] end
+end
+
+local function sync_local_player(record, source)
+  local backing = record.backing
+  copy_or_clear(backing, source, LP_FIELDS)
+  copy_or_clear(record.upgrades_backing, source ~= nil and source.upgrades or nil, UPGRADE_KEYS)
+  local shop = source ~= nil and source.shop or nil
+  for i = 1, #UPGRADE_KEYS do
+    local key = UPGRADE_KEYS[i]
+    local src, dst = shop ~= nil and shop[key] or nil, record.shop_item_backings[key]
+    copy_or_clear(dst, src, SHOP_ITEM_FIELDS)
+    if src ~= nil then dst.unavailable = src.unavailable == true end
+  end
+  backing.shop = shop ~= nil and record.shop or nil
+  local revive = source ~= nil and source.revive or nil
+  copy_or_clear(record.revive_backing, revive, REVIVE_FIELDS)
+  local mode_count = 0
   if revive ~= nil then
-    local dst_revive = record.revive_backing
-    dst_revive.death_x_m = revive.death_x_m
-    dst_revive.death_y_m = revive.death_y_m
-    dst_revive.remaining_ticks = revive.remaining_ticks
-    dst_revive.total_ticks = revive.total_ticks
     local modes = revive.available_modes
-    local mode_count = #modes
-    for i = 1, mode_count do
-      record.modes_backing[i] = modes[i]
-    end
-    for i = mode_count + 1, record.mode_count do
-      record.modes_backing[i] = nil
-    end
-    record.mode_count = mode_count
-    dst_revive.available_modes = record.modes
-    backing.revive = record.revive
-  else
-    clear_local_revive(record)
+    mode_count = #modes
+    for i = 1, mode_count do record.modes_backing[i] = modes[i] end
   end
+  for i = mode_count + 1, record.mode_count do record.modes_backing[i] = nil end
+  record.mode_count = mode_count
+  record.revive_backing.available_modes = revive ~= nil and record.modes or nil
+  backing.revive = revive ~= nil and record.revive or nil
 end
 
-local function new_slot()
-  return { tick = 0, seq = 0, snakes = EMPTY, pickups = EMPTY, snake_by_id = {}, pickup_by_id = {} }
-end
-
-local function write_slot(slot, message)
-  slot.tick = message.tick
-  slot.seq = message.seq
-  local snakes = message.snakes
-  slot.snakes = snakes
-  local snake_by_id = slot.snake_by_id
-  for id in pairs(snake_by_id) do
-    snake_by_id[id] = nil
-  end
-  for i = 1, #snakes do
-    local row = snakes[i]
-    snake_by_id[row.entity_id] = row
-  end
-  local pickups = message.pickups
-  slot.pickups = pickups
-  local pickup_by_id = slot.pickup_by_id
-  for id in pairs(pickup_by_id) do
-    pickup_by_id[id] = nil
-  end
-  for i = 1, #pickups do
-    local row = pickups[i]
-    pickup_by_id[row.entity_id] = row
-  end
-end
-
-local function new_snake_out()
-  local attr_backing = {}
-  local buff_backing = {}
-  local seg_views = {}
-  local backing = {
-    attributes = ReadOnly.wrap(attr_backing),
-    buffs = ReadOnly.wrap(buff_backing),
-    segments = ReadOnly.wrap(seg_views),
-  }
-  return {
-    backing = backing,
-    view = ReadOnly.wrap(backing),
-    attr_backing = attr_backing,
-    buff_backing = buff_backing,
-    seg_backings = {},
-    seg_views = seg_views,
-    segment_count = 0,
-  }
-end
-
-local function new_pickup_out()
-  local backing = {}
-  return { backing = backing, view = ReadOnly.wrap(backing) }
-end
-
-local function write_snake(out, to, from, alpha)
-  local target = out.backing
-  target.entity_id = to.entity_id
-  target.kind = to.kind
-  target.account_id = to.account_id
-  target.color_index = to.color_index
-  target.score = to.score
-  target.held_skill = to.held_skill
-  target.leaving = to.leaving
-
-  local attr = out.attr_backing
-  local src_attr = to.attributes
-  attr.speed_tier = src_attr.speed_tier
-  attr.size_tier = src_attr.size_tier
-  attr.magnet_tier = src_attr.magnet_tier
-
-  local buff = out.buff_backing
-  local src_buff = to.buffs
-  buff.speed_boots_ticks = src_buff.speed_boots_ticks
-  buff.giantize_ticks = src_buff.giantize_ticks
-  buff.vacuum_ticks = src_buff.vacuum_ticks
-  buff.golden_bell_ticks = src_buff.golden_bell_ticks
-  buff.protection_ticks = src_buff.protection_ticks
-  buff.mud_slowed = src_buff.mud_slowed
-
-  local from_segments = nil
-  if from ~= nil and alpha < 1 then
-    target.x_m = lerp(from.x_m, to.x_m, alpha)
-    target.y_m = lerp(from.y_m, to.y_m, alpha)
-    target.heading_rad = lerp_angle(from.heading_rad, to.heading_rad, alpha)
-    from_segments = from.segments
-  else
-    target.x_m = to.x_m
-    target.y_m = to.y_m
-    target.heading_rad = to.heading_rad
-  end
-
-  local segments = to.segments
-  local count = #segments
-  local seg_backings = out.seg_backings
-  local seg_views = out.seg_views
+local function sync_out_list(out_list, view_backing, items, prev_by_id, prev_count, alpha, is_snake)
+  local count = #items
   for i = 1, count do
-    local backing = seg_backings[i]
-    if backing == nil then
-      backing = { x_m = 0, y_m = 0 }
-      seg_backings[i] = backing
-      seg_views[i] = ReadOnly.wrap(backing)
+    local to, out = items[i], out_list[i]
+    if out == nil then
+      if is_snake then
+        local attr_b, buff_b, seg_v = {}, {}, {}
+        local b = { attributes = ro(attr_b), buffs = ro(buff_b), segments = ro(seg_v) }
+        out = {
+          backing = b, view = ro(b), attr_backing = attr_b, buff_backing = buff_b,
+          seg_backings = {}, seg_view_cache = {}, seg_views = seg_v, segment_count = 0,
+        }
+      else
+        local b = {}
+        out = { backing = b, view = ro(b) }
+      end
+      out_list[i] = out
     end
-    local seg = segments[i]
-    ---@type any
-    local prev_seg = from_segments ~= nil and from_segments[i] or nil
-    if prev_seg ~= nil then
-      backing.x_m = lerp(prev_seg.x_m, seg.x_m, alpha)
-      backing.y_m = lerp(prev_seg.y_m, seg.y_m, alpha)
+    local target = out.backing
+    local from = prev_by_id ~= nil and prev_by_id[to.entity_id] or nil
+    local interp = from ~= nil and alpha < 1
+    if interp then
+      target.x_m, target.y_m = from.x_m + (to.x_m - from.x_m) * alpha, from.y_m + (to.y_m - from.y_m) * alpha
     else
-      backing.x_m = seg.x_m
-      backing.y_m = seg.y_m
+      target.x_m, target.y_m = to.x_m, to.y_m
     end
+    if is_snake then
+      copy_or_clear(target, to, SNAKE_FIELDS)
+      copy_or_clear(out.attr_backing, to.attributes, ATTR_FIELDS)
+      copy_or_clear(out.buff_backing, to.buffs, BUFF_FIELDS)
+      if interp then
+        local d_rad = (to.heading_rad - from.heading_rad + math.pi) % TWO_PI - math.pi
+        target.heading_rad = (from.heading_rad + d_rad * alpha + math.pi) % TWO_PI - math.pi
+      else
+        target.heading_rad = to.heading_rad
+      end
+      local from_segs = interp and from.segments or nil
+      local segs, seg_b, seg_cache, seg_v = to.segments, out.seg_backings, out.seg_view_cache, out.seg_views
+      local seg_count = #segs
+      for j = 1, seg_count do
+        local sb = seg_b[j]
+        if sb == nil then
+          sb = { x_m = 0, y_m = 0 }
+          seg_b[j], seg_cache[j] = sb, ro(sb)
+        end
+        seg_v[j] = seg_cache[j]
+        local seg = segs[j]
+        ---@type any
+        local pseg = from_segs ~= nil and from_segs[j] or nil
+        if pseg ~= nil then
+          sb.x_m, sb.y_m = pseg.x_m + (seg.x_m - pseg.x_m) * alpha, pseg.y_m + (seg.y_m - pseg.y_m) * alpha
+        else
+          sb.x_m, sb.y_m = seg.x_m, seg.y_m
+        end
+      end
+      for j = seg_count + 1, out.segment_count do seg_v[j] = nil end
+      out.segment_count = seg_count
+    else
+      copy_or_clear(target, to, PICKUP_FIELDS)
+    end
+    view_backing[i] = out.view
   end
-  for i = count + 1, out.segment_count do
-    seg_views[i] = nil
-  end
-  out.segment_count = count
-end
-
-local function write_pickup(out, to, from, alpha)
-  local target = out.backing
-  target.entity_id = to.entity_id
-  target.pickup_kind = to.pickup_kind
-  target.pool = to.pool
-  target.expires_in_ticks = to.expires_in_ticks
-  target.cooldown_entity_id = to.cooldown_entity_id
-  target.cooldown_ticks = to.cooldown_ticks
-  if from ~= nil and alpha < 1 then
-    target.x_m = lerp(from.x_m, to.x_m, alpha)
-    target.y_m = lerp(from.y_m, to.y_m, alpha)
-  else
-    target.x_m = to.x_m
-    target.y_m = to.y_m
-  end
+  for i = count + 1, prev_count do view_backing[i] = nil end
+  return count
 end
 
 local function update_local_entity_id(self)
-  local current = self._curr
-  local local_entity_id = nil
+  local current, local_entity_id = self._curr, nil
   if current ~= nil then
-    if self._local_player_present then
-      local_entity_id = self._local_player.backing.entity_id
-    end
-    local account_id = self._local_account_id
-    if local_entity_id == nil and account_id ~= nil then
+    if self._local_player_present then local_entity_id = self._local_player.backing.entity_id end
+    if local_entity_id == nil and self._local_account_id ~= nil then
       local snakes = current.snakes
       for i = 1, #snakes do
-        local snake = snakes[i]
-        if snake.account_id == account_id then
-          local_entity_id = snake.entity_id
+        if snakes[i].account_id == self._local_account_id then
+          local_entity_id = snakes[i].entity_id
           break
         end
       end
@@ -352,56 +163,23 @@ local function update_local_entity_id(self)
   self._local_entity_id = local_entity_id
 end
 
-function Projection:_push_snapshot(message)
-  local current = self._curr
-  local target = current == self._slot_a and self._slot_b or self._slot_a
-  write_slot(target, message)
-  if current == nil then
-    self._curr = target
-    self._render_tick = message.tick
-  else
-    self._prev = current
-    self._curr = target
-    local render_tick = self._render_tick
-    if render_tick < current.tick then
-      render_tick = current.tick
-    elseif render_tick > target.tick then
-      render_tick = target.tick
-    end
-    self._render_tick = render_tick
-  end
-
-  local local_player = message.local_player
-  if local_player ~= nil then
-    write_local_player(self._local_player, local_player)
-    self._local_player_present = true
-  else
-    if self._local_player_present then
-      clear_local_player(self._local_player)
-    end
-    self._local_player_present = false
-  end
-  update_local_entity_id(self)
-end
+---@alias P1 { _cam_backing: table, _ever_followed: boolean, _latest_seq: integer?, _latest_tick: integer? }
+---@alias P2 { _local_account_id: string?, _local_entity_id: integer?, _local_player: table, _render_tick: number? }
+---@alias P3 { _local_player_present: boolean, _prev: table?, _curr: table?, _slot_a: table, _slot_b: table }
+---@alias P4 { _view_backing: table, _view: table, _snakes_backing: table, _pickups_backing: table }
+---@alias P5 { _out_snakes: table[], _out_pickups: table[], _out_snake_count: integer, _out_pickup_count: integer }
+---@class ClientArenaProjection: P1, P2, P3, P4, P5
+local Projection = {}
+Projection.__index = Projection
+Projection.ERRORS = { STALE_SNAPSHOT = "stale_snapshot" }
 
 function Projection:_sample(delta_seconds)
-  local current = self._curr
-  local view = self._view_backing
-  local render_tick = self._render_tick
-  local alpha = 1
+  local current, view, render_tick, alpha = self._curr, self._view_backing, self._render_tick, 1
   if current == nil then
-    render_tick = nil
-    view.latest_tick = nil
-    view.local_entity_id = nil
-    view.local_player = nil
+    render_tick, view.latest_tick, view.local_entity_id, view.local_player = nil, nil, nil, nil
   else
     render_tick = render_tick or current.tick
-    if type(delta_seconds) == "number"
-      and delta_seconds == delta_seconds
-      and delta_seconds > 0
-      and delta_seconds ~= math.huge
-      and render_tick < current.tick
-    then
+    if is_valid_dt(delta_seconds) and render_tick < current.tick then
       render_tick = math.min(render_tick + delta_seconds * TICK_RATE, current.tick)
       self._render_tick = render_tick
     end
@@ -409,76 +187,50 @@ function Projection:_sample(delta_seconds)
     if previous ~= nil and current.tick > previous.tick then
       alpha = clamp((render_tick - previous.tick) / (current.tick - previous.tick), 0, 1)
     end
-    view.latest_tick = current.tick
-    view.local_entity_id = self._local_entity_id
+    view.latest_tick, view.local_entity_id = current.tick, self._local_entity_id
     view.local_player = self._local_player_present and self._local_player.view or nil
   end
-  view.render_tick = render_tick
-  view.alpha = alpha
+  view.render_tick, view.alpha = render_tick, alpha
 
   local previous = current ~= nil and self._prev or nil
-  local prev_snakes = previous ~= nil and previous.snake_by_id or nil
-  local snakes = current ~= nil and current.snakes or EMPTY
-  local snake_count = #snakes
-  local out_snakes = self._out_snakes
-  local snakes_backing = self._snakes_backing
-  for i = 1, snake_count do
-    local to = snakes[i]
-    local out = out_snakes[i]
-    if out == nil then
-      out = new_snake_out()
-      out_snakes[i] = out
-    end
-    write_snake(out, to, prev_snakes ~= nil and prev_snakes[to.entity_id] or nil, alpha)
-    snakes_backing[i] = out.view
-  end
-  for i = snake_count + 1, self._out_snake_count do
-    snakes_backing[i] = nil
-  end
+  local snake_count = sync_out_list(
+    self._out_snakes, self._snakes_backing, current ~= nil and current.snakes or EMPTY,
+    previous ~= nil and previous.snake_by_id or nil, self._out_snake_count, alpha, true
+  )
   self._out_snake_count = snake_count
-
-  local prev_pickups = previous ~= nil and previous.pickup_by_id or nil
-  local pickups = current ~= nil and current.pickups or EMPTY
-  local pickup_count = #pickups
-  local out_pickups = self._out_pickups
-  local pickups_backing = self._pickups_backing
-  for i = 1, pickup_count do
-    local to = pickups[i]
-    local out = out_pickups[i]
-    if out == nil then
-      out = new_pickup_out()
-      out_pickups[i] = out
-    end
-    write_pickup(out, to, prev_pickups ~= nil and prev_pickups[to.entity_id] or nil, alpha)
-    pickups_backing[i] = out.view
-  end
-  for i = pickup_count + 1, self._out_pickup_count do
-    pickups_backing[i] = nil
-  end
-  self._out_pickup_count = pickup_count
-
+  self._out_pickup_count = sync_out_list(
+    self._out_pickups, self._pickups_backing, current ~= nil and current.pickups or EMPTY,
+    previous ~= nil and previous.pickup_by_id or nil, self._out_pickup_count, alpha, false
+  )
   ---@type any
-  local local_snake = nil
-  local local_entity_id = view.local_entity_id
+  local local_snake, local_entity_id, cam = nil, view.local_entity_id, self._cam_backing
   if local_entity_id ~= nil then
     for i = 1, snake_count do
-      if snakes_backing[i].entity_id == local_entity_id then
-        local_snake = snakes_backing[i]
+      if self._snakes_backing[i].entity_id == local_entity_id then
+        local_snake = self._snakes_backing[i]
         break
       end
     end
   end
   if local_snake ~= nil then
     local size_scale = Formulas.effectiveSizePercent(
-      local_snake.attributes.size_tier,
-      0,
-      local_snake.buffs.giantize_ticks > 0
+      local_snake.attributes.size_tier, 0, local_snake.buffs.giantize_ticks > 0
     ) / 100
-    self._camera:follow(local_entity_id, local_snake.x_m, local_snake.y_m, size_scale)
+    local clamped = (type(size_scale) ~= "number" or size_scale ~= size_scale
+      or size_scale == math.huge or size_scale < 1) and 1 or size_scale
+    local target_dist = BASE_DISTANCE_M * (1 + (clamped - 1) * SIZE_DISTANCE_GAIN)
+    cam.entity_id, cam.x_m, cam.y_m, cam.size_scale, cam.has_target =
+      local_entity_id, local_snake.x_m, local_snake.y_m, size_scale, true
+    cam.target_distance_m = target_dist
+    if not self._ever_followed then self._ever_followed, cam.distance_m = true, target_dist end
   else
-    self._camera:lose_target()
+    cam.has_target, cam.entity_id = false, nil
   end
-  self._camera:advance(delta_seconds)
+  if is_valid_dt(delta_seconds) then
+    local target, cur = cam.target_distance_m, cam.distance_m
+    local next_d = cur + (target - cur) * (1 - math.exp(-DISTANCE_SMOOTHING_RATE_PER_S * delta_seconds))
+    cam.distance_m = math.abs(target - next_d) < SNAP_EPSILON_M and target or next_d
+  end
   return render_tick or 0
 end
 
@@ -486,70 +238,69 @@ end
 ---@return ClientArenaProjection
 function Projection.new(options)
   options = options or {}
-  local snakes_backing = {}
-  local pickups_backing = {}
-  local view_backing = {
-    alpha = 1,
-    snakes = ReadOnly.wrap(snakes_backing),
-    pickups = ReadOnly.wrap(pickups_backing),
+  local shop_b, shop_items = {}, {}
+  for i = 1, #UPGRADE_KEYS do
+    local key, item_b = UPGRADE_KEYS[i], {}
+    shop_items[key], shop_b[key] = item_b, ro(item_b)
+  end
+  local lp_b, upg_b, modes_b, rev_b, snakes_b, pickups_b = {}, {}, {}, {}, {}, {}
+  lp_b.upgrades = ro(upg_b)
+  local cam_b = {
+    pitch_deg = PITCH_DEG, x_m = 0, y_m = 0, distance_m = BASE_DISTANCE_M,
+    target_distance_m = BASE_DISTANCE_M, size_scale = 1, has_target = false, entity_id = nil,
   }
+  local view_b = { alpha = 1, snakes = ro(snakes_b), pickups = ro(pickups_b), camera = ro(cam_b) }
   local self = setmetatable({
-    _camera = Camera.new(),
-    _latest_seq = nil,
-    _latest_tick = nil,
-    _local_account_id = options.local_account_id,
-    _local_entity_id = nil,
-    _local_player = new_local_player_record(),
-    _local_player_present = false,
-    _prev = nil,
-    _curr = nil,
-    _slot_a = new_slot(),
-    _slot_b = new_slot(),
-    _render_tick = nil,
-    _view_backing = view_backing,
-    _view = ReadOnly.wrap(view_backing),
-    _snakes_backing = snakes_backing,
-    _pickups_backing = pickups_backing,
-    _out_snakes = {},
-    _out_pickups = {},
-    _out_snake_count = 0,
-    _out_pickup_count = 0,
+    _cam_backing = cam_b, _ever_followed = false, _local_account_id = options.local_account_id,
+    _local_player_present = false, _out_snakes = {}, _out_pickups = {}, _out_snake_count = 0, _out_pickup_count = 0,
+    _local_player = {
+      backing = lp_b, view = ro(lp_b), upgrades_backing = upg_b, shop_item_backings = shop_items,
+      shop = ro(shop_b), revive_backing = rev_b, revive = ro(rev_b),
+      modes_backing = modes_b, modes = ro(modes_b), mode_count = 0,
+    },
+    _slot_a = { tick = 0, seq = 0, snakes = EMPTY, pickups = EMPTY, snake_by_id = {}, pickup_by_id = {} },
+    _slot_b = { tick = 0, seq = 0, snakes = EMPTY, pickups = EMPTY, snake_by_id = {}, pickup_by_id = {} },
+    _view_backing = view_b, _view = ro(view_b), _snakes_backing = snakes_b, _pickups_backing = pickups_b,
   }, Projection)
-  view_backing.camera = self._camera:view()
   self:_sample(0)
   return self
 end
 
 ---@param message table
+---@return boolean, string?, table?
 function Projection:receive_message(message)
   local normalized, error_code = Protocol.validate_message(message)
-  if normalized == nil then
-    return false, error_code
-  end
+  if normalized == nil then return false, error_code end
   return self:receive_normalized_message(normalized)
 end
 
----@param normalized table 已归一化快照
-function Projection:receive_normalized_message(normalized)
-  if type(normalized) ~= "table" then
-    return false, ERRORS.INVALID_PAYLOAD
-  end
-  if normalized.channel ~= Protocol.CHANNELS.SNAPSHOT then
-    return false, ERRORS.CHANNEL_MISMATCH
-  end
-  if normalized.type ~= Protocol.MESSAGE_TYPES.SNAPSHOT then
-    return false, ERRORS.INVALID_PAYLOAD
-  end
-  if (self._latest_seq ~= nil and normalized.seq <= self._latest_seq)
-    or (self._latest_tick ~= nil and normalized.tick <= self._latest_tick)
+---@param msg table
+---@return boolean, string?, table?
+function Projection:receive_normalized_message(msg)
+  if type(msg) ~= "table" then return false, ERRORS.INVALID_PAYLOAD end
+  if msg.channel ~= Protocol.CHANNELS.SNAPSHOT then return false, ERRORS.CHANNEL_MISMATCH end
+  if msg.type ~= Protocol.MESSAGE_TYPES.SNAPSHOT then return false, ERRORS.INVALID_PAYLOAD end
+  if (self._latest_seq ~= nil and msg.seq <= self._latest_seq)
+    or (self._latest_tick ~= nil and msg.tick <= self._latest_tick)
   then
     return false, Projection.ERRORS.STALE_SNAPSHOT
   end
-  self:_push_snapshot(normalized)
-  self._latest_seq = normalized.seq
-  self._latest_tick = normalized.tick
+  local current = self._curr
+  local target = current == self._slot_a and self._slot_b or self._slot_a
+  target.tick, target.seq, target.snakes, target.pickups = msg.tick, msg.seq, msg.snakes, msg.pickups
+  index_by_id(msg.snakes, target.snake_by_id)
+  index_by_id(msg.pickups, target.pickup_by_id)
+  if current == nil then
+    self._curr, self._render_tick = target, msg.tick
+  else
+    self._prev, self._curr, self._render_tick = current, target, clamp(self._render_tick, current.tick, target.tick)
+  end
+  local has_local = msg.local_player ~= nil
+  if has_local or self._local_player_present then sync_local_player(self._local_player, msg.local_player) end
+  self._local_player_present, self._latest_seq, self._latest_tick = has_local, msg.seq, msg.tick
+  update_local_entity_id(self)
   self:_sample(0)
-  return true, nil, normalized
+  return true, nil, msg
 end
 
 ---@param delta_seconds number

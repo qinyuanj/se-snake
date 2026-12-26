@@ -1,7 +1,7 @@
 local dkjson = require('dkjson')
 local lfs = require('lfs')
 local smoke = require('tools.smoke')
-local runner = require('tools.playtest_runner')
+local runner = smoke
 local fake = require('tests.native.playtest_fake')
 
 local has_arg = fake.has_arg

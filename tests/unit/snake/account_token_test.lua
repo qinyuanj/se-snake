@@ -13,13 +13,11 @@ describe("账号标识协议安全编码", function()
 
   it("保留前缀避免与原始安全账号冲突，输出均为合法 token", function()
     assert.are.equal("_b64_JTJC", AccountToken.encode("%2B"))
-    assert.is_true(AccountToken.encode("_b64_abc"):sub(1, 5) == "_b64_")
-    assert.are_not.equal("_b64_abc", AccountToken.encode("_b64_abc"))
-    local samples = { "acc-1", "aV4hRPE8g+TBOOTX", "a/b=c", "%2B", "_b64_abc" }
-    for i = 1, #samples do
-      local encoded = AccountToken.encode(samples[i])
-      assert.is_not_nil(encoded)
-      assert.is_true(#encoded <= Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES)
+    local prefixed = AccountToken.encode("_b64_abc")
+    assert.is_true(prefixed:sub(1, 5) == "_b64_" and prefixed ~= "_b64_abc")
+    for _, sample in ipairs({ "acc-1", "aV4hRPE8g+TBOOTX", "a/b=c", "%2B", "_b64_abc" }) do
+      local encoded = AccountToken.encode(sample)
+      assert.is_true(type(encoded) == "string" and #encoded <= Protocol.LIMITS.MAX_ACCOUNT_ID_BYTES)
       assert.is_truthy(encoded:match("^[A-Za-z0-9_%.:@%-]+$"))
     end
   end)

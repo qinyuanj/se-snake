@@ -1,74 +1,54 @@
--- 开发期 GM 权威单测：正例验证 Tick 内状态改写与回显，负例验证生产关闭与普通通道伪造被拒。
+-- 开发期 GM 权威与传输防伪单测：Tick 内改写回显、生产关闭忽略、独立 GM 通道校验与 R1 事件分包。
 local Core = require("tests.support.player_core")
 local FakeHost = require("tests.support.fake_host")
-local Helpers = require("tests.support.arena_test_helpers")
+local H = require("tests.support.arena_test_helpers")
+local HostH = require("tests.support.host_test_helpers")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ServerApp = require("server.gate.api")
 
-local DevConfig = Kernel.DevConfig
-local Config = Kernel.Config
-local FIXED_SEED = 20261221
-local FIXED_STEP_S = 1 / Config.TICK_RATE
+local Config, DevConfig, Formulas, EV = Kernel.Config, Kernel.DevConfig, Kernel.Formulas, Protocol.EVENT_TYPES
+local FIXED_SEED, FIXED_STEP_S = 20261221, 1 / Config.TICK_RATE
 
----@param seq integer
----@param action string
----@param fields table?
----@return table
-local function gm_message(seq, action, fields)
-  local payload = { request_id = "gm-" .. tostring(seq), action = action }
-  if fields ~= nil then
-    for key, value in pairs(fields) do
-      payload[key] = value
-    end
-  end
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, seq, payload)
-end
-
-local function spawn_player(sim)
-  sim:submit("acc-1", Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-    request_id = "enter-1",
-  }), 1)
+local function new_spawned_sim(opts, ctx)
+  local sim = Core.Simulation.new(opts or { seed = FIXED_SEED })
+  if ctx ~= nil then assert.is_true(sim:set_account_context("acc-1", ctx)) end
+  sim:submit("acc-1", H.enter_message(1, "enter-1"), 1)
   sim:step()
-  sim:submit("acc-1", Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-    request_id = "color-1",
-    color_index = 3,
-  }), 2)
+  sim:submit("acc-1", H.select_color_message(2, "color-1", 3), 2)
   sim:step()
   sim:drain_events()
+  return sim
 end
 
----@param sim table
----@param tick integer
----@param action string
----@param fields table?
----@return table[]
 local function apply_gm(sim, tick, action, fields)
-  sim:submit_gm("acc-1", gm_message(tick, action, fields), tick)
+  sim:submit_gm("acc-1", H.gm_message(tick, "gm-" .. tick, action, fields), tick)
   sim:step()
-  return sim:drain_events()
+  return H.events_of_type(sim:drain_events(), EV.GM_INJECT)[1]
 end
 
----@param events table[]
----@return table?
-local function find_gm_event(events)
-  for i = 1, #events do
-    local event = events[i]
-    if event ~= nil and event.event_type == Protocol.EVENT_TYPES.GM_INJECT then
-      return event
-    end
-  end
-  return nil
+local function assert_score(sim, score, segs)
+  local s = sim:snapshot().snakes[1]
+  assert.is_true(s.score == score and #s.segments == segs)
 end
 
----@return string[]
-local function skill_list()
-  local names = {}
-  for _, skill in pairs(Protocol.SKILLS) do
-    names[#names + 1] = skill
+local function count_food10_drops(events)
+  local n = 0
+  for _, ev in ipairs(H.events_of_type(events, EV.DROP)) do
+    if ev.pickup_kind == Protocol.PICKUP_KINDS.FOOD10 then n = n + 1 end
   end
-  table.sort(names)
-  return names
+  return n
+end
+
+local function mount_gm_host(fake)
+  assert.is_true(ServerApp.Host.mount())
+  HostH.enter_and_select(fake, fake.local_player, 1, 3)
+  HostH.advance_snapshots(fake, 1)
+  return assert(fake.remote_events[DevConfig.GM_CHANNEL])
+end
+
+local function send_gm(gm_remote, seq, action, fields)
+  gm_remote:FireServer(assert(Protocol.encode_envelope(H.gm_message(seq, "gm-" .. seq, action, fields))))
 end
 
 describe("开发期 GM 权威操作", function()
@@ -83,182 +63,86 @@ describe("开发期 GM 权威操作", function()
     DevConfig.GM_ENABLED = original_flag
   end)
 
-  it("开发态：积分与蛇节在 Tick 内真实改写并回显", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    spawn_player(sim)
-    local events = apply_gm(sim, 3, "score.set", { value = 555 })
-    local snake = sim:snapshot().snakes[1]
-    assert.are.equal(555, snake.score)
-    assert.are.equal(55, #snake.segments)
-    local event = find_gm_event(events)
-    assert.is_not_nil(event)
-    assert.are.equal("score.set", event.action)
-    assert.are.equal(555, event.value)
-    assert.is_not_nil(event.text)
-  end)
-
-  it("开发态：GM 写入积分夹紧到上限 5129 且蛇身封顶 512 节，边界内值不被误夹", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    spawn_player(sim)
-
-    -- 超上限写入：积分停在 5129 分（512 节 × 10 分 + 9 分未满一节余数），蛇身恰为 512 节。
-    local over_events = apply_gm(sim, 3, "score.set", { value = 6000 })
-    local over = sim:snapshot().snakes[1]
-    assert.are.equal(5129, over.score)
-    assert.are.equal(512, #over.segments)
-    local over_event = find_gm_event(over_events)
-    assert.is_not_nil(over_event)
-    assert.are.equal("积分 → 5129", over_event.text)
-
-    -- 边界内写入：上限本身、上限 - 1、满第 512 节的最小积分、旧文档误写的 5119 与出生基线均原样保留。
-    local in_range = {
-      { value = 5129, score = 5129, segments = 512 },
-      { value = 5128, score = 5128, segments = 512 },
-      { value = 5120, score = 5120, segments = 512 },
-      { value = 5119, score = 5119, segments = 511 },
-      { value = 10, score = 10, segments = 1 },
-    }
-    for index = 1, #in_range do
-      local sample = in_range[index]
-      apply_gm(sim, 3 + index, "score.set", { value = sample.value })
-      local snake = sim:snapshot().snakes[1]
-      assert.are.equal(sample.score, snake.score)
-      assert.are.equal(sample.segments, #snake.segments)
+  it("开发态：积分与蛇节在 Tick 内改写回显、夹紧到上限 5129 与 512 节封顶", function()
+    local sim = new_spawned_sim()
+    local ev = assert(apply_gm(sim, 3, "score.set", { value = 555 }))
+    assert_score(sim, 555, 55)
+    H.assert_fields(ev, { action = "score.set", value = 555 })
+    assert.is_not_nil(ev.text)
+    assert.are.equal("积分 → 5129", assert(apply_gm(sim, 4, "score.set", { value = 6000 })).text)
+    assert_score(sim, 5129, 512)
+    for i, c in ipairs({
+      { "score.set", 5129, 5129, 512 }, { "score.set", 5128, 5128, 512 },
+      { "score.set", 5120, 5120, 512 }, { "score.set", 5119, 5119, 511 },
+      { "score.set", 10, 10, 1 }, { "score.set", 5129, 5129, 512 },
+      { "score.delta", 1000, 5129, 512 }, { "score.delta", -5, 5124, 512 },
+    }) do
+      apply_gm(sim, 4 + i, c[1], { value = c[2] })
+      assert_score(sim, c[3], c[4])
     end
-
-    -- 加分通道同样夹紧：已到上限再加 1000 分仍停在 5129 分，再减 5 分回到 5124 分。
-    apply_gm(sim, 3 + #in_range + 1, "score.set", { value = 5129 })
-    apply_gm(sim, 3 + #in_range + 2, "score.delta", { value = 1000 })
-    local after_delta = sim:snapshot().snakes[1]
-    assert.are.equal(5129, after_delta.score)
-    assert.are.equal(512, #after_delta.segments)
-    apply_gm(sim, 3 + #in_range + 3, "score.delta", { value = -5 })
-    local after_minus = sim:snapshot().snakes[1]
-    assert.are.equal(5124, after_minus.score)
-    assert.are.equal(512, #after_minus.segments)
   end)
 
   it("开发态：积分已到上限 5129 时拾取 Food 不再加分，蛇身保持 512 节", function()
     local spawns = { { account_id = "acc-1", x_m = 0, y_m = 0, heading_rad = 0 } }
-    -- 首个自然刷新物（Food1）生成在该蛇刷新拍的蛇头位置，随即被拾取；第二拍刷新前结束观察。
-    local sim = Core.Simulation.new({
-      rng = Helpers.build_rng(spawns, { { roll = Helpers.FOOD1_ROLL, at_spawn = spawns[1] } }),
-    })
-    spawn_player(sim)
+    local sim = new_spawned_sim({ rng = H.build_rng(spawns, { { roll = H.FOOD1_ROLL, at_spawn = spawns[1] } }) })
     apply_gm(sim, 3, "score.set", { value = 5129 })
-    assert.are.equal(5129, sim:snapshot().snakes[1].score)
-
-    local tick = sim:snapshot().tick
-    while tick < 11 do
-      tick = sim:step()
-    end
-    local pickup_event = nil
-    local events = sim:drain_events()
-    for i = 1, #events do
-      local event = events[i]
-      if event ~= nil and event.event_type == Protocol.EVENT_TYPES.PICKUP then
-        pickup_event = event
-      end
-    end
-    assert.is_not_nil(pickup_event)
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickup_event.pickup_kind)
-
-    local snapshot = sim:snapshot()
-    assert.are.equal(0, #snapshot.pickups)
-    assert.are.equal(5129, snapshot.snakes[1].score)
-    assert.are.equal(512, #snapshot.snakes[1].segments)
+    H.step_to(sim, 11)
+    local pickups = H.events_of_type(sim:drain_events(), EV.PICKUP)
+    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, assert(pickups[#pickups]).pickup_kind)
+    assert.are.equal(0, #sim:snapshot().pickups)
+    assert_score(sim, 5129, 512)
   end)
 
   it("开发态：局内属性档位可增减与拉满且绝不污染永久商城等级", function()
-    local sim = Core.Simulation.new({
-      seed = FIXED_SEED,
-    })
-    assert.is_true(sim:set_account_context("acc-1", {
-      permanent_levels = {
-          [Protocol.UPGRADES.SPEED] = 2,
-          [Protocol.UPGRADES.SIZE] = 1,
-          [Protocol.UPGRADES.MAGNET] = 0,
-      },
-    }))
-    spawn_player(sim)
-    apply_gm(sim, 3, "attr.speed.delta", { value = 1 })
-    local after_plus = sim:snapshot().snakes[1]
-    assert.are.equal(3, after_plus.attributes.speed_tier)
-    assert.are.equal(1, after_plus.stat_pickup_counts.speed)
-    apply_gm(sim, 4, "attr.speed.delta", { value = 2 })
-    local after_plus2 = sim:snapshot().snakes[1]
-    assert.are.equal(5, after_plus2.attributes.speed_tier)
-    assert.are.equal(3, after_plus2.stat_pickup_counts.speed)
-    apply_gm(sim, 5, "attr.size.max")
-    local after_size_max = sim:snapshot().snakes[1]
-    assert.are.equal(Config.ATTRIBUTES.SIZE.MAX_BASE_TIERS, after_size_max.attributes.size_tier)
-    assert.are.equal(Config.ATTRIBUTES.SIZE.MAX_BASE_TIERS - 1, after_size_max.stat_pickup_counts.size)
-    apply_gm(sim, 6, "attr.magnet.delta", { value = 4 })
-    assert.are.equal(4, sim:snapshot().snakes[1].stat_pickup_counts.magnet)
-    apply_gm(sim, 7, "attr.speed.delta", { value = -10 })
-    local floored = sim:snapshot().snakes[1]
-    assert.are.equal(2, floored.attributes.speed_tier)
-    assert.are.equal(0, floored.stat_pickup_counts.speed)
+    local U, max_s = Protocol.UPGRADES, Config.ATTRIBUTES.SIZE.MAX_BASE_TIERS
+    local sim = new_spawned_sim(nil, { permanent_levels = { [U.SPEED] = 2, [U.SIZE] = 1, [U.MAGNET] = 0 } })
+    for i, st in ipairs({
+      { "attr.speed.delta", { value = 1 }, "speed_tier", 3, "speed", 1 },
+      { "attr.speed.delta", { value = 2 }, "speed_tier", 5, "speed", 3 },
+      { "attr.size.max", nil, "size_tier", max_s, "size", max_s - 1 },
+      { "attr.magnet.delta", { value = 4 }, "magnet_tier", 4, "magnet", 4 },
+      { "attr.speed.delta", { value = -10 }, "speed_tier", 2, "speed", 0 },
+    }) do
+      apply_gm(sim, 2 + i, st[1], st[2])
+      local s = sim:snapshot().snakes[1]
+      assert.is_true(s.attributes[st[3]] == st[4] and s.stat_pickup_counts[st[5]] == st[6])
+    end
   end)
 
-  it("开发态：10 种头顶技能均可授予并覆盖", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    spawn_player(sim)
-    local skills = skill_list()
+  it("开发态：10 种头顶技能均可授予并覆盖，开关关闭时 GM 被忽略且零改写", function()
+    local sim, skills = new_spawned_sim(), {}
+    for _, sk in pairs(Protocol.SKILLS) do skills[#skills + 1] = sk end
+    table.sort(skills)
     assert.are.equal(10, #skills)
-    for index = 1, #skills do
-      local tick = 2 + index
-      apply_gm(sim, tick, "skill.grant", { skill = skills[index] })
-      assert.are.equal(skills[index], sim:snapshot().snakes[1].held_skill)
+    for i, sk in ipairs(skills) do
+      apply_gm(sim, 2 + i, "skill.grant", { skill = sk })
+      assert.are.equal(sk, sim:snapshot().snakes[1].held_skill)
     end
     apply_gm(sim, 13, "skill.clear")
     assert.is_nil(sim:snapshot().snakes[1].held_skill)
-  end)
-
-  it("开发态：无敌锁只控制金钟罩且不混写出生保护", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    spawn_player(sim)
-    local protection_before = sim:snapshot().snakes[1].buffs.protection_ticks
-    assert.is_true(protection_before > 0)
-    apply_gm(sim, 3, "immortal.on", { value = 10 })
-    local buffs = sim:snapshot().snakes[1].buffs
-    assert.are.equal(10 * Config.TICK_RATE, buffs.golden_bell_ticks)
-    assert.are.equal(protection_before - 1, buffs.protection_ticks)
-    apply_gm(sim, 4, "immortal.off")
-    local buffs_off = sim:snapshot().snakes[1].buffs
-    assert.are.equal(0, buffs_off.golden_bell_ticks)
-    assert.are.equal(protection_before - 2, buffs_off.protection_ticks)
-  end)
-
-  it("开发态：四条快捷指令均生效", function()
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    spawn_player(sim)
-    apply_gm(sim, 3, "quick.max")
-    local max_tier = Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
-    local snake = sim:snapshot().snakes[1]
-    assert.are.equal(max_tier, snake.attributes.speed_tier)
-    assert.are.equal(max_tier, snake.attributes.size_tier)
-    assert.are.equal(max_tier, snake.attributes.magnet_tier)
-    apply_gm(sim, 4, "quick.reset_score")
-    assert.are.equal(Kernel.Formulas.initialScore(0), sim:snapshot().snakes[1].score)
-    apply_gm(sim, 5, "quick.clear")
-    local cleared = sim:snapshot().snakes[1]
-    assert.are.equal(0, cleared.attributes.speed_tier)
-    assert.is_nil(cleared.held_skill)
-    local events = apply_gm(sim, 6, "quick.kill")
-    assert.is_not_nil(find_gm_event(events))
-  end)
-
-  it("负例：开发开关关闭时 GM 指令被忽略，状态零改写且不回显", function()
     DevConfig.GM_ENABLED = false
-    local sim = Core.Simulation.new({ seed = FIXED_SEED })
-    spawn_player(sim)
     local before = sim:snapshot().snakes[1]
-    local events = apply_gm(sim, 3, "score.set", { value = 555 })
-    local after = sim:snapshot().snakes[1]
-    assert.are.equal(before.score, after.score)
-    assert.are.equal(#before.segments, #after.segments)
-    assert.is_nil(find_gm_event(events))
+    assert.is_nil(apply_gm(sim, 14, "score.set", { value = 555 }))
+    assert_score(sim, before.score, #before.segments)
+  end)
+
+  it("开发态：无敌锁只控制金钟罩且不混写出生保护，四条快捷指令均生效", function()
+    local sim, max_t = new_spawned_sim(), Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
+    local prot = sim:snapshot().snakes[1].buffs.protection_ticks
+    assert.is_true(prot > 0)
+    apply_gm(sim, 3, "immortal.on", { value = 10 })
+    H.assert_fields(sim:snapshot().snakes[1].buffs, {
+      golden_bell_ticks = 10 * Config.TICK_RATE, protection_ticks = prot - 1,
+    })
+    apply_gm(sim, 4, "immortal.off")
+    H.assert_fields(sim:snapshot().snakes[1].buffs, { golden_bell_ticks = 0, protection_ticks = prot - 2 })
+    apply_gm(sim, 5, "quick.max")
+    H.assert_fields(sim:snapshot().snakes[1].attributes, { speed_tier = max_t, size_tier = max_t, magnet_tier = max_t })
+    apply_gm(sim, 6, "quick.reset_score")
+    assert.are.equal(Formulas.initialScore(0), sim:snapshot().snakes[1].score)
+    apply_gm(sim, 7, "quick.clear")
+    assert.is_true(sim:snapshot().snakes[1].attributes.speed_tier == 0 and sim:snapshot().snakes[1].held_skill == nil)
+    assert.is_not_nil(apply_gm(sim, 8, "quick.kill"))
   end)
 end)
 
@@ -276,259 +160,93 @@ describe("GM 传输层防伪造", function()
     fake:uninstall()
   end)
 
-
   it("开发构建注册独立 GM 通道，指令在 Tick 内生效并回显", function()
-    local original_flag = Kernel.DevConfig.GM_ENABLED
-    Kernel.DevConfig.GM_ENABLED = true
-    assert.is_true(ServerApp.Host.mount())
-    local gm_remote = fake.remote_events[Kernel.DevConfig.GM_CHANNEL]
-    assert.is_not_nil(gm_remote)
-
-    local function send_command(message)
-      local payload = assert(Protocol.encode_envelope(message))
-      fake:remote(Protocol.CHANNELS.COMMAND):FireServer(payload)
-    end
-
-    send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-      request_id = "enter-1",
-    }))
-    send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-      request_id = "color-1",
-      color_index = 3,
-    }))
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-
-    local gm_events = {}
-    fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(payload)
-      local message = assert(Protocol.decode(payload))
-      for i = 1, #message.events do
-        local event = message.events[i]
-        if event.event_type == Protocol.EVENT_TYPES.GM_INJECT then
-          gm_events[#gm_events + 1] = event
+    H.with_gm_enabled(function()
+      local gm_remote, gm_events = mount_gm_host(fake), {}
+      fake:remote(Protocol.CHANNELS.EVENT).OnClientEvent:Connect(function(payload)
+        for _, ev in ipairs(H.events_of_type(assert(Protocol.decode(payload)).events, EV.GM_INJECT)) do
+          gm_events[#gm_events + 1] = ev
         end
+      end)
+      send_gm(gm_remote, 1, "score.set", { value = 555 })
+      HostH.advance_snapshots(fake, 1)
+      assert.is_true(#gm_events == 1 and gm_events[1].action == "score.set")
+      assert.are.equal(555, assert(HostH.latest_snapshot_any(fake, fake.local_player)).snakes[1].score)
+      for _, wire in ipairs({
+        { seq = 2, request_id = "bad-action", action = "bad action!" },
+        { seq = 3, request_id = "bad-val", action = "score.set", value = Protocol.LIMITS.MAX_GM_VALUE_ABS + 100 },
+        { seq = 4, request_id = "bad-field", action = "score.set", value = 100, unknown_field = true },
+      }) do
+        wire.version, wire.channel = Protocol.VERSION, Protocol.CHANNELS.COMMAND
+        wire.type = Protocol.MESSAGE_TYPES.GM_COMMAND
+        gm_remote:FireServer({ version = Protocol.VERSION, wire = wire })
       end
+      HostH.advance_snapshots(fake, 1)
+      assert.are.equal(1, #gm_events)
+      assert.are.equal(555, assert(HostH.latest_snapshot_any(fake, fake.local_player)).snakes[1].score)
     end)
-
-    local gm_payload = assert(Protocol.encode_envelope(gm_message(1, "score.set", {
-      value = 555,
-    })))
-    gm_remote:FireServer(gm_payload)
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-
-    assert.are.equal(1, #gm_events)
-    assert.are.equal("score.set", gm_events[1].action)
-    local snapshots = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    local latest = assert(Protocol.decode(snapshots[#snapshots].payload))
-    assert.are.equal(555, latest.snakes[1].score)
-
-    -- 开发通道同样受严格白名单校验：非法动作、越界数值或未知字段均被拒绝。
-    gm_remote:FireServer({
-      version = Protocol.VERSION,
-      wire = {
-        version = Protocol.VERSION,
-        channel = Protocol.CHANNELS.COMMAND,
-        type = Protocol.MESSAGE_TYPES.GM_COMMAND,
-        seq = 2,
-        request_id = "bad-action",
-        action = "bad action!",
-      },
-    })
-    gm_remote:FireServer({
-      version = Protocol.VERSION,
-      wire = {
-        version = Protocol.VERSION,
-        channel = Protocol.CHANNELS.COMMAND,
-        type = Protocol.MESSAGE_TYPES.GM_COMMAND,
-        seq = 3,
-        request_id = "bad-val",
-        action = "score.set",
-        value = Protocol.LIMITS.MAX_GM_VALUE_ABS + 100,
-      },
-    })
-    gm_remote:FireServer({
-      version = Protocol.VERSION,
-      wire = {
-        version = Protocol.VERSION,
-        channel = Protocol.CHANNELS.COMMAND,
-        type = Protocol.MESSAGE_TYPES.GM_COMMAND,
-        seq = 4,
-        request_id = "bad-field",
-        action = "score.set",
-        value = 100,
-        unknown_field = true,
-      },
-    })
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    assert.are.equal(1, #gm_events)
-    snapshots = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    latest = assert(Protocol.decode(snapshots[#snapshots].payload))
-    assert.are.equal(555, latest.snakes[1].score)
-    Kernel.DevConfig.GM_ENABLED = original_flag
   end)
 end)
 
 describe("R1事件：权威事件队列与广播分包不丢事件", function()
-  local function spawn_accounts(sim, spawns)
-    local count = #spawns
-    for i = 1, count do
-      local account_id = spawns[i].account_id
-      assert.is_true(sim:submit(account_id, Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, {
-        request_id = "enter-burst-" .. tostring(i),
-      }), 1))
-      assert.is_true(sim:submit(account_id, Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = "color-burst-" .. tostring(i),
-        color_index = (i % 12) + 1,
-      }), 1))
-    end
-    assert.are.equal(1, sim:step())
-    sim:drain_events()
-    assert.are.equal(count, #sim:snapshot().snakes, "突发死亡夹具应全部成功出生")
-  end
-
   it("R1事件：24 条 12 节蛇同拍阵亡的全部领域事件均可从公开队列取走", function()
-    local original_flag = Kernel.DevConfig.GM_ENABLED
-    Kernel.DevConfig.GM_ENABLED = true
-    local ok, err = pcall(function()
-      local count = 24
-      local spawns = {}
+    H.with_gm_enabled(function()
+      local count, spawns = 24, {}
       for i = 1, count do
-        local column = (i - 1) % 6
-        local row = (i - 1) // 6
         spawns[i] = {
-          account_id = "acc-burst-" .. tostring(i),
-          x_m = -80 + column * 8,
-          y_m = -30 + row * 20,
-          heading_rad = 0,
+          account_id = "acc-burst-" .. i, x_m = -80 + ((i - 1) % 6) * 8,
+          y_m = -30 + ((i - 1) // 6) * 20, heading_rad = 0, color_index = (i % 12) + 1,
         }
       end
-      local sim = Core.Simulation.new({
-        seed = FIXED_SEED,
-        rng = Helpers.build_rng(spawns),
-        npc_enabled = false,
-      })
-      spawn_accounts(sim, spawns)
-
-      for i = 1, count do
-        local account_id = "acc-burst-" .. tostring(i)
-        assert.is_true(sim:submit_gm(account_id, gm_message(i, "score.set", { value = 120 }), 2))
+      local sim = Core.Simulation.new({ seed = FIXED_SEED, rng = H.build_rng(spawns), npc_enabled = false })
+      H.spawn_all(sim, spawns)
+      for i, sp in ipairs(spawns) do
+        assert.is_true(sim:submit_gm(sp.account_id, H.gm_message(i, "gm-" .. i, "score.set", { value = 120 }), 2))
       end
       assert.are.equal(2, sim:step())
       assert.are.equal(count, #sim:drain_events())
-      assert.are.equal(count, #sim:snapshot().snakes)
-
-      for i = 1, count do
-        local account_id = "acc-burst-" .. tostring(i)
-        assert.is_true(sim:submit_gm(account_id, gm_message(100 + i, "quick.kill"), 3))
+      for i, sp in ipairs(spawns) do
+        assert.is_true(sim:submit_gm(sp.account_id, H.gm_message(100 + i, "gm-k-" .. i, "quick.kill"), 3))
       end
       assert.are.equal(3, sim:step())
-      local events = sim:drain_events()
-      local snapshot = sim:snapshot()
-      assert.are.same({}, snapshot.snakes)
-      local waiting_count = 0
-      for i = 1, count do
-        local player = sim:snapshot("acc-burst-" .. tostring(i)).local_player
-        if player ~= nil and player.revive ~= nil then
-          waiting_count = waiting_count + 1
-        end
-      end
-      assert.are.equal(count, waiting_count)
-
-      local deaths, gm_events, drops = 0, 0, 0
-      for i = 1, #events do
-        local event = events[i]
-        if event.event_type == Protocol.EVENT_TYPES.DEATH then
-          deaths = deaths + 1
-        elseif event.event_type == Protocol.EVENT_TYPES.GM_INJECT then
-          gm_events = gm_events + 1
-        elseif event.event_type == Protocol.EVENT_TYPES.DROP and event.pickup_kind == Protocol.PICKUP_KINDS.FOOD10 then
-          drops = drops + 1
-        end
-      end
-      local expected_drops = count * Kernel.Formulas.deathFood10DropCount(12, 0)
-      assert.are.equal(count, deaths)
-      assert.are.equal(count, gm_events)
-      assert.are.equal(expected_drops, drops)
-      assert.are.equal(count + count + expected_drops, #events)
+      local evs = sim:drain_events()
+      assert.are.same({}, sim:snapshot().snakes)
+      for _, sp in ipairs(spawns) do assert.is_not_nil(assert(sim:snapshot(sp.account_id).local_player).revive) end
+      local exp_drops = count * Formulas.deathFood10DropCount(12, 0)
+      assert.are.same(
+        { count, count, exp_drops, count * 2 + exp_drops },
+        { #H.events_of_type(evs, EV.DEATH), #H.events_of_type(evs, EV.GM_INJECT), count_food10_drops(evs), #evs }
+      )
     end)
-    Kernel.DevConfig.GM_ENABLED = original_flag
-    if not ok then
-      error(err, 2)
-    end
   end)
 
   it("R1事件：宿主把单拍超过 128 条事件拆成多条合法 EVENT 消息并递增 seq", function()
-    local original_flag = Kernel.DevConfig.GM_ENABLED
     local fake = FakeHost.new()
     ServerApp.Host.dispose()
     fake:install()
-    Kernel.DevConfig.GM_ENABLED = true
-    local ok, err = pcall(function()
-      assert.is_true(ServerApp.Host.mount())
-      local gm_remote = fake.remote_events[Kernel.DevConfig.GM_CHANNEL]
-      assert.is_not_nil(gm_remote)
-
-      local function send_command(message)
-        fake:remote(Protocol.CHANNELS.COMMAND):FireServer(assert(Protocol.encode_envelope(message)))
-      end
-      local function send_gm(message)
-        gm_remote:FireServer(assert(Protocol.encode_envelope(message)))
-      end
-
-      send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, 1, { request_id = "burst-enter" }))
-      send_command(Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, 2, {
-        request_id = "burst-color", color_index = 3,
-      }))
-      fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-
-      local snap_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-      local snap_message = assert(Protocol.decode(snap_out[#snap_out].payload))
-      send_gm(gm_message(3, "score.set", { value = 2000 }))
-      local interval_ticks = Protocol.SNAPSHOT.INTERVAL_TICKS
-      local next_snapshot_tick = (math.floor(snap_message.tick / interval_ticks) + 1) * interval_ticks
-      fake:advance_time(FIXED_STEP_S * (next_snapshot_tick - snap_message.tick))
-      snap_out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-      local latest = assert(Protocol.decode(snap_out[#snap_out].payload))
-      assert.is_true(latest.snakes[1].score >= 2000)
-      assert.is_true(#latest.snakes[1].segments >= 200)
-
-      local event_out = fake:outbound(Protocol.CHANNELS.EVENT)
-      local baseline_count = #event_out
-      send_gm(gm_message(4, "quick.kill"))
+    local ok, err = pcall(H.with_gm_enabled, function()
+      local gm_remote, iv = mount_gm_host(fake), Protocol.SNAPSHOT.INTERVAL_TICKS
+      local snap_msg = assert(HostH.latest_snapshot_any(fake, fake.local_player))
+      send_gm(gm_remote, 3, "score.set", { value = 2000 })
+      fake:advance_time(FIXED_STEP_S * (((math.floor(snap_msg.tick / iv) + 1) * iv) - snap_msg.tick))
+      local latest = assert(HostH.latest_snapshot_any(fake, fake.local_player))
+      local out = fake:outbound(Protocol.CHANNELS.EVENT)
+      assert.is_true(latest.snakes[1].score >= 2000 and #latest.snakes[1].segments >= 200)
+      local base_n, decoded_n, last_seq, deaths, drops = #out, 0, nil, 0, 0
+      send_gm(gm_remote, 4, "quick.kill")
       fake:advance_time(FIXED_STEP_S * 2)
-
-      local decoded_count = 0
-      local last_seq = nil
-      local deaths, food10_drops = 0, 0
-      for index = baseline_count + 1, #event_out do
-        local message = assert(Protocol.decode(event_out[index].payload))
-        assert.are.equal(Protocol.MESSAGE_TYPES.EVENT, message.type)
-        assert.is_true(#message.events <= Protocol.LIMITS.MAX_EVENTS)
-        assert.is_true(#message.events > 0)
-        if last_seq ~= nil then
-          assert.is_true(message.seq > last_seq, "EVENT seq 必须严格递增")
-        end
-        last_seq = message.seq
-        decoded_count = decoded_count + 1
-        for i = 1, #message.events do
-          local event = message.events[i]
-          if event.event_type == Protocol.EVENT_TYPES.DEATH then
-            deaths = deaths + 1
-          elseif event.event_type == Protocol.EVENT_TYPES.DROP
-            and event.pickup_kind == Protocol.PICKUP_KINDS.FOOD10 then
-            food10_drops = food10_drops + 1
-          end
-        end
+      for i = base_n + 1, #out do
+        local msg = assert(Protocol.decode(out[i].payload))
+        assert.is_true(msg.type == Protocol.MESSAGE_TYPES.EVENT and #msg.events > 0
+          and #msg.events <= Protocol.LIMITS.MAX_EVENTS and (last_seq == nil or msg.seq > last_seq))
+        last_seq, decoded_n = msg.seq, decoded_n + 1
+        deaths, drops = deaths + #H.events_of_type(msg.events, EV.DEATH), drops + count_food10_drops(msg.events)
       end
-      local expected_drops = Kernel.Formulas.deathFood10DropCount(#latest.snakes[1].segments, 0)
-      assert.is_true(decoded_count >= 2, "单拍超过 128 条事件至少拆成两条 EVENT 消息")
-      assert.are.equal(1, deaths)
-      assert.are.equal(expected_drops, food10_drops)
+      assert.is_true(decoded_n >= 2 and deaths == 1
+        and drops == Formulas.deathFood10DropCount(#latest.snakes[1].segments, 0))
     end)
     ServerApp.Host.dispose()
     fake:uninstall()
-    Kernel.DevConfig.GM_ENABLED = original_flag
-    if not ok then
-      error(err, 2)
-    end
+    if not ok then error(err, 2) end
   end)
 end)

@@ -1,230 +1,152 @@
+-- 服务端宿主适配入口：唯一允许访问 SE 引擎全局的服务端模块，负责会话生命周期、固定步长驱动、消息收发与运维 API。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Spoke = require("common.packages.spoke.api")
-local Runtime = require("server.gate.runtime")
+local Core = require("server.arena.api")
 local Persistence = require("server.gate.persistence")
 local Purchase = require("server.gate.purchase")
-local Transactions = require("server.gate.transactions")
 local GoodsCatalog = require("server.gate.goods_catalog")
 
 -- 数据存储集合名须满足 SE DataStoreErrorCode：<= 50 字符，仅字母/数字/下划线。
-local ACCOUNT_STORE_NAME = "snake_accounts"
-local KILLS_BOARD_STORE_NAME = "snake_kills"
-local REVIVES_BOARD_STORE_NAME = "snake_revives"
-local DEFAULT_STORE_SCOPE = "global"
-local PURCHASE_PANEL_SHOW_TIME_S = 10
-local MAX_HEARTBEAT_DRAIN_ROUNDS = 8
-local GM_EVENT_NAME = Kernel.Config.EVENTS.GM
-local GM_ACTION_PATTERN = "^[A-Za-z0-9_%.-]+$"
--- 开发期 GM 构建开关：生产构建恒为关闭，既不注册 GM 传输通道也不接受 GM 自定义事件。
-local DEV_GM_CHANNEL = Kernel.DevConfig.GM_CHANNEL
-
--- 按运行期真源读取构建开关：生产构建恒为关闭。
-local function dev_gm_enabled()
-  return Kernel.DevConfig.GM_ENABLED == true
-end
-
-local GM_ALLOWED_FIELDS = {
-  action = true,
-  target_id = true,
-  x_m = true,
-  y_m = true,
-  pickup_kind = true,
-  skill = true,
-  value = true,
-  text = true,
-}
-
--- 协议信封头字段：解包开发期 GM RemoteEvent 时剥离头字段，其余字段统一进入 validate_gm_payload。
-local GM_ENVELOPE_HEADER_FIELDS = {
-  type = true,
-  seq = true,
-  version = true,
-  channel = true,
-  request_id = true,
-}
-
-local GM_SKILL_SET = {}
-for _, skill in pairs(Protocol.SKILLS) do
-  GM_SKILL_SET[skill] = true
-end
-
-local GM_PICKUP_SET = {}
-for _, pickup_kind in pairs(Protocol.PICKUP_KINDS) do
-  GM_PICKUP_SET[pickup_kind] = true
-end
-
-local Host = {}
-Host.LEADERBOARD = {
-  CACHE_TTL_S = 2,
-  REFRESH_COOLDOWN_S = 0.5,
-}
-
+local DEFAULT_STORE_SCOPE, PURCHASE_PANEL_SHOW_TIME_S, MAX_HEARTBEAT_DRAIN_ROUNDS = "global", 10, 8
+local FIXED_STEP_S, ACCUMULATOR_EPSILON_S, FULL_LEADERBOARD = 1 / Kernel.Config.TICK_RATE, 1e-9, 0
 local LEADERBOARD_BOARDS = { Protocol.LEADERBOARD_BOARDS.KILLS, Protocol.LEADERBOARD_BOARDS.REVIVES }
-local MAX_LEADERBOARD_ENTRIES = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
-local FULL_LEADERBOARD = 0
+local GM_HEADER_KEYS = { version = true, channel = true, type = true, seq = true, request_id = true }
+local SERVICE_SPECS = {
+  { "RunService", "run_service_unavailable", "Heartbeat" },
+  { "Players", "players_unavailable", "PlayerAdded PlayerRemoving GetPlayers()" },
+  { "Task", "task_service_unavailable", "Spawn()" },
+  { "DataStoreService", "data_store_unavailable", "GetDataStore GetOrderedDataStore" },
+  { "CommodityService", "commodity_service_unavailable", "GoodsPurchaseCompleted GetGoodsInfo ShowGoodsPurchasePanel" },
+}
+local CURRENCY_MAP = { { "GOLD", Protocol.CURRENCIES.GOLD_BEANS }, { "GALLERY", Protocol.CURRENCIES.PARADISE_COINS } }
+local Host = { LEADERBOARD = { CACHE_TTL_S = 2, REFRESH_COOLDOWN_S = 0.5 } }
 
----@class ServerHostSession
----@field runtime SnakeRuntime
----@field persistence SnakePersistence
----@field account_transactions SnakeAccountTransactions
----@field leaderboard_transactions SnakeLeaderboardTransactions
----@field transaction_ports SnakeTransactionPorts
----@field account_generations table<string, integer>
----@field purchase SnakePurchaseOrchestrator
----@field task_service any
----@field players table<string, ServerPlayerEpoch>
----@field player_objects table<any, ServerPlayerEpoch>
----@field offline_players table<any, boolean>
----@field player_order string[]
----@field snapshot_players ServerPlayerEpoch[]
----@field outbound table<string, any>
----@field player_dock SpokeDock
----@field tree SpokeTreeInstance?
----@field ports any
----@field control_queue fun()[]
----@field deferred_tasks fun()[]
----@field pending_joins table<string, ServerJoinIntent>
----@field initial_joins ServerJoinIntent[]?
----@field control_ready boolean
----@field flushing thread?
----@field dispatching boolean
----@field in_frame boolean
----@field pending_delta_s number
----@field attaching integer
----@field cancelled boolean
----@field init_error string?
----@field gm_seq integer
----@field leaderboards table<string, table>
----@field leaderboard_time_s number
-
----@class ServerPlayerEpoch
----@field session ServerHostSession
----@field player any
----@field account_id string
----@field ready boolean
----@field connections any[]
----@field is_current fun(): boolean
----@field account SnakeAccountGate
-
----@class ServerJoinIntent
----@field account_id string
----@field player any
-
----@type string[]
 local SERVER_TO_CLIENT_CHANNELS = {}
-for _, channel_name in pairs(Protocol.CHANNELS) do
-  if channel_name ~= Protocol.CHANNELS.COMMAND then
-    SERVER_TO_CLIENT_CHANNELS[#SERVER_TO_CLIENT_CHANNELS + 1] = channel_name
-  end
+for _, ch in pairs(Protocol.CHANNELS) do
+  if ch ~= Protocol.CHANNELS.COMMAND then SERVER_TO_CLIENT_CHANNELS[#SERVER_TO_CLIENT_CHANNELS + 1] = ch end
 end
 table.sort(SERVER_TO_CLIENT_CHANNELS)
 
----@type ServerHostSession?
-local active_session = nil
----@type ServerHostSession?
-local mounting_session = nil
+---@class SnakeJoinIntent
+---@field account_id string
+---@field player table
 
-local function session_alive(session)
-  return active_session == session or (mounting_session == session and not session.cancelled)
-end
+---@class SnakePlayerEpoch
+---@field session SnakeHostSession
+---@field player table
+---@field account_id string
+---@field ready boolean
+---@field connections table[]
+---@field is_current fun(): boolean
+---@field account table
 
-local function owns_player(session, epoch)
-  return session_alive(session) and session.players[epoch.account_id] == epoch
-end
+---@class SnakeHostSession
+---@field accumulator_s number
+---@field outbound_seq integer
+---@field attaching integer
+---@field pending_delta_s number
+---@field gm_seq integer
+---@field leaderboard_time_s number
+---@field players table<string, SnakePlayerEpoch>
+---@field player_objects table<table, SnakePlayerEpoch>
+---@field offline_players table<table, boolean>
+---@field player_order string[]
+---@field snapshot_players SnakePlayerEpoch[]
+---@field leaderboards table<string, table>
+---@field outbound table<string, table>
+---@field control_queue function[]
+---@field deferred_tasks function[]
+---@field account_generations table<string, integer>
+---@field pending_joins table<string, SnakeJoinIntent>
+---@field initial_joins? SnakeJoinIntent[]
+---@field simulation? SnakeSimulation
+---@field snapshot_encoder? table
+---@field persistence SnakePersistence
+---@field purchase SnakePurchase
+---@field arena SnakePurchaseArena
+---@field task_service table
+---@field transaction_ports table
+---@field leaderboard_worker table
+---@field ports { request_tick: fun(self: table) }
+---@field player_dock SpokeDock
+---@field tree? SpokeTreeInstance
+---@field flushing? thread
+---@field dispatching? boolean
+---@field in_frame? boolean
+---@field control_ready? boolean
+---@field cancelled? boolean
+---@field init_error? string
 
-local function current_player(session, account_id)
-  local epoch = session.players[account_id]
-  return epoch ~= nil and epoch.ready and epoch.player or nil
-end
+---@type SnakeHostSession?, SnakeHostSession?
+local active_session, mounting_session = nil, nil
 
-local function is_finite_number(value)
-  return type(value) == "number"
-    and value == value
-    and value ~= math.huge
-    and value ~= -math.huge
-end
+-- 区块一：宿主安全反射、控制面冲刷、任务派发与消息收发。
+local function session_alive(s) return active_session == s or (mounting_session == s and not s.cancelled) end
 
-local function read_member(object, key)
-  return object[key]
-end
+local function owns_player(s, ep) return session_alive(s) and s.players[ep.account_id] == ep end
+
+local function is_finite_number(v) return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge end
+
+local function read_member(object, key) return object[key] end
 
 local function member(object, key)
-  if object == nil then
-    return nil
-  end
+  if object == nil then return nil end
   local ok, value = pcall(read_member, object, key)
-  if ok then
-    return value
-  end
+  if ok then return value end
   return nil
 end
 
-local function call_method(object, key, ...)
-  return object[key](object, ...)
-end
-
-local function get_game_service(service_name)
-  local ok, service = pcall(call_method, game, "GetService", service_name)
-  if ok then
-    return service
+local function check_members(object, spec)
+  if object == nil then return false end
+  for token in spec:gmatch("%S+") do
+    local is_fn = token:sub(-2) == "()"
+    local val = member(object, is_fn and token:sub(1, -3) or token)
+    if (is_fn and type(val) ~= "function") or (not is_fn and val == nil) then return false end
   end
-  return nil
-end
-
-local function resolve_account_id(player)
-  local user_id = member(player, "UserId")
-  if user_id ~= nil then
-    local ok, value = pcall(tostring, user_id)
-    if ok and #value > 0 then
-      return Kernel.AccountToken.encode(value)
-    end
-  end
-  return nil
-end
-
-local function track_connect(builder, signal, callback)
-  local ok, connection = pcall(call_method, signal, "Connect", callback)
-  if not ok or connection == nil then
-    return false
-  end
-  builder:on_cleanup(function()
-    pcall(call_method, connection, "Disconnect")
-  end)
   return true
 end
 
-local function report_control_error(err)
-  pcall(print, "server host control", err)
+local function call_method(object, key, ...) return object[key](object, ...) end
+
+local function safe_call(object, method, ...)
+  local ok, value = pcall(call_method, object, method, ...)
+  if ok then return true, value, nil end
+  return false, nil, tostring(value)
 end
 
-local function drain_control(session)
-  local queue = session.control_queue
-  local index = 1
-  while index <= #queue and active_session == session do
-    local ok, err = pcall(queue[index])
-    if not ok then
-      report_control_error(err)
-    end
-    index = index + 1
-  end
-  for i = #queue, 1, -1 do
-    queue[i] = nil
-  end
+local function report_control_error(err) pcall(print, "server host control", err) end
+
+local function next_outbound_seq(s)
+  s.outbound_seq = s.outbound_seq + 1
+  return s.outbound_seq
 end
 
-local function flush_control(session)
-  local tree = session.tree
-  local owner = session.flushing
-  if tree == nil or not session_alive(session) or session.in_frame or session.attaching > 0
-    or (owner ~= nil and (not session.dispatching or coroutine.status(owner) ~= "suspended"))
-    or (not tree:has_pending() and #session.deferred_tasks == 0) then
+local function resolve_account_id(player)
+  local uid = member(player, "UserId")
+  if uid == nil then return nil end
+  local ok, value = pcall(tostring, uid)
+  return ok and #value > 0 and Kernel.AccountToken.encode(value) or nil
+end
+
+local function track_connect(builder, signal, callback)
+  local ok, conn = pcall(call_method, signal, "Connect", callback)
+  if not ok or conn == nil then return false end
+  builder:on_cleanup(function() pcall(call_method, conn, "Disconnect") end)
+  return true
+end
+
+local function flush_control(s)
+  local tree, owner = s.tree, s.flushing
+  if not tree or not session_alive(s) or s.in_frame or s.attaching > 0
+    or (owner and (not s.dispatching or coroutine.status(owner) ~= "suspended"))
+    or (not tree:has_pending() and #s.deferred_tasks == 0)
+  then
     return
   end
   local thread = coroutine.running()
-  session.flushing = thread
-  session.dispatching = false
-  while session_alive(session) do
+  s.flushing, s.dispatching = thread, false
+  while session_alive(s) do
     if tree:has_pending() then
       local ok, err = pcall(tree.flush, tree)
       if tree.fault ~= nil or not ok then
@@ -232,1436 +154,843 @@ local function flush_control(session)
         break
       end
     end
-    if session.control_ready and active_session == session then
-      session.control_ready = false
-      drain_control(session)
+    if s.control_ready and active_session == s then
+      s.control_ready = false
+      local q, i = s.control_queue, 1
+      while i <= #q and active_session == s do
+        local ok, err = pcall(q[i])
+        if not ok then report_control_error(err) end
+        i = i + 1
+      end
+      for j = #q, 1, -1 do q[j] = nil end
     end
-    local tasks = session.deferred_tasks
+    local tasks = s.deferred_tasks
     if #tasks > 0 then
-      session.deferred_tasks = {}
-      for index = 1, #tasks do
-        if not session_alive(session) then
-          break
-        end
-        session.dispatching = true
-        local ok, err = pcall(tasks[index])
-        session.flushing = thread
-        session.dispatching = false
-        if not ok then
-          report_control_error(err)
-        end
+      s.deferred_tasks = {}
+      for i = 1, #tasks do
+        if not session_alive(s) then break end
+        s.dispatching = true
+        local ok, err = pcall(tasks[i])
+        s.flushing, s.dispatching = thread, false
+        if not ok then report_control_error(err) end
       end
     end
-    if not tree:has_pending() and #session.deferred_tasks == 0 then
-      break
-    end
+    if not tree:has_pending() and #s.deferred_tasks == 0 then break end
   end
-  session.flushing = nil
+  s.flushing = nil
 end
 
-local function enqueue_control(session, fn)
-  local queue = session.control_queue
-  queue[#queue + 1] = fn
-  session.ports:request_tick()
-  flush_control(session)
+local function enqueue_control(s, fn)
+  s.control_queue[#s.control_queue + 1] = fn
+  s.ports:request_tick()
+  flush_control(s)
 end
 
-local function spawn_task(session, fn)
-  if not session_alive(session) then
-    return false, nil, "not_mounted"
-  end
-  local completed = false
-  local result_ok, value, err = false, nil, nil
-  local spawned = pcall(call_method, session.task_service, "Spawn", function()
-    if session_alive(session) then
+local function spawn_task(s, fn)
+  if not session_alive(s) then return false, nil, "not_mounted" end
+  local done, res_ok, val, err = false, false, nil, nil
+  local ok = pcall(call_method, s.task_service, "Spawn", function()
+    if session_alive(s) then
       local called
-      called, result_ok, value, err = pcall(fn)
-      if not called then
-        result_ok, value, err = false, nil, "host_task_failed"
-      end
+      called, res_ok, val, err = pcall(fn)
+      if not called then res_ok, val, err = false, nil, "host_task_failed" end
     else
       err = "not_mounted"
     end
-    completed = true
+    done = true
   end)
-  if not spawned then
-    return false, nil, "host_task_failed"
-  end
-  if completed then
-    return result_ok, value, err
-  end
+  if not ok then return false, nil, "host_task_failed" end
+  if done then return res_ok, val, err end
   return true, nil, nil
 end
 
-local function run_spawned(session, fn)
-  local ok, result, err = spawn_task(session, fn)
-  return ok, result or err
+local function run_spawned(s, fn)
+  local ok, res, err = spawn_task(s, fn)
+  return ok, res or err
 end
 
-local function fire_remote(session, remote, method_name, ...)
-  if active_session ~= session then
-    return false, "not_mounted"
-  end
+local function fire_remote(s, remote, method_name, ...)
+  if active_session ~= s then return false, "not_mounted" end
   local ok, err = pcall(call_method, remote, method_name, ...)
-  if not ok then
-    return false, tostring(err)
-  end
-  return true, nil
+  if ok then return true end
+  return false, tostring(err)
 end
 
----@param message table
----@return table?, string?
-local function encode_message_envelope(message)
-  local wire, encode_err = Protocol.encode(message)
-  if wire == nil then
-    return nil, encode_err
-  end
+local function encode_envelope(msg)
+  local wire, err = Protocol.encode(msg)
+  if not wire then return nil, err end
   return Protocol.wrap_wire(wire)
 end
 
----@param session ServerHostSession
----@param message table
----@return any, table?, string?
-local function encode_and_resolve(session, message)
-  local envelope, encode_err = encode_message_envelope(message)
-  if envelope == nil then
-    return nil, nil, encode_err
-  end
-  local remote = session.outbound[message.channel]
-  if remote == nil then
-    return nil, nil, Protocol.ERRORS.CHANNEL_MISMATCH
-  end
-  return remote, envelope, nil
+local function send_msg(s, message, player, is_broadcast)
+  if not s then return false, "not_mounted" end
+  if not is_broadcast and not player then return false, "invalid_player" end
+  local env, err = encode_envelope(message)
+  if not env then return false, err end
+  local remote = s.outbound[message.channel]
+  if not remote then return false, Protocol.ERRORS.CHANNEL_MISMATCH end
+  if is_broadcast then return fire_remote(s, remote, "FireAllClients", env) end
+  return fire_remote(s, remote, "FireClient", player, env)
 end
 
----@param session ServerHostSession
----@param channel_name string
----@param wire string
----@return boolean, string?
-local function broadcast_wire_envelope(session, channel_name, wire)
-  local remote = session.outbound[channel_name]
-  if remote == nil then
-    return false, Protocol.ERRORS.CHANNEL_MISMATCH
-  end
-  local envelope, wrap_err = Protocol.wrap_wire(wire)
-  if envelope == nil then
-    return false, wrap_err
-  end
-  return fire_remote(session, remote, "FireAllClients", envelope)
+local function send_new(s, msg_type, fields, player)
+  local msg, err = Protocol.new_message(msg_type, next_outbound_seq(s), fields)
+  if not msg then return false, err end
+  return send_msg(s, msg, player, player == nil)
 end
 
----@param session ServerHostSession
----@param player any
----@param message table
----@return boolean, string?
-local function send_to_session_player(session, player, message)
-  if player == nil then
-    return false, "invalid_player"
-  end
-  local remote, envelope, err = encode_and_resolve(session, message)
-  if remote == nil then
-    return false, err
-  end
-  return fire_remote(session, remote, "FireClient", player, envelope)
-end
-
-local MAX_DISPLAY_NAME_BYTES = Protocol.LIMITS.MAX_DISPLAY_NAME_BYTES
-
-local function is_utf8_continuation(byte)
-  return byte ~= nil and byte >= 0x80 and byte <= 0xBF
-end
-
+-- 区块二：榜单昵称清洗、刷新缓存与有序存储端口适配。
+-- 纯字节 UTF-8 昵称清洗：零外部库依赖，剔除控制字符、校验多字节序列并按完整字符边界截断 <= 64 字节。
 local function sanitize_display_name(value)
-  if type(value) ~= "string" then
-    return nil
-  end
-  local length = #value
-  if length == 0 then
-    return nil
-  end
-  local out = {}
-  local used_bytes = 0
-  local index = 1
-  while index <= length do
-    local byte = string.byte(value, index)
-    if byte < 128 then
-      if byte >= 32 and byte ~= 127 then
-        if used_bytes + 1 > MAX_DISPLAY_NAME_BYTES then
-          break
-        end
-        out[#out + 1] = string.char(byte)
-        used_bytes = used_bytes + 1
-      end
-      index = index + 1
+  if type(value) ~= "string" or #value == 0 then return nil end
+  local out, used, i, len, max_b = {}, 0, 1, #value, Protocol.LIMITS.MAX_DISPLAY_NAME_BYTES
+  while i <= len do
+    local b = string.byte(value, i)
+    local clen = b < 128 and 1 or (b >= 0xC2 and b <= 0xDF and 2)
+      or (b >= 0xE0 and b <= 0xEF and 3) or (b >= 0xF0 and b <= 0xF4 and 4) or 0
+    local ok = clen > 0 and i + clen - 1 <= len and (clen > 1 or (b >= 32 and b ~= 127))
+    for off = 1, ok and clen - 1 or 0 do
+      local cb = string.byte(value, i + off)
+      if not cb or cb < 0x80 or cb > 0xBF then ok = false end
+    end
+    if ok then
+      if used + clen > max_b then break end
+      out[#out + 1], used, i = value:sub(i, i + clen - 1), used + clen, i + clen
     else
-      local char_len = 0
-      if byte >= 0xC2 and byte <= 0xDF then
-        char_len = 2
-      elseif byte >= 0xE0 and byte <= 0xEF then
-        char_len = 3
-      elseif byte >= 0xF0 and byte <= 0xF4 then
-        char_len = 4
-      end
-      local valid = char_len > 0 and index + char_len - 1 <= length
-      if valid then
-        for offset = 1, char_len - 1 do
-          if not is_utf8_continuation(string.byte(value, index + offset)) then
-            valid = false
-            break
-          end
-        end
-      end
-      if not valid then
-        index = index + 1
-      else
-        if used_bytes + char_len > MAX_DISPLAY_NAME_BYTES then
-          break
-        end
-        out[#out + 1] = value:sub(index, index + char_len - 1)
-        used_bytes = used_bytes + char_len
-        index = index + char_len
-      end
+      i = i + 1
     end
   end
-  local result = table.concat(out):gsub("^ +", ""):gsub(" +$", "")
-  if result == "" then return nil end
-  return result
+  local res = table.concat(out):gsub("^ +", ""):gsub(" +$", "")
+  return res ~= "" and res or nil
 end
 
-local function online_raw_name(session, account_id)
-  local epoch = session.players[account_id]
-  if epoch == nil or not epoch.ready then return nil end
-  local name = member(epoch.player, "Name")
-  return owns_player(session, epoch) and name or nil
-end
-
-local function leaderboard_payload(session, cache)
-  local snapshot = cache.snapshot
-  for index, entry in ipairs(snapshot.entries) do
-    local raw_name = online_raw_name(session, entry.account_id)
-    if raw_name ~= cache.raw_names[index] then
-      cache.raw_names[index] = raw_name
-      local name = sanitize_display_name(raw_name)
-      if name ~= cache.names[index] then cache.names[index], cache.envelope = name, nil end
+local function leaderboard_payload(s, cache)
+  local snap = cache.snapshot
+  for idx, e in ipairs(snap.entries) do
+    local ep = s.players[e.account_id]
+    local raw = ep and ep.ready and member(ep.player, "Name") or nil
+    if raw and not owns_player(s, ep) then raw = nil end
+    if raw ~= cache.raw_names[idx] then
+      cache.raw_names[idx] = raw
+      local name = sanitize_display_name(raw)
+      if name ~= cache.names[idx] then cache.names[idx], cache.envelope = name, nil end
     end
   end
-  if cache.envelope ~= nil then return cache.envelope end
+  if cache.envelope then return cache.envelope end
   local entries = {}
-  for index, entry in ipairs(snapshot.entries) do
-    entries[index] = { rank = entry.rank, account_id = entry.account_id,
-      value = entry.value, display_name = cache.names[index] }
+  for idx, e in ipairs(snap.entries) do
+    entries[idx] = { rank = e.rank, account_id = e.account_id, value = e.value, display_name = cache.names[idx] }
   end
-  local payload = { board = snapshot.board, data_version = snapshot.data_version, entries = entries }
-  local message, message_err = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD,
-    session.runtime:next_outbound_seq(), payload)
-  if message == nil then return nil, nil, message_err end
-  local envelope, encode_err = encode_message_envelope(message)
-  cache.envelope = envelope
-  return envelope, message, encode_err
+  local msg, err = Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, next_outbound_seq(s), {
+    board = snap.board, data_version = snap.data_version, entries = entries,
+  })
+  if not msg then return nil, nil, err end
+  local env, enc_err = encode_envelope(msg)
+  cache.envelope = env
+  return env, msg, enc_err
 end
 
-local function run_board_refresh(session, board, state, limit, broadcast)
-  ---@return boolean, table?, string?
-  local function attempt(step_limit, push_all)
-    local function still_needed() return active_session == session and (push_all or next(state.waiting) ~= nil) end
-    if active_session ~= session then return false, nil, "not_mounted" end
-    local read_limit = step_limit ~= FULL_LEADERBOARD and step_limit or nil
-    local snap_ok, snapshot, snap_err = session.persistence:read_leaderboard(board, read_limit, still_needed)
-    if active_session ~= session then return false, nil, "not_mounted" end
-    if not snap_ok or snapshot == nil then return false, nil, snap_err end
-    if snapshot.data_version < state.last_version then return false, nil, "stale_leaderboard_version" end
-    local cache = { snapshot = snapshot, raw_names = {}, names = {},
-      expires_s = session.leaderboard_time_s + Host.LEADERBOARD.CACHE_TTL_S }
-    local envelope, message, encode_err = leaderboard_payload(session, cache)
-    if envelope == nil then return false, nil, encode_err end
-    if not still_needed() then return false, nil, "leaderboard_stale" end
-    state.last_version = snapshot.data_version
-    state.cache = step_limit == FULL_LEADERBOARD and cache or nil
-    local remote = session.outbound[Protocol.CHANNELS.LEADERBOARD]
-    if push_all then
-      if step_limit == FULL_LEADERBOARD then state.waiting = {} end
-      local sent, send_err = fire_remote(session, remote, "FireAllClients", envelope)
-      if not sent then return false, nil, send_err end
-    else
-      local waiting = state.waiting
-      state.waiting = {}
-      for _, epoch in pairs(waiting) do
-        if epoch.is_current() then fire_remote(session, remote, "FireClient", epoch.player, envelope) end
-      end
-    end
-    return true, message, nil
-  end
-  local first_ok, first_message, first_err, index = false, nil, nil, 0
-  local forced = state.forced_limits
-  while index == 0 or (active_session == session and index <= #forced) do
-    local step_limit, push_all = limit, broadcast
-    if index > 0 then step_limit, push_all = forced[index], true end
-    local consumed_dirty = push_all and step_limit == FULL_LEADERBOARD and state.dirty
-    if consumed_dirty then state.dirty = false end
-    local called, ok, message, err = pcall(attempt, step_limit, push_all)
-    if not called then ok, message, err = false, nil, "host_task_failed" end
-    if not ok and err ~= "ordered_page_limit_exceeded" then state.dirty = state.dirty or consumed_dirty end
-    if err == "ordered_page_limit_exceeded" then state.waiting = {} end
-    if consumed_dirty or (not ok and not push_all) then
-      state.refresh_after_s = session.leaderboard_time_s + Host.LEADERBOARD.REFRESH_COOLDOWN_S
-    end
-    if index == 0 then first_ok, first_message, first_err = ok, message, err end
-    index = index + 1
-  end
-  state.forced_limits, state.in_flight = {}, false
-  return first_ok, first_message, first_err
-end
-
----@return boolean, table?, string?
-local function enqueue_board_refresh(session, board, limit, in_task)
-  local state = session.leaderboards[board]
-  local forced = limit ~= nil
-  if state.in_flight then
-    if not forced then return true end
-    state.forced_limits[#state.forced_limits + 1] = limit
+local function enqueue_board_refresh(s, board, limit, in_task)
+  local st, forced = s.leaderboards[board], limit ~= nil
+  if st.in_flight then
+    if forced then st.forced_limits[#st.forced_limits + 1] = limit end
     return true, nil, nil
   end
   if not forced then
-    if session.leaderboard_time_s < state.refresh_after_s then return true end
-    if not state.dirty and next(state.waiting) == nil then return true end
+    if s.leaderboard_time_s < st.refresh_after_s or (not st.dirty and not next(st.waiting)) then return true end
     limit = FULL_LEADERBOARD
   end
-  local broadcast = forced or state.dirty
-  state.in_flight = true
-  local function run() return run_board_refresh(session, board, state, limit, broadcast) end
-  if in_task then run() return true end
-  local ok, message, err = spawn_task(session, run)
-  if not ok then state.in_flight = false end
-  return ok, message, err
-end
-
-local function send_spawn_leaderboard(session, board, epoch)
-  if not epoch.is_current() then return end
-  local state = session.leaderboards[board]
-  local cache = state.cache
-  if cache ~= nil and session.leaderboard_time_s < cache.expires_s then
-    local envelope = leaderboard_payload(session, cache)
-    if not epoch.is_current() then return end
-    if envelope ~= nil and fire_remote(session, session.outbound[Protocol.CHANNELS.LEADERBOARD],
-      "FireClient", epoch.player, envelope) then return
+  local broadcast = forced or st.dirty
+  st.in_flight = true
+  ---@return boolean, table?, string?
+  local function attempt(lim, push_all)
+    local function needed() return active_session == s and (push_all or next(st.waiting) ~= nil) end
+    local ok, snap, err = s.persistence:read_leaderboard(board, lim ~= FULL_LEADERBOARD and lim or nil, needed)
+    if active_session ~= s then return false, nil, "not_mounted" end
+    if not ok or not snap then return false, nil, err end
+    if snap.data_version < st.last_version then return false, nil, "stale_leaderboard_version" end
+    local cache = {
+      snapshot = snap, raw_names = {}, names = {}, expires_s = s.leaderboard_time_s + Host.LEADERBOARD.CACHE_TTL_S,
+    }
+    local env, msg, enc_err = leaderboard_payload(s, cache)
+    if not env then return false, nil, enc_err end
+    if not needed() then return false, nil, "leaderboard_stale" end
+    st.last_version, st.cache = snap.data_version, lim == FULL_LEADERBOARD and cache or nil
+    local remote = s.outbound[Protocol.CHANNELS.LEADERBOARD]
+    if push_all then
+      if lim == FULL_LEADERBOARD then st.waiting = {} end
+      local sent, send_err = fire_remote(s, remote, "FireAllClients", env)
+      if not sent then return false, nil, send_err end
+    else
+      local waiting = st.waiting
+      st.waiting = {}
+      for _, ep in pairs(waiting) do
+        if ep.is_current() then fire_remote(s, remote, "FireClient", ep.player, env) end
+      end
     end
-    if not epoch.is_current() then return end
+    return true, msg, nil
   end
-  state.waiting[epoch.account_id] = epoch
-  enqueue_board_refresh(session, board, nil, true)
+  local function run_all()
+    local cd = Host.LEADERBOARD.REFRESH_COOLDOWN_S
+    local function step(lim, push_all)
+      local consumed = push_all and lim == FULL_LEADERBOARD and st.dirty
+      if consumed then st.dirty = false end
+      local called, ok, msg, err = pcall(attempt, lim, push_all)
+      if not called then ok, msg, err = false, nil, "host_task_failed" end
+      if not ok and err ~= "ordered_page_limit_exceeded" then st.dirty = st.dirty or consumed end
+      if err == "ordered_page_limit_exceeded" then st.waiting = {} end
+      if consumed or (not ok and not push_all) then st.refresh_after_s = s.leaderboard_time_s + cd end
+      return ok, msg, err
+    end
+    local ok, msg, err = step(limit, broadcast)
+    while active_session == s and #st.forced_limits > 0 do step(table.remove(st.forced_limits, 1), true) end
+    st.forced_limits, st.in_flight = {}, false
+    return ok, msg, err
+  end
+  if in_task then return run_all() end
+  local ok, msg, err = spawn_task(s, run_all)
+  if not ok then st.in_flight = false end
+  return ok, msg, err
 end
 
-local function build_account_port(account_store)
+local function build_ordered_port(store)
+  local function visit_all(page_size, max_pages, visit, is_current)
+    local pages = store:GetSortedAsync(false, page_size)
+    if not pages then error("ordered_pages_unavailable") end
+    for n = 1, max_pages do
+      if is_current and not is_current() then return false end
+      local page = pages:GetCurrentPage()
+      if is_current and not is_current() then return false end
+      if type(page) ~= "table" then error("ordered_page_invalid") end
+      for _, item in ipairs(page) do if type(item) == "table" and visit(item.Key, item.Value) then return true end end
+      local done = pages.IsFinished
+      if is_current and not is_current() then return false end
+      if done then return true end
+      if n < max_pages and not pages:AdvanceToNextPageAsync() then error("ordered_page_advance_failed") end
+    end
+    return false
+  end
   return {
-    get_async = function(key)
-      local ok, value = pcall(call_method, account_store, "GetAsync", key)
-      if not ok then
-        return false, nil, tostring(value)
-      end
-      return true, value, nil
-    end,
-    update_async = function(key, transform_fn)
-      local ok, value = pcall(call_method, account_store, "UpdateAsync", key, transform_fn)
-      if not ok then
-        return false, nil, tostring(value)
-      end
-      return true, value, nil
+    set_async = function(key, value) return safe_call(store, "SetAsync", key, value) end,
+    list_async = function(ps, mp, visit, is_cur)
+      local ok, res = pcall(visit_all, ps, mp, visit, is_cur)
+      if ok then return true, res, nil end
+      return false, nil, tostring(res)
     end,
   }
 end
 
-local function visit_ordered_entries(ordered_store, page_size, max_pages, visit, is_current)
-  local pages = ordered_store:GetSortedAsync(false, page_size)
-  if pages == nil then
-    error("ordered_pages_unavailable")
-  end
-  for page_number = 1, max_pages do
-    if is_current ~= nil and not is_current() then
-      return false
-    end
-    local page = pages:GetCurrentPage()
-    if is_current ~= nil and not is_current() then
-      return false
-    end
-    if type(page) ~= "table" then
-      error("ordered_page_invalid")
-    end
-    for i = 1, #page do
-      local item = page[i]
-      if type(item) == "table" and visit(item.Key, item.Value) then
-        return true
-      end
-    end
-    local finished = pages.IsFinished
-    if is_current ~= nil and not is_current() then
-      return false
-    end
-    if finished then
-      return true
-    end
-    if page_number < max_pages and not pages:AdvanceToNextPageAsync() then
-      error("ordered_page_advance_failed")
-    end
-  end
-  return false
-end
-
-local function build_ordered_port(ordered_store)
-  return {
-    set_async = function(key, value)
-      local ok, version_or_err = pcall(call_method, ordered_store, "SetAsync", key, value)
-      if not ok then
-        return false, nil, tostring(version_or_err)
-      end
-      return true, version_or_err, nil
-    end,
-    list_async = function(page_size, max_pages, visit, is_current)
-      local ok, complete_or_err = pcall(
-        visit_ordered_entries,
-        ordered_store,
-        page_size,
-        max_pages,
-        visit,
-        is_current
-      )
-      if not ok then
-        return false, nil, tostring(complete_or_err)
-      end
-      return true, complete_or_err, nil
-    end,
-  }
-end
-
-local function resolve_goods_currency_and_price(info)
-  local currency_type = Enums ~= nil and Enums.CurrencyType or nil
-  local gold_id = currency_type ~= nil and currency_type.GOLD or nil
-  if gold_id ~= nil and type(info.Price) == "table" and info.Price[gold_id] ~= nil then
-    return Protocol.CURRENCIES.GOLD_BEANS, info.Price[gold_id]
-  end
-  if gold_id ~= nil and info.BuyCoinId == gold_id and info.BuyCoinNum ~= nil then
-    return Protocol.CURRENCIES.GOLD_BEANS, info.BuyCoinNum
-  end
-  local gallery_id = currency_type ~= nil and currency_type.GALLERY or nil
-  if gallery_id ~= nil and type(info.Price) == "table" and info.Price[gallery_id] ~= nil then
-    return Protocol.CURRENCIES.PARADISE_COINS, info.Price[gallery_id]
-  end
-  if gallery_id ~= nil and info.BuyCoinId == gallery_id and info.BuyCoinNum ~= nil then
-    return Protocol.CURRENCIES.PARADISE_COINS, info.BuyCoinNum
-  end
-  return nil, nil
-end
-
-local function read_goods_info(info, raw_goods_id)
-  if type(info) ~= "table" then
-    return nil, "goods_not_found"
-  end
-  local currency, price = resolve_goods_currency_and_price(info)
-  return {
-    raw_id = info.RawId or raw_goods_id,
-    is_for_sale = info.IsForSale == true,
-    currency = currency,
-    price = price,
-  }, nil
-end
-
-local function build_commerce_port(session, commodity_service)
-  return {
-    get_goods_id = function(product)
-      return GoodsCatalog.get_raw_id(product)
-    end,
-    get_goods_info = function(raw_goods_id)
-      if not session_alive(session) then
-        return nil, "not_mounted"
-      end
-      local ok, info = pcall(call_method, commodity_service, "GetGoodsInfo", raw_goods_id)
-      if not ok then
-        return nil, tostring(info)
-      end
-      return read_goods_info(info, raw_goods_id)
-    end,
-    prompt_purchase = function(player, raw_goods_id, show_time_s)
-      local ok, err = pcall(call_method, commodity_service, "ShowGoodsPurchasePanel", player, raw_goods_id, show_time_s)
-      if not ok then
-        return false, tostring(err)
-      end
-      return true, nil
-    end,
-  }
-end
-
----@param session ServerHostSession
----@param account_id string
-local function remove_player_order(session, account_id)
-  local order = session.player_order
-  for i = #order, 1, -1 do
-    if order[i] == account_id then
-      table.remove(order, i)
-      return
-    end
+-- 区块三：玩家会话生命周期、GM 权威校验与固定步长推进。
+local function revoke_join(s, player, aid)
+  s.offline_players[player] = true
+  for id, intent in pairs(aid and { [aid] = s.pending_joins[aid] } or s.pending_joins) do
+    if intent.player == player then s.pending_joins[id] = nil end
   end
 end
 
-local function revoke_join(session, player, account_id)
-  local intent = session.pending_joins[account_id]
-  if intent ~= nil and intent.player == player then
-    session.pending_joins[account_id] = nil
+local function revoke_player(s, ep, offline)
+  local aid = ep.account_id
+  if s.players[aid] ~= ep then return end
+  s.players[aid], s.player_objects[ep.player] = nil, nil
+  if offline then revoke_join(s, ep.player, aid) end
+  s.purchase:cancel_pending(aid)
+  s.persistence:cancel_load(aid)
+  s.persistence:discard_waiting_leaderboard_deltas(aid)
+  for _, state in pairs(s.leaderboards) do state.waiting[aid] = nil end
+  for i = #s.player_order, 1, -1 do
+    if s.player_order[i] == aid then
+      table.remove(s.player_order, i)
+      break
+    end
   end
-  session.offline_players[player] = true
+  if s.simulation then s.simulation:leave(aid) end
 end
 
-local function revoke_player(session, epoch, offline)
-  local account_id = epoch.account_id
-  if session.players[account_id] ~= epoch then
-    return
-  end
-  session.players[account_id] = nil
-  session.player_objects[epoch.player] = nil
-  if offline then
-    revoke_join(session, epoch.player, account_id)
-  end
-  session.purchase:cancel_pending(account_id)
-  session.persistence:cancel_load(account_id)
-  session.persistence:discard_waiting_leaderboard_deltas(account_id)
-  for _, state in pairs(session.leaderboards) do state.waiting[account_id] = nil end
-  remove_player_order(session, account_id)
-  session.runtime:leave(account_id)
-end
-
-local function cleanup_session_player(session, epoch, offline)
-  if owns_player(session, epoch) then
-    revoke_player(session, epoch, offline)
-    session.player_dock:drop(epoch.account_id)
+local function cleanup_session_player(s, ep, offline)
+  if owns_player(s, ep) then
+    revoke_player(s, ep, offline)
+    s.player_dock:drop(ep.account_id)
   end
 end
 
-local function validate_gm_payload(payload)
-  if type(payload) ~= "table" then
-    return nil
-  end
-  for key in pairs(payload) do
-    if not GM_ALLOWED_FIELDS[key] then
-      return nil
-    end
-  end
-
-  local action = payload.action
-  if type(action) ~= "string"
-    or #action < 1
-    or #action > Protocol.LIMITS.MAX_GM_ACTION_BYTES
-    or action:match(GM_ACTION_PATTERN) == nil
-  then
-    return nil
-  end
-
-  local fields = { action = action }
-  if payload.target_id ~= nil then
-    if type(payload.target_id) ~= "number" then
-      return nil
-    end
-    local target_id = math.tointeger(payload.target_id)
-    if target_id == nil
-      or target_id < Protocol.LIMITS.MIN_ENTITY_ID
-      or target_id > Protocol.LIMITS.MAX_ENTITY_ID
-    then
-      return nil
-    end
-    fields.target_id = target_id
-  end
-  if payload.x_m ~= nil then
-    local x_m = payload.x_m
-    if not is_finite_number(x_m)
-      or x_m < Protocol.LIMITS.ARENA_MIN_M
-      or x_m > Protocol.LIMITS.ARENA_MAX_M
-    then
-      return nil
-    end
-    fields.x_m = x_m
-  end
-  if payload.y_m ~= nil then
-    local y_m = payload.y_m
-    if not is_finite_number(y_m)
-      or y_m < Protocol.LIMITS.ARENA_MIN_M
-      or y_m > Protocol.LIMITS.ARENA_MAX_M
-    then
-      return nil
-    end
-    fields.y_m = y_m
-  end
-  if payload.pickup_kind ~= nil then
-    if type(payload.pickup_kind) ~= "string" or not GM_PICKUP_SET[payload.pickup_kind] then
-      return nil
-    end
-    fields.pickup_kind = payload.pickup_kind
-  end
-  if payload.skill ~= nil then
-    if type(payload.skill) ~= "string" or not GM_SKILL_SET[payload.skill] then
-      return nil
-    end
-    fields.skill = payload.skill
-  end
-  if payload.value ~= nil then
-    local value = payload.value
-    if not is_finite_number(value) or math.abs(value) > Protocol.LIMITS.MAX_GM_VALUE_ABS then
-      return nil
-    end
-    fields.value = value
-  end
-  if payload.text ~= nil then
-    local text = payload.text
-    if type(text) ~= "string" or #text < 1 or #text > Protocol.LIMITS.MAX_STRING_BYTES then
-      return nil
-    end
-    fields.text = text
-  end
-  return fields
-end
-
----@param session ServerHostSession
----@param account_id string
----@param payload any
----@return boolean, string?
-local function submit_gm_payload(session, account_id, payload)
-  local fields = validate_gm_payload(payload)
-  if fields == nil then
-    return false, Protocol.ERRORS.INVALID_PAYLOAD
-  end
-  session.gm_seq = session.gm_seq + 1
-  fields.request_id = "gm-" .. tostring(session.gm_seq)
-  local message, message_err = Protocol.new_message(
-    Protocol.MESSAGE_TYPES.GM_COMMAND,
-    session.gm_seq,
-    fields
-  )
-  if message == nil then
-    return false, message_err
-  end
-  return session.runtime:submit_gm(account_id, message)
-end
-
----@param message table
----@return table?
-local function extract_gm_fields(message)
-  if type(message) ~= "table" or message.type ~= Protocol.MESSAGE_TYPES.GM_COMMAND then
-    return nil
-  end
-  local raw = {}
-  for key, value in pairs(message) do
-    if not GM_ENVELOPE_HEADER_FIELDS[key] then
-      if not GM_ALLOWED_FIELDS[key] then
-        return nil
-      end
-      raw[key] = value
-    end
-  end
-  return raw
+-- GM 载荷校验直调共享协议：前置坐标越界拒绝（防 COORD 钳制）、拒绝裸 request_id、仅校验通过后递增 gm_seq。
+local function submit_gm_payload(s, aid, payload)
+  if type(payload) ~= "table" or payload.request_id ~= nil then return false, Protocol.ERRORS.INVALID_PAYLOAD end
+  local lo, hi = Protocol.LIMITS.ARENA_MIN_M, Protocol.LIMITS.ARENA_MAX_M
+  local function bad_xy(v) return v ~= nil and (not is_finite_number(v) or v < lo or v > hi) end
+  if bad_xy(payload.x_m) or bad_xy(payload.y_m) then return false, Protocol.ERRORS.INVALID_PAYLOAD end
+  local seq = s.gm_seq + 1
+  local msg = Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, seq, payload)
+  if msg == nil then return false, Protocol.ERRORS.INVALID_PAYLOAD end
+  msg.request_id = "gm-" .. tostring(seq)
+  local validated = Protocol.validate_message(msg)
+  if validated == nil then return false, Protocol.ERRORS.INVALID_PAYLOAD end
+  s.gm_seq = seq
+  if s.simulation == nil then return false, "not_mounted" end
+  return s.simulation:submit_gm(aid, validated)
 end
 
 local PlayerEpoch = Spoke.Epoch.extend("OnlinePlayer", {
   auto_arm_tick_after_init = false,
-  init = function(epoch, builder)
-    epoch.account = epoch.session.account_transactions:bind(
-      builder, epoch.account_id, epoch.is_current, epoch.session.transaction_ports
-    )
-    builder:call(epoch.session.purchase:player_epoch(epoch.account_id))
+  init = function(ep, builder)
+    local s = ep.session
+    ep.account = s.persistence:bind_account_gate(builder, ep.account_id, ep.is_current, s.arena, s.transaction_ports)
+    s.purchase:bind_player(ep.account_id, builder)
     builder:on_cleanup(function()
-      revoke_player(epoch.session, epoch, true)
-    end)
-    builder:on_cleanup(function()
-      for index = #epoch.connections, 1, -1 do
-        pcall(call_method, epoch.connections[index], "Disconnect")
-        epoch.connections[index] = nil
+      for i = #ep.connections, 1, -1 do
+        pcall(call_method, ep.connections[i], "Disconnect")
+        ep.connections[i] = nil
       end
+      revoke_player(s, ep, true)
     end)
   end,
 })
 
-local function connect_player_signal(session, epoch, signal, callback)
-  local ok, connection = pcall(call_method, signal, "Connect", callback)
-  if not ok or connection == nil then
-    return false
-  end
-  if owns_player(session, epoch) then
-    epoch.connections[#epoch.connections + 1] = connection
-  else
-    pcall(call_method, connection, "Disconnect")
-  end
-  return true
-end
-
-local function connect_player_signals(session, epoch)
-  local player = epoch.player
-  local lose_client = member(player, "LoseClient")
-  if not owns_player(session, epoch) then
+local function connect_player_signals(s, ep)
+  local function bind(signal, cb)
+    local ok, conn = pcall(call_method, signal, "Connect", cb)
+    if not ok or not conn then return false end
+    if owns_player(s, ep) then
+      ep.connections[#ep.connections + 1] = conn
+    else
+      pcall(call_method, conn, "Disconnect")
+    end
     return true
   end
-  if lose_client ~= nil and not connect_player_signal(session, epoch, lose_client, function()
-    cleanup_session_player(session, epoch, true)
-    flush_control(session)
-  end) then
-    return false
+  local player, lose_client = ep.player, member(ep.player, "LoseClient")
+  if not owns_player(s, ep) then return true end
+  local function on_lose()
+    cleanup_session_player(s, ep, true)
+    flush_control(s)
   end
-  if dev_gm_enabled() and owns_player(session, epoch) then
-    local ok, signal = pcall(call_method, player, "GetCustomEventSignal", GM_EVENT_NAME)
-    if ok and signal ~= nil and owns_player(session, epoch) then
-      connect_player_signal(session, epoch, signal, function(payload)
-        if epoch.ready and owns_player(session, epoch) then
-          enqueue_control(session, function()
-            if owns_player(session, epoch) then
-              submit_gm_payload(session, epoch.account_id, payload)
-            end
-          end)
-        end
-      end)
-    end
+  if lose_client and not bind(lose_client, on_lose) then return false end
+  if Kernel.DevConfig.GM_ENABLED ~= true or not owns_player(s, ep) then return true end
+  local ok, sig = pcall(call_method, player, "GetCustomEventSignal", Kernel.Config.EVENTS.GM)
+  if ok and sig and owns_player(s, ep) then
+    bind(sig, function(payload)
+      if ep.ready and owns_player(s, ep) then
+        enqueue_control(s, function() if owns_player(s, ep) then submit_gm_payload(s, ep.account_id, payload) end end)
+      end
+    end)
   end
   return true
 end
 
----@param session ServerHostSession
----@return ServerJoinIntent?, string?
-local function declare_join(session, player, account_id, from_players)
-  if not session_alive(session) then
-    return nil, "not_mounted"
-  end
-  local intent = session.pending_joins[account_id]
-  if intent ~= nil and intent.player == player then
-    if not from_players then
-      return intent
-    end
-    return nil
-  end
-  local current = session.players[account_id]
-  if from_players and current ~= nil and current.player == player then
-    return nil
-  end
-  if not from_players and (intent ~= nil or current ~= nil or session.offline_players[player]) then
-    return nil, "player_offline"
-  end
-  if intent ~= nil then
-    revoke_join(session, intent.player, account_id)
-  end
-  intent = { account_id = account_id, player = player }
-  session.pending_joins[account_id] = intent
-  session.offline_players[player] = nil
+local function declare_join(s, player, aid, from_players)
+  if not session_alive(s) then return nil, "not_mounted" end
+  local intent, cur = s.pending_joins[aid], s.players[aid]
+  if intent and intent.player == player then return (not from_players) and intent or nil end
+  if from_players and cur and cur.player == player then return nil end
+  if not from_players and (intent or cur or s.offline_players[player]) then return nil, "player_offline" end
+  if intent then revoke_join(s, intent.player, aid) end
+  intent = { account_id = aid, player = player }
+  s.pending_joins[aid], s.offline_players[player] = intent, nil
   return intent
 end
 
----@param session ServerHostSession
----@param intent ServerJoinIntent
----@return ServerPlayerEpoch?, string?
-local function attach_player(session, intent)
-  local account_id, player = intent.account_id, intent.player
-  if not session_alive(session) or session.pending_joins[account_id] ~= intent or session.offline_players[player] then
-    return nil, "player_offline"
+local function attach_player(s, intent)
+  local aid, player = intent.account_id, intent.player
+  local function pending_ok()
+    return session_alive(s) and s.pending_joins[aid] == intent and not s.offline_players[player]
   end
-  local current = session.players[account_id]
-  if current ~= nil and current.player == player then
-    return current
+  if not pending_ok() then return nil, "player_offline" end
+  local cur = s.players[aid]
+  if cur and cur.player == player then return cur end
+  if cur then
+    cleanup_session_player(s, cur, true)
+    if not pending_ok() then return nil, "player_offline" end
+    if s.players[aid] then return s.players[aid] end
   end
-  if current ~= nil then
-    cleanup_session_player(session, current, true)
-    if not session_alive(session) or session.pending_joins[account_id] ~= intent or session.offline_players[player] then
-      return nil, "player_offline"
-    end
-    current = session.players[account_id]
-    if current ~= nil then
-      return current
-    end
-  end
-  ---@type ServerPlayerEpoch
-  local epoch = PlayerEpoch.new()
-  epoch.session = session
-  epoch.player = player
-  epoch.account_id = account_id
-  epoch.ready = false
-  epoch.connections = {}
-  epoch.is_current = function()
-    return epoch.ready and owns_player(session, epoch)
-  end
-  session.account_generations[account_id] = (session.account_generations[account_id] or 0) + 1
-  session.players[account_id] = epoch
-  session.player_objects[player] = epoch
-  session.player_order[#session.player_order + 1] = account_id
-  local installed = pcall(session.player_dock.call, session.player_dock, account_id, epoch)
-  if not installed or not connect_player_signals(session, epoch) then
-    if session.pending_joins[account_id] == intent then
-      session.pending_joins[account_id] = nil
-    end
-    cleanup_session_player(session, epoch, false)
+  ---@type SnakePlayerEpoch
+  local ep = PlayerEpoch.new()
+  ep.session, ep.player, ep.account_id, ep.ready, ep.connections = s, player, aid, false, {}
+  ep.is_current = function() return ep.ready and owns_player(s, ep) end
+  s.account_generations[aid] = (s.account_generations[aid] or 0) + 1
+  s.players[aid], s.player_objects[player], s.player_order[#s.player_order + 1] = ep, ep, aid
+  if not pcall(s.player_dock.call, s.player_dock, aid, ep) or not connect_player_signals(s, ep) then
+    if s.pending_joins[aid] == intent then s.pending_joins[aid] = nil end
+    cleanup_session_player(s, ep, false)
     return nil, "player_connect_failed"
   end
-  if not owns_player(session, epoch) then
-    return nil, "player_offline"
-  end
-  epoch.ready = true
-  if session.pending_joins[account_id] == intent then
-    session.pending_joins[account_id] = nil
-  end
-  return epoch
+  if not owns_player(s, ep) then return nil, "player_offline" end
+  ep.ready = true
+  if s.pending_joins[aid] == intent then s.pending_joins[aid] = nil end
+  return ep
 end
 
----@param session ServerHostSession
----@return ServerPlayerEpoch?, string?
-local function command_player(session, player)
-  if player == nil then
-    return nil, "invalid_player"
+local function command_player(s, player)
+  ---@return SnakePlayerEpoch?, string?
+  local function resolve()
+    if player == nil then return nil, "invalid_player" end
+    if s.player_objects[player] then return s.player_objects[player], nil end
+    local aid = resolve_account_id(player)
+    if aid == nil then return nil, "invalid_player" end
+    local intent, join_err = declare_join(s, player, aid, false)
+    if intent == nil then return nil, join_err end
+    return attach_player(s, intent)
   end
-  local epoch = session.player_objects[player]
-  if epoch ~= nil then
-    return epoch
-  end
-  local account_id = resolve_account_id(player)
-  if account_id == nil then
-    return nil, "invalid_player"
-  end
-  local intent, err = declare_join(session, player, account_id, false)
-  if intent == nil then
-    return nil, err
-  end
-  return attach_player(session, intent)
+  s.attaching = s.attaching + 1
+  local called, ep, err = pcall(resolve)
+  s.attaching = s.attaching - 1
+  flush_control(s)
+  if not called then return nil, "player_connect_failed" end
+  return ep, err
 end
 
-local function require_mount(session, condition, code)
-  if not condition or session.cancelled then
-    session.init_error = code
+local function ensure_account_loaded(ep)
+  if not ep or not ep.is_current() or not ep.account.needs_load() then return true, nil end
+  local _, err = ep.account.reload()
+  return err ~= "host_task_failed", err == "host_task_failed" and err or nil
+end
+
+local function join_player(s, intent)
+  local ep, err = attach_player(s, intent)
+  if ep == nil then return err == "player_offline", err end
+  return s.tree == nil or ensure_account_loaded(ep)
+end
+
+local function encode_snapshot(s, aid)
+  local wire = s.simulation:write_snapshot_wire(next_outbound_seq(s), aid, s.snapshot_encoder)
+  if #wire > Protocol.LIMITS.MAX_WIRE_BYTES then return nil, Protocol.ERRORS.MESSAGE_TOO_LARGE end
+  return Protocol.wrap_wire(wire)
+end
+
+-- 单拍 6 步锁定：step → 捕获结果接收者 → 榜单观察 → 分块广播事件 → 定向回执 → 10 Hz 快照。
+local function step_once(s)
+  local sim = s.simulation
+  if sim == nil then return false, "not_mounted" end
+  local tick, events, results = sim:step(), sim:drain_events(), sim:drain_command_results()
+  for _, r in ipairs(results) do
+    local ep = s.players[r.account_id]
+    r.recipient = ep and ep.ready and ep or nil
+  end
+  if #events > 0 then
+    s.leaderboard_worker.observe(events)
+    local max_ev, chunk, first, total = Protocol.LIMITS.MAX_EVENTS, {}, 1, #events
+    local fields = { events = chunk }
+    while first <= total do
+      local count = math.min(total - first + 1, max_ev)
+      for i = 1, count do chunk[i] = events[first + i - 1] end
+      for i = count + 1, #chunk do chunk[i] = nil end
+      local ok, err = send_new(s, Protocol.MESSAGE_TYPES.EVENT, fields, nil)
+      if not ok and err ~= "not_mounted" and err ~= Protocol.ERRORS.CHANNEL_MISMATCH then return false, err end
+      first = first + count
+    end
+  end
+  for _, r in ipairs(results) do
+    local rec = r.recipient
+    r.recipient = nil
+    if rec and rec.is_current() then
+      local ok, err = send_new(s, Protocol.MESSAGE_TYPES.REVIVE_RESULT, r, rec.player)
+      if not ok and err ~= "not_mounted" and err ~= Protocol.ERRORS.CHANNEL_MISMATCH then return false, err end
+    end
+  end
+  if tick % Protocol.SNAPSHOT.INTERVAL_TICKS ~= 0 or not s.snapshot_encoder then return true end
+  local order, snap_remote = s.player_order, s.outbound[Protocol.CHANNELS.SNAPSHOT]
+  if #order == 0 then
+    if next(s.pending_joins) ~= nil then return true, nil end
+    local env, err = encode_snapshot(s, nil)
+    if not env then return false, err end
+    if not snap_remote then return false, Protocol.ERRORS.CHANNEL_MISMATCH end
+    return fire_remote(s, snap_remote, "FireAllClients", env)
+  end
+  local players, count = s.snapshot_players, #order
+  for i = 1, count do players[i] = s.players[order[i]] end
+  for i = 1, count do
+    local ep = players[i]
+    players[i] = nil
+    if ep.is_current() then
+      local env, err = encode_snapshot(s, ep.account_id)
+      if not env then return false, err end
+      fire_remote(s, snap_remote, "FireClient", ep.player, env)
+    end
+  end
+  return true
+end
+
+local function advance_frame(s, dt)
+  s.leaderboard_time_s = s.leaderboard_time_s + dt
+  local ok, err = pcall(s.purchase.advance, s.purchase, dt)
+  if not ok then report_control_error(err) end
+  if active_session == s and s.simulation then
+    s.accumulator_s = s.accumulator_s + dt
+    while s.simulation and s.accumulator_s + ACCUMULATOR_EPSILON_S >= FIXED_STEP_S do
+      s.accumulator_s = math.max(0, s.accumulator_s - FIXED_STEP_S)
+      step_once(s)
+    end
+  end
+  for _, b in ipairs(LEADERBOARD_BOARDS) do
+    if active_session ~= s then break end
+    enqueue_board_refresh(s, b, nil, false)
+  end
+end
+
+-- 区块四：会话信号连接、资源初始化与公开 Host 运维 API（精确 11 键，无元表）。
+local function connect_session_signals(s, builder, services, command, gm)
+  local function on_player_added(player)
+    local aid = session_alive(s) and player and resolve_account_id(player) or nil
+    local prev, intent = aid and s.players[aid] or nil, aid and declare_join(s, player, aid, true) or nil
+    if not intent then return end
+    s.attaching = s.attaching + 1
+    if s.initial_joins then
+      s.initial_joins[#s.initial_joins + 1] = intent
+    else
+      enqueue_control(s, function()
+        local ok, err = join_player(s, intent)
+        if not ok then report_control_error(err) end
+      end)
+    end
+    if prev and prev.player ~= player then cleanup_session_player(s, prev, true) end
+    s.attaching = s.attaching - 1
+    flush_control(s)
+  end
+  local function on_player_removing(player)
+    if not session_alive(s) or not player then return end
+    revoke_join(s, player, nil)
+    if s.player_objects[player] then cleanup_session_player(s, s.player_objects[player], true) end
+    flush_control(s)
+  end
+  local function dispatch_command(player, payload, is_gm)
+    if active_session ~= s then return end
+    local decoded, msg = pcall(Protocol.decode_payload, payload)
+    if not decoded or type(msg) ~= "table" or msg.channel ~= Protocol.CHANNELS.COMMAND
+      or (msg.type == Protocol.MESSAGE_TYPES.GM_COMMAND) ~= is_gm
+    then
+      return
+    end
+    local gm_fields = nil
+    if is_gm then
+      gm_fields = {}
+      for k, v in pairs(msg) do if not GM_HEADER_KEYS[k] then gm_fields[k] = v end end
+    end
+    local ep = command_player(s, player)
+    if not ep or not owns_player(s, ep) then return end
+    local function run_cmd()
+      return run_spawned(s, function()
+        if not ep.is_current() then return false, "player_offline" end
+        if gm_fields then return submit_gm_payload(s, ep.account_id, gm_fields) end
+        return ep.account.when_ready(function()
+          if not ep.is_current() then return false, "player_offline" end
+          if not s.simulation then return false, "not_mounted" end
+          local paid = msg.type == Protocol.MESSAGE_TYPES.CHOOSE_REVIVE and msg.mode ~= Protocol.REVIVE_MODES.FREE
+          if msg.type == Protocol.MESSAGE_TYPES.PURCHASE_REQUEST or paid then
+            return s.purchase:request_purchase(ep.player, ep.account_id, msg)
+          end
+          return s.simulation:submit(ep.account_id, msg)
+        end)
+      end)
+    end
+    if ep.ready then
+      run_cmd()
+    else
+      s.deferred_tasks[#s.deferred_tasks + 1] = run_cmd
+    end
+  end
+  return track_connect(builder, member(services.Players, "PlayerAdded"), on_player_added)
+    and track_connect(builder, member(services.Players, "PlayerRemoving"), on_player_removing)
+    and track_connect(builder, command, function(p, payload) dispatch_command(p, payload, false) end)
+    and (gm == nil or track_connect(builder, gm, function(p, payload) dispatch_command(p, payload, true) end))
+    and track_connect(builder, member(services.CommodityService, "GoodsPurchaseCompleted"), function(gid, gnum, p)
+      local aid = active_session == s and resolve_account_id(p) or nil
+      if aid then run_spawned(s, function() return s.purchase:on_purchase_completed(aid, gid, gnum, p) end) end
+    end)
+    and track_connect(builder, member(services.RunService, "Heartbeat"), function(dt)
+      if active_session ~= s or not is_finite_number(dt) or dt <= 0 then return end
+      s.pending_delta_s = s.pending_delta_s + dt
+      if s.in_frame then return end
+      s.in_frame = true
+      for _ = 1, MAX_HEARTBEAT_DRAIN_ROUNDS do
+        if active_session ~= s or s.pending_delta_s <= 0 then break end
+        local delta = s.pending_delta_s
+        s.pending_delta_s = 0
+        local ok, err = pcall(advance_frame, s, delta)
+        if not ok then report_control_error(err) end
+      end
+      s.in_frame = false
+      flush_control(s)
+    end)
+end
+
+local function require_mount(s, condition, code)
+  if not condition or s.cancelled then
+    s.init_error = code
     error(code, 0)
   end
 end
 
-local function new_remote_event(session, builder, channel_name)
+local function new_remote_event(s, builder, channel_name)
   local ok, remote = pcall(member(RemoteEvent, "New"), channel_name)
-  if ok and remote ~= nil then
-    builder:on_cleanup(function()
-      pcall(call_method, remote, "Destroy")
-    end)
-  end
-  require_mount(session, ok and remote ~= nil, "remote_event_unavailable")
+  if ok and remote then builder:on_cleanup(function() pcall(call_method, remote, "Destroy") end) end
+  require_mount(s, ok and remote ~= nil, "remote_event_unavailable")
   return remote
 end
 
--- 兼容 GetPlayers 返回数组或字典：数组部分保持索引顺序，字典余项按键字符串排序避免无序 pairs 决定入场顺序。
----@param online_players any
----@return any[]
-local function collect_online_players(online_players)
-  local result = {}
-  if type(online_players) ~= "table" then
-    return result
+---@param s SnakeHostSession
+local function init_session(s, builder)
+  require_mount(s, check_members(game, "GetService()") and check_members(RemoteEvent, "New()"), "host_unavailable")
+  local services, stores = {}, {}
+  for _, spec in ipairs(SERVICE_SPECS) do
+    local ok, svc = pcall(call_method, game, "GetService", spec[1])
+    require_mount(s, ok and check_members(svc, spec[3]), spec[2])
+    services[spec[1]] = svc
   end
-  local array_count = #online_players
-  for i = 1, array_count do
-    if online_players[i] ~= nil then
-      result[#result + 1] = online_players[i]
-    end
+  s.task_service = services.Task
+  local command = member(new_remote_event(s, builder, Protocol.CHANNELS.COMMAND), "OnServerEvent")
+  require_mount(s, member(command, "Connect") ~= nil, "remote_event_unavailable")
+  for i, name in ipairs({ "snake_accounts", "snake_kills", "snake_revives" }) do
+    local method = i == 1 and "GetDataStore" or "GetOrderedDataStore"
+    local ok, store = pcall(call_method, services.DataStoreService, method, name, DEFAULT_STORE_SCOPE)
+    require_mount(s, ok and store ~= nil, "data_store_unavailable")
+    stores[i] = store
   end
-  local extra_entries = {}
-  for key, player in pairs(online_players) do
-    local in_array = type(key) == "number" and math.floor(key) == key and key >= 1 and key <= array_count
-    if player ~= nil and not in_array then
-      extra_entries[#extra_entries + 1] = { sort_key = tostring(key), player = player }
-    end
-  end
-  table.sort(extra_entries, function(left, right)
-    return left.sort_key < right.sort_key
-  end)
-  for i = 1, #extra_entries do
-    result[#result + 1] = extra_entries[i].player
-  end
-  return result
-end
-
----@param intent ServerJoinIntent
-local function join_player(session, intent)
-  local epoch, err = attach_player(session, intent)
-  if epoch == nil then
-    return err == "player_offline", err
-  end
-  if session.tree ~= nil and epoch.is_current() and epoch.account.needs_load() then
-    local _, load_err = epoch.account.reload()
-    if load_err == "host_task_failed" then
-      return false, load_err
-    end
-  end
-  return true
-end
-
-local function snapshot_and_broadcast(session)
-  local runtime = session.runtime
-  local order = session.player_order
-  if #order == 0 then
-    if next(session.pending_joins) ~= nil then
-      return true, nil
-    end
-    local wire, wire_err = runtime:snapshot_wire(nil)
-    if wire == nil then
-      return false, wire_err
-    end
-    return broadcast_wire_envelope(session, Protocol.CHANNELS.SNAPSHOT, wire)
-  end
-  local players = session.snapshot_players
-  local count = #order
-  for index = 1, count do
-    players[index] = session.players[order[index]]
-  end
-  local remote = session.outbound[Protocol.CHANNELS.SNAPSHOT]
-  for index = 1, count do
-    local epoch = players[index]
-    players[index] = nil
-    if epoch.is_current() then
-      local wire, wire_err = runtime:snapshot_wire(epoch.account_id)
-      if wire == nil then
-        return false, wire_err
-      end
-      local envelope, wrap_err = Protocol.wrap_wire(wire)
-      if envelope == nil then
-        return false, wrap_err
-      end
-      fire_remote(session, remote, "FireClient", epoch.player, envelope)
-    end
-  end
-  return true, nil
-end
-
-local function advance_frame(session, delta_seconds)
-  session.leaderboard_time_s = session.leaderboard_time_s + delta_seconds
-  local ok, err = pcall(session.purchase.advance, session.purchase, delta_seconds)
-  if not ok then
-    report_control_error(err)
-  end
-  if active_session == session then
-    session.runtime:advance(delta_seconds)
-  end
-  for _, board in ipairs(LEADERBOARD_BOARDS) do
-    if active_session ~= session then break end
-    enqueue_board_refresh(session, board, nil, false)
-  end
-end
-
-local function connect_session_signals(session, builder, added, removing, command, gm, completed, heartbeat)
-  local function on_player_added(player)
-    if not session_alive(session) or player == nil then
-      return
-    end
-    local account_id = resolve_account_id(player)
-    if account_id == nil or not session_alive(session) then
-      return
-    end
-    local previous = session.players[account_id]
-    local intent = declare_join(session, player, account_id, true)
-    if intent == nil then
-      return
-    end
-    session.attaching = session.attaching + 1
-    local initial_joins = session.initial_joins
-    if initial_joins ~= nil then
-      initial_joins[#initial_joins + 1] = intent
-    else
-      enqueue_control(session, function()
-        local ok, err = join_player(session, intent)
-        if not ok then
-          report_control_error(err)
-        end
-      end)
-    end
-    if previous ~= nil and previous.player ~= player then
-      cleanup_session_player(session, previous, true)
-    end
-    session.attaching = session.attaching - 1
-    flush_control(session)
-  end
-
-  local function on_player_removing(player)
-    if not session_alive(session) or player == nil then
-      return
-    end
-    session.offline_players[player] = true
-    for account_id, intent in pairs(session.pending_joins) do
-      if intent.player == player then
-        session.pending_joins[account_id] = nil
-      end
-    end
-    local epoch = session.player_objects[player]
-    if epoch ~= nil then
-      cleanup_session_player(session, epoch, true)
-    end
-    flush_control(session)
-  end
-
-  local function dispatch_command(player, payload, is_gm)
-    if active_session ~= session then
-      return
-    end
-    local decoded, message = pcall(Protocol.decode_payload, payload)
-    if not decoded or type(message) ~= "table" or message.channel ~= Protocol.CHANNELS.COMMAND
-      or (message.type == Protocol.MESSAGE_TYPES.GM_COMMAND) ~= is_gm then
-      return
-    end
-    local gm_fields = is_gm and extract_gm_fields(message) or nil
-    if is_gm and gm_fields == nil then
-      return
-    end
-    session.attaching = session.attaching + 1
-    local called, epoch = pcall(command_player, session, player)
-    session.attaching = session.attaching - 1
-    flush_control(session)
-    if not called or epoch == nil or not owns_player(session, epoch) then
-      return
-    end
-    local function apply_command()
-      if not epoch.is_current() then
-        return false, "player_offline"
-      end
-      if gm_fields ~= nil then
-        return submit_gm_payload(session, epoch.account_id, gm_fields)
-      end
-      return session.runtime:receive_command(epoch.account_id, message)
-    end
-    local function run_command()
-      return run_spawned(session, function()
-        if not epoch.is_current() then
-          return false, "player_offline"
-        end
-        if gm_fields ~= nil then
-          return apply_command()
-        end
-        return epoch.account.when_ready(apply_command)
-      end)
-    end
-    if not epoch.ready then
-      local tasks = session.deferred_tasks
-      tasks[#tasks + 1] = run_command
-    else
-      run_command()
-    end
-  end
-
-  return track_connect(builder, added, on_player_added)
-    and track_connect(builder, removing, on_player_removing)
-    and track_connect(builder, command, function(player, payload)
-      dispatch_command(player, payload, false)
-    end)
-    and (gm == nil or track_connect(builder, gm, function(player, payload)
-      dispatch_command(player, payload, true)
-    end))
-    and track_connect(builder, completed, function(goods_id, goods_num, player)
-      if active_session ~= session then
-        return
-      end
-      local account_id = resolve_account_id(player)
-      if account_id ~= nil then
-        run_spawned(session, function()
-          return session.purchase:on_purchase_completed(account_id, goods_id, goods_num, player)
-        end)
-      end
-    end)
-    and track_connect(builder, heartbeat, function(delta_seconds)
-      if active_session ~= session or not is_finite_number(delta_seconds) or delta_seconds <= 0 then
-        return
-      end
-      session.pending_delta_s = session.pending_delta_s + delta_seconds
-      if session.in_frame then
-        return
-      end
-      session.in_frame = true
-      local rounds = 0
-      while rounds < MAX_HEARTBEAT_DRAIN_ROUNDS and active_session == session and session.pending_delta_s > 0 do
-        local delta = session.pending_delta_s
-        session.pending_delta_s = 0
-        local ok, err = pcall(advance_frame, session, delta)
-        rounds = rounds + 1
-        if not ok then
-          report_control_error(err)
-        end
-      end
-      session.in_frame = false
-      flush_control(session)
-    end)
-end
-
-local function init_session(session, builder)
-  require_mount(session, type(member(game, "GetService")) == "function"
-    and type(member(RemoteEvent, "New")) == "function", "host_unavailable")
-  local heartbeat = member(get_game_service("RunService"), "Heartbeat")
-  require_mount(session, heartbeat ~= nil, "run_service_unavailable")
-  local players_service = get_game_service("Players")
-  local added = member(players_service, "PlayerAdded")
-  local removing = member(players_service, "PlayerRemoving")
-  require_mount(session, added ~= nil and removing ~= nil
-    and type(member(players_service, "GetPlayers")) == "function", "players_unavailable")
-  session.task_service = get_game_service("Task")
-  require_mount(session, type(member(session.task_service, "Spawn")) == "function", "task_service_unavailable")
-  local data_store_service = get_game_service("DataStoreService")
-  require_mount(session, member(data_store_service, "GetDataStore") ~= nil
-    and member(data_store_service, "GetOrderedDataStore") ~= nil, "data_store_unavailable")
-  local commodity_service = get_game_service("CommodityService")
-  local completed = member(commodity_service, "GoodsPurchaseCompleted")
-  require_mount(session, completed ~= nil and member(commodity_service, "GetGoodsInfo") ~= nil
-    and member(commodity_service, "ShowGoodsPurchasePanel") ~= nil, "commodity_service_unavailable")
-
-  local command_remote = new_remote_event(session, builder, Protocol.CHANNELS.COMMAND)
-  local command = member(command_remote, "OnServerEvent")
-  require_mount(session, member(command, "Connect") ~= nil, "remote_event_unavailable")
-
-  local account_ok, account_store = pcall(call_method, data_store_service, "GetDataStore",
-    ACCOUNT_STORE_NAME, DEFAULT_STORE_SCOPE)
-  require_mount(session, account_ok and account_store ~= nil, "data_store_unavailable")
-  local kills_ok, kills_store = pcall(call_method, data_store_service, "GetOrderedDataStore",
-    KILLS_BOARD_STORE_NAME, DEFAULT_STORE_SCOPE)
-  require_mount(session, kills_ok and kills_store ~= nil, "data_store_unavailable")
-  local revives_ok, revives_store = pcall(call_method, data_store_service, "GetOrderedDataStore",
-    REVIVES_BOARD_STORE_NAME, DEFAULT_STORE_SCOPE)
-  require_mount(session, revives_ok and revives_store ~= nil, "data_store_unavailable")
-
-  local runtime = builder:use(Runtime.new())
-  session.runtime = runtime
-  local function alive()
-    return session_alive(session)
-  end
-  local persistence = builder:use(Persistence.new({
-    account_store = build_account_port(account_store),
-    kills_store = build_ordered_port(kills_store),
-    revives_store = build_ordered_port(revives_store),
+  s.simulation, s.snapshot_encoder = Core.Simulation.new(), Protocol.SnapshotEncoder.new()
+  builder:on_cleanup(function() s.simulation, s.accumulator_s, s.snapshot_encoder = nil, 0, nil end)
+  local function alive() return session_alive(s) end
+  s.persistence = builder:use(Persistence.new({
     is_session_alive = alive,
+    account_store = {
+      get_async = function(k) return safe_call(stores[1], "GetAsync", k) end,
+      update_async = function(k, fn) return safe_call(stores[1], "UpdateAsync", k, fn) end,
+    },
+    kills_store = build_ordered_port(stores[2]), revives_store = build_ordered_port(stores[3]),
   }))
-  session.persistence = persistence
-  session.account_transactions = Transactions.Account.new({ persistence = persistence, arena = runtime })
-  session.transaction_ports = {
-    flush = function()
-      flush_control(session)
+  local function sim() return s.simulation end
+  ---@type SnakePurchaseArena
+  s.arena = {
+    validate_purchase = function(_, id, p) return sim() and sim():validate_purchase(id, p) or nil end,
+    apply_purchase = function(_, id, p, r) return sim() and sim():apply_purchase(id, p, r) or nil end,
+    validate_revive = function(_, id) return sim() and sim():validate_revive(id) or nil end,
+    apply_paid_revive = function(_, id, m, r) return sim() and sim():apply_paid_revive(id, m, r) or nil end,
+    sync_account_context = function(_, id, ctx)
+      if not s.simulation then return false, "not_mounted" end
+      return s.simulation:set_account_context(id, ctx)
     end,
-    defer = function(work)
-      local tasks = session.deferred_tasks
-      tasks[#tasks + 1] = work
-    end,
+  }
+  s.transaction_ports = {
+    flush = function() flush_control(s) end,
+    defer = function(work) s.deferred_tasks[#s.deferred_tasks + 1] = work end,
     spawn = function(work)
-      return run_spawned(session, function()
+      return run_spawned(s, function()
         local ok, err = work()
-        flush_control(session)
+        flush_control(s)
         return ok, err
       end)
     end,
-    resume_leaderboards = function(account_id)
-      session.leaderboard_transactions:resume_after_load(account_id)
-    end,
+    resume_leaderboards = function(aid) s.leaderboard_worker.resume_after_load(aid) end,
   }
-  local purchase = builder:use(Purchase.new({
-    persistence = persistence,
-    commerce = build_commerce_port(session, commodity_service),
-    show_time_s = PURCHASE_PANEL_SHOW_TIME_S,
-    arena = runtime,
-    is_session_alive = alive,
+  local commodity_svc = services.CommodityService
+  s.purchase = builder:use(Purchase.new({
+    persistence = s.persistence, arena = s.arena, show_time_s = PURCHASE_PANEL_SHOW_TIME_S, is_session_alive = alive,
+    commerce = {
+      get_goods_id = GoodsCatalog.get_raw_id,
+      get_goods_info = function(raw_id)
+        if not session_alive(s) then return nil, "not_mounted" end
+        local ok, info, err = safe_call(commodity_svc, "GetGoodsInfo", raw_id)
+        if not ok or type(info) ~= "table" then return nil, ok and "goods_not_found" or err end
+        local ct, c, p = Enums and Enums.CurrencyType or nil, nil, nil
+        for _, spec in ipairs(ct and CURRENCY_MAP or {}) do
+          local cid = ct[spec[1]]
+          local v = cid and (type(info.Price) == "table" and info.Price[cid]
+            or info.BuyCoinId == cid and info.BuyCoinNum)
+          if v then
+            c, p = spec[2], v
+            break
+          end
+        end
+        return { raw_id = info.RawId or raw_id, is_for_sale = info.IsForSale == true, currency = c, price = p }
+      end,
+      prompt_purchase = function(player, raw_id, show_s)
+        local ok, _, err = safe_call(commodity_svc, "ShowGoodsPurchasePanel", player, raw_id, show_s)
+        return ok, err
+      end,
+    },
     send_receipt = function(fields)
-      local receipt, err = Protocol.new_message(
-        fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
-        runtime:next_outbound_seq(), fields
-      )
-      if receipt == nil then
-        return false, err
-      end
-      return send_to_session_player(session, current_player(session, fields.account_id), receipt)
+      local mt = fields.mode ~= nil and Protocol.MESSAGE_TYPES.REVIVE_RESULT or Protocol.MESSAGE_TYPES.PURCHASE_RESULT
+      local ep = s.players[fields.account_id]
+      if not ep or not ep.ready then return false, "invalid_player" end
+      return send_new(s, mt, fields, ep.player)
     end,
-  }))
-  purchase:mount(builder)
-  session.purchase = purchase
-  runtime:set_unavailable_products(purchase:check_catalog())
-  for _, board in ipairs(LEADERBOARD_BOARDS) do
-    session.leaderboards[board] = { dirty = false, in_flight = false, refresh_after_s = 0,
-      last_version = 0, waiting = {}, forced_limits = {} }
+  })):mount(builder)
+  s.simulation:set_unavailable_products(s.purchase:check_catalog())
+  for _, b in ipairs(LEADERBOARD_BOARDS) do
+    s.leaderboards[b] = {
+      dirty = false, in_flight = false, refresh_after_s = 0, last_version = 0, waiting = {}, forced_limits = {},
+    }
   end
-
-  runtime:bind_transport({
-    broadcast = function(channel_name, wire)
-      return broadcast_wire_envelope(session, channel_name, wire)
-    end,
-    send_snapshot = function()
-      return snapshot_and_broadcast(session)
-    end,
-    recipient = function(account_id)
-      local epoch = session.players[account_id]
-      return epoch ~= nil and epoch.ready and epoch or nil
-    end,
-    deliver = function(epoch, message)
-      if not epoch.is_current() then
-        return false, "invalid_player"
-      end
-      return send_to_session_player(session, epoch.player, message)
-    end,
-  })
-  runtime:bind_purchase_handler(function(account_id, message)
-    local player = current_player(session, account_id)
-    if player == nil then
-      return false, "invalid_player"
-    end
-    return purchase:request_purchase(player, account_id, message)
-  end)
-  local leaderboard_transactions = Transactions.Leaderboard.new(builder, {
-    persistence = persistence,
-    run_nonce = tostring(math.random(1, 2147483647)),
-    ports = session.transaction_ports,
-    is_session_active = function()
-      return active_session == session
-    end,
-    player_epoch = function(account_id)
-      return session.players[account_id]
-    end,
-    account_guard = function(account_id)
-      local epoch = session.players[account_id]
-      if epoch ~= nil then
-        return epoch.is_current
-      end
-      local generation = session.account_generations[account_id]
-      return function()
-        return session.account_generations[account_id] == generation
-      end
+  s.leaderboard_worker = s.persistence:mount_leaderboard_worker(builder, {
+    run_nonce = tostring(math.random(1, 2147483647)), ports = s.transaction_ports,
+    is_session_active = function() return active_session == s end,
+    player_epoch = function(aid) return s.players[aid] end,
+    account_guard = function(aid)
+      local ep, gen = s.players[aid], s.account_generations[aid]
+      return ep and ep.is_current or function() return s.account_generations[aid] == gen end
     end,
     on_boards_changed = function(boards)
-      if active_session ~= session then return end
-      for _, board in ipairs(boards) do session.leaderboards[board].dirty = true end
-      for _, board in ipairs(boards) do enqueue_board_refresh(session, board, nil, true) end
+      if active_session ~= s then return end
+      for _, b in ipairs(boards) do s.leaderboards[b].dirty = true end
+      for _, b in ipairs(boards) do enqueue_board_refresh(s, b, nil, true) end
     end,
-    on_player_spawn = function(epoch)
-      for _, board in ipairs(LEADERBOARD_BOARDS) do send_spawn_leaderboard(session, board, epoch) end
+    on_player_spawn = function(ep)
+      local remote = s.outbound[Protocol.CHANNELS.LEADERBOARD]
+      for _, b in ipairs(LEADERBOARD_BOARDS) do
+        if not ep.is_current() then return end
+        local st = s.leaderboards[b]
+        local env = st.cache and s.leaderboard_time_s < st.cache.expires_s and leaderboard_payload(s, st.cache) or nil
+        if not ep.is_current() then return end
+        if not env or not fire_remote(s, remote, "FireClient", ep.player, env) then
+          if not ep.is_current() then return end
+          st.waiting[ep.account_id] = ep
+          enqueue_board_refresh(s, b, nil, true)
+        end
+      end
     end,
   })
-  session.leaderboard_transactions = leaderboard_transactions
-  runtime:bind_event_observer(function(events)
-    leaderboard_transactions:observe(events)
+  for _, ch in ipairs(SERVER_TO_CLIENT_CHANNELS) do
+    local remote = new_remote_event(s, builder, ch)
+    require_mount(s, check_members(remote, "FireClient() FireAllClients()"), "remote_event_unavailable")
+    s.outbound[ch] = remote
+  end
+  -- 开发期 GM 构建开关：生产构建恒为关闭，既不注册 GM 传输通道也不接受 GM 自定义事件。
+  local gm = Kernel.DevConfig.GM_ENABLED == true
+    and member(new_remote_event(s, builder, Kernel.DevConfig.GM_CHANNEL), "OnServerEvent") or nil
+  if Kernel.DevConfig.GM_ENABLED == true then require_mount(s, gm ~= nil, "remote_event_unavailable") end
+  s.ports = builder:ports()
+  require_mount(s, connect_session_signals(s, builder, services, command, gm), "host_connect_failed")
+  s.player_dock = builder:call(Spoke.Dock.new("OnlinePlayers"))
+  local players_ok, raw_players = pcall(call_method, services.Players, "GetPlayers")
+  require_mount(s, players_ok, "get_players_failed")
+  -- 兼容 GetPlayers 返回数组或字典：数组部分保持索引顺序，字典余项按键字符串排序避免无序 pairs。
+  local collected, initial_players = pcall(function()
+    local res, keys, n = {}, {}, type(raw_players) == "table" and #raw_players or 0
+    for i = 1, n do if raw_players[i] ~= nil then res[#res + 1] = raw_players[i] end end
+    for k, p in pairs(type(raw_players) == "table" and raw_players or {}) do
+      local ik = type(k) == "number" and math.tointeger(k) or nil
+      if p ~= nil and not (ik and ik >= 1 and ik <= n) then keys[#keys + 1] = k end
+    end
+    table.sort(keys, function(l, r) return tostring(l) < tostring(r) end)
+    for _, k in ipairs(keys) do res[#res + 1] = raw_players[k] end
+    return res
   end)
-
-  for _, channel in ipairs(SERVER_TO_CLIENT_CHANNELS) do
-    local remote = new_remote_event(session, builder, channel)
-    require_mount(session, type(member(remote, "FireClient")) == "function"
-      and type(member(remote, "FireAllClients")) == "function", "remote_event_unavailable")
-    session.outbound[channel] = remote
-  end
-  local gm
-  if dev_gm_enabled() then
-    local remote = new_remote_event(session, builder, DEV_GM_CHANNEL)
-    gm = member(remote, "OnServerEvent")
-    require_mount(session, gm ~= nil, "remote_event_unavailable")
-  end
-
-  session.ports = builder:ports()
-  require_mount(session, connect_session_signals(session, builder, added, removing, command, gm, completed, heartbeat),
-    "host_connect_failed")
-  session.player_dock = builder:call(Spoke.Dock.new("OnlinePlayers"))
-  local players_ok, online_players = pcall(call_method, players_service, "GetPlayers")
-  require_mount(session, players_ok, "get_players_failed")
-  local collected, initial_players = pcall(collect_online_players, online_players)
-  require_mount(session, collected, "get_players_failed")
-  ---@cast initial_players any[]
-  session.init_error = "initial_player_join_failed"
+  require_mount(s, collected, "get_players_failed")
+  ---@cast initial_players table[]
+  s.init_error = "initial_player_join_failed"
+  local function must_join(intent) require_mount(s, join_player(s, intent), "initial_player_join_failed") end
   for _, player in ipairs(initial_players) do
-    local account_id = resolve_account_id(player)
-    if account_id ~= nil and not session.offline_players[player] and session.player_objects[player] == nil then
-      local intent = session.pending_joins[account_id]
-      if intent == nil then
-        intent = declare_join(session, player, account_id, true)
-      end
-      if intent ~= nil and intent.player == player then
-        require_mount(session, join_player(session, intent), "initial_player_join_failed")
-      end
+    local aid = resolve_account_id(player)
+    if aid and not s.offline_players[player] and not s.player_objects[player] then
+      local intent = s.pending_joins[aid] or declare_join(s, player, aid, true)
+      if intent and intent.player == player then must_join(intent) end
     end
   end
-  local initial_joins = assert(session.initial_joins)
-  local index = 1
-  while index <= #initial_joins do
-    require_mount(session, join_player(session, initial_joins[index]), "initial_player_join_failed")
-    index = index + 1
+  local initial_joins, idx = assert(s.initial_joins), 1
+  while idx <= #initial_joins do
+    must_join(initial_joins[idx])
+    idx = idx + 1
   end
-  session.initial_joins = nil
-  session.init_error = nil
-  return function()
-    session.control_ready = true
-  end
+  s.initial_joins, s.init_error = nil, nil
+  return function() s.control_ready = true end
 end
 
 local SessionRoot = Spoke.Epoch.extend("ServerSessionRoot", {
   auto_arm_tick_after_init = false,
-  init = function(root, builder)
-    return init_session(root.session, builder)
-  end,
+  init = function(root, builder) return init_session(root.session, builder) end,
 })
 
 ---@return boolean, string?
 function Host.mount()
-  if active_session then
-    return true
-  end
-  if mounting_session then
-    return false, "host_unavailable"
-  end
+  if active_session then return true end
+  if mounting_session then return false, "host_unavailable" end
   local root = SessionRoot.new()
-  local session = {
-    players = {},
-    player_objects = {},
-    offline_players = setmetatable({}, { __mode = "k" }),
-    player_order = {},
-    snapshot_players = {},
-    leaderboards = {},
-    outbound = {},
-    control_queue = {},
-    deferred_tasks = {},
-    account_generations = {},
-    pending_joins = {},
-    initial_joins = {},
-    attaching = 0,
-    pending_delta_s = 0,
-    gm_seq = 0,
-    leaderboard_time_s = 0,
+  local s = {
+    accumulator_s = 0, outbound_seq = 0, attaching = 0, pending_delta_s = 0, gm_seq = 0, leaderboard_time_s = 0,
+    players = {}, player_objects = {}, offline_players = setmetatable({}, { __mode = "k" }), player_order = {},
+    snapshot_players = {}, leaderboards = {}, outbound = {}, control_queue = {}, deferred_tasks = {},
+    account_generations = {}, pending_joins = {}, initial_joins = {},
   }
-  ---@cast session ServerHostSession
-  root.session = session
-  mounting_session = session
+  ---@cast s SnakeHostSession
+  root.session, mounting_session = s, s
   local tree, fault = Spoke.SpokeTree.spawn_manual(root, nil, { rollback_on_error = true })
-  session.tree = tree
-  if fault == nil and tree.fault == nil and not session.cancelled then
-    local initial_epochs = {}
-    for _, account_id in ipairs(session.player_order) do
-      initial_epochs[#initial_epochs + 1] = session.players[account_id]
-    end
-    for _, epoch in ipairs(initial_epochs) do
-      if epoch.is_current() and epoch.account.needs_load() then
-        local _, err = epoch.account.reload()
-        if err == "host_task_failed" then
-          session.init_error = "initial_player_join_failed"
-          break
-        end
+  s.tree = tree
+  if not fault and not tree.fault and not s.cancelled then
+    for _, aid in ipairs({ table.unpack(s.player_order) }) do
+      if not ensure_account_loaded(s.players[aid]) then
+        s.init_error = "initial_player_join_failed"
+        break
       end
     end
   end
   mounting_session = nil
-  if fault ~= nil or tree.fault ~= nil or session.cancelled or session.init_error ~= nil then
+  if fault or tree.fault or s.cancelled or s.init_error then
     tree:dispose()
-    return false, session.init_error or "host_unavailable"
+    return false, s.init_error or "host_unavailable"
   end
-  active_session = session
-  if #session.control_queue > 0 then
-    session.ports:request_tick()
-  end
-  flush_control(session)
+  active_session = s
+  if #s.control_queue > 0 then s.ports:request_tick() end
+  flush_control(s)
   return true
 end
 
 ---@return boolean
 function Host.dispose()
-  local session = active_session
+  local s = active_session
   active_session = nil
-  if session ~= nil and session.tree ~= nil then
-    session.tree:dispose()
-  elseif mounting_session ~= nil then
+  if s and s.tree then
+    s.tree:dispose()
+  elseif mounting_session then
     mounting_session.cancelled = true
   end
   return true
 end
 
----@param player any
 ---@return boolean, string?
 function Host.load_account(player)
-  local session = active_session
-  if session == nil then
-    return false, "not_mounted"
-  end
-  session.attaching = session.attaching + 1
-  local called, epoch, err = pcall(command_player, session, player)
-  session.attaching = session.attaching - 1
-  flush_control(session)
-  if not called then
-    return false, "player_connect_failed"
-  end
-  if epoch == nil then
-    return false, err
-  end
-  if not epoch.is_current() then
-    return false, "player_offline"
-  end
-  return epoch.account.reload()
+  if not active_session then return false, "not_mounted" end
+  local ep, err = command_player(active_session, player)
+  if not ep then return false, err end
+  if not ep.is_current() then return false, "player_offline" end
+  return ep.account.reload()
 end
 
----@param account_id string
 ---@return boolean, string?
 function Host.retry_pending_purchase(account_id)
-  local session = active_session
-  if session == nil or session.purchase == nil then
-    return false, "not_mounted"
-  end
-  return run_spawned(session, function()
-    return session.purchase:retry_pending(account_id)
-  end)
+  if not active_session or not active_session.purchase then return false, "not_mounted" end
+  return run_spawned(active_session, function() return active_session.purchase:retry_pending(account_id) end)
 end
 
 ---@return boolean, string?
 function Host.retry_pending_leaderboards()
-  local session = active_session
-  if session == nil then
-    return false, "not_mounted"
-  end
-  return session.leaderboard_transactions:retry_pending()
+  if not active_session then return false, "not_mounted" end
+  return active_session.leaderboard_worker.retry_pending()
 end
 
----@param board string
----@param limit integer?
 ---@return boolean, table?, string?
 function Host.refresh_leaderboard(board, limit)
-  local session = active_session
-  if session == nil then return false, nil, "not_mounted" end
-  local state = session.leaderboards[board]
-  if state == nil then return false, nil, "unknown_leaderboard" end
+  local s = active_session
+  if not s then return false, nil, "not_mounted" end
+  if not s.leaderboards[board] then return false, nil, "unknown_leaderboard" end
   if limit ~= nil and (math.type(limit) ~= "integer" or limit < 1) then
     return false, nil, "invalid_leaderboard_limit"
   end
-  if limit == nil or limit >= MAX_LEADERBOARD_ENTRIES then limit = FULL_LEADERBOARD end
-  return enqueue_board_refresh(session, board, limit, false)
+  local max_e = Protocol.LIMITS.MAX_LEADERBOARD_ENTRIES
+  return enqueue_board_refresh(s, board, (limit == nil or limit >= max_e) and FULL_LEADERBOARD or limit, false)
 end
 
----@param account_id string
 ---@return string
 function Host.get_account_status(account_id)
-  local session = active_session
-  if session == nil then
-    return Persistence.STATUS.UNLOADED
-  end
-  return session.persistence:get_status(account_id)
+  return active_session and active_session.persistence:get_status(account_id) or Persistence.STATUS.UNLOADED
 end
 
 ---@return { persistence: table[], purchase: table[] }
 function Host.get_account_errors()
-  local session = active_session
-  if session == nil then
-    return { persistence = {}, purchase = {} }
-  end
-  return {
-    persistence = session.persistence:get_errors(),
-    purchase = session.purchase ~= nil and session.purchase:get_errors() or {},
-  }
+  local s = active_session
+  if not s then return { persistence = {}, purchase = {} } end
+  return { persistence = s.persistence:get_errors(), purchase = s.purchase and s.purchase:get_errors() or {} }
 end
 
----@param message table
 ---@return boolean, string?
-function Host.broadcast(message)
-  local session = active_session
-  if session == nil then
-    return false, "not_mounted"
-  end
-  local remote, envelope, err = encode_and_resolve(session, message)
-  if remote == nil then
-    return false, err
-  end
-  local ok, send_err = fire_remote(session, remote, "FireAllClients", envelope)
-  if not ok then
-    return false, send_err
-  end
-  return true
-end
+function Host.broadcast(message) return send_msg(active_session, message, nil, true) end
 
----@param player any
----@param message table
 ---@return boolean, string?
-function Host.send_to(player, message)
-  local session = active_session
-  if session == nil then
-    return false, "not_mounted"
-  end
-  return send_to_session_player(session, player, message)
-end
+function Host.send_to(player, message) return send_msg(active_session, message, player, false) end
 
 return Host

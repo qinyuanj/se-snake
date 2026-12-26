@@ -17,7 +17,7 @@ status: accepted
 
 ## 多画幅布局：单一真源与双轴缩放
 
-- **`client/arena_panels/ui_layout.lua` 是全部客户端几何的唯一真源**：任何面板都不得自行推导游标、卡高或按钮间距。
+- **`client/arena_panels/ui_layout.lua` 是全部客户端几何的唯一真源**（Batch 3 已将原 `layout_util.lua` 并入 `ui_layout.lua` 经 `Layout.Util` / `api.LayoutUtil` 导出）：任何面板都不得自行推导游标、卡高或按钮间距。
 - **双轴缩放**：缩放系数取 `min(屏高/1080, 屏宽/1728)` 并钳制在 `[0.55, 1.35]`；战斗区控件（摇杆、技能键、榜单开关）额外按 `min(屏高/1080, 屏宽/1920, 1)` 缩放，保证在 21:9 与超宽屏上不被横向拉伸。
 - **安全区**：界面必须避让屏幕顶部左右两处 CoreGui 原生控件包络与底部边距；模态区统一使用 `modal_top` 与 `modal_avail_height` 作为可用安全带。
 - **GM 抽屉锚点**：锚在左侧 HUD 统计卡右侧、与 HUD 同顶对齐；竖屏下钳制宽度并避让右侧榜单/技能卡与左下摇杆独占热区。
@@ -32,7 +32,7 @@ status: accepted
 - **统一 `Anchor = (0, 0)`**：所有 UI 节点显式锚定左下角，避免引擎按默认中心锚点二次偏移。
 - **父子容器是真容器**：面板的底板、卡片是真实的 `EUIImage` 父节点，子节点的坐标相对该父容器左下角原点换算；节点句柄在 `Init` 阶段一次性创建并缓存，运行期只做原地重排。
 - **原地重排生命周期**：宿主读取 `EuiManager:GetDeviceResolution()`，面板在 `Relayout(sw, sh)` 中原地更新 `Position`/`Size`/`FontSize`，重排路径零 `CreateUnit`、零 `FindFirstChild` 查找、零声明式适配字段。
-- **隐藏不等于销毁**：无头顶技能时右上技能卡整卡隐藏、右下技能键置灰禁用，节点本身仍保留在树上，不在运行期增删节点。右下技能键文案对齐 `ui-design-mock.html`：持有时显示两行“释放 / 技能名”，HUD 与技能键共用 `HudConfig.SKILL_NAMES`。未持有时显示“无技能”。技能键首次挂载或持有技能变化时投影标签。
+- **隐藏不等于销毁**：无头顶技能时右上技能卡整卡隐藏、右下技能键置灰禁用，节点本身仍保留在树上，不在运行期增删节点。右下技能键文案对齐 `ui-design-mock.html`：持有时显示两行“释放 / 技能名”，HUD、GM 与技能键共用 `panel_base.lua` 的技能单一真源（原 `HudConfig.SKILL_NAMES` 已收敛至 `panel_base.lua` 并经 `client/arena_panels/api.lua` 的 `skill_name` 导出）。未持有时显示“无技能”。技能键首次挂载或持有技能变化时投影标签。
 
 - **公开面板构造**：`Bootstrap.create_hud(parent)` 和 `Bootstrap.create_color_panel(parent)` 无需先调用 `Bootstrap.init()`。省略 `parent` 时使用本地 EUI 根。构造返回时初始几何已写入节点，显式 `Update`、`set_visible` 和 `Relayout` 在调用内完成投影。会话内创建的实例随会话释放，旧句柄不再写入节点。如果构造期间会话被释放，返回 `nil, "panel_disposed"`。
 - **独立面板生命周期**：`UiKit` 的 HUD 和选色面板在 `new`、`Init` 后可直接同步重排和更新。独立面板自行驱动 Manual 树。`dispose()` 停止投影并释放自持树，外部挂接的树仍由调用方管理。`Bootstrap` 构造时重试一次失败的初始写入。如果重试仍失败，释放已创建的节点并返回 `nil, err`。
@@ -97,5 +97,5 @@ status: accepted
 
 - **早期怀疑已被证伪**：2026-12-21 曾根据「开 GM 抽屉截屏卡死、只开复活面板截屏未卡死」怀疑 GM 抽屉节点组合导致截屏重排不收敛。issue #44 后续取证否定了该归因：未开 GM、未截屏的纯选色入场路径同样复现 `ModMgr_ApplyCallback` 耗时雪崩，仅加适配层幂等缓存（pid `4092`）也未能阻止卡死。
 - **已证实根因与修复**：玩家阵亡进入复活等待后本地蛇被移除，旧快照逻辑随之关闭 50 m 裁剪并下发全量快照，客户端 RenderUnit 持续增长直至编辑器主线程雪崩（详见 [ADR-0002](0002-snapshot-cadence-and-clipping.md) 与 PR #46）。修复改为复活等待期间按死亡坐标继续裁剪，实机连续运行 180 秒 `ModMgr` 最高 203 ms，`log trace` 为 `errors=0, warnings=0`，issue #44 已关闭。
-- **适配层幂等缓存保留**：缓存虽然不是 #44 卡死的根因修复，但作为降低引擎属性穿透与 `Color.New` 调用的措施保留在 `client/gate/bootstrap.lua`；属性值未变化时不得重复写引擎 setter 或构造 `Color`，值变化时必须写入，由 `tests/unit/snake/real_engine_adapter_test.lua` 的可证伪回归覆盖。
+- **适配层幂等缓存保留**：缓存虽然不是 #44 卡死的根因修复，但作为降低引擎属性穿透与 `Color.New` 调用的措施保留在 `client/gate/bootstrap.lua`（Batch 3 收敛至统一 `UiNode` 适配器的位置与 4 标量按钮色缓存）；属性值未变化时不得重复写引擎 setter 或构造 `Color`，值变化时必须写入，由 `tests/unit/snake/real_engine_adapter_test.lua` 的可证伪回归覆盖。
 - **剩余实机取证边界**：#44 关闭不等于 #45 的实机验收全部完成。GM 抽屉展开态截图与点击联动、排行榜独立轮、复活等待与复活商城独立轮、多画幅实机几何取证仍由 issue #45 跟踪，未完成前不得宣称验收通过。
