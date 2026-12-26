@@ -216,6 +216,10 @@ end
 
 local function call_cli(deps, exe, tail)
   local argv = { exe }
+  if deps.editor_instance ~= nil and deps.editor_instance ~= "" then
+    argv[#argv + 1] = "--editor-instance"
+    argv[#argv + 1] = tostring(deps.editor_instance)
+  end
   for _, value in ipairs(tail) do argv[#argv + 1] = value end
   local code, stdout, stderr = deps.capture_split({ argv = argv })
   return code, stdout or "", stderr or ""
@@ -910,6 +914,19 @@ local function stop_play(deps, exe, timeout_seconds)
   return true
 end
 
+function M.create_perf_host()
+  return {
+    query_status = query_status, wait_until_playing = wait_until_playing, wait_until_mounted = wait_until_mounted,
+    exec_platform = exec_platform, exec_client = exec_client, check_logs = check_logs, check_build_mode = check_build_mode,
+    read_trace = read_trace, query_log_markers = query_log_markers, capture_screenshot = capture_screenshot,
+    sample_tick = sample_tick,
+    stop_play = stop_play, wait_until_idle = wait_until_idle, is_outcome_unknown = is_outcome_unknown,
+    run_playtest_script = run_playtest_script,
+    call_cli = call_cli, decode_json = decode_json, resolution_code = probes.RESOLUTION_CODE,
+    log_poll_interval_ms = M.LOG_POLL_INTERVAL_MS,
+  }
+end
+
 function M.run(deps, opts, env)
   opts = opts or {}
   local timeout_seconds = tonumber(opts.timeout) or 120
@@ -997,15 +1014,7 @@ function M.run(deps, opts, env)
   local session_id = nil
 
   local function build_host()
-    return {
-      query_status = query_status, wait_until_playing = wait_until_playing, wait_until_mounted = wait_until_mounted,
-      exec_platform = exec_platform, exec_client = exec_client, check_logs = check_logs, check_build_mode = check_build_mode,
-      read_trace = read_trace, query_log_markers = query_log_markers, capture_screenshot = capture_screenshot,
-      stop_play = stop_play, wait_until_idle = wait_until_idle, is_outcome_unknown = is_outcome_unknown,
-      run_playtest_script = run_playtest_script,
-      call_cli = call_cli, decode_json = decode_json, resolution_code = probes.RESOLUTION_CODE,
-      log_poll_interval_ms = M.LOG_POLL_INTERVAL_MS,
-    }
+    return M.create_perf_host()
   end
   local function execute()
     if opts.tier == "pointer" then

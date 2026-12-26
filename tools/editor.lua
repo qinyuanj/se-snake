@@ -17,6 +17,7 @@ function M.usage()
     "  code-push         对宿主工作区执行安全的 code push --json（不带 --delete，删除走 deploy）",
     "  --workspace <路径> 指定宿主 LuaSource 工程绝对路径（优先于 EGGY_WORKSPACE 与 .eggy-workspace）",
     "  --map <id|目录>   指定地图；省略时取 map_ledger 中最近更新的 SE 地图",
+    "  --editor-instance <id> 指定目标编辑器实例（地图名、pid 或 HTTP 端口）；多实例并存时必填",
     "  --wait <秒>       open 等待就绪的秒数，默认 120",
     "示例: lua tools/cli.lua editor open --map 6aab8e60ee615830184f4963",
     "      lua tools/cli.lua editor code-diff",
@@ -63,12 +64,33 @@ local function editor_cli()
   return seam.editor_cli()
 end
 
-function M.status()
+local function describe_cli_error(parsed)
+  local e = parsed.error
+  if type(e) ~= "table" then return "editor-cli 返回失败" end
+  local parts = {}
+  if e.code ~= nil then parts[#parts + 1] = tostring(e.code) end
+  if e.message ~= nil then parts[#parts + 1] = tostring(e.message) end
+  local text = table.concat(parts, "：")
+  if text == "" then text = "editor-cli 返回失败" end
+  if e.hint ~= nil and e.hint ~= "" then text = text .. "（" .. tostring(e.hint) .. "）" end
+  return text
+end
+
+function M.status(instance)
   local exe, err = editor_cli()
   if not exe then return nil, err end
-  local _, out = seam.capture({ argv = { exe, "--json", "status" } })
+  local argv = { exe, "--json" }
+  if instance ~= nil and instance ~= "" then
+    argv[#argv + 1] = "--editor-instance"
+    argv[#argv + 1] = tostring(instance)
+  end
+  argv[#argv + 1] = "status"
+  local _, out = seam.capture({ argv = argv })
   local parsed, json_err = M.parse_json(out)
   if not parsed then return nil, json_err end
+  if parsed.ok == false and parsed.error ~= nil then
+    return nil, describe_cli_error(parsed)
+  end
   return parsed
 end
 
@@ -88,10 +110,14 @@ local function is_open(s)
     and s.map_name ~= nil and s.map_name ~= ""
 end
 
-function M.open(target, wait)
+function M.open(target, wait, instance)
   local exe, err = editor_cli()
   if not exe then io.stderr:write("editor: " .. err .. "\n"); return 1 end
-  local current = M.status()
+  local current, current_err = M.status(instance)
+  if not current then
+    io.stderr:write("editor: 无法确认编辑器状态：" .. tostring(current_err) .. "\n")
+    return 1
+  end
   if is_open(current) then
     print("无需启动，" .. M.summary(current))
     return 0
@@ -117,7 +143,11 @@ function M.open(target, wait)
       .. tostring(result.error.message) .. "\n")
     return 1
   end
-  local after = M.status()
+  local after, after_err = M.status(instance)
+  if not after then
+    io.stderr:write("editor: 启动后无法确认编辑器状态：" .. tostring(after_err) .. "\n")
+    return 1
+  end
   print(M.summary(after))
   if is_open(after) then return 0 end
   io.stderr:write("editor: start 已提交但地图未就绪；用 editor status 查看后重试 open。\n")
@@ -186,7 +216,7 @@ function M.code_push(opts) return run_code_command("push", opts) end
 
 function M.main(args, env)
   args = args or {}
-  local action, target, wait, ws_override = "open", nil, 120, nil
+  local action, target, wait, ws_override, instance = "open", nil, 120, nil, nil
   local i = 1
   while i <= #args do
     local a = args[i]
@@ -202,6 +232,10 @@ function M.main(args, env)
       i = i + 1
       if i > #args then io.stderr:write(M.usage()); return 2 end
       target = args[i]
+    elseif a == "--editor-instance" then
+      i = i + 1
+      if i > #args or args[i] == "" then io.stderr:write(M.usage()); return 2 end
+      instance = args[i]
     elseif a == "--wait" then
       i = i + 1
       if i > #args then io.stderr:write(M.usage()); return 2 end
@@ -215,7 +249,7 @@ function M.main(args, env)
     i = i + 1
   end
   if action == "status" then
-    local s, err = M.status()
+    local s, err = M.status(instance)
     if not s then io.stderr:write("editor: " .. err .. "\n"); return 1 end
     print(M.summary(s))
     return is_open(s) and 0 or 1
@@ -226,7 +260,7 @@ function M.main(args, env)
   elseif action == "code-push" then
     return M.code_push({ workspace = ws_override, repo_root = env and env.repo_root })
   end
-  return M.open(target, wait)
+  return M.open(target, wait, instance)
 end
 
 return M
