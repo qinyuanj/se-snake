@@ -2,6 +2,7 @@
 local Kernel = require("common.arena_rules.api")
 
 local TICK_RATE = Kernel.Config.TICK_RATE
+local BASE_DIAMETER_M = Kernel.Config.SNAKE.BASE_DIAMETER_M
 local VisualConfig = {}
 
 VisualConfig.PALETTE = {
@@ -217,24 +218,24 @@ VisualConfig.APPEARANCE = {
   },
   Food1 = {
     shape = "sphere",
-    diameter_m = 0.7,
-    center_height_m = 0.35,
+    diameter_m = BASE_DIAMETER_M,
+    center_height_m = BASE_DIAMETER_M / 2,
     ground_m = 0,
     color = { r = 240, g = 96, b = 96 },
     alpha = 1,
   },
   Food3 = {
     shape = "sphere",
-    diameter_m = 1.2,
-    center_height_m = 0.6,
+    diameter_m = BASE_DIAMETER_M,
+    center_height_m = BASE_DIAMETER_M / 2,
     ground_m = 0,
     color = { r = 250, g = 170, b = 80 },
     alpha = 1,
   },
   Food5 = {
     shape = "sphere",
-    diameter_m = 1.8,
-    center_height_m = 0.9,
+    diameter_m = BASE_DIAMETER_M,
+    center_height_m = BASE_DIAMETER_M / 2,
     ground_m = 0,
     color = { r = 180, g = 130, b = 70 },
     alpha = 1,
@@ -242,8 +243,8 @@ VisualConfig.APPEARANCE = {
   },
   Food10 = {
     shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
+    diameter_m = BASE_DIAMETER_M,
+    center_height_m = BASE_DIAMETER_M / 2,
     ground_m = 0,
     color = { r = 255, g = 215, b = 90 },
     alpha = 1,
