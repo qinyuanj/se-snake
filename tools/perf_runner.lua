@@ -1,8 +1,7 @@
 local dkjson = require("dkjson")
-local editor_cli = require("tools.editor_cli")
+local editor = require("tools.editor")
 local seam = require("tools.seam")
-local playtest_runner = require("tools.playtest_runner")
-local playtest_matrix = require("tools.playtest_matrix")
+local smoke = require("tools.smoke")
 local perf_probes = require("tools.perf_probes")
 local perf_report = require("tools.perf_report")
 
@@ -17,7 +16,7 @@ end
 local function make_deps(overrides, env)
   overrides = overrides or {}
   local deps = {
-    locate = overrides.locate or function() return editor_cli.locate() end,
+    locate = overrides.locate or function() return editor.locate() end,
     sleep = overrides.sleep or function(ms) seam.sleep(ms) end,
     log = overrides.log or function(message) print("perf: " .. message) end,
     now = overrides.now or function() return os.date("!%Y%m%d-%H%M%S") end,
@@ -133,7 +132,7 @@ local function exec_script(deps, host, exe, dir, platform, name, code, report)
 end
 
 local function start_play(deps, host, exe, opts, report)
-  local timeout = math.max(playtest_runner.PLAY_COMMAND_TIMEOUT_MIN_S, math.ceil(opts.timeout))
+  local timeout = math.max(smoke.PLAY_COMMAND_TIMEOUT_MIN_S, math.ceil(opts.timeout))
   local code, stdout, stderr = host.call_cli(deps, exe,
     { "play", "start", "--json", "--timeout", tostring(timeout) })
   if code ~= 0 and not host.is_outcome_unknown(stdout) then
@@ -151,7 +150,7 @@ local function start_play(deps, host, exe, opts, report)
 end
 
 local function check_viewport(deps, host, exe, opts, report, dir)
-  local parsed, parse_err = playtest_matrix.parse_viewports({ opts.viewport })
+  local parsed, parse_err = smoke.parse_viewports({ opts.viewport })
   if not parsed then
     add_failure(deps, report, parse_err)
     return false
@@ -280,7 +279,7 @@ end
 function M.run_sample(overrides, opts, env)
   local deps = make_deps(overrides, env)
   deps.editor_instance = opts.editor_instance
-  local host = deps.host or playtest_runner.create_perf_host()
+  local host = deps.host or smoke.create_perf_host()
   local dir = evidence_dir(deps, opts, "perf-")
   local human_target, npc_target = expected_scenario(opts)
   local report = {
@@ -384,7 +383,7 @@ function M.run_sample(overrides, opts, env)
     local first_tick, first_err = host.sample_tick(deps, exe)
     report.runtime.tick_before = first_tick
     if not first_tick then add_failure(deps, report, "首次 latest_tick 读取失败：" .. tostring(first_err)) end
-    deps.sleep(playtest_runner.TICK_INTERVAL_MS)
+    deps.sleep(smoke.TICK_INTERVAL_MS)
     local second_tick, second_err = host.sample_tick(deps, exe)
     report.runtime.tick_after = second_tick
     if not second_tick then

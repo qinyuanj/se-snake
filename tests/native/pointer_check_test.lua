@@ -307,7 +307,7 @@ describe("真实桌面指针抽检编排", function()
   end)
 
   it("C1：POINTER_STATE_CODE 暴露倒计时剩余 tick 且不再依赖免费复活按钮", function()
-    local path = lfs.currentdir() .. "/tools/playtest_probes.lua"
+    local path = lfs.currentdir() .. "/tools/playtest_pointer.lua"
     local f = assert(io.open(path, "rb"))
     local body = f:read("a")
     f:close()

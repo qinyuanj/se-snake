@@ -1,89 +1,95 @@
--- 可编排的随机源替身：记录调用参数，供自然刷新池测试隔离真实随机序列。
+-- 可编排随机源替身：支持定序记录、绝对值脚本与队列脚本三种模式（零业务依赖）。
 local FakeRng = {}
 FakeRng.__index = FakeRng
 
----@param options { int_values: integer[]?, int_default: integer?, unit_values: number[]?, unit_default: number? }?
----@return table
-function FakeRng.new(options)
-  options = options or {}
+local function check_range(value, lo, hi, label)
+  if value < lo or value > hi then error(label .. tostring(value), 3) end
+end
+
+function FakeRng.new(opts)
+  opts = opts or {}
+  local ud = opts.unit_default
+  if ud == nil then ud = 0.5 end
   return setmetatable({
-    _int_values = options.int_values or {},
-    _int_default = options.int_default,
-    _int_index = 0,
-    _unit_values = options.unit_values or {},
-    _unit_default = options.unit_default or 0.5,
-    _unit_index = 0,
-    int_calls = {},
-    float_calls = {},
+    _int_values = opts.int_values or {}, _int_default = opts.int_default, _int_index = 0,
+    _unit_values = opts.unit_values or {}, _unit_default = ud, _unit_index = 0, int_calls = {}, float_calls = {},
   }, FakeRng)
 end
 
----@param min_value integer
----@param max_value integer
----@return integer
 function FakeRng:range_int(min_value, max_value)
   self._int_index = self._int_index + 1
   local value = self._int_values[self._int_index]
-  if value == nil then
-    value = self._int_default
-  end
-  if value == nil then
-    error("FakeRng 缺少第 " .. tostring(self._int_index) .. " 个整数随机值", 2)
-  end
-  if value < min_value or value > max_value then
-    error("FakeRng 整数随机值越界: " .. tostring(value), 2)
-  end
+  if value == nil then value = self._int_default end
+  if value == nil then error("FakeRng 缺少第 " .. tostring(self._int_index) .. " 个整数随机值", 2) end
+  check_range(value, min_value, max_value, "FakeRng 整数随机值越界: ")
   self.int_calls[self._int_index] = { min_value = min_value, max_value = max_value }
   return value
 end
 
----@param min_value number
----@param max_value number
----@return number
 function FakeRng:range_float(min_value, max_value)
   self._unit_index = self._unit_index + 1
   local unit = self._unit_values[self._unit_index]
-  if unit == nil then
-    unit = self._unit_default
-  end
-  self.float_calls[self._unit_index] = {
-    min_value = min_value,
-    max_value = max_value,
-    unit = unit,
-  }
+  if unit == nil then unit = self._unit_default end
+  self.float_calls[self._unit_index] = { min_value = min_value, max_value = max_value, unit = unit }
   return min_value + (max_value - min_value) * unit
 end
 
---- 绝对坐标脚本 RNG：浮点队列耗尽时回退区间中点，整数队列耗尽时回退下界。
----@param float_values number[]?
----@param int_values integer[]?
----@return table
+--- 绝对坐标脚本 RNG：浮点耗尽回退中点，整数耗尽回退下界。
 function FakeRng.exact(float_values, int_values)
-  local epsilon = 1e-9
-  local float_index = 0
-  local int_index = 0
+  local float_index, int_index, rng = 0, 0, {}
   float_values = float_values or {}
-  return {
-    range_float = function(_, min_value, max_value)
-      float_index = float_index + 1
-      local value = float_values[float_index]
-      if value == nil then
-        value = (min_value + max_value) / 2
-      end
-      if value < min_value - epsilon or value > max_value + epsilon then
-        error("FakeRng.exact 浮点值越界: " .. tostring(value), 2)
-      end
-      return value
-    end,
-    range_int = function(_, min_value, max_value)
-      int_index = int_index + 1
-      local value = (int_values and int_values[int_index]) or min_value
-      if value < min_value or value > max_value then
-        error("FakeRng.exact 整数值越界: " .. tostring(value), 2)
-      end
-      return value
-    end,
-  }
+
+  function rng.range_float(_, lo, hi)
+    float_index = float_index + 1
+    local v = float_values[float_index]
+    if v == nil then v = (lo + hi) / 2 end
+    check_range(v, lo - 1e-9, hi + 1e-9, "FakeRng.exact 浮点值越界: ")
+    return v
+  end
+
+  function rng.range_int(_, lo, hi)
+    int_index = int_index + 1
+    local v = (int_values and int_values[int_index]) or lo
+    check_range(v, lo, hi, "FakeRng.exact 整数值越界: ")
+    return v
+  end
+
+  return rng
+end
+
+local ScriptedRng = {}
+ScriptedRng.__index = ScriptedRng
+
+function ScriptedRng:push_float(unit)
+  self.floats[#self.floats + 1] = unit
+  return self
+end
+
+function ScriptedRng:push_int(value)
+  self.ints[#self.ints + 1] = value
+  return self
+end
+
+function ScriptedRng:range_float(lo, hi)
+  return lo + (hi - lo) * (#self.floats > 0 and table.remove(self.floats, 1) or self.float_default)
+end
+
+function ScriptedRng:range_int(lo, hi)
+  local v = #self.ints > 0 and table.remove(self.ints, 1) or self.int_default
+  if self.clamp_int then return math.max(lo, math.min(hi, v)) end
+  return v
+end
+
+--- 队列式脚本 RNG：支持按需 push_float/push_int 及可选整数钳制。
+function FakeRng.scripted(opts)
+  opts = opts or {}
+  local fd, id = opts.float_default, opts.int_default
+  if fd == nil then fd = 0.005 end
+  if id == nil then id = 1 end
+  return setmetatable({
+    floats = opts.floats or {}, ints = opts.ints or {}, float_default = fd, int_default = id,
+    clamp_int = opts.clamp_int == true,
+  }, ScriptedRng)
 end
 
 return FakeRng

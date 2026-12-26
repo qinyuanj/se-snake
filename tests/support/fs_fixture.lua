@@ -1,22 +1,14 @@
+-- 离线文件系统夹具：提供跨平台路径规范化、临时目录创建与递归清理。
 local lfs = require("lfs")
 
-local M = {}
-
-local BACKSLASH = string.char(92)
+local M, BACKSLASH = {}, string.char(92)
 
 local function normalize(path)
   if path == nil then return nil end
   return (tostring(path):gsub(BACKSLASH, "/"))
 end
 
-function M.exists(path)
-  if path == nil then return false end
-  return lfs.attributes(tostring(path)) ~= nil
-end
-
-local function is_dir(path)
-  return lfs.attributes(tostring(path), "mode") == "directory"
-end
+function M.exists(path) return path ~= nil and lfs.attributes(tostring(path)) ~= nil end
 
 function M.repo_root()
   if M._root then return M._root end
@@ -35,17 +27,16 @@ function M.repo_root()
 end
 
 function M.slurp(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
-  local body = f:read("a")
-  f:close()
+  local file = io.open(path, "rb")
+  if not file then return nil end
+  local body = file:read("a")
+  file:close()
   return body
 end
 
 function M.mkdirp(path)
   path = normalize(path)
-  if path == "" or is_dir(path) then return end
-  if path:match("^%a:/?$") then return end
+  if path == "" or lfs.attributes(path, "mode") == "directory" or path:match("^%a:/?$") then return end
   local parent = path:match("^(.*)/[^/]*$")
   if parent and parent ~= "" and parent ~= path then M.mkdirp(parent) end
   lfs.mkdir(path)
@@ -55,32 +46,27 @@ function M.write_file(path, body)
   path = normalize(path)
   local dir = path:match("^(.*)/[^/]*$")
   if dir then M.mkdirp(dir) end
-  local f = assert(io.open(path, "wb"), path .. " 建不出来")
-  f:write(body)
-  f:close()
+  local file = assert(io.open(path, "wb"), path .. " 建不出来")
+  file:write(body)
+  file:close()
 end
 
 local function rmrf(path)
   local mode = lfs.symlinkattributes(path, "mode")
   if mode == nil then return end
-  if mode == "directory" then
-    local names = {}
-    local ok, iter, state, ctrl = pcall(lfs.dir, path)
-    if ok then
-      for name in iter, state, ctrl do
-        if name ~= "." and name ~= ".." then names[#names + 1] = name end
-      end
+  if mode ~= "directory" then return os.remove(path) end
+  local names, ok, iter, state, ctrl = {}, pcall(lfs.dir, path)
+  if ok then
+    for name in iter, state, ctrl do
+      if name ~= "." and name ~= ".." then names[#names + 1] = name end
     end
-    for _, name in ipairs(names) do rmrf(path .. "/" .. name) end
-    lfs.rmdir(path)
-  else
-    os.remove(path)
   end
+  for _, name in ipairs(names) do rmrf(path .. "/" .. name) end
+  lfs.rmdir(path)
 end
 
 function M.rmrf(path)
-  if path == nil then return end
-  rmrf(normalize(path))
+  if path ~= nil then rmrf(normalize(path)) end
 end
 
 return M

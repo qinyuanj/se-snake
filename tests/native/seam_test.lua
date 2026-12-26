@@ -1,6 +1,7 @@
 local lfs = require("lfs")
 local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
+local child_meter = require("tests.support.measure_child")
 local seam = require("tools.seam")
 
 local REPO = fs.repo_root()
@@ -74,7 +75,7 @@ describe("tools.seam M.spawn 重定向路径解析", function()
   end)
 end)
 
-describe("tools.seam M.measure_child 隐藏窗口子进程采样", function()
+describe("tests.support.measure_child 隐藏窗口子进程采样", function()
   local measure_sandbox = REPO .. "/tmp/seam-measure-unit"
   local orig_cwd
 
@@ -102,7 +103,7 @@ describe("tools.seam M.measure_child 隐藏窗口子进程采样", function()
       "os.exit(7)",
     }, "\n") .. "\n")
 
-    local m = assert(seam.measure_child({
+    local m = assert(child_meter.measure_child({
       argv = { interpreter.path(), script_path, "hello world", 'quo"te', "trail\\" },
       sample_ms = 100,
       cwd = REPO,
@@ -128,7 +129,7 @@ describe("tools.seam M.measure_child 隐藏窗口子进程采样", function()
       "os.exit(0)",
     }, "\n") .. "\n")
 
-    local m = assert(seam.measure_child({
+    local m = assert(child_meter.measure_child({
       argv = { interpreter.path(), script_path },
       sample_ms = 80,
       cwd = REPO,
@@ -140,8 +141,8 @@ describe("tools.seam M.measure_child 隐藏窗口子进程采样", function()
   end)
 
   it("空 argv、非正 sample_ms 或参数含换行符立即断言失败", function()
-    assert.is_false(pcall(seam.measure_child, { argv = {}, sample_ms = 10 }))
-    assert.is_false(pcall(seam.measure_child, { argv = { "lua" }, sample_ms = 0 }))
-    assert.is_false(pcall(seam.measure_child, { argv = { "lua\nbad" }, sample_ms = 10 }))
+    assert.is_false(pcall(child_meter.measure_child, { argv = {}, sample_ms = 10 }))
+    assert.is_false(pcall(child_meter.measure_child, { argv = { "lua" }, sample_ms = 0 }))
+    assert.is_false(pcall(child_meter.measure_child, { argv = { "lua\nbad" }, sample_ms = 10 }))
   end)
 end)

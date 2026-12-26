@@ -75,3 +75,23 @@ status: accepted
 - 原投影、插值、相机与手工双流浅层测试已按“替换而非叠加”删除或改写为公开门面行为测试，宿主集成统一观察只读快照。Luacheck 与 Spoke 负例已改用 `client/arena_view/projection.lua`，守卫强度不变。
 - #51 双轴审查修复进一步固定：纯数据 `ArenaView:receive_message` 默认先经共享协议校验再原子提交两流，不消费被拒绝快照序号；`client.gate` 的 `Channel:receive_wire` 已完成协议解码归一化，宿主监听器通过内部约定 `ArenaView:receive_channel_message` 复用已验证消息，不重复执行 schema 归一化分配；只读迭代不暴露底表；单会话单工厂与单份外观初始化；销毁逐句柄隔离且失败可重试，宿主与默认 World 句柄保留失败释放状态供重试；技能瞬态推进与快照 reconcile 的视觉时钟按已推进水位单调不减；`server/gate/api.lua` 仅保留 `Host`，存储与购买异常覆盖移至测试支撑层。
 - 本说明只记录 ADR-0003 预留演进路径的落地结果，不改写首批“只迁路径、不改行为”的历史，也不改变 ADR-0001、ADR-0002 的部署安全、协议与性能决策。购买与档案接口是否继续深化仍由后续独立变更决定。
+
+## 后续说明：只读代理基础设施收敛（Batch 1）
+
+- 客户端 RGB 配色表与布局工具继续严格留在本端（`client/arena_view/` 与 `client/arena_panels/`），不向 `common/arena_rules/` 泄漏表现细节。
+- 原先在三端 6 处重复实现的通用纯 Lua 只读代理元表（空原始键、`__metatable = false`、`__pairs` 闭包返回 `state = nil`）已收敛为 `common/arena_rules/config.lua` 的共享函数，并经 `common/arena_rules/api.lua` 导出 `freeze(value, err_prefix, shallow)` 供三端复用。
+
+## 后续说明：服务端内部模块收敛（Batch 2）
+
+- 7 个一方职责目录、单向依赖拓扑（`server/gate -> server/arena`）、唯一公开门面 `*/api.lua` 形状及 SE 引擎全局白名单（仍仅限 `server/gate/host.lua` 与 `client/gate/bootstrap.lua`）全部保持不变。
+- `server/arena/` 内部由 32 文件收敛为 13 文件严格无环 DAG（`spatial_grid` → `state` → `pickups`/`snapshot` → `collision` → `movement`/`combat_skills` → `placed_skills` → `skills` → `commands` → `npc` → `simulation` → `api`），`server/arena/api.lua` 继续仅导出 `{ Simulation, PHASES }`。
+- `server/gate/` 内部由 7 文件收敛为 5 文件严格无环 DAG（`goods_catalog` → `persistence` → `purchase` → `host` → `api`）：`runtime.lua` 并入 `host.lua`、`transactions.lua` 并入 `persistence.lua`，`server/gate/api.lua` 继续仅导出无元表的 `Host`（精确 11 键，含 6 个公开运维 API）。
+
+## 后续说明：客户端内部模块收敛（Batch 3）
+
+- 7 个一方职责目录、单向依赖拓扑（`client/gate -> client/arena_view`、`client/gate -> client/arena_panels`、`client/arena_panels -> client/arena_view` 单向配色读取）、唯一公开门面 `*/api.lua` 形状及 SE 引擎全局白名单（仍仅限 `server/gate/host.lua` 与 `client/gate/bootstrap.lua`）全部保持不变；`client/main.lua` 与 `client/gate/api.lua` 零改动。
+- `client/arena_view/` 内部由 11 文件收敛为 5 文件（`visual_config` → `projection` → `effects_model` → `arena_view` → `api`），`client/arena_view/api.lua` 继续仅导出 `{ ArenaView, Config }`。
+- `client/arena_panels/` 内部由 21 文件收敛为 9 文件（`ui_tokens`、`ui_layout` 吸收 `layout_util`、新建共享底座 `panel_base` 吸收 `panel_runtime`/`read_only`/技能真源、以及 5 个面板单文件合并 + `api`），`client/arena_panels/api.lua` 继续保持精确 9 键公开门面。
+- `client/gate/` 维持 4 文件结构（`channel`、`input`、`bootstrap`、`api`），内部合并统一 `UiNode` 适配器、4 标量按钮色缓存、共用 `Vector3` 写入与极简 Manual `SpokeTree` 壳，对外精确 14 个 `Bootstrap` 函数与 `Input` 接口全部保持不变。
+
+

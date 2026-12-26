@@ -1,5 +1,5 @@
 local runner = require("tools.perf_runner")
-local matrix = require("tools.playtest_matrix")
+local smoke = require("tools.smoke")
 
 local M = {}
 
@@ -84,7 +84,7 @@ local function parse_sample(args, opts)
       opts.mode = args[index]
     elseif arg == "--viewport" then
       index = index + 1
-      local parsed, err = matrix.parse_viewports({ args[index] })
+      local parsed, err = smoke.parse_viewports({ args[index] })
       if not parsed then return nil, err end
       opts.viewport = parsed[1].label
     elseif arg == "--seed-color" then

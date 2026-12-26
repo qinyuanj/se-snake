@@ -235,7 +235,7 @@ end)
 
 describe("tools.perf_runner 目标实例定向", function()
   it("call_cli 仅在指定实例时前置 --editor-instance", function()
-    local runner_host = require("tools.playtest_runner").create_perf_host()
+    local runner_host = require("tools.smoke").create_perf_host()
     local captured = {}
     local deps = {
       capture_split = function(spec)
@@ -251,6 +251,51 @@ describe("tools.perf_runner 目标实例定向", function()
     assert.are.same({
       "C:/fake/editor-cli.exe", "--editor-instance", "19859", "play", "start", "--json",
     }, captured[2])
+  end)
+
+  it("默认 perf 宿主的状态、执行、日志与截图命令均定向 --editor-instance", function()
+    local runner_host = require("tools.smoke").create_perf_host()
+    local argvs, written = {}, {}
+    local deps = {
+      editor_instance = "19859",
+      file_size = function(path) return written[path] and 128 or nil end,
+      sleep = function() end,
+      capture_split = function(spec)
+        argvs[#argvs + 1] = spec.argv
+        local tail = table.concat(spec.argv, " ")
+        local out_idx
+        for i, v in ipairs(spec.argv) do
+          if v == "--output" then out_idx = i + 1 end
+        end
+        if out_idx then written[spec.argv[out_idx]] = true end
+        if tail:find("exec", 1, true) then
+          return 0, '{"ok":true,"result":12}', ""
+        end
+        if tail:find("trace", 1, true) then
+          return 0, '{"ok":true,"summary":{"errorCount":0,"warningCount":0},"errors":[],"warnings":[]}', ""
+        end
+        if tail:find("screenshot", 1, true) then
+          return 0, '{"ok":true,"width":1280,"height":720}', ""
+        end
+        return 0, '{"ok":true,"in_game_runtime":true,"editor_state":"playing","play_session":"ps-1"}', ""
+      end,
+    }
+    assert.is_nil(runner_host.wait_until_playing(deps, "editor-cli", 1, "ps-1"))
+    assert.are.equal("ps-1", runner_host.wait_until_playing(deps, "editor-cli", 1, "ps-0"))
+    assert.are.equal(12, runner_host.sample_tick(deps, "editor-cli"))
+    assert.are.equal(0, runner_host.read_trace(deps, "editor-cli", "ps-1").errorCount)
+    local rep = { screenshots = {} }
+    local shot_ok, shot = runner_host.capture_screenshot(deps, "editor-cli", "D:/fake/ev", "final", rep)
+    assert.is_true(shot_ok)
+    assert.are.equal("D:/fake/ev/final.png", shot.path)
+    assert.are.same({ shot.path }, rep.screenshots)
+    assert.are.equal(1280, shot.width)
+    assert.are.equal(720, shot.height)
+    assert.are.equal(128, shot.bytes)
+    for _, argv in ipairs(argvs) do
+      assert.are.same({ "editor-cli", "--editor-instance", "19859" },
+        { argv[1], argv[2], argv[3] })
+    end
   end)
 end)
 

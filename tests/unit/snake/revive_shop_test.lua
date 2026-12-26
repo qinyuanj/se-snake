@@ -1,881 +1,335 @@
+-- server.arena 公开门面：ReviveShop 五项永久强化、减时卡边界、限购、预检与 v3 顺序。
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
-local FakeRng = require("tests.support.fake_rng")
+local H = require("tests.support.arena_test_helpers")
 
-local Config = Kernel.Config
-local Formulas = Kernel.Formulas
-local SPAWN_TICK = 1
-local SPAWN_PROTECTION_TICKS = Config.SPAWN.PROTECTION_S * Config.TICK_RATE
+local Config, Formulas, EV, UP = Kernel.Config, Kernel.Formulas, Protocol.EVENT_TYPES, Kernel.Config.PERMANENT_UPGRADES
+local SPAWN_TICK, PROT_TICKS = H.SPAWN_TICK, H.SPAWN_PROTECTION_TICKS
+local WAIT_BASE, WAIT_MIN = Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE
+local BODY, CARD, SPD = Protocol.UPGRADES.SNAKE_BODY, Protocol.UPGRADES.REVIVE_TIME_CARD, Protocol.UPGRADES.SPEED
 
-local function enter_message(seq, request_id)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.ENTER_ROOM, seq, {
-    request_id = request_id,
-  })
+local function lp(sim, acc)
+  return sim:snapshot(acc or "acc-1").local_player
 end
 
-local function select_color_message(seq, request_id, color_index)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.SELECT_COLOR, seq, {
-    request_id = request_id,
-    color_index = color_index,
-  })
+local function buy_msg(seq, rid, product)
+  return Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, { request_id = rid, product = product })
 end
 
-local function choose_revive_message(seq, request_id, mode)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, seq, {
-    request_id = request_id,
-    mode = mode or Protocol.REVIVE_MODES.FREE,
-  })
+local function alive_sim(ctx, acc, opts)
+  acc = acc or "acc-1"
+  local sim = Core.Simulation.new(opts or { rng = H.wall_spawn_rng() })
+  if ctx ~= nil then assert.is_true(sim:set_account_context(acc, ctx)) end
+  H.spawn_at_wall(sim, acc)
+  return sim
 end
 
-local function purchase_message(seq, request_id, product)
-  return Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, seq, {
-    request_id = request_id,
-    product = product,
-  })
-end
-
-local function wall_spawn_rng()
-  return FakeRng.new({
-    unit_values = { 0.5, 1.0, 0.5 },
-    unit_default = 0.0,
-    int_default = 1,
-  })
-end
-
-local function spawn_at_wall(sim, account_id)
-  assert.are.equal(true, sim:submit(account_id, enter_message(1, account_id .. ":enter"), SPAWN_TICK))
-  assert.are.equal(true, sim:submit(
-    account_id,
-    select_color_message(2, account_id .. ":color", 5),
-    SPAWN_TICK
-  ))
-  assert.are.equal(SPAWN_TICK, sim:step())
+local function dead_sim(ctx, acc)
+  acc = acc or "acc-1"
+  local sim = alive_sim(ctx, acc)
+  local dead_id, dt = sim:snapshot().snakes[1].entity_id, SPAWN_TICK + PROT_TICKS
+  H.step_to(sim, dt)
   sim:drain_events()
+  return sim, dt, dead_id, assert(lp(sim, acc).revive)
 end
 
-local function step_until_tick(sim, target_tick)
-  while sim:snapshot().tick < target_tick do
-    sim:step()
-  end
+local function buy_at(sim, acc, seq, rid, product, tick)
+  assert.is_true(sim:submit(acc, buy_msg(seq, rid, product), tick))
+  assert.are.equal(tick, sim:step())
 end
 
-local function step_many(sim, count)
-  for _ = 1, count do
-    sim:step()
-  end
-end
-
-local function get_local_revive(sim, account_id)
-  local player = sim:snapshot(account_id).local_player
-  return player ~= nil and player.revive or nil
-end
-
-local function step_until_revive_ready(sim, account_id)
-  local waiting = get_local_revive(sim, account_id)
-  assert.is_not_nil(waiting)
-  step_many(sim, waiting.remaining_ticks)
-  local snapshot = sim:snapshot(account_id)
-  assert.is_nil(snapshot.local_player.revive)
-  return snapshot.tick
-end
-
-local function die_at_wall(sim, account_id)
-  spawn_at_wall(sim, account_id)
-  local dead_entity_id = sim:snapshot().snakes[1].entity_id
-  local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-  step_until_tick(sim, death_tick)
-  sim:drain_events()
-  local waiting = get_local_revive(sim, account_id)
-  assert.is_not_nil(waiting)
-  return death_tick, dead_entity_id, waiting
+local function buy_expect(sim, acc, seq, rid, prod, tick, eid, ok, lvl, max_lvl, reason)
+  buy_at(sim, acc, seq, rid, prod, tick)
+  local evs = sim:drain_events()
+  assert.are.same({
+    {
+      event_type = EV.PURCHASE_RESULT, tick = tick, entity_id = eid, account_id = acc,
+      request_id = rid, product = prod, ok = ok, level = lvl, max_level = max_lvl, reason = reason,
+    },
+  }, evs)
+  return evs
 end
 
 describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", function()
   it("阵亡等待期间购买永久蛇身会扣费升级，并在本次复活出生时生效", function()
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", { gold_beans = 20 }))
-    local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
-
-    local purchase_tick = death_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-body-1", Protocol.UPGRADES.SNAKE_BODY),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, sim:step())
-
-    local waiting_snapshot = sim:snapshot("acc-1")
-    local player = waiting_snapshot.local_player
-    assert.are.equal(20, player.gold_beans)
-    assert.are.equal(1, player.upgrades.SNAKE_BODY)
-    assert.are.equal(
-      Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
-      player.revive.remaining_ticks
-    )
-
-    local events = sim:drain_events()
-    assert.are.equal(1, #events)
-    assert.are.same({
-      event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-      tick = purchase_tick,
-      entity_id = dead_entity_id,
-      account_id = "acc-1",
-      request_id = "buy-body-1",
-      product = Protocol.UPGRADES.SNAKE_BODY,
-      ok = true,
-      level = 1,
-      max_level = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS,
-    }, events[1])
-
-    local wire, encode_err = Protocol.encode(Protocol.new_message(
-      Protocol.MESSAGE_TYPES.EVENT,
-      1,
-      { events = events }
-    ))
-    assert.is_string(wire, tostring(encode_err))
-
-    step_until_revive_ready(sim, "acc-1")
-
-    local revived = sim:snapshot("acc-1").snakes[1]
-    assert.are.equal(Config.SCORE.INITIAL + Config.PERMANENT_UPGRADES.SNAKE_BODY.SCORE_PER_LEVEL, revived.score)
-    assert.are.equal(2, #revived.segments)
+    local cfg = UP.SNAKE_BODY
+    local sim, dt, dead_id = dead_sim({ gold_beans = 20 })
+    local evs = buy_expect(sim, "acc-1", 3, "buy-body-1", BODY, dt + 1, dead_id, true, 1, cfg.MAX_LEVELS)
+    assert.is_table(H.round_trip_events(evs, 1))
+    assert.is_true(lp(sim).gold_beans == 20 and lp(sim).upgrades.SNAKE_BODY == 1)
+    assert.are.equal(WAIT_BASE - 1, lp(sim).revive.remaining_ticks)
+    H.step_until_revive(sim, "acc-1")
+    local rev = sim:snapshot("acc-1").snakes[1]
+    assert.is_true(rev.score == Config.SCORE.INITIAL + cfg.SCORE_PER_LEVEL and #rev.segments == 2)
   end)
 
   it("达到限购后拒绝发放并暴露已满级状态，快照可通过协议往返", function()
-    local max_body = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
-    local price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", {
-      gold_beans = price * 3,
-      permanent_levels = { SNAKE_BODY = max_body - 1 },
-    }))
-    local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
-
-    local before = sim:snapshot("acc-1").local_player.shop
-    assert.are.same({
-      level = max_body - 1,
-      max_level = max_body,
-      price_gold_beans = price,
-      at_max_level = false,
-    }, before.SNAKE_BODY)
-    assert.is_false(before.SPEED.at_max_level)
-
-    local purchase_tick = death_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-body-to-max", Protocol.UPGRADES.SNAKE_BODY),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, sim:step())
+    local max_b, price = UP.SNAKE_BODY.MAX_LEVELS, UP.SNAKE_BODY.PRICE_GOLD_BEANS
+    local sim, dt, dead_id = dead_sim({ gold_beans = price * 3, permanent_levels = { SNAKE_BODY = max_b - 1 } })
+    local function entry(lvl, maxed)
+      return { level = lvl, max_level = max_b, price_gold_beans = price, at_max_level = maxed }
+    end
+    assert.are.same(entry(max_b - 1, false), lp(sim).shop.SNAKE_BODY)
+    assert.is_false(lp(sim).shop.SPEED.at_max_level)
+    buy_at(sim, "acc-1", 3, "buy-body-to-max", BODY, dt + 1)
     sim:drain_events()
-
-    local maxed_snapshot = sim:snapshot("acc-1")
-    local maxed_player = maxed_snapshot.local_player
-    assert.are.equal(max_body, maxed_player.upgrades.SNAKE_BODY)
-    assert.are.equal(price * 3, maxed_player.gold_beans)
-    assert.are.same({
-      level = max_body,
-      max_level = max_body,
-      price_gold_beans = price,
-      at_max_level = true,
-    }, maxed_player.shop.SNAKE_BODY)
-
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(4, "buy-body-over-max", Protocol.UPGRADES.SNAKE_BODY),
-      purchase_tick + 1
-    ))
-    assert.are.equal(purchase_tick + 1, sim:step())
-
-    local rejected_snapshot = sim:snapshot("acc-1")
-    assert.are.equal(max_body, rejected_snapshot.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(price * 3, rejected_snapshot.local_player.gold_beans)
-    assert.is_true(rejected_snapshot.local_player.shop.SNAKE_BODY.at_max_level)
-    local events = sim:drain_events()
-    assert.are.same({
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = purchase_tick + 1,
-        entity_id = dead_entity_id,
-        account_id = "acc-1",
-        request_id = "buy-body-over-max",
-        product = Protocol.UPGRADES.SNAKE_BODY,
-        ok = false,
-        reason = Protocol.REJECTION_REASONS.MAX_LEVEL,
-        level = max_body,
-        max_level = max_body,
-      },
-    }, events)
-
-    local wire, encode_err = Protocol.encode(Protocol.new_message(
-      Protocol.MESSAGE_TYPES.SNAPSHOT,
-      1,
-      rejected_snapshot
-    ))
-    assert.is_string(wire, tostring(encode_err))
-    local decoded = assert(Protocol.decode(wire))
-    assert.are.same(rejected_snapshot.local_player.shop, decoded.local_player.shop)
-  end)
-
-  it("购买减时卡立即重算总时长并把当前剩余倒计时减少 5 秒，后续复活沿用新公式", function()
-    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
-    local reduction_ticks = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL
-      * Config.TICK_RATE
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price * 3 }))
-    local death_tick, dead_entity_id, initial_waiting = die_at_wall(sim, "acc-1")
-    assert.are.equal(Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, initial_waiting.total_ticks)
-
-    step_many(sim, 60)
-    local purchase_tick = death_tick + 61
-    local remaining_before_purchase = initial_waiting.remaining_ticks - 61
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-time-card-1", Protocol.UPGRADES.REVIVE_TIME_CARD),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, sim:step())
-
-    local expected_total_ticks = (Config.REVIVE.WAIT_BASE_S
-      - Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL) * Config.TICK_RATE
-    local snapshot = sim:snapshot("acc-1")
-    local player = snapshot.local_player
-    assert.are.equal(card_price * 3, player.gold_beans)
-    assert.are.equal(1, player.upgrades.REVIVE_TIME_CARD)
-    assert.are.equal(expected_total_ticks, player.revive.total_ticks)
-    assert.are.equal(remaining_before_purchase - reduction_ticks, player.revive.remaining_ticks)
-    assert.are.same({
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = purchase_tick,
-        entity_id = dead_entity_id,
-        account_id = "acc-1",
-        request_id = "buy-time-card-1",
-        product = Protocol.UPGRADES.REVIVE_TIME_CARD,
-        ok = true,
-        level = 1,
-        max_level = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.MAX_LEVELS,
-      },
-    }, sim:drain_events())
-
-    local revive_tick = step_until_revive_ready(sim, "acc-1")
-    sim:drain_events()
-
-    local next_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, next_death_tick)
-    local next_waiting = get_local_revive(sim, "acc-1")
-    assert.is_not_nil(next_waiting)
-    assert.are.equal(
-      Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE
-        + Config.REVIVE.WAIT_PER_SESSION_REVIVE_S * Config.TICK_RATE
-        - Config.REVIVE.WAIT_REDUCTION_PER_CARD_S * Config.TICK_RATE,
-      next_waiting.total_ticks
+    assert.is_true(lp(sim).upgrades.SNAKE_BODY == max_b and lp(sim).gold_beans == price * 3)
+    assert.are.same(entry(max_b, true), lp(sim).shop.SNAKE_BODY)
+    buy_expect(
+      sim, "acc-1", 4, "buy-body-over-max", BODY, dt + 2, dead_id, false, max_b, max_b,
+      Protocol.REJECTION_REASONS.MAX_LEVEL
     )
+    local rej = sim:snapshot("acc-1")
+    assert.is_true(rej.local_player.upgrades.SNAKE_BODY == max_b and rej.local_player.gold_beans == price * 3
+      and rej.local_player.shop.SNAKE_BODY.at_max_level)
+    assert.are.same(rej.local_player.shop, H.round_trip_snapshot(rej, 1).local_player.shop)
   end)
 
-  it("减时卡把当前剩余倒计时压到 0 后同拍自动免费复活", function()
-    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price }))
-    local death_tick, _, initial_waiting = die_at_wall(sim, "acc-1")
+  it("购买减时卡立即重算总时长并减少剩余倒计时，压到 0 时同拍自动免费复活", function()
+    local cfg = UP.REVIVE_TIME_CARD
+    local red_t = cfg.WAIT_REDUCTION_S_PER_LEVEL * Config.TICK_RATE
+    local sim, dt, dead_id, init_w = dead_sim({ gold_beans = cfg.PRICE_GOLD_BEANS * 3 })
+    assert.are.equal(WAIT_BASE, init_w.total_ticks)
+    H.step_many(sim, 60)
+    buy_expect(sim, "acc-1", 3, "buy-time-card-1", CARD, dt + 61, dead_id, true, 1, cfg.MAX_LEVELS)
+    assert.is_true(lp(sim).gold_beans == cfg.PRICE_GOLD_BEANS * 3 and lp(sim).upgrades.REVIVE_TIME_CARD == 1)
+    H.assert_fields(lp(sim).revive, {
+      total_ticks = WAIT_BASE - red_t, remaining_ticks = init_w.remaining_ticks - 61 - red_t,
+    })
+    local rev_t = H.step_until_revive(sim, "acc-1")
+    sim:drain_events()
+    H.step_to(sim, rev_t + PROT_TICKS)
+    local ds = Config.REVIVE.WAIT_PER_SESSION_REVIVE_S - Config.REVIVE.WAIT_REDUCTION_PER_CARD_S
+    assert.are.equal(WAIT_BASE + ds * Config.TICK_RATE, lp(sim).revive.total_ticks)
 
-    local remaining_before_buy = 30
-    step_many(sim, initial_waiting.remaining_ticks - remaining_before_buy)
-    local purchase_tick = death_tick + initial_waiting.remaining_ticks - remaining_before_buy + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-time-card-floor", Protocol.UPGRADES.REVIVE_TIME_CARD),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, sim:step())
-
-    local snapshot = sim:snapshot("acc-1")
-    assert.is_nil(snapshot.local_player.revive)
-    assert.are.equal(1, #snapshot.snakes)
-    assert.are.equal(1, snapshot.local_player.session_revive_count)
-    local events = sim:drain_events()
-    assert.are.equal(3, #events)
-    assert.are.equal(Protocol.EVENT_TYPES.PURCHASE_RESULT, events[1].event_type)
-    assert.are.equal(Protocol.EVENT_TYPES.REVIVE, events[2].event_type)
-    assert.are.equal(Protocol.REVIVE_MODES.FREE, events[2].mode)
-    assert.are.equal(Protocol.EVENT_TYPES.LEADERBOARD_DELTA, events[3].event_type)
+    local s2, dt2, _, w2 = dead_sim({ gold_beans = cfg.PRICE_GOLD_BEANS })
+    H.step_many(s2, w2.remaining_ticks - 30)
+    buy_at(s2, "acc-1", 3, "buy-time-card-floor", CARD, dt2 + w2.remaining_ticks - 29)
+    assert.are.equal(1, #s2:snapshot("acc-1").snakes)
+    H.assert_fields(lp(s2), { revive = H.NIL, session_revive_count = 1 })
+    local evs = s2:drain_events()
+    assert.is_true(#evs == 3 and evs[1].event_type == EV.PURCHASE_RESULT and evs[3].event_type == EV.LEADERBOARD_DELTA)
+    H.assert_fields(evs[2], { event_type = EV.REVIVE, mode = Protocol.REVIVE_MODES.FREE })
   end)
 
   it("减时卡按总时长的实际减少量刷新剩余倒计时并遵守 1 秒保底总时长", function()
-    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price * 2 }))
-    local death_tick = die_at_wall(sim, "acc-1")
-
-    assert.is_true(sim:submit("acc-1", purchase_message(3, "card-partial-1", Protocol.UPGRADES.REVIVE_TIME_CARD), death_tick + 1))
-    assert.are.equal(death_tick + 1, sim:step())
-    local after_first = sim:snapshot("acc-1").local_player.revive
-    assert.are.equal(Formulas.reviveWaitTicks(0, 1), after_first.total_ticks)
-
-    local remaining_before_second = after_first.remaining_ticks - 1
-    assert.is_true(sim:submit("acc-1", purchase_message(4, "card-partial-2", Protocol.UPGRADES.REVIVE_TIME_CARD), death_tick + 2))
-    assert.are.equal(death_tick + 2, sim:step())
-
-    local expected_total = Formulas.reviveWaitTicks(0, 2)
-    local total_reduction = after_first.total_ticks - expected_total
-    local full_card_reduction = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.WAIT_REDUCTION_S_PER_LEVEL * Config.TICK_RATE
-    assert.is_true(total_reduction < full_card_reduction, "第二张卡受 1 秒保底限制，实际减免必须小于 5 秒")
-    local expected_remaining = math.max(0, remaining_before_second - total_reduction)
-    local player = sim:snapshot("acc-1").local_player
-    assert.are.equal(2, player.upgrades.REVIVE_TIME_CARD)
-    assert.are.equal(expected_total, player.revive.total_ticks)
-    assert.are.equal(expected_remaining, player.revive.remaining_ticks)
-    assert.is_true(expected_remaining > 0, "第二张卡只减少 2 秒总时长，本例剩余倒计时不得被误压到 0")
-
-    local purchase_tick = death_tick + 2
-    local ready_tick = purchase_tick + expected_remaining
-    assert.is_true(sim:submit("acc-1", choose_revive_message(5, "free-too-early", Protocol.REVIVE_MODES.FREE), ready_tick - 1))
-    step_many(sim, expected_remaining - 1)
-    assert.are.equal(1, sim:snapshot("acc-1").local_player.revive.remaining_ticks)
-    assert.are.equal(0, #sim:snapshot("acc-1").snakes, "剩余倒计时归零前不得免费复活")
+    local cfg = UP.REVIVE_TIME_CARD
+    local sim, dt = dead_sim({ gold_beans = cfg.PRICE_GOLD_BEANS * 2 })
+    buy_at(sim, "acc-1", 3, "card-partial-1", CARD, dt + 1)
+    local first = lp(sim).revive
+    assert.are.equal(Formulas.reviveWaitTicks(0, 1), first.total_ticks)
+    buy_at(sim, "acc-1", 4, "card-partial-2", CARD, dt + 2)
+    local exp_total = Formulas.reviveWaitTicks(0, 2)
+    local red = first.total_ticks - exp_total
+    local exp_rem = math.max(0, first.remaining_ticks - 1 - red)
+    assert.is_true(red < cfg.WAIT_REDUCTION_S_PER_LEVEL * Config.TICK_RATE and exp_rem > 0)
+    assert.are.equal(2, lp(sim).upgrades.REVIVE_TIME_CARD)
+    H.assert_fields(lp(sim).revive, { total_ticks = exp_total, remaining_ticks = exp_rem })
+    local ready = dt + 2 + exp_rem
+    assert.is_true(sim:submit("acc-1", H.choose_revive_message(5, "free-early", Protocol.REVIVE_MODES.FREE), ready - 1))
+    H.step_many(sim, exp_rem - 1)
+    assert.is_true(lp(sim).revive.remaining_ticks == 1 and #sim:snapshot("acc-1").snakes == 0)
     sim:drain_command_results()
-
-    assert.are.equal(ready_tick, sim:step())
+    assert.are.equal(ready, sim:step())
     assert.are.equal(1, #sim:snapshot("acc-1").snakes)
-    assert.is_nil(sim:snapshot("acc-1").local_player.revive)
+    assert.is_nil(lp(sim).revive)
   end)
 
   it("减时卡在 60 秒封顶区间不减少当前剩余倒计时", function()
-    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
-    local revive_price = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng(), npc_enabled = false })
-    assert.is_true(sim:set_account_context("acc-cap", {
-      gold_beans = card_price * 2,
-      paradise_coins = revive_price * 30,
-    }))
-    spawn_at_wall(sim, "acc-cap")
-    local expected_death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    for revive_index = 1, 30 do
-      step_until_tick(sim, expected_death_tick)
-      assert.is_not_nil(sim:snapshot("acc-cap").local_player.revive)
+    local sim, dt = alive_sim({
+      gold_beans = UP.REVIVE_TIME_CARD.PRICE_GOLD_BEANS * 2,
+      paradise_coins = Config.REVIVE.PARADISE_COIN_REVIVE_PRICE * 30,
+    }, "acc-cap", { rng = H.wall_spawn_rng(), npc_enabled = false }), SPAWN_TICK + PROT_TICKS
+    for idx = 1, 30 do
+      H.step_to(sim, dt)
+      assert.is_not_nil(lp(sim, "acc-cap").revive)
       sim:drain_events()
-      local revive_tick = expected_death_tick + 1
-      assert.is_true(sim:submit("acc-cap", choose_revive_message(
-        revive_index * 10,
-        "cap-revive-" .. revive_index,
-        Protocol.REVIVE_MODES.PARADISE_COIN
-      ), revive_tick))
-      assert.are.equal(revive_tick, sim:step())
+      local m = H.choose_revive_message(idx * 10, "cap-" .. idx, Protocol.REVIVE_MODES.PARADISE_COIN)
+      assert.is_true(sim:submit("acc-cap", m, dt + 1))
+      assert.are.equal(dt + 1, sim:step())
       sim:drain_events()
-      expected_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
+      dt = dt + 1 + PROT_TICKS
     end
-
-    local death_tick = expected_death_tick
-    step_until_tick(sim, death_tick)
-    local waiting_before = sim:snapshot("acc-cap").local_player.revive
-    assert.are.equal(1800, waiting_before.total_ticks)
-    assert.are.equal(1800, waiting_before.remaining_ticks)
+    H.step_to(sim, dt)
+    local before = lp(sim, "acc-cap").revive
+    H.assert_fields(before, { total_ticks = 1800, remaining_ticks = 1800 })
     sim:drain_events()
-
-    local purchase_tick = death_tick + 1
-    assert.is_true(sim:submit("acc-cap", purchase_message(999, "cap-card-1", Protocol.UPGRADES.REVIVE_TIME_CARD), purchase_tick))
-    assert.are.equal(purchase_tick, sim:step())
-    local after_card = sim:snapshot("acc-cap").local_player.revive
-    assert.are.equal(Formulas.reviveWaitTicks(30, 1), after_card.total_ticks)
-    assert.are.equal(waiting_before.remaining_ticks - 1, after_card.remaining_ticks,
-      "封顶区间总等待未缩短时，购买减时卡只能随时间自然流逝，不得额外扣减剩余拍数")
+    buy_at(sim, "acc-cap", 999, "cap-card-1", CARD, dt + 1)
+    H.assert_fields(lp(sim, "acc-cap").revive, {
+      total_ticks = Formulas.reviveWaitTicks(30, 1), remaining_ticks = before.remaining_ticks - 1,
+    })
   end)
 
   it("保级复活保留阵亡前局内成长并让等待期间新购的永久蛇身生效", function()
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local speed_price = Config.PERMANENT_UPGRADES.SPEED.PRICE_GOLD_BEANS
-    local keep_price = Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
-    local body_levels = 5
-    local speed_levels = 2
-    local initial_gold = body_price * body_levels + speed_price * speed_levels + keep_price
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-keep-body", { gold_beans = initial_gold }))
-    local death_tick = die_at_wall(sim, "acc-keep-body")
-
-    local products = {
-      Protocol.UPGRADES.SNAKE_BODY, Protocol.UPGRADES.SNAKE_BODY,
-      Protocol.UPGRADES.SPEED,
-      Protocol.UPGRADES.SNAKE_BODY, Protocol.UPGRADES.SNAKE_BODY,
-      Protocol.UPGRADES.SPEED, Protocol.UPGRADES.SNAKE_BODY,
-    }
-    local tick = death_tick
-    for index, product in ipairs(products) do
-      local gap = (index <= 2) and 1 or 15
-      for _ = 1, gap - 1 do tick = sim:step() end
-      tick = tick + 1
-      assert.is_true(sim:submit("acc-keep-body", purchase_message(10 + index, "keep-buy-" .. index, product), tick))
-      assert.are.equal(tick, sim:step())
+    local gold = UP.SNAKE_BODY.PRICE_GOLD_BEANS * 5 + UP.SPEED.PRICE_GOLD_BEANS * 2
+      + Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS
+    local sim, tick = dead_sim({ gold_beans = gold }, "acc-keep-body")
+    for i, prod in ipairs({ BODY, BODY, SPD, BODY, BODY, SPD, BODY }) do
+      local gap = i <= 2 and 1 or 15
+      H.step_many(sim, gap - 1)
+      tick = tick + gap
+      buy_at(sim, "acc-keep-body", 10 + i, "keep-buy-" .. i, prod, tick)
       sim:drain_events()
     end
-
-    local revive_tick = tick + 1
-    assert.is_true(sim:submit("acc-keep-body", choose_revive_message(
-      99,
-      "keep-with-new-body",
-      Protocol.REVIVE_MODES.KEEP_REVIVE
-    ), revive_tick))
-    assert.are.equal(revive_tick, sim:step())
+    local msg = H.choose_revive_message(99, "keep-with-new-body", Protocol.REVIVE_MODES.KEEP_REVIVE)
+    assert.is_true(sim:submit("acc-keep-body", msg, tick + 1))
+    assert.are.equal(tick + 1, sim:step())
     sim:drain_events()
-
-    local snapshot = sim:snapshot("acc-keep-body")
-    local revived = snapshot.snakes[1]
-    assert.is_not_nil(revived)
-    assert.are.equal(body_levels, snapshot.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(speed_levels, snapshot.local_player.upgrades.SPEED)
-    assert.are.equal(Formulas.initialScore(body_levels), revived.score,
-      "阵亡时积分为基础 10 分，新购 5 级永久蛇身须在本次保级复活补齐 5 节基础分")
-    assert.are.equal(Formulas.segmentsFromScore(Formulas.initialScore(body_levels)), #revived.segments)
-    assert.are.equal(speed_levels, revived.attributes.speed_tier)
-    assert.are.equal(initial_gold, snapshot.local_player.gold_beans)
+    local rev, p = assert(sim:snapshot("acc-keep-body").snakes[1]), lp(sim, "acc-keep-body")
+    assert.is_true(p.upgrades.SNAKE_BODY == 5 and p.upgrades.SPEED == 2 and p.gold_beans == gold)
+    assert.is_true(rev.score == Formulas.initialScore(5) and rev.attributes.speed_tier == 2
+      and #rev.segments == Formulas.segmentsFromScore(Formulas.initialScore(5)))
   end)
 
-  it("存活中购买请求被拒绝，等待态购买不受历史余额影响", function()
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local max_body = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS
-    local alive_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(alive_sim:set_account_context("acc-1", { gold_beans = 100 }))
-    spawn_at_wall(alive_sim, "acc-1")
-    local alive_entity_id = alive_sim:snapshot().snakes[1].entity_id
-    assert.are.equal(true, alive_sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-while-alive", Protocol.UPGRADES.SNAKE_BODY),
-      2
-    ))
-    assert.are.equal(2, alive_sim:step())
-    local alive_player = alive_sim:snapshot("acc-1").local_player
-    assert.are.equal(100, alive_player.gold_beans)
-    assert.are.equal(0, alive_player.upgrades.SNAKE_BODY)
-    assert.are.same({
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = 2,
-        entity_id = alive_entity_id,
-        account_id = "acc-1",
-        request_id = "buy-while-alive",
-        product = Protocol.UPGRADES.SNAKE_BODY,
-        ok = false,
-        reason = Protocol.REJECTION_REASONS.INVALID_STATE,
-        level = 0,
-        max_level = max_body,
-      },
-    }, alive_sim:drain_events())
-
-    local poor_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(poor_sim:set_account_context("acc-1", { gold_beans = body_price - 1 }))
-    local death_tick, dead_entity_id, initial_waiting = die_at_wall(poor_sim, "acc-1")
-    local purchase_tick = death_tick + 1
-    assert.are.equal(true, poor_sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-insufficient", Protocol.UPGRADES.SNAKE_BODY),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, poor_sim:step())
-    local poor_snapshot = poor_sim:snapshot("acc-1")
-    assert.are.equal(body_price - 1, poor_snapshot.local_player.gold_beans)
-    assert.are.equal(1, poor_snapshot.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(
-      initial_waiting.remaining_ticks - 1,
-      poor_snapshot.local_player.revive.remaining_ticks
+  it("存活中购买请求被拒绝，等待态购买不受历史余额影响且重复 request_id 幂等", function()
+    local cfg = UP.SNAKE_BODY
+    local alive = alive_sim({ gold_beans = 100 })
+    buy_expect(
+      alive, "acc-1", 3, "buy-while-alive", BODY, 2, alive:snapshot().snakes[1].entity_id,
+      false, 0, cfg.MAX_LEVELS, Protocol.REJECTION_REASONS.INVALID_STATE
     )
-    assert.are.same({
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = purchase_tick,
-        entity_id = dead_entity_id,
-        account_id = "acc-1",
-        request_id = "buy-insufficient",
-        product = Protocol.UPGRADES.SNAKE_BODY,
-        ok = true,
-        level = 1,
-        max_level = max_body,
-      },
-    }, poor_sim:drain_events())
-  end)
+    assert.is_true(lp(alive).gold_beans == 100 and lp(alive).upgrades.SNAKE_BODY == 0)
+    local poor, dt, dead_id, w = dead_sim({ gold_beans = cfg.PRICE_GOLD_BEANS - 1 })
+    buy_expect(poor, "acc-1", 3, "buy-insufficient", BODY, dt + 1, dead_id, true, 1, cfg.MAX_LEVELS)
+    assert.is_true(lp(poor).gold_beans == cfg.PRICE_GOLD_BEANS - 1 and lp(poor).upgrades.SNAKE_BODY == 1
+      and lp(poor).revive.remaining_ticks == w.remaining_ticks - 1)
 
-  it("相同 request_id 重复提交只生效一次，不重复扣费或发放", function()
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", { gold_beans = body_price * 4 }))
-    local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
-    local purchase_tick = death_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-duplicate", Protocol.UPGRADES.SNAKE_BODY),
-      purchase_tick
-    ))
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(4, "buy-duplicate", Protocol.UPGRADES.SNAKE_BODY),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, sim:step())
-
-    local snapshot = sim:snapshot("acc-1")
-    assert.are.equal(body_price * 4, snapshot.local_player.gold_beans)
-    assert.are.equal(1, snapshot.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(
-      Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE - 1,
-      snapshot.local_player.revive.remaining_ticks
-    )
-    assert.are.same({
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = purchase_tick,
-        entity_id = dead_entity_id,
-        account_id = "acc-1",
-        request_id = "buy-duplicate",
-        product = Protocol.UPGRADES.SNAKE_BODY,
-        ok = true,
-        level = 1,
-        max_level = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS,
-      },
-    }, sim:drain_events())
-
-    local replay_tick = purchase_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(5, "buy-duplicate", Protocol.UPGRADES.SNAKE_BODY),
-      replay_tick
-    ))
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(6, "buy-duplicate", Protocol.UPGRADES.SPEED),
-      replay_tick
-    ))
-    assert.are.equal(replay_tick, sim:step())
-    local replayed = sim:snapshot("acc-1")
-    assert.are.equal(body_price * 4, replayed.local_player.gold_beans)
-    assert.are.equal(1, replayed.local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(0, replayed.local_player.upgrades.SPEED)
-    assert.are.same({}, sim:drain_events())
+    local sim, dt2, dead_id2 = dead_sim({ gold_beans = cfg.PRICE_GOLD_BEANS * 4 })
+    local t = dt2 + 1
+    assert.is_true(sim:submit("acc-1", buy_msg(3, "buy-duplicate", BODY), t))
+    buy_expect(sim, "acc-1", 4, "buy-duplicate", BODY, t, dead_id2, true, 1, cfg.MAX_LEVELS)
+    assert.is_true(lp(sim).gold_beans == cfg.PRICE_GOLD_BEANS * 4 and lp(sim).upgrades.SNAKE_BODY == 1
+      and lp(sim).revive.remaining_ticks == WAIT_BASE - 1)
+    assert.is_true(sim:submit("acc-1", buy_msg(5, "buy-duplicate", BODY), t + 1))
+    buy_at(sim, "acc-1", 6, "buy-duplicate", SPD, t + 1)
+    assert.are.same({ cfg.PRICE_GOLD_BEANS * 4, 1, 0 },
+      { lp(sim).gold_beans, lp(sim).upgrades.SNAKE_BODY, lp(sim).upgrades.SPEED })
+    assert.are.equal(0, #sim:drain_events())
   end)
 
   it("五种永久强化按规格售价扣费，并从 Config 读取等级与限购", function()
-    local expected_products = {
-      { product = Protocol.UPGRADES.SNAKE_BODY, price = 5, max_level = 99 },
-      { product = Protocol.UPGRADES.SPEED, price = 15, max_level = 30 },
-      { product = Protocol.UPGRADES.SIZE, price = 10, max_level = 30 },
-      { product = Protocol.UPGRADES.MAGNET, price = 20, max_level = 30 },
-      { product = Protocol.UPGRADES.REVIVE_TIME_CARD, price = 5, max_level = 12 },
-    }
-    for _, expected in ipairs(expected_products) do
-      local product_config = Config.PERMANENT_UPGRADES[expected.product]
-      assert.are.equal(expected.price, product_config.PRICE_GOLD_BEANS)
-      assert.are.equal(expected.max_level, product_config.MAX_LEVELS)
-
-      local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-      assert.is_true(sim:set_account_context("acc-1", { gold_beans = expected.price }))
-      local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
-      local purchase_tick = death_tick + 1
-      assert.are.equal(true, sim:submit(
-        "acc-1",
-        purchase_message(3, "buy-" .. expected.product, expected.product),
-        purchase_tick
-      ))
-      assert.are.equal(purchase_tick, sim:step())
-
-      local player = sim:snapshot("acc-1").local_player
-      assert.are.equal(expected.price, player.gold_beans)
-      assert.are.equal(1, player.upgrades[expected.product])
-      assert.are.equal(expected.price, player.shop[expected.product].price_gold_beans)
-      assert.are.equal(expected.max_level, player.shop[expected.product].max_level)
-      assert.are.same({
-        {
-          event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-          tick = purchase_tick,
-          entity_id = dead_entity_id,
-          account_id = "acc-1",
-          request_id = "buy-" .. expected.product,
-          product = expected.product,
-          ok = true,
-          level = 1,
-          max_level = expected.max_level,
-        },
-      }, sim:drain_events())
+    for _, sp in ipairs({
+      { BODY, 5, 99 }, { SPD, 15, 30 }, { Protocol.UPGRADES.SIZE, 10, 30 },
+      { Protocol.UPGRADES.MAGNET, 20, 30 }, { CARD, 5, 12 },
+    }) do
+      local prod, price, max_lvl = sp[1], sp[2], sp[3]
+      H.assert_fields(UP[prod], { PRICE_GOLD_BEANS = price, MAX_LEVELS = max_lvl })
+      local sim, dt, dead_id = dead_sim({ gold_beans = price })
+      buy_expect(sim, "acc-1", 3, "buy-" .. prod, prod, dt + 1, dead_id, true, 1, max_lvl)
+      assert.is_true(lp(sim).gold_beans == price and lp(sim).upgrades[prod] == 1)
+      H.assert_fields(lp(sim).shop[prod], { price_gold_beans = price, max_level = max_lvl })
     end
   end)
 
-  it("永久蛇身 99 级出生 1000 分 100 节，永久加速变大吸力达共享 30 档上限", function()
-    local body_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(body_sim:set_account_context("acc-1", {
-      gold_beans = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS,
-      permanent_levels = { SNAKE_BODY = 98 },
-    }))
-    local body_death_tick = die_at_wall(body_sim, "acc-1")
-    local body_purchase_tick = body_death_tick + 1
-    assert.are.equal(true, body_sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-body-99", Protocol.UPGRADES.SNAKE_BODY),
-      body_purchase_tick
-    ))
-    assert.are.equal(body_purchase_tick, body_sim:step())
-    assert.are.equal(99, body_sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    body_sim:drain_events()
+  it("永久强化满级边界：蛇身 99 级 100 节、三属性 30 档上限、减时卡 12 张保底 1 秒并拒绝超限", function()
+    local bsim, bt = dead_sim({ gold_beans = UP.SNAKE_BODY.PRICE_GOLD_BEANS, permanent_levels = { SNAKE_BODY = 98 } })
+    buy_at(bsim, "acc-1", 3, "buy-body-99", BODY, bt + 1)
+    assert.are.equal(99, lp(bsim).upgrades.SNAKE_BODY)
+    bsim:drain_events()
+    H.step_until_revive(bsim, "acc-1")
+    local bs = bsim:snapshot("acc-1").snakes[1]
+    assert.is_true(bs.score == 1000 and #bs.segments == 100)
 
-    step_until_revive_ready(body_sim, "acc-1")
-    local max_body_snake = body_sim:snapshot("acc-1").snakes[1]
-    assert.are.equal(1000, max_body_snake.score)
-    assert.are.equal(100, #max_body_snake.segments)
+    local asim, at = dead_sim({ gold_beans = 50, permanent_levels = { SPEED = 29, SIZE = 29, MAGNET = 29 } })
+    buy_at(asim, "acc-1", 3, "buy-speed-30", SPD, at + 1)
+    buy_at(asim, "acc-1", 4, "buy-size-30", Protocol.UPGRADES.SIZE, at + 2)
+    asim:drain_events()
+    H.step_to(asim, at + 16)
+    buy_at(asim, "acc-1", 5, "buy-magnet-30", Protocol.UPGRADES.MAGNET, at + 17)
+    for _, k in ipairs({ "SPEED", "SIZE", "MAGNET" }) do
+      assert.is_true(lp(asim).upgrades[k] == 30 and lp(asim).shop[k].at_max_level)
+    end
+    asim:drain_events()
+    H.step_until_revive(asim, "acc-1")
+    assert.are.same({ speed_tier = 30, size_tier = 30, magnet_tier = 30 }, asim:snapshot("acc-1").snakes[1].attributes)
 
-    local attr_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(attr_sim:set_account_context("acc-1", {
-      gold_beans = 50,
-      permanent_levels = { SPEED = 29, SIZE = 29, MAGNET = 29 },
-    }))
-    local attr_death_tick = die_at_wall(attr_sim, "acc-1")
-    assert.is_true(attr_sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-speed-30", Protocol.UPGRADES.SPEED),
-      attr_death_tick + 1
-    ))
-    assert.are.equal(attr_death_tick + 1, attr_sim:step())
-    assert.is_true(attr_sim:submit(
-      "acc-1",
-      purchase_message(4, "buy-size-30", Protocol.UPGRADES.SIZE),
-      attr_death_tick + 2
-    ))
-    assert.are.equal(attr_death_tick + 2, attr_sim:step())
-    attr_sim:drain_events()
-    local magnet_tick = attr_death_tick + 17
-    step_until_tick(attr_sim, magnet_tick - 1)
-    assert.is_true(attr_sim:submit(
-      "acc-1",
-      purchase_message(5, "buy-magnet-30", Protocol.UPGRADES.MAGNET),
-      magnet_tick
-    ))
-    assert.are.equal(magnet_tick, attr_sim:step())
-    local capped_player = attr_sim:snapshot("acc-1").local_player
-    assert.are.equal(30, capped_player.upgrades.SPEED)
-    assert.are.equal(30, capped_player.upgrades.SIZE)
-    assert.are.equal(30, capped_player.upgrades.MAGNET)
-    assert.is_true(capped_player.shop.SPEED.at_max_level)
-    assert.is_true(capped_player.shop.SIZE.at_max_level)
-    assert.is_true(capped_player.shop.MAGNET.at_max_level)
-    attr_sim:drain_events()
-
-    step_until_revive_ready(attr_sim, "acc-1")
-    local capped_snake = attr_sim:snapshot("acc-1").snakes[1]
-    assert.are.same({ speed_tier = 30, size_tier = 30, magnet_tier = 30 }, capped_snake.attributes)
+    local price = UP.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
+    local csim, ct, cid, cw = dead_sim({ gold_beans = price * 2, permanent_levels = { REVIVE_TIME_CARD = 11 } })
+    assert.are.equal(WAIT_MIN, cw.total_ticks)
+    buy_at(csim, "acc-1", 3, "buy-card-12", CARD, ct + 1)
+    assert.is_true(lp(csim).upgrades.REVIVE_TIME_CARD == 12 and lp(csim).shop.REVIVE_TIME_CARD.at_max_level
+      and lp(csim).gold_beans == price * 2)
+    H.assert_fields(lp(csim).revive, { total_ticks = WAIT_MIN, remaining_ticks = WAIT_MIN - 1 })
+    csim:drain_events()
+    buy_expect(csim, "acc-1", 4, "buy-card-13", CARD, ct + 2, cid, false, 12, 12, Protocol.REJECTION_REASONS.MAX_LEVEL)
+    assert.is_true(lp(csim).upgrades.REVIVE_TIME_CARD == 12 and lp(csim).gold_beans == price * 2)
   end)
 
-  it("减时卡达到 12 张后拒绝超限购买，总时长保持保底 1 秒", function()
-    local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", {
-      gold_beans = card_price * 2,
-      permanent_levels = { REVIVE_TIME_CARD = 11 },
-    }))
-    local death_tick, dead_entity_id, waiting = die_at_wall(sim, "acc-1")
-    assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, waiting.total_ticks)
-
-    local purchase_tick = death_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(3, "buy-card-12", Protocol.UPGRADES.REVIVE_TIME_CARD),
-      purchase_tick
-    ))
-    assert.are.equal(purchase_tick, sim:step())
-    local maxed = sim:snapshot("acc-1")
-    assert.are.equal(12, maxed.local_player.upgrades.REVIVE_TIME_CARD)
-    assert.is_true(maxed.local_player.shop.REVIVE_TIME_CARD.at_max_level)
-    assert.are.equal(card_price * 2, maxed.local_player.gold_beans)
-    assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, maxed.local_player.revive.total_ticks)
-    assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE - 1, maxed.local_player.revive.remaining_ticks)
-    sim:drain_events()
-
-    local over_tick = purchase_tick + 1
-    assert.are.equal(true, sim:submit(
-      "acc-1",
-      purchase_message(4, "buy-card-13", Protocol.UPGRADES.REVIVE_TIME_CARD),
-      over_tick
-    ))
-    assert.are.equal(over_tick, sim:step())
-    local rejected = sim:snapshot("acc-1")
-    assert.are.equal(12, rejected.local_player.upgrades.REVIVE_TIME_CARD)
-    assert.are.equal(card_price * 2, rejected.local_player.gold_beans)
-    assert.are.same({
-      {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = over_tick,
-        entity_id = dead_entity_id,
-        account_id = "acc-1",
-        request_id = "buy-card-13",
-        product = Protocol.UPGRADES.REVIVE_TIME_CARD,
-        ok = false,
-        reason = Protocol.REJECTION_REASONS.MAX_LEVEL,
-        level = 12,
-        max_level = 12,
-      },
-    }, sim:drain_events())
-  end)
-
-  it("提供只读购买预检与宿主确认后的应用入口，结果字段可直接构造回执", function()
-    local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-1", { gold_beans = body_price * 2 }))
-    spawn_at_wall(sim, "acc-1")
-    local dead_entity_id = sim:snapshot().snakes[1].entity_id
-
-    local alive_quote = sim:validate_purchase("acc-1", Protocol.UPGRADES.SNAKE_BODY)
-    assert.is_false(alive_quote.ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.INVALID_STATE, alive_quote.reason)
-    assert.are.equal(0, alive_quote.balance)
-    assert.are.equal(body_price * 2, sim:snapshot("acc-1").local_player.gold_beans)
+  it("提供只读购买预检与宿主确认应用入口，并拒绝未知键与未知商品", function()
+    local cfg = UP.SNAKE_BODY
+    local sim = alive_sim({ gold_beans = cfg.PRICE_GOLD_BEANS * 2, permanent_levels = { SPEED = 2 } })
+    local dead_id, dt = sim:snapshot().snakes[1].entity_id, SPAWN_TICK + PROT_TICKS
+    for _, lv in ipairs({
+      { UNKNOWN_UPGRADE = 1 }, { SPEED = 3, LEGACY_UNKNOWN = 0 }, { SNAKE_BODY = 100 }, { REVIVE_TIME_CARD = 13 },
+    }) do
+      local ok, err = sim:set_account_context("acc-1", { permanent_levels = lv })
+      assert.is_true(ok == false and type(err) == "string")
+    end
+    H.assert_fields(sim:validate_purchase("acc-1", BODY), {
+      ok = false, reason = Protocol.REJECTION_REASONS.INVALID_STATE, balance = 0,
+    })
     assert.are.equal(SPAWN_TICK, sim:snapshot().tick)
-
-    local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    H.step_to(sim, dt)
     sim:drain_events()
-    local quote = sim:validate_purchase("acc-1", Protocol.UPGRADES.SNAKE_BODY)
-    assert.is_true(quote.ok)
-    assert.are.equal(Protocol.UPGRADES.SNAKE_BODY, quote.product)
-    assert.are.equal(dead_entity_id, quote.entity_id)
-    assert.are.equal(0, quote.level)
-    assert.are.equal(Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS, quote.max_level)
-    assert.are.equal(body_price, quote.price_gold_beans)
-    assert.are.equal(body_price, quote.cost)
-    assert.are.equal(Protocol.CURRENCIES.GOLD_BEANS, quote.currency)
-    assert.are.equal(0, quote.balance)
-    assert.are.equal(Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, quote.revive_remaining_ticks)
-    assert.are.equal(0, sim:snapshot("acc-1").local_player.upgrades.SNAKE_BODY)
-    assert.are.equal(body_price * 2, sim:snapshot("acc-1").local_player.gold_beans)
+    assert.are.same({ SNAKE_BODY = 0, SPEED = 2, SIZE = 0, MAGNET = 0, REVIVE_TIME_CARD = 0 }, lp(sim).upgrades)
+    for _, prod in ipairs({ "UNKNOWN_UPGRADE", "", 123, false }) do
+      H.assert_fields(sim:validate_purchase("acc-1", prod), {
+        ok = false, reason = Protocol.REJECTION_REASONS.NOT_FOUND, cost = 0,
+      })
+    end
+    H.assert_fields(sim:validate_purchase("acc-1", nil), { ok = false, reason = Protocol.REJECTION_REASONS.NOT_FOUND })
 
-    local result = sim:apply_purchase("acc-1", Protocol.UPGRADES.SNAKE_BODY, "host-confirmed-1")
-    assert.is_true(result.ok)
-    assert.are.equal("host-confirmed-1", result.request_id)
-    assert.are.equal(dead_entity_id, result.entity_id)
-    assert.are.equal("acc-1", result.account_id)
-    assert.are.equal(Protocol.UPGRADES.SNAKE_BODY, result.product)
-    assert.are.equal(1, result.level)
-    assert.are.equal(Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS, result.max_level)
-    assert.are.equal(body_price, result.cost)
-    assert.are.equal(Protocol.CURRENCIES.GOLD_BEANS, result.currency)
-    assert.are.equal(0, result.balance)
-    assert.are.equal(death_tick, sim:snapshot().tick)
-
-    local snapshot = sim:snapshot("acc-1")
-    assert.are.equal(body_price * 2, snapshot.local_player.gold_beans)
-    assert.are.equal(1, snapshot.local_player.upgrades.SNAKE_BODY)
+    local shared = {
+      ok = true, product = BODY, entity_id = dead_id, max_level = cfg.MAX_LEVELS,
+      cost = cfg.PRICE_GOLD_BEANS, currency = Protocol.CURRENCIES.GOLD_BEANS, balance = 0,
+    }
+    local v = sim:validate_purchase("acc-1", BODY)
+    H.assert_fields(v, shared)
+    H.assert_fields(v, { level = 0, price_gold_beans = cfg.PRICE_GOLD_BEANS, revive_remaining_ticks = WAIT_BASE })
+    assert.are.equal(0, lp(sim).upgrades.SNAKE_BODY)
+    local res = sim:apply_purchase("acc-1", BODY, "host-confirmed-1")
+    H.assert_fields(res, shared)
+    H.assert_fields(res, { request_id = "host-confirmed-1", account_id = "acc-1", level = 1 })
+    assert.is_true(sim:snapshot().tick == dt and lp(sim).gold_beans == cfg.PRICE_GOLD_BEANS * 2
+      and lp(sim).upgrades.SNAKE_BODY == 1)
     assert.are.same({
       {
-        event_type = Protocol.EVENT_TYPES.PURCHASE_RESULT,
-        tick = death_tick,
-        entity_id = dead_entity_id,
-        account_id = "acc-1",
-        request_id = "host-confirmed-1",
-        product = Protocol.UPGRADES.SNAKE_BODY,
-        ok = true,
-        level = 1,
-        max_level = Config.PERMANENT_UPGRADES.SNAKE_BODY.MAX_LEVELS,
+        event_type = EV.PURCHASE_RESULT, tick = dt, entity_id = dead_id, account_id = "acc-1",
+        request_id = "host-confirmed-1", product = BODY, ok = true, level = 1, max_level = cfg.MAX_LEVELS,
       },
     }, sim:drain_events())
-
-    local receipt, encode_err = Protocol.encode(Protocol.new_message(
-      Protocol.MESSAGE_TYPES.PURCHASE_RESULT,
-      1,
-      {
-        request_id = result.request_id,
-        entity_id = result.entity_id,
-        account_id = result.account_id,
-        product = result.product,
-        ok = result.ok,
-        reason = result.reason,
-        level = result.level,
-        max_level = result.max_level,
-        cost = result.cost,
-        currency = result.currency,
-        balance = result.balance,
-        revive_remaining_ticks = result.revive_remaining_ticks,
-      }
-    ))
-    assert.is_string(receipt, tostring(encode_err))
-  end)
-
-  it("内核账号上下文校验严格拒绝未知永久等级键，未知商品预检返回 NOT_FOUND", function()
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-strict", {
-      gold_beans = 30,
-      permanent_levels = { SPEED = 2 },
-    }))
-
-    local rejected_cases = {
-      { UNKNOWN_UPGRADE = 1 },
-      { SPEED = 3, LEGACY_UNKNOWN = 0 },
-      { SNAKE_BODY = 100 },
-      { REVIVE_TIME_CARD = 13 },
-    }
-    for _, levels in ipairs(rejected_cases) do
-      local ok, err = sim:set_account_context("acc-strict", { permanent_levels = levels })
-      assert.is_false(ok)
-      assert.is_string(err)
-    end
-
-    die_at_wall(sim, "acc-strict")
-    local lp = sim:snapshot("acc-strict").local_player
-    assert.are.same({
-      SNAKE_BODY = 0,
-      SPEED = 2,
-      SIZE = 0,
-      MAGNET = 0,
-      REVIVE_TIME_CARD = 0,
-    }, lp.upgrades)
-
-    local unknown_products = { "UNKNOWN_UPGRADE", "", 123, false }
-    for _, product in ipairs(unknown_products) do
-      local quote = sim:validate_purchase("acc-strict", product)
-      assert.is_false(quote.ok)
-      assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, quote.reason)
-      assert.are.equal(0, quote.cost)
-    end
-    local nil_quote = sim:validate_purchase("acc-strict", nil)
-    assert.is_false(nil_quote.ok)
-    assert.are.equal(Protocol.REJECTION_REASONS.NOT_FOUND, nil_quote.reason)
+    local payload = {}
+    for _, k in ipairs({
+      "request_id", "entity_id", "account_id", "product", "ok", "reason",
+      "level", "max_level", "cost", "currency", "balance", "revive_remaining_ticks",
+    }) do payload[k] = res[k] end
+    local receipt, err = Protocol.encode(Protocol.new_message(Protocol.MESSAGE_TYPES.PURCHASE_RESULT, 1, payload))
+    assert.is_string(receipt, tostring(err))
   end)
 
   it("v3 流式快照保持 5 项 ReviveShop 固定输出顺序并与只读快照投影一致", function()
-    local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
-    assert.is_true(sim:set_account_context("acc-order", {
+    local sim = dead_sim({
       gold_beans = 60,
-      permanent_levels = {
-        SNAKE_BODY = 4,
-        SPEED = 30,
-        SIZE = 7,
-        MAGNET = 1,
-        REVIVE_TIME_CARD = 12,
-      },
-    }))
-    die_at_wall(sim, "acc-order")
-
+      permanent_levels = { SNAKE_BODY = 4, SPEED = 30, SIZE = 7, MAGNET = 1, REVIVE_TIME_CARD = 12 },
+    }, "acc-order")
     local snap = sim:snapshot("acc-order")
-    local encoder = Protocol.SnapshotEncoder.new()
-    local wire = sim:write_snapshot_wire(1, "acc-order", encoder)
-    assert.is_string(wire)
-
-    local upgrades_segment = assert(wire:match('"upgrades":%b{}'))
-    local shop_segment = assert(wire:match('"shop":%b{}'))
-    local expected_order = { "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }
-    local prev_upgrade_pos = 0
-    local prev_shop_pos = 0
-    for _, key in ipairs(expected_order) do
-      local upgrade_pos = assert(upgrades_segment:find('"' .. key .. '":', 1, true), "upgrades 缺少键: " .. key)
-      assert.is_true(upgrade_pos > prev_upgrade_pos, "v3 upgrades 顺序漂移: " .. key)
-      prev_upgrade_pos = upgrade_pos
-
-      local shop_pos = assert(shop_segment:find('"' .. key .. '":', 1, true), "shop 缺少键: " .. key)
-      assert.is_true(shop_pos > prev_shop_pos, "v3 shop 顺序漂移: " .. key)
-      prev_shop_pos = shop_pos
+    local wire = assert(sim:write_snapshot_wire(1, "acc-order", Protocol.SnapshotEncoder.new()))
+    local up_seg, shop_seg, pu, ps = assert(wire:match('"upgrades":%b{}')), assert(wire:match('"shop":%b{}')), 0, 0
+    for _, k in ipairs({ "SNAKE_BODY", "SPEED", "SIZE", "MAGNET", "REVIVE_TIME_CARD" }) do
+      local u, s = assert(up_seg:find('"' .. k .. '":', 1, true)), assert(shop_seg:find('"' .. k .. '":', 1, true))
+      assert.is_true(u > pu and s > ps)
+      pu, ps = u, s
     end
-
-    local decoded = assert(Protocol.decode(wire))
-    assert.are.same(snap.local_player.upgrades, decoded.local_player.upgrades)
-    assert.are.same(snap.local_player.shop, decoded.local_player.shop)
+    local dec = assert(Protocol.decode(wire))
+    assert.are.same({ snap.local_player.upgrades, snap.local_player.shop },
+      { dec.local_player.upgrades, dec.local_player.shop })
     assert.are.same({
       SNAKE_BODY = { level = 4, max_level = 99, price_gold_beans = 5, at_max_level = false },
       SPEED = { level = 30, max_level = 30, price_gold_beans = 15, at_max_level = true },
       SIZE = { level = 7, max_level = 30, price_gold_beans = 10, at_max_level = false },
       MAGNET = { level = 1, max_level = 30, price_gold_beans = 20, at_max_level = false },
       REVIVE_TIME_CARD = { level = 12, max_level = 12, price_gold_beans = 5, at_max_level = true },
-    }, decoded.local_player.shop)
+    }, dec.local_player.shop)
   end)
 end)

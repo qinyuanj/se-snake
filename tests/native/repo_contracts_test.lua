@@ -2,14 +2,14 @@
 local lfs = require("lfs")
 local json = require("dkjson")
 local sha256 = require("tools.sha256")
-local lua_literal = require("tools.lua_literal")
 local lua_scan = require("tools.lua_scan")
 
+local IS_POSIX = package.config:sub(1, 1) == "/"
 local textCache = {}
 local scan_lua = lua_scan.scan
 local skip_lua_space = lua_scan.skip_space
 local read_static_string_literal = lua_scan.read_string_literal
-local decode_short_string = lua_literal.decode_short_string
+local decode_short_string = lua_scan.decode_short_string
 
 local function read_text(path)
   local cached = textCache[path]
@@ -352,7 +352,8 @@ local function is_git_tracked_binary(content)
 end
 
 local function list_git_tracked_files()
-  local pipe = assert(io.popen('git ls-files -z 2>nul', "r"))
+  local null_dev = IS_POSIX and "/dev/null" or "nul"
+  local pipe = assert(io.popen("git ls-files -z 2>" .. null_dev, "r"))
   local raw = pipe:read("*a") or ""
   local ok = pipe:close()
   assert(ok == true or ok == 0, "git ls-files 枚举失败，无法执行工程代号守卫")
@@ -718,10 +719,7 @@ local SPOKE_SCAN_EXCLUDED = { ["tests/native/repo_contracts_test.lua"] = true }
 
 local SPOKE_IMPORTER_FILES = {
   ["server/gate/host.lua"] = true,
-  ["server/gate/runtime.lua"] = true,
-  ["server/gate/purchase.lua"] = true,
   ["server/gate/persistence.lua"] = true,
-  ["server/gate/transactions.lua"] = true,
   ["client/gate/bootstrap.lua"] = true,
 }
 
@@ -769,17 +767,13 @@ local UNIT_FACADE_WHITELIST = {
     invariant = "固定十阶段调度顺序必须直接替换各阶段处理器并精确断言调用次序。",
     modules = {
       ["server.arena.movement"] = true,
-      ["server.arena.absorption"] = true,
-      ["server.arena.auto_turret"] = true,
-      ["server.arena.disguise_mine"] = true,
+      ["server.arena.pickups"] = true,
       ["server.arena.collision"] = true,
-      ["server.arena.natural_spawn"] = true,
-      ["server.arena.npc"] = true,
+      ["server.arena.combat_skills"] = true,
+      ["server.arena.placed_skills"] = true,
       ["server.arena.skills"] = true,
-      ["server.arena.spawn"] = true,
-      ["server.arena.drop_pool"] = true,
-      ["server.arena.mud_swamp"] = true,
-      ["server.arena.area_skills"] = true,
+      ["server.arena.commands"] = true,
+      ["server.arena.npc"] = true,
       ["server.arena.snapshot"] = true,
     },
   },
@@ -915,10 +909,10 @@ local SUPPORT_DEEP_REQUIRE_ALLOWLIST = {
   ["tests/support/full_room.lua"] = {
     reason = "满房性能夹具经公开 Simulation 建房，仅保留满载掉落、放置物与 NPC 压测装配所需的最小内部依赖。",
     modules = {
-      ["server.arena.spawn"] = true,
+      ["server.arena.commands"] = true,
       ["server.arena.skills"] = true,
-      ["server.arena.drop_pool"] = true,
-      ["server.arena.npc_ai"] = true,
+      ["server.arena.pickups"] = true,
+      ["server.arena.npc"] = true,
     },
   },
   ["tests/support/server_gate_harness.lua"] = {
@@ -1470,14 +1464,11 @@ describe("repo mechanical contracts", function()
 
     local authorized = {
       "server/gate/host.lua",
-      "server/gate/runtime.lua",
-      "server/gate/purchase.lua",
       "server/gate/persistence.lua",
-      "server/gate/transactions.lua",
       "client/gate/bootstrap.lua",
       "client/arena_panels/api.lua",
-      "client/arena_panels/hud_model.lua",
-      "client/arena_panels/leaderboard_model.lua",
+      "client/arena_panels/hud_panel.lua",
+      "client/arena_panels/leaderboard_panel.lua",
       "client/arena_panels/ui_layout.lua",
       "tests/unit/snake/probe_test.lua",
     }
@@ -1495,15 +1486,17 @@ describe("repo mechanical contracts", function()
       "server/arena/simulation.lua",
       "server/arena/snapshot.lua",
       "server/gate/api.lua",
+      "server/gate/purchase.lua",
+      "server/gate/goods_catalog.lua",
       "client/gate/api.lua",
       "client/gate/channel.lua",
       "client/gate/input.lua",
       "client/arena_view/api.lua",
-      "client/arena_view/interpolation.lua",
-      "client/arena_view/entity_model.lua",
+      "client/arena_view/projection.lua",
+      "client/arena_view/effects_model.lua",
       "client/arena_panels/init.lua",
-      "client/arena_panels/nested/hud_model.lua",
-      "client/arena_panels_extra/hud_model.lua",
+      "client/arena_panels/nested/hud_panel.lua",
+      "client/arena_panels_extra/hud_panel.lua",
     }
     for _, path in ipairs(forbidden) do
       assert.is_false(is_spoke_importer(path), path)
@@ -1515,10 +1508,9 @@ describe("repo mechanical contracts", function()
 
     for _, importer in ipairs({
       "server/gate/host.lua",
-      "server/gate/runtime.lua",
-      "server/gate/transactions.lua",
+      "server/gate/persistence.lua",
       "client/gate/bootstrap.lua",
-      "client/arena_panels/hud_model.lua",
+      "client/arena_panels/hud_panel.lua",
       "tests/unit/snake/probe_test.lua",
     }) do
       local deep = find_spoke_reference_violations(importer,
@@ -1537,7 +1529,7 @@ describe("repo mechanical contracts", function()
     assert.is_truthy(slashDeep[1]:find("深层引用", 1, true), slashDeep[1])
     assert.is_truthy(slashDeep[1]:find("common.packages.spoke.runtime.epoch", 1, true), slashDeep[1])
 
-    local panelDeep = find_spoke_reference_violations("client/arena_panels/hud_model.lua",
+    local panelDeep = find_spoke_reference_violations("client/arena_panels/hud_panel.lua",
       [=[local s = require("common\x2fpackages\x2fspoke\x2freactive\x2fstate")]=])
     assert.are.equal(1, #panelDeep, table.concat(panelDeep, "\n"))
     assert.is_truthy(panelDeep[1]:find("深层引用", 1, true), panelDeep[1])
@@ -1625,17 +1617,17 @@ describe("repo mechanical contracts", function()
       end,
     })
     assert.is_table(arena.Simulation.new(options))
-    assert.is_nil(require("server.arena.events").build)
-    assert.is_nil(require("server.arena.attributes").segment_collision_radius_m)
+    local state = require("server.arena.state")
+    assert.is_nil(state.Events.build)
+    assert.is_nil(state.Attributes.segment_collision_radius_m)
+    assert.is_nil(state.Accounts.from_permanent_upgrades)
+    assert.is_nil(state.Accounts.set_permanent_levels)
     assert.is_nil(require("server.arena.collision").head_on_body_contact)
-    local drop_pool = require("server.arena.drop_pool")
-    assert.is_nil(drop_pool.lifetime_ticks)
-    assert.is_nil(drop_pool.set_pickup_cooldown)
-    assert.is_nil(require("server.arena.pickups").apply_cooldown)
-    local accounts = require("server.arena.accounts")
-    assert.is_nil(accounts.from_permanent_upgrades)
-    assert.is_nil(accounts.set_permanent_levels)
-    local absorption = require("server.arena.absorption")
+    local pickups = require("server.arena.pickups")
+    assert.is_nil(pickups.lifetime_ticks)
+    assert.is_nil(pickups.set_pickup_cooldown)
+    assert.is_nil(pickups.apply_cooldown)
+    local skills = require("server.arena.skills")
     for _, removed in ipairs({
       "can_absorb",
       "effective_radius_m",
@@ -1643,20 +1635,14 @@ describe("repo mechanical contracts", function()
       "attraction_speed_mps",
       "advance_absorbed_pickup",
     }) do
-      assert.is_nil(absorption[removed], removed)
+      assert.is_nil(skills[removed], removed)
     end
-    local absorption_exports = {}
-    for key in pairs(absorption) do
-      absorption_exports[#absorption_exports + 1] = key
+    local npc_exports = {}
+    for key in pairs(require("server.arena.npc")) do
+      npc_exports[#npc_exports + 1] = key
     end
-    table.sort(absorption_exports)
-    assert.are.same({ "step" }, absorption_exports)
-    local ai_exports = {}
-    for key in pairs(require("server.arena.npc_ai")) do
-      ai_exports[#ai_exports + 1] = key
-    end
-    table.sort(ai_exports)
-    assert.are.same({ "initialize_pending", "step" }, ai_exports)
+    table.sort(npc_exports)
+    assert.are.same({ "initialize_pending", "step", "step_ai", "target_count" }, npc_exports)
   end)
 
   it("服务端门面仅转发 Host 的宿主与运维入口", function()
@@ -1770,6 +1756,7 @@ describe("repo mechanical contracts", function()
     local purchase_module = require("server.gate.purchase")
     assert.is_nil(purchase_module.PHASE)
     assert.is_nil(purchase_module.get_pending)
+    assert.is_nil(purchase_module.player_epoch)
     local noop = function() end
     local disposed_purchase = purchase_module.new({
       persistence = {},
@@ -1780,22 +1767,23 @@ describe("repo mechanical contracts", function()
         sync_account_context = noop,
       },
     })
-    local pre_created_binding = disposed_purchase:player_epoch("disposed-account")
     disposed_purchase:dispose()
-    local mount_ok, mount_err = pcall(disposed_purchase.mount, disposed_purchase, {})
+    local fake_builder = { on_cleanup = noop }
+    local mount_ok, mount_err = pcall(disposed_purchase.mount, disposed_purchase, fake_builder)
     assert.is_false(mount_ok)
     assert.is_truthy(tostring(mount_err):find("已释放", 1, true))
-    local epoch_ok, epoch_err = pcall(disposed_purchase.player_epoch, disposed_purchase, "disposed-account")
-    assert.is_false(epoch_ok)
-    assert.is_truthy(tostring(epoch_err):find("已释放", 1, true))
-    local spoke = require("common.packages.spoke.api")
-    local tree, fault = spoke.SpokeTree.spawn_manual(pre_created_binding, nil, { rollback_on_error = true })
-    if tree ~= nil then
-      tree:dispose()
-    end
-    assert.is_truthy(fault)
-    assert.is_truthy(tostring(fault):find("已释放", 1, true))
-    assert.is_nil(require("server.gate.runtime").encode_message)
+    local bind_ok, bind_err = pcall(disposed_purchase.bind_player, disposed_purchase, "disposed-account", fake_builder)
+    assert.is_false(bind_ok)
+    assert.is_truthy(tostring(bind_err):find("已释放", 1, true))
+    assert.are.same({ false, "not_mounted" }, {
+      disposed_purchase:request_purchase({}, "disposed-account", { request_id = "r1", product = "SIZE" }),
+    })
+    assert.are.same({ false, "not_mounted" }, {
+      disposed_purchase:on_purchase_completed("disposed-account", "raw", 1, {}),
+    })
+    assert.are.same({ false, "not_mounted" }, {
+      disposed_purchase:retry_pending("disposed-account"),
+    })
   end)
 
   it("单元测试门面准入契约：默认仅允许公开门面，精确白名单只保留实现不变量", function()

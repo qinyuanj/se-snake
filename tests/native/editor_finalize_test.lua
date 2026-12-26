@@ -1,6 +1,6 @@
 local dkjson = require("dkjson")
-local editor_cli = require("tools.editor_cli")
-local finalize = require("tools.editor_finalize")
+local editor = require("tools.editor")
+local editor_cli, finalize = editor, editor
 local seam = require("tools.seam")
 
 local WS = "D:/fixture/host"

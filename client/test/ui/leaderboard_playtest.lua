@@ -2,264 +2,133 @@
 ---@type any
 local RunService = game:GetService("RunService")
 if RunService == nil or not RunService:IsStudio() then return end
+
 local Protocol = require("common.arena_messages.api").Protocol
 local Bootstrap = require("client.gate.api").Bootstrap
 local TF = require("client.test.ui.ui_playtest_framework")
 local PH = require("client.test.ui.playtest_helpers")
 
-local FULL_ENTRY_COUNT = 10 -- 满榜数据条数上限（横屏目标画幅 10 行全显）
-local TABS = { "kills", "revives", "contribution", "coins" }
-local TAB_CARDS = {
-  kills = "leaderboard_kills_card",
-  revives = "leaderboard_revives_card",
-  contribution = "leaderboard_platform_contribution_card",
-  coins = "leaderboard_platform_coins_card",
+local FULL_COUNT, TABS = 10, { "kills", "revives", "contribution", "coins" }
+local TAB_META = {
+  kills = { "leaderboard_kills_card", "人屠榜", true }, revives = { "leaderboard_revives_card", "复活榜", true },
+  contribution = { "leaderboard_platform_contribution_card", "贡献榜", false },
+  coins = { "leaderboard_platform_coins_card", "投币榜", false },
 }
-local BOARD_TITLES = { kills = "人屠榜", revives = "复活榜" }
-local PLATFORM_TITLES = { contribution = "贡献榜", coins = "投币榜" }
 
 ---@type any
 local manual_panel = nil
-local manual_nodes = {}
 ---@type any
 local manual_frame = nil
+local manual_nodes, node = {}, PH.node
 
-local function full_entries(board_id)
-  local is_kills = board_id == Protocol.LEADERBOARD_BOARDS.KILLS
-  local prefix = is_kills and "人屠取证" or "复活取证"
-  local base = is_kills and 900 or 500
-  local entries = {}
-  for index = 1, FULL_ENTRY_COUNT do
-    entries[index] = {
-      rank = index,
-      account_id = "playtest_" .. board_id .. "_" .. tostring(index),
-      display_name = prefix .. string.format("%02d", index),
-      value = base - index * 7,
-    }
+local function assert_tab(r, scope, ns, tab)
+  for _, t in ipairs(TABS) do
+    local card = node(ns, TAB_META[t][1])
+    r:assert(scope .. "_" .. tab .. "_" .. t, card ~= nil and card.Visible == (t == tab))
   end
-  return entries
+  local meta, ptitle = TAB_META[tab], node(ns, "leaderboard_platform_title")
+  if meta[3] then
+    r:assertHidden(scope .. "_" .. tab .. "_hides_platform", ptitle)
+    local cols = PH.prefixed("leaderboard_" .. tab, { "title", "rank_caption", "player_caption", "value_caption" })
+    PH.assert_box(r, node(ns, "leaderboard_modal_bg"), meta[1], ns, cols, scope)
+    PH.assert_visible_all(r, scope, ns, cols, 12)
+    return r:assertText(scope .. "_" .. tab .. "_title", node(ns, cols[1]), meta[2])
+  end
+  local key = "leaderboard_platform_" .. tab .. "_title"
+  PH.assert_visible_all(r, scope .. "_" .. tab, ns, { "leaderboard_platform_title", key }, 12)
+  r:assertText(scope .. "_" .. tab .. "_card_title", node(ns, key), meta[2])
+  if ns ~= nil then PH.assert_inside(r, node(ns, meta[1]), node(ns, "leaderboard_modal_bg"), "manual_" .. tab) end
 end
 
-local function lookup_node(by_name, name)
-  if by_name ~= nil then
-    return PH.must_node(by_name, name)
-  end
-  return TF.findNode(name)
-end
-
-local function assert_active_tab(r, scope_prefix, by_name, active_tab)
-  for _, tab in ipairs(TABS) do
-    local card = lookup_node(by_name, TAB_CARDS[tab])
-    if tab == active_tab then
-      r:assertVisible(scope_prefix .. "_" .. active_tab .. "_active_card", card)
-    else
-      r:assertHidden(scope_prefix .. "_" .. active_tab .. "_hides_" .. tab, card)
-    end
-  end
-  local platform_title = lookup_node(by_name, "leaderboard_platform_title")
-  if active_tab == "kills" or active_tab == "revives" then
-    r:assertHidden(scope_prefix .. "_" .. active_tab .. "_hides_platform_title", platform_title)
-  else
-    r:assertVisible(scope_prefix .. "_" .. active_tab .. "_shows_platform_title", platform_title)
-    PH.assert_font_min(r, scope_prefix .. "_" .. active_tab .. "_platform_title", platform_title, 12)
-    local title_node = lookup_node(by_name, "leaderboard_platform_" .. active_tab .. "_title")
-    r:assertVisible(scope_prefix .. "_" .. active_tab .. "_card_title_visible", title_node)
-    r:assertText(scope_prefix .. "_" .. active_tab .. "_card_title_text", title_node, PLATFORM_TITLES[active_tab])
-    PH.assert_font_min(r, scope_prefix .. "_" .. active_tab .. "_card_title", title_node, 12)
-  end
-end
-
-local function assert_board_headers(r, scope_prefix, by_name, board)
-  local card_name = TAB_CARDS[board]
-  local bg = lookup_node(by_name, "leaderboard_modal_bg")
-  local card = lookup_node(by_name, card_name)
-  PH.assert_inside(r, card, bg, scope_prefix .. "_" .. card_name)
-  local prefix = "leaderboard_" .. board
-  local title = lookup_node(by_name, prefix .. "_title")
-  r:assertVisible(scope_prefix .. "_" .. board .. "_title_visible", title)
-  r:assertText(scope_prefix .. "_" .. board .. "_title_text", title, BOARD_TITLES[board])
-  PH.assert_font_min(r, scope_prefix .. "_" .. board .. "_title", title, 12)
-  PH.assert_inside(r, title, card, scope_prefix .. "_" .. board .. "_title")
-  for _, suffix in ipairs({ "rank_caption", "player_caption", "value_caption" }) do
-    local caption = lookup_node(by_name, prefix .. "_" .. suffix)
-    r:assertVisible(scope_prefix .. "_" .. board .. "_" .. suffix .. "_visible", caption)
-    PH.assert_font_min(r, scope_prefix .. "_" .. board .. "_" .. suffix, caption, 12)
-    PH.assert_inside(r, caption, card, scope_prefix .. "_" .. board .. "_" .. suffix)
-  end
-end
-
-local function assert_full_board_rows(r, by_name, board, expected_entries)
-  local prefix = "leaderboard_" .. board
-  local card = PH.must_node(by_name, TAB_CARDS[board])
-  local visible_count = 0
-  local gap_seen = false
-  local prev_rank_y = nil
-  for index = 1, FULL_ENTRY_COUNT do
-    local row_name = prefix .. "_row_" .. tostring(index)
-    local rank = PH.must_node(by_name, row_name .. "_rank")
-    local player = PH.must_node(by_name, row_name .. "_player")
-    local value = PH.must_node(by_name, row_name .. "_value")
-    PH.assert_inside(r, rank, card, row_name .. "_rank")
-    PH.assert_inside(r, player, card, row_name .. "_player")
-    PH.assert_inside(r, value, card, row_name .. "_value")
-    if rank.Visible == true then
-      visible_count = visible_count + 1
-      r:assert(row_name .. "_no_gap", not gap_seen, "visible row after hidden slot")
-      local exp = expected_entries[index]
-      r:assertEqual(row_name .. "_rank_text", rank.Text, tostring(exp.rank))
-      r:assertEqual(row_name .. "_player_text", player.Text, exp.display_name)
-      r:assertEqual(row_name .. "_value_text", value.Text, tostring(exp.value))
-      r:assertVisible(row_name .. "_player_shown", player)
-      r:assertVisible(row_name .. "_value_shown", value)
-      PH.assert_font_min(r, row_name .. "_rank_font", rank, 12)
-      PH.assert_font_min(r, row_name .. "_player_font", player, 12)
-      PH.assert_font_min(r, row_name .. "_value_font", value, 12)
+local function assert_full_rows(r, board, expected)
+  local m = manual_nodes
+  local prefix, card, vis, gap_seen, prev_y = "leaderboard_" .. board, node(m, TAB_META[board][1]), 0, false, nil
+  for i = 1, FULL_COUNT do
+    local row = prefix .. "_row_" .. i
+    local cols = PH.prefixed(row, { "rank", "player", "value" })
+    PH.assert_inside_all(r, card, m, "", cols)
+    local rk, pl, vl = node(m, cols[1]), node(m, cols[2]), node(m, cols[3])
+    if rk.Visible == true then
+      vis = vis + 1
+      r:assert(row .. "_ok", not gap_seen and rk.Text == tostring(expected[i].rank)
+        and pl.Text == expected[i].display_name and vl.Text == tostring(expected[i].value))
+      PH.assert_visible_all(r, "", m, cols, 12)
       -- EUI y 轴向上，连续行必须自上而下分离且不重叠。
-      if prev_rank_y ~= nil then
-        r:assert(row_name .. "_non_overlapping_y",
-          rank.Position.y + rank.Size.y <= prev_rank_y + 1,
-          "prev_y=" .. tostring(prev_rank_y) .. " cur_top=" .. tostring(rank.Position.y + rank.Size.y))
-      end
-      prev_rank_y = rank.Position.y
+      if prev_y ~= nil then r:assert(row .. "_non_overlap_y", rk.Position.y + rk.Size.y <= prev_y + 1) end
+      prev_y = rk.Position.y
     else
       gap_seen = true
-      r:assertHidden(row_name .. "_player_hidden", player)
-      r:assertHidden(row_name .. "_value_hidden", value)
+      r:assert(row .. "_hidden", pl.Visible == false and vl.Visible == false)
     end
   end
-  if manual_frame ~= nil and not manual_frame.is_portrait and manual_frame.modal_avail_height >= 640 then
-    r:assertEqual(board .. "_landscape_full_10_rows", visible_count, FULL_ENTRY_COUNT)
-  else
-    r:assert(board .. "_visible_rows_in_bounds", visible_count >= 1 and visible_count <= FULL_ENTRY_COUNT,
-      "visible=" .. tostring(visible_count))
-  end
-  r:assertHidden(board .. "_empty_placeholder_hidden", PH.must_node(by_name, prefix .. "_empty"))
-  print("[TEST:GEOM] board=" .. board .. " visible_rows=" .. tostring(visible_count)
-    .. " card=" .. tostring(card.Size.x) .. "x" .. tostring(card.Size.y))
+  local full_ok = manual_frame ~= nil and not manual_frame.is_portrait and manual_frame.modal_avail_height >= 640
+  r:assert(board .. "_rows_ok", ((full_ok and vis == FULL_COUNT) or (not full_ok and vis >= 1 and vis <= FULL_COUNT))
+    and node(m, prefix .. "_empty").Visible == false)
+  print(string.format("[TEST:GEOM] board=%s visible_rows=%d card=%sx%s", board, vis, card.Size.x, card.Size.y))
 end
 
-local KILLS_FIXTURE = full_entries(Protocol.LEADERBOARD_BOARDS.KILLS)
-local REVIVES_FIXTURE = full_entries(Protocol.LEADERBOARD_BOARDS.REVIVES)
+local B, FIXTURES = Protocol.LEADERBOARD_BOARDS, {}
+for _, cfg in ipairs({ { B.KILLS, "人屠取证", 900 }, { B.REVIVES, "复活取证", 500 } }) do
+  local list = {}
+  for i = 1, FULL_COUNT do
+    list[i] = {
+      rank = i, account_id = "playtest_" .. cfg[1] .. "_" .. i,
+      display_name = cfg[2] .. string.format("%02d", i), value = cfg[3] - i * 7,
+    }
+  end
+  FIXTURES[cfg[1]] = list
+end
+local steps = PH.enter_arena_steps(0.8, 2.0, {
+  immortal = 120, check_nodes = { "hud_card_bg", "btn_toggle_leaderboard" },
+})
 
-local steps = {
-  TF.scene("选色入场"),
-  { name = "select_color", delay = 0.8, fn = function(r)
-    TF.safeClick(r, "color_3_button")
-  end },
-  { name = "wait_enter", delay = 2.0, fn = function(r)
-    PH.ensure_dev_immortal(120)
-    r:assertVisible("hud_card_visible", TF.findNode("hud_card_bg"))
-    r:assertVisible("leaderboard_toggle_visible", TF.findNode("btn_toggle_leaderboard"))
-  end },
-  TF.scene("真实榜单 4 Tab 全量互斥切换与榜头字阶"),
-  { name = "open_leaderboard", delay = 0.6, fn = function(r)
-    TF.safeClick(r, "btn_toggle_leaderboard")
-    r:assertVisible("leaderboard_open_immediate", TF.findNode("leaderboard_modal_bg"))
-  end },
-  { name = "check_live_kills_tab", delay = 0.4, fn = function(r)
-    r:assertVisible("leaderboard_mask_visible", TF.findNode("leaderboard_modal_mask"))
-    local bg = TF.findNodeOrFail(r, "leaderboard_modal_bg", "leaderboard_modal_bg")
-    r:assertVisible("leaderboard_bg_visible", bg)
-    if bg ~= nil then PH.assert_modal_safe_area(r, bg, "live_leaderboard_modal") end
-    for _, tab in ipairs(TABS) do
-      r:assertVisible("live_tab_visible_" .. tab, TF.findNode("leaderboard_tab_" .. tab))
-    end
-    assert_active_tab(r, "live", nil, "kills")
-    assert_board_headers(r, "live", nil, "kills")
-  end },
-  { name = "click_live_revives_tab", delay = 0.2, fn = function(r)
-    TF.safeClick(r, "leaderboard_tab_revives")
-  end },
-  { name = "check_live_revives_tab", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "live", nil, "revives")
-    assert_board_headers(r, "live", nil, "revives")
-  end },
-  { name = "click_live_contribution_tab", delay = 0.2, fn = function(r)
-    TF.safeClick(r, "leaderboard_tab_contribution")
-  end },
-  { name = "check_live_contribution_tab", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "live", nil, "contribution")
-  end },
-  { name = "click_live_coins_tab", delay = 0.2, fn = function(r)
-    TF.safeClick(r, "leaderboard_tab_coins")
-  end },
-  { name = "check_live_coins_tab", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "live", nil, "coins")
-  end },
-  { name = "close_live_leaderboard", delay = 0.2, fn = function(r)
-    TF.safeClick(r, "btn_toggle_leaderboard")
-  end },
-  { name = "check_live_leaderboard_closed", delay = 0.4, fn = function(r)
-    r:assertHidden("live_leaderboard_bg_closed", TF.findNode("leaderboard_modal_bg"))
-  end },
-  TF.scene("满数据独立面板：两榜各 10 条真实渲染与 CoreGui 安全带"),
-  { name = "create_full_leaderboard_panel", delay = 0.4, fn = function(r)
-    local before = PH.snapshot_nodes()
-    local panel = Bootstrap.create_leaderboard_panel()
-    r:assertNotNil("manual_panel_created", panel)
-    assert(panel ~= nil, "Bootstrap.create_leaderboard_panel returned nil")
-    manual_panel = panel
-    manual_nodes = PH.diff_nodes(before)
-    -- 使用较高 data_version，避免会话内低版本真实榜单广播覆盖独立满数据夹具。
-    local ok_kills = panel:apply_message(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 1, {
-      board = Protocol.LEADERBOARD_BOARDS.KILLS, data_version = 100001, entries = KILLS_FIXTURE,
-    }))
-    local ok_revives = panel:apply_message(Protocol.new_message(Protocol.MESSAGE_TYPES.LEADERBOARD, 2, {
-      board = Protocol.LEADERBOARD_BOARDS.REVIVES, data_version = 100002, entries = REVIVES_FIXTURE,
-    }))
-    r:assert("manual_kills_message_accepted", ok_kills == true, "kills rejected")
-    r:assert("manual_revives_message_accepted", ok_revives == true, "revives rejected")
-    panel:set_visible(true)
-  end },
-  { name = "check_full_modal_safe_area_and_kills", delay = 0.4, fn = function(r)
-    local bg = PH.must_node(manual_nodes, "leaderboard_modal_bg")
-    local mask = PH.must_node(manual_nodes, "leaderboard_modal_mask")
-    r:assertVisible("manual_bg_visible", bg)
-    r:assertVisible("manual_mask_visible", mask)
-    PH.assert_inside(r, bg, mask, "manual_modal")
-    manual_frame = PH.assert_modal_safe_area(r, bg, "manual_leaderboard_modal")
-    r:assertEqual("manual_kills_model_entries", #manual_panel:view().boards_by_id.kills.entries, FULL_ENTRY_COUNT)
-    r:assertVisible("manual_title_visible", PH.must_node(manual_nodes, "leaderboard_title"))
-    r:assertVisible("manual_subtitle_visible", PH.must_node(manual_nodes, "leaderboard_subtitle"))
-    PH.assert_font_min(r, "manual_title", PH.must_node(manual_nodes, "leaderboard_title"), 12)
-    PH.assert_font_min(r, "manual_subtitle", PH.must_node(manual_nodes, "leaderboard_subtitle"), 12)
-    assert_active_tab(r, "manual", manual_nodes, "kills")
-    assert_board_headers(r, "manual", manual_nodes, "kills")
-    assert_full_board_rows(r, manual_nodes, "kills", KILLS_FIXTURE)
-  end },
-  { name = "manual_revives_tab", delay = 0.2, fn = function(_r)
-    TF.dispatchClick(PH.must_node(manual_nodes, "leaderboard_tab_revives"))
-  end },
-  { name = "check_manual_revives_full", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "manual", manual_nodes, "revives")
-    assert_board_headers(r, "manual", manual_nodes, "revives")
-    assert_full_board_rows(r, manual_nodes, "revives", REVIVES_FIXTURE)
-  end },
-  { name = "manual_contribution_tab", delay = 0.2, fn = function(_r)
-    TF.dispatchClick(PH.must_node(manual_nodes, "leaderboard_tab_contribution"))
-  end },
-  { name = "check_manual_contribution", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "manual", manual_nodes, "contribution")
-    PH.assert_inside(r, PH.must_node(manual_nodes, "leaderboard_platform_contribution_card"),
-      PH.must_node(manual_nodes, "leaderboard_modal_bg"), "manual_platform_contribution_card")
-  end },
-  { name = "manual_coins_tab", delay = 0.2, fn = function(_r)
-    TF.dispatchClick(PH.must_node(manual_nodes, "leaderboard_tab_coins"))
-  end },
-  { name = "check_manual_coins", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "manual", manual_nodes, "coins")
-    PH.assert_inside(r, PH.must_node(manual_nodes, "leaderboard_platform_coins_card"),
-      PH.must_node(manual_nodes, "leaderboard_modal_bg"), "manual_platform_coins_card")
-  end },
-  { name = "back_to_full_kills", delay = 0.2, fn = function(_r)
-    TF.dispatchClick(PH.must_node(manual_nodes, "leaderboard_tab_kills"))
-  end },
-  { name = "check_final_full_kills", delay = 0.4, fn = function(r)
-    assert_active_tab(r, "manual", manual_nodes, "kills")
-    assert_full_board_rows(r, manual_nodes, "kills", KILLS_FIXTURE)
-  end },
-  TF.screenshotStep("leaderboard_full_kills"),
-}
+local function add_tab_steps(scope, is_manual, tabs)
+  for _, tab in ipairs(tabs) do
+    local btn = "leaderboard_tab_" .. tab
+    local target = is_manual and function() return node(manual_nodes, btn) end or btn
+    steps[#steps + 1] = PH.click_step(scope .. "_click_" .. tab, target, 0.2)
+    steps[#steps + 1] = { name = scope .. "_check_" .. tab, delay = 0.4, fn = function(r)
+      assert_tab(r, scope, is_manual and manual_nodes or nil, tab)
+      if is_manual and FIXTURES[tab] ~= nil then assert_full_rows(r, tab, FIXTURES[tab]) end
+    end }
+  end
+end
 
-local runner = TF.createRunner("leaderboard_panel")
-TF.runSteps(runner, steps)
+steps[#steps + 1] = TF.scene("真实榜单 4 Tab 全量互斥切换与榜头字阶")
+steps[#steps + 1] = PH.click_step("open_leaderboard", "btn_toggle_leaderboard", 0.6)
+steps[#steps + 1] = { name = "check_live_kills_tab", delay = 0.4, fn = function(r)
+  PH.assert_visible_all(r, "live", nil, {
+    "leaderboard_modal_mask", "leaderboard_modal_bg",
+    "leaderboard_tab_kills", "leaderboard_tab_revives", "leaderboard_tab_contribution", "leaderboard_tab_coins",
+  })
+  local bg = TF.findNode("leaderboard_modal_bg")
+  if bg ~= nil then PH.assert_modal_safe_area(r, bg, "live_leaderboard_modal") end
+  assert_tab(r, "live", nil, "kills")
+end }
+add_tab_steps("live", false, { "revives", "contribution", "coins" })
+steps[#steps + 1] = PH.click_step("close_live_leaderboard", "btn_toggle_leaderboard", 0.2)
+
+steps[#steps + 1] = TF.scene("满数据独立面板：两榜各 10 条真实渲染与 CoreGui 安全带")
+steps[#steps + 1] = { name = "create_and_check_manual_kills", delay = 0.4, fn = function(r)
+  r:assertHidden("live_leaderboard_bg_closed", TF.findNode("leaderboard_modal_bg"))
+  manual_panel, manual_nodes = PH.open_manual_panel(r, Bootstrap.create_leaderboard_panel, "manual_panel")
+  -- 使用高 data_version 避免会话内真实广播覆盖满数据夹具。
+  for i, board in ipairs({ B.KILLS, B.REVIVES }) do
+    r:assert("manual_" .. board .. "_accepted", manual_panel:apply_message(Protocol.new_message(
+      Protocol.MESSAGE_TYPES.LEADERBOARD, i, { board = board, data_version = 100000 + i, entries = FIXTURES[board] }
+    )) == true)
+  end
+  manual_panel:set_visible(true)
+  local bg = node(manual_nodes, "leaderboard_modal_bg")
+  PH.assert_visible_all(r, "manual", manual_nodes, { "leaderboard_modal_bg", "leaderboard_modal_mask" })
+  PH.assert_visible_all(r, "manual", manual_nodes, { "leaderboard_title", "leaderboard_subtitle" }, 12)
+  PH.assert_inside(r, bg, node(manual_nodes, "leaderboard_modal_mask"), "manual_modal")
+  manual_frame = PH.assert_modal_safe_area(r, bg, "manual_leaderboard_modal")
+  r:assertEqual("manual_kills_entries", #manual_panel:view().boards_by_id.kills.entries, FULL_COUNT)
+  assert_tab(r, "manual", manual_nodes, "kills")
+  assert_full_rows(r, "kills", FIXTURES.kills)
+end }
+add_tab_steps("manual", true, { "revives", "contribution", "coins", "kills" })
+steps[#steps + 1] = TF.screenshotStep("leaderboard_full_kills")
+
+TF.runSteps(TF.createRunner("leaderboard_panel"), steps)

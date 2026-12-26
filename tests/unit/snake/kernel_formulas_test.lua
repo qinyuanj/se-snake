@@ -1,188 +1,91 @@
 local Kernel = require("common.arena_rules.api")
-local Formulas = Kernel.Formulas
-local Config = Kernel.Config
+local F, MAX_TIERS = Kernel.Formulas, Kernel.Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
+
+local function check(fn, rows)
+  for _, row in ipairs(rows) do
+    assert.are.equal(row[1], fn(table.unpack(row, 2, row.n or #row)))
+  end
+end
+
+local SUITES = {
+  { "蛇身节数按 floor(Score / 10) 换算并覆盖进位边界", F.segmentsFromScore,
+    { { 0, 0 }, { 0, 9 }, { 1, 10 }, { 1, 19 }, { 2, 20 }, { 100, 1000 } } },
+  { "蛇身节数在 512 节封顶：5129 分刚好满 512 节，5119 分只有 511 节，超限积分不再加节", F.segmentsFromScore,
+    { { 512, 5129 }, { 512, 5120 }, { 511, 5119 }, { 512, 5128 }, { 512, 5130 }, { 512, 6000 }, { 512, 1000000 } } },
+  { "活体积分夹紧到 0 ~ 5129：上限与上限-1 原样保留，超限与负值被夹到边界", F.clampLiveScore, {
+    { 5129, 5129 }, { 5128, 5128 }, { 5119, 5119 }, { 10, 10 }, { 5129, 5130 }, { 5129, 6000 },
+    { 5129, 5129.9 }, { 5129, 1000000 }, { 0, 0 }, { 0, -1 }, { 0, 0 / 0 }, { 0, nil, n = 2 },
+  } },
+  { "活体积分上限 5129 恰对应协议蛇身槽位上限 512 节",
+    function(s) return F.segmentsFromScore(F.clampLiveScore(s)) end, { { 512, 6000 }, { 512, 5129 }, { 511, 5119 } } },
+  { "初始积分基线为 10，永久蛇身每级额外 +10，满级为 1000", F.initialScore,
+    { { 10, 0 }, { 20, 1 }, { 30, 2 }, { 1000, 99 } } },
+  { "存活下限由 Score 决定：小于 10 判死，大于等于 10 存活", F.isAliveAtScore,
+    { { false, 0 }, { false, 9 }, { true, 10 }, { true, 1000 } } },
+  { "基础档位按永久等级与局内拾取相加并按基础上限夹取", F.effectiveBaseTier, {
+    { 0, 0, 0, MAX_TIERS }, { 7, 3, 4, MAX_TIERS }, { 30, 15, 25, MAX_TIERS },
+    { 30, 30, 5, MAX_TIERS }, { 0, -3, 0, MAX_TIERS }, { 0, 0, -2, MAX_TIERS },
+  } },
+  { "复活等待按 clamp(8 + 会话复活次数 * 2 - 减时卡 * 5, 1, 60) 计算", F.reviveWaitSeconds, {
+    { 8, 0, 0 }, { 10, 1, 0 }, { 56, 24, 0 }, { 60, 26, 0 }, { 60, 27, 0 },
+    { 3, 0, 1 }, { 1, 0, 2 }, { 1, 0, 12 }, { 13, 5, 1 }, { 18, 10, 2 },
+  } },
+  { "复活等待 tick 换算为整数拍", F.reviveWaitTicks,
+    { { 240, 0, 0 }, { 300, 1, 0 }, { 30, 0, 12 }, { 1800, 30, 0 }, { 1800, 26, 0 }, { 1800, 27, 0 } },
+    function() assert.are.equal("integer", math.type(F.reviveWaitTicks(0, 12))) end },
+  { "移动速度按永久与局内共用 30 档上限换算，并支持 SpeedBoots 突破", {
+    { F.effectiveSpeedPercent, {
+      { 100, -3, 0, false }, { 100, 0, 0, false }, { 170, 3, 4, false }, { 400, 10, 20, false },
+      { 400, 15, 25, false }, { 400, 30, 5, false }, { 500, 10, 20, true }, { 500, 30, 0, true },
+    } },
+    { F.effectiveSpeedMps, {
+      { 10, -3, 0, false, false, false }, { 10, 0, 0, false, false, false },
+      { 17, 3, 4, false, false, false }, { 40, 10, 20, false, false, false }, { 50, 30, 0, true, false, false },
+    } },
+  } },
+  { "敌方 MudSwamp 锁速 5 m/s 且优先级高于 SpeedBoots，GoldenBell 免疫", F.effectiveSpeedMps, {
+    { 5, 0, 0, false, true, false }, { 5, 30, 0, true, true, false },
+    { 50, 30, 0, true, true, true }, { 50, 30, 0, true, false, false },
+  } },
+  { "体型与跟随间距按永久与局内共用上限换算，并支持 Giantize 突破", {
+    { F.effectiveSizePercent, {
+      { 100, 0, 0, false }, { 170, 3, 4, false }, { 400, 10, 20, false }, { 400, 15, 25, false }, { 500, 30, 0, true },
+    } },
+    { F.effectiveDiameterM, {
+      { 1.0, 0, 0, false }, { 1.7, 3, 4, false }, { 4.0, 10, 20, false },
+      { 4.0, 30, 10, false }, { 5.0, 30, 0, true }, { 1.0, -2, 0, false },
+    } },
+    { F.effectiveFollowSpacingM, {
+      { 1.0, 0, 0, false }, { 1.7, 3, 4, false }, { 4.0, 10, 20, false }, { 5.0, 30, 0, true }, { 1.0, 0, -2, false },
+    } },
+  } },
+  { "吸收半径按永久与局内共用 30 档上限换算，并支持 Vacuum 突破", F.effectiveMagnetRadiusM, {
+    { 0, 0, 0, false }, { 3.5, 3, 4, false }, { 15.0, 10, 20, false }, { 15.0, 10, 25, false },
+    { 15.0, 30, 5, false }, { 10.0, 0, 0, true }, { 25.0, 30, 0, true }, { 25.0, 30, 30, true }, { 0, -3, 0, false },
+  } },
+  { "吸附速度取 max(30 m/s, 当前蛇速 + 20 m/s)", F.absorptionSpeedMps,
+    { { 30, 0 }, { 30, 5 }, { 30, 10 }, { 40, 20 }, { 70, 50 } } },
+  { "阵亡蛇身 Food10 掉落按本局成长加基础节扣除永久蛇身等级，并保底 1 个", F.deathFood10DropCount,
+    { { 1, 1, 0 }, { 5, 5, 0 }, { 1, 21, 20 }, { 1, 9, 20 }, { 2, 22, 20 }, { 2, 3, 1 }, { 5, 5, -2 }, { 1, 0, 0 } },
+    function() assert.are.equal("integer", math.type(F.deathFood10DropCount(4, 1))) end },
+  { "局内属性道具掉落按 min(5, floor(n * 0.5)) 折损", F.statPickupDropCount,
+    { { 0, 0 }, { 0, 1 }, { 1, 2 }, { 1, 3 }, { 2, 4 }, { 4, 9 }, { 5, 10 }, { 5, 11 }, { 5, 30 }, { 0, -3 } },
+    function() assert.are.equal("integer", math.type(F.statPickupDropCount(4))) end },
+}
 
 describe("common.arena_rules 公开门面：Formulas 共享纯公式", function()
-  it("蛇身节数按 floor(Score / 10) 换算并覆盖进位边界", function()
-    assert.are.equal(0, Formulas.segmentsFromScore(0))
-    assert.are.equal(0, Formulas.segmentsFromScore(9))
-    assert.are.equal(1, Formulas.segmentsFromScore(10))
-    assert.are.equal(1, Formulas.segmentsFromScore(19))
-    assert.are.equal(2, Formulas.segmentsFromScore(20))
-    assert.are.equal(100, Formulas.segmentsFromScore(1000))
-  end)
-
-  it("蛇身节数在 512 节封顶：5129 分刚好满 512 节，5119 分只有 511 节，超限积分不再加节", function()
-    -- 512 节 × 10 分 = 5120 分；5129 分是第 512 节加上 9 分未满一节余数。
-    assert.are.equal(512, Formulas.segmentsFromScore(5129))
-    assert.are.equal(512, Formulas.segmentsFromScore(5120))
-    -- 5119 分只有 511 节：若积分上限取 5119，第 512 节永远达不到。
-    assert.are.equal(511, Formulas.segmentsFromScore(5119))
-    -- 5128 分（上限 - 1）已满第 512 节，仍在 512 节封顶之内。
-    assert.are.equal(512, Formulas.segmentsFromScore(5128))
-    -- 超出上限的积分不再换算成第 513 节及以后。
-    assert.are.equal(512, Formulas.segmentsFromScore(5130))
-    assert.are.equal(512, Formulas.segmentsFromScore(6000))
-    assert.are.equal(512, Formulas.segmentsFromScore(1000000))
-  end)
-
-  it("活体积分夹紧到 0 ~ 5129：上限与上限-1 原样保留，超限与负值被夹到边界", function()
-    -- 上限本身与上限 - 1 不被误夹。
-    assert.are.equal(5129, Formulas.clampLiveScore(5129))
-    assert.are.equal(5128, Formulas.clampLiveScore(5128))
-    assert.are.equal(5119, Formulas.clampLiveScore(5119))
-    assert.are.equal(10, Formulas.clampLiveScore(10))
-    -- 超限值夹到 5129，且不产生无蛇身节对应的隐形积分。
-    assert.are.equal(5129, Formulas.clampLiveScore(5130))
-    assert.are.equal(5129, Formulas.clampLiveScore(6000))
-    assert.are.equal(5129, Formulas.clampLiveScore(5129.9))
-    assert.are.equal(5129, Formulas.clampLiveScore(1000000))
-    -- 下限与非法输入夹到 0。
-    assert.are.equal(0, Formulas.clampLiveScore(0))
-    assert.are.equal(0, Formulas.clampLiveScore(-1))
-    assert.are.equal(0, Formulas.clampLiveScore(0 / 0))
-    assert.are.equal(0, Formulas.clampLiveScore(nil))
-  end)
-
-  it("活体积分上限 5129 恰对应协议蛇身槽位上限 512 节", function()
-    -- 超限输入夹紧后的积分必须正好换算成满槽 512 节，不多不少。
-    assert.are.equal(512, Formulas.segmentsFromScore(Formulas.clampLiveScore(6000)))
-    assert.are.equal(512, Formulas.segmentsFromScore(Formulas.clampLiveScore(5129)))
-    assert.are.equal(511, Formulas.segmentsFromScore(Formulas.clampLiveScore(5119)))
-  end)
-
-  it("初始积分基线为 10，永久蛇身每级额外 +10，满级为 1000", function()
-    assert.are.equal(10, Formulas.initialScore(0))
-    assert.are.equal(20, Formulas.initialScore(1))
-    assert.are.equal(30, Formulas.initialScore(2))
-    assert.are.equal(1000, Formulas.initialScore(99))
-  end)
-
-  it("存活下限由 Score 决定：小于 10 判死，大于等于 10 存活", function()
-    assert.is_false(Formulas.isAliveAtScore(0))
-    assert.is_false(Formulas.isAliveAtScore(9))
-    assert.is_true(Formulas.isAliveAtScore(10))
-    assert.is_true(Formulas.isAliveAtScore(1000))
-  end)
-
-  it("基础档位按永久等级与局内拾取相加并按基础上限夹取", function()
-    local speed_max_tiers = Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
-    assert.are.equal(0, Formulas.effectiveBaseTier(0, 0, speed_max_tiers))
-    assert.are.equal(7, Formulas.effectiveBaseTier(3, 4, speed_max_tiers))
-    assert.are.equal(30, Formulas.effectiveBaseTier(15, 25, speed_max_tiers))
-    assert.are.equal(30, Formulas.effectiveBaseTier(30, 5, speed_max_tiers))
-    assert.are.equal(0, Formulas.effectiveBaseTier(-3, 0, speed_max_tiers))
-    assert.are.equal(0, Formulas.effectiveBaseTier(0, -2, speed_max_tiers))
-  end)
-
-  it("复活等待按 clamp(8 + 会话复活次数 * 2 - 减时卡 * 5, 1, 60) 计算", function()
-    assert.are.equal(8, Formulas.reviveWaitSeconds(0, 0))
-    assert.are.equal(10, Formulas.reviveWaitSeconds(1, 0))
-    assert.are.equal(56, Formulas.reviveWaitSeconds(24, 0))
-    assert.are.equal(60, Formulas.reviveWaitSeconds(26, 0))
-    assert.are.equal(60, Formulas.reviveWaitSeconds(27, 0))
-    assert.are.equal(3, Formulas.reviveWaitSeconds(0, 1))
-    assert.are.equal(1, Formulas.reviveWaitSeconds(0, 2))
-    assert.are.equal(1, Formulas.reviveWaitSeconds(0, 12))
-    assert.are.equal(13, Formulas.reviveWaitSeconds(5, 1))
-    assert.are.equal(18, Formulas.reviveWaitSeconds(10, 2))
-  end)
-
-  it("复活等待 tick 换算为整数拍", function()
-    assert.are.equal(240, Formulas.reviveWaitTicks(0, 0))
-    assert.are.equal(300, Formulas.reviveWaitTicks(1, 0))
-    assert.are.equal(30, Formulas.reviveWaitTicks(0, 12))
-    assert.are.equal(1800, Formulas.reviveWaitTicks(30, 0))
-    assert.are.equal(1800, Formulas.reviveWaitTicks(26, 0))
-    assert.are.equal(1800, Formulas.reviveWaitTicks(27, 0))
-    assert.are.equal("integer", math.type(Formulas.reviveWaitTicks(0, 12)))
-  end)
-
-  it("移动速度按永久与局内共用 30 档上限换算，并支持 SpeedBoots 突破", function()
-    assert.are.equal(100, Formulas.effectiveSpeedPercent(-3, 0, false))
-    assert.are.equal(10, Formulas.effectiveSpeedMps(-3, 0, false, false, false))
-    assert.are.equal(100, Formulas.effectiveSpeedPercent(0, 0, false))
-    assert.are.equal(10, Formulas.effectiveSpeedMps(0, 0, false, false, false))
-    assert.are.equal(170, Formulas.effectiveSpeedPercent(3, 4, false))
-    assert.are.equal(17, Formulas.effectiveSpeedMps(3, 4, false, false, false))
-    assert.are.equal(400, Formulas.effectiveSpeedPercent(10, 20, false))
-    assert.are.equal(40, Formulas.effectiveSpeedMps(10, 20, false, false, false))
-    assert.are.equal(400, Formulas.effectiveSpeedPercent(15, 25, false))
-    assert.are.equal(400, Formulas.effectiveSpeedPercent(30, 5, false))
-    assert.are.equal(500, Formulas.effectiveSpeedPercent(10, 20, true))
-    assert.are.equal(500, Formulas.effectiveSpeedPercent(30, 0, true))
-    assert.are.equal(50, Formulas.effectiveSpeedMps(30, 0, true, false, false))
-  end)
-
-  it("敌方 MudSwamp 锁速 5 m/s 且优先级高于 SpeedBoots，GoldenBell 免疫", function()
-    assert.are.equal(5, Formulas.effectiveSpeedMps(0, 0, false, true, false))
-    assert.are.equal(5, Formulas.effectiveSpeedMps(30, 0, true, true, false))
-    assert.are.equal(50, Formulas.effectiveSpeedMps(30, 0, true, true, true))
-    assert.are.equal(50, Formulas.effectiveSpeedMps(30, 0, true, false, false))
-  end)
-
-  it("体型与跟随间距按永久与局内共用上限换算，并支持 Giantize 突破", function()
-    assert.are.equal(100, Formulas.effectiveSizePercent(0, 0, false))
-    assert.are.equal(1.0, Formulas.effectiveDiameterM(0, 0, false))
-    assert.are.equal(1.0, Formulas.effectiveFollowSpacingM(0, 0, false))
-    assert.are.equal(170, Formulas.effectiveSizePercent(3, 4, false))
-    assert.are.equal(1.7, Formulas.effectiveDiameterM(3, 4, false))
-    assert.are.equal(1.7, Formulas.effectiveFollowSpacingM(3, 4, false))
-    assert.are.equal(400, Formulas.effectiveSizePercent(10, 20, false))
-    assert.are.equal(4.0, Formulas.effectiveDiameterM(10, 20, false))
-    assert.are.equal(4.0, Formulas.effectiveFollowSpacingM(10, 20, false))
-    assert.are.equal(400, Formulas.effectiveSizePercent(15, 25, false))
-    assert.are.equal(4.0, Formulas.effectiveDiameterM(30, 10, false))
-    assert.are.equal(500, Formulas.effectiveSizePercent(30, 0, true))
-    assert.are.equal(5.0, Formulas.effectiveDiameterM(30, 0, true))
-    assert.are.equal(5.0, Formulas.effectiveFollowSpacingM(30, 0, true))
-    assert.are.equal(1.0, Formulas.effectiveDiameterM(-2, 0, false))
-    assert.are.equal(1.0, Formulas.effectiveFollowSpacingM(0, -2, false))
-  end)
-
-  it("吸收半径按永久与局内共用 30 档上限换算，并支持 Vacuum 突破", function()
-    assert.are.equal(0, Formulas.effectiveMagnetRadiusM(0, 0, false))
-    assert.are.equal(3.5, Formulas.effectiveMagnetRadiusM(3, 4, false))
-    assert.are.equal(15.0, Formulas.effectiveMagnetRadiusM(10, 20, false))
-    assert.are.equal(15.0, Formulas.effectiveMagnetRadiusM(10, 25, false))
-    assert.are.equal(15.0, Formulas.effectiveMagnetRadiusM(30, 5, false))
-    assert.are.equal(10.0, Formulas.effectiveMagnetRadiusM(0, 0, true))
-    assert.are.equal(25.0, Formulas.effectiveMagnetRadiusM(30, 0, true))
-    assert.are.equal(25.0, Formulas.effectiveMagnetRadiusM(30, 30, true))
-    assert.are.equal(0, Formulas.effectiveMagnetRadiusM(-3, 0, false))
-  end)
-
-  it("吸附速度取 max(30 m/s, 当前蛇速 + 20 m/s)", function()
-    assert.are.equal(30, Formulas.absorptionSpeedMps(0))
-    assert.are.equal(30, Formulas.absorptionSpeedMps(5))
-    assert.are.equal(30, Formulas.absorptionSpeedMps(10))
-    assert.are.equal(40, Formulas.absorptionSpeedMps(20))
-    assert.are.equal(70, Formulas.absorptionSpeedMps(50))
-  end)
-
-  it("阵亡蛇身 Food10 掉落按本局成长加基础节扣除永久蛇身等级，并保底 1 个", function()
-    assert.are.equal(1, Formulas.deathFood10DropCount(1, 0))
-    assert.are.equal(5, Formulas.deathFood10DropCount(5, 0))
-    assert.are.equal(1, Formulas.deathFood10DropCount(21, 20))
-    assert.are.equal(1, Formulas.deathFood10DropCount(9, 20))
-    assert.are.equal(2, Formulas.deathFood10DropCount(22, 20))
-    assert.are.equal(2, Formulas.deathFood10DropCount(3, 1))
-    assert.are.equal(5, Formulas.deathFood10DropCount(5, -2))
-    assert.are.equal(1, Formulas.deathFood10DropCount(0, 0))
-    assert.are.equal("integer", math.type(Formulas.deathFood10DropCount(4, 1)))
-  end)
-
-  it("局内属性道具掉落按 min(5, floor(n * 0.5)) 折损", function()
-    assert.are.equal(0, Formulas.statPickupDropCount(0))
-    assert.are.equal(0, Formulas.statPickupDropCount(1))
-    assert.are.equal(1, Formulas.statPickupDropCount(2))
-    assert.are.equal(1, Formulas.statPickupDropCount(3))
-    assert.are.equal(2, Formulas.statPickupDropCount(4))
-    assert.are.equal(4, Formulas.statPickupDropCount(9))
-    assert.are.equal(5, Formulas.statPickupDropCount(10))
-    assert.are.equal(5, Formulas.statPickupDropCount(11))
-    assert.are.equal(5, Formulas.statPickupDropCount(30))
-    assert.are.equal(0, Formulas.statPickupDropCount(-3))
-    assert.are.equal("integer", math.type(Formulas.statPickupDropCount(4)))
-  end)
+  for _, suite in ipairs(SUITES) do
+    it(suite[1], function()
+      if type(suite[2]) == "function" then
+        check(suite[2], suite[3])
+        if suite[4] ~= nil then
+          suite[4]()
+        end
+      else
+        for _, blk in ipairs(suite[2]) do
+          check(blk[1], blk[2])
+        end
+      end
+    end)
+  end
 end)

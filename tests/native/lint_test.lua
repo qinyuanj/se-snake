@@ -257,7 +257,7 @@ describe("repo Lua syntax & Luacheck static lint", function()
     local validHostSample = "return function() return game, Vector3 end\n"
     assert.are.same({}, check_source_with_stack(stack, "server/gate/host.lua", validHostSample))
 
-    local nonHostGateIssues = check_source_with_stack(stack, "server/gate/runtime.lua", validHostSample)
+    local nonHostGateIssues = check_source_with_stack(stack, "server/gate/persistence.lua", validHostSample)
     local nonHostCodes = {}
     for _, issue in ipairs(nonHostGateIssues) do
       nonHostCodes[issue.code] = true

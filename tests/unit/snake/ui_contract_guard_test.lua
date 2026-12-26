@@ -1,841 +1,425 @@
 -- 全态 UI 几何与 Token 守卫：多画幅、满业务数据界面态、父子容器世界坐标、引擎左下原点换算与 dispose 零残留。
---
--- 可证伪原则：
---   1. 每档画幅都必须产出真实可见且注满业务数据的界面态，可见节点数必须 > 0。
---   2. 几何断言一律使用世界矩形（world_rect），不使用容器内局部坐标，避免父子嵌套下坐标被重复累加。
---   3. 断言语义结果（可见性、边界、重叠、触控、字阶、资源登记），不锁死具体节点名清单与创建顺序。
 local UiKit = require("client.arena_panels.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Spoke = require("common.packages.spoke.api")
 local FakeUiFactory = require("tests.support.fake_ui_factory")
-local LuaLiteral = require("tools.lua_literal")
+local H = require("tests.support.arena_test_helpers")
+local LuaScan = require("tools.lua_scan")
+local lfs = require("lfs")
 
 local VIEWPORTS = {
-  { 1920, 1440 },
-  { 1920, 1199 },
-  { 1920, 1080 },
-  { 1280, 720 },
-  { 2280, 1080 },
-  { 2402, 1080 },
-  { 1920, 886 },
-  { 720, 1280 },
+  { 1920, 1440 }, { 1920, 1199 }, { 1920, 1080 }, { 1280, 720 },
+  { 2280, 1080 }, { 2402, 1080 }, { 1920, 886 }, { 720, 1280 },
 }
-
 local PANEL_FILES = {
-  "client/arena_panels/hud_panel.lua",
-  "client/arena_panels/color_panel.lua",
-  "client/arena_panels/leaderboard_panel.lua",
-  "client/arena_panels/revive_panel.lua",
+  "client/arena_panels/hud_panel.lua", "client/arena_panels/color_panel.lua",
+  "client/arena_panels/leaderboard_panel.lua", "client/arena_panels/revive_panel.lua",
   "client/arena_panels/gm_panel.lua",
 }
-
 -- 独立字面量清单：GM 五个 Tab 的 ID 契约来自 ADR-0004，不从被测面板读取 GmConfig 自证。
 local GM_TAB_IDS = { "attr", "body", "skill", "immortal", "quick" }
+local SPOKE_FACADE = "common.packages.spoke.api"
 
 local function read_text(path)
-  local file = assert(io.open(path, "rb"))
-  local content = file:read("*a")
-  file:close()
-  return content
+  local f = assert(io.open(path, "rb"))
+  local s = f:read("*a")
+  f:close()
+  return s
 end
 
-local function file_exists(path)
-  local file = io.open(path, "rb")
-  if file == nil then
-    return false
+-- 复用 tools.lua_scan 剔除注释并解码字面量，单遍扫描裸 Color.New、EUIFrame、未核验资产与深路径 spoke 引用。
+local function read_str_chain(s, pos)
+  local v, nxt = LuaScan.read_string_literal(s, pos)
+  if v == nil then return nil, pos end
+  local parts = { v }
+  while true do
+    local p = LuaScan.skip_space(s, nxt)
+    if s:sub(p, p + 1) ~= ".." or s:sub(p, p + 2) == "..." then break end
+    local v2, n2 = LuaScan.read_string_literal(s, LuaScan.skip_space(s, p + 2))
+    if v2 == nil then break end
+    parts[#parts + 1], nxt = v2, n2
   end
-  file:close()
-  return true
+  return table.concat(parts), nxt
 end
 
--- 源码里的非法短字符串转义不吞成原文，交由后续 token 断言显式失败。
-local decode_short_string = LuaLiteral.decode_short_string
+local function scan_source(path, src, meta)
+  local sc, theme_vs, spoke_vs = LuaScan.scan(src), {}, {}
+  for _ in sc.code:gmatch("%f[%a_]Color%s*%.%s*New%f[^%w_]") do theme_vs[#theme_vs + 1] = path .. ": 裸 Color.New" end
+  for _ in sc.code:gmatch("%f[%a_]EUIFrame%f[^%w_]") do theme_vs[#theme_vs + 1] = path .. ": 非法类名 EUIFrame" end
 
----轻量 Lua 词法 token 化：剔除注释，字符串字面量解码后与代码 token 分离，避免裸文本 grep 误报/漏报。
----@param src string
----@return table[]
-local function lex_lua_tokens(src)
-  local tokens = {}
-  local i = 1
-  local n = #src
+  local s, i, prev = sc.noComments, 1, ""
+  local n = #s
   while i <= n do
-    local ch = src:sub(i, i)
-    if ch:match("%s") then
-      i = i + 1
-    elseif ch == "-" and src:sub(i + 1, i + 1) == "-" then
-      local eq = src:sub(i):match("^%-%-%[(=*)%[")
-      if eq ~= nil then
-        local close = "]" .. eq .. "]"
-        local _, e = src:find(close, i + 4 + #eq, true)
-        i = e and (e + 1) or (n + 1)
-      else
-        local nl = src:find("\n", i, true)
-        i = nl or (n + 1)
-      end
-    elseif ch == '"' or ch == "'" then
-      local j = i + 1
-      while j <= n do
-        local current = src:sub(j, j)
-        if current == "\\" then
-          j = j + 2
-        elseif current == ch then
-          break
-        else
-          j = j + 1
+    i = LuaScan.skip_space(s, i)
+    if i > n then break end
+    local val, nxt = read_str_chain(s, i)
+    if val ~= nil then
+      if val == "EUIFrame" then theme_vs[#theme_vs + 1] = path .. ": 非法类名 EUIFrame" end
+      if meta ~= nil then
+        for uri in val:gmatch("official://[%w/%.]+") do
+          uri = uri:gsub("%.+$", "")
+          if meta[uri] == nil then theme_vs[#theme_vs + 1] = path .. ": 未核验资产 " .. uri end
         end
       end
-      local raw = src:sub(i + 1, j - 1)
-      tokens[#tokens + 1] = { kind = "string", value = decode_short_string(raw) }
-      i = j + 1
-    elseif ch == "[" then
-      local eq = src:sub(i):match("^%[(=*)%[")
-      if eq ~= nil then
-        local close = "]" .. eq .. "]"
-        local s, e = src:find(close, i + 2 + #eq, true)
-        local body = s and src:sub(i + 2 + #eq, s - 1) or src:sub(i + 2 + #eq)
-        if body:sub(1, 1) == "\n" then
-          body = body:sub(2)
+      prev, i = "", nxt
+    elseif s:sub(i, i):match("[%a_]") then
+      local w = s:sub(i):match("^[%a_][%w_]*")
+      if w == "Color" then
+        local p = LuaScan.skip_space(s, i + 5)
+        if s:sub(p, p) == "[" then
+          local k, kn = read_str_chain(s, LuaScan.skip_space(s, p + 1))
+          local cp = LuaScan.skip_space(s, kn)
+          if k == "New" and s:sub(cp, cp) == "]" then theme_vs[#theme_vs + 1] = path .. ": 裸 Color.New" end
         end
-        tokens[#tokens + 1] = { kind = "string", value = body }
-        i = e and (e + 1) or (n + 1)
-      else
-        tokens[#tokens + 1] = { kind = "symbol", value = "[" }
-        i = i + 1
+      elseif w == "require" and prev ~= "." and prev ~= ":" then
+        local p = LuaScan.skip_space(s, i + 7)
+        if s:sub(p, p) == "(" then p = LuaScan.skip_space(s, p + 1) end
+        local mod = read_str_chain(s, p)
+        if mod ~= nil and mod:find("spoke", 1, true) and mod ~= SPOKE_FACADE then
+          spoke_vs[#spoke_vs + 1] = path .. ": 仅允许经 " .. SPOKE_FACADE .. " 导入 spoke，禁止引用 " .. mod
+        end
       end
-    elseif ch:match("[%a_]") then
-      local word = src:sub(i):match("^[%a_][%w_]*")
-      tokens[#tokens + 1] = { kind = "name", value = word }
-      i = i + #word
+      prev, i = w, i + #w
     else
-      local pair = src:sub(i, i + 1)
-      if pair == ".." then
-        if src:sub(i, i + 2) == "..." then
-          tokens[#tokens + 1] = { kind = "symbol", value = "..." }
-          i = i + 3
+      prev, i = s:sub(i, i), i + 1
+    end
+  end
+  return theme_vs, spoke_vs
+end
+
+local function overlaps(a, b)
+  return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+end
+
+local function assert_clean(nodes, sw, sh, label)
+  local vs, inter, vis_cnt = {}, {}, 0
+
+  local function push(cond, msg)
+    if cond then vs[#vs + 1] = msg end
+  end
+
+  for _, nd in ipairs(nodes) do
+    if nd:is_effectively_visible() then
+      vis_cnt = vis_cnt + 1
+      local r, name = nd:world_rect(), tostring(nd.name)
+      push(r.x < -0.5 or r.y < -0.5 or r.x + r.w > sw + 0.5 or r.y + r.h > sh + 0.5, "越界: " .. name)
+      push(r.w <= 0 or r.h <= 0, "零尺寸: " .. name)
+      push(nd.kind == "EUITextLabel" and nd.FontSize < 12, "字号过小: " .. name)
+      if nd.kind == "EUIImage" and nd.is_button == true then
+        push(nd.Disabled ~= true and nd.TouchEnabled ~= true, "可用按钮触控被关: " .. name)
+        local lbl = nd.children ~= nil and nd.children[1] or nil
+        if lbl == nil or lbl.kind ~= "EUITextLabel" then
+          vs[#vs + 1] = "按钮缺文案子标签: " .. name
         else
-          tokens[#tokens + 1] = { kind = "symbol", value = ".." }
-          i = i + 2
+          local lr = lbl:world_rect()
+          push(math.abs(lr.x - r.x) > 0.51 or math.abs(lr.y - r.y) > 0.51
+            or math.abs(lr.w - r.w) > 0.51 or math.abs(lr.h - r.h) > 0.51, "按钮文案未铺满色块: " .. name)
+          push(lbl.TouchEnabled == true, "按钮文案标签拦截触控: " .. name)
         end
-      else
-        tokens[#tokens + 1] = { kind = "symbol", value = ch }
-        i = i + 1
       end
+      if nd.kind == "EUIImage" and nd.StretchArea ~= nil then
+        local st = nd.StretchArea
+        push(st.top + st.bottom >= r.h or st.left + st.right >= r.w, "九宫格折叠: " .. name)
+      end
+      if nd.kind == "EUITextLabel" or nd.kind == "EUIButton" then inter[#inter + 1] = { name = name, rect = r } end
     end
   end
-  return tokens
-end
+  assert.is_true(vis_cnt > 0, label .. " 无可见节点")
 
----读取连续的静态字符串拼接（如 "official" .. "://..."），返回拼接结果与下一个 token 下标。
----@param tokens table[]
----@param start_index integer
----@return string
----@return integer
-local function read_static_string_chain(tokens, start_index)
-  local parts = { tokens[start_index].value }
-  local next_index = start_index + 1
-  while tokens[next_index] ~= nil
-    and tokens[next_index].kind == "symbol"
-    and tokens[next_index].value == ".."
-    and tokens[next_index + 1] ~= nil
-    and tokens[next_index + 1].kind == "string" do
-    parts[#parts + 1] = tokens[next_index + 1].value
-    next_index = next_index + 2
-  end
-  return table.concat(parts), next_index
-end
-
-local function is_symbol(token, value)
-  return token ~= nil and token.kind == "symbol" and token.value == value
-end
-
-local function is_name(token, value)
-  return token ~= nil and token.kind == "name" and token.value == value
-end
-
----面板静态主题/类名守卫：按 token 结构识别 Color.New 调用、EUIFrame 类与未登记 URI，忽略注释与普通文案。
----@param path string
----@param src string
----@param asset_meta table
----@return string[]
-local function find_panel_theme_violations(path, src, asset_meta)
-  local tokens = lex_lua_tokens(src)
-  local violations = {}
-  local i = 1
-  while i <= #tokens do
-    local token = tokens[i]
-    if token.kind == "string" then
-      local value, next_index = read_static_string_chain(tokens, i)
-      if value == "EUIFrame" then
-        violations[#violations + 1] = path .. ": 非法类名 EUIFrame"
-      end
-      for uri in value:gmatch("official://[%w/%.]+") do
-        uri = uri:gsub("%.+$", "")
-        if asset_meta[uri] == nil then
-          violations[#violations + 1] = path .. ": 未核验资产 " .. uri
-        end
-      end
-      i = next_index
-    else
-      if is_name(token, "Color") then
-        local dot_new = is_symbol(tokens[i + 1], ".") and is_name(tokens[i + 2], "New")
-        local index_new = is_symbol(tokens[i + 1], "[")
-          and tokens[i + 2] ~= nil
-          and tokens[i + 2].kind == "string"
-          and tokens[i + 2].value == "New"
-          and is_symbol(tokens[i + 3], "]")
-        if dot_new or index_new then
-          violations[#violations + 1] = path .. ": 裸 Color.New"
-        end
-      elseif is_name(token, "EUIFrame") then
-        violations[#violations + 1] = path .. ": 非法类名 EUIFrame"
-      end
-      i = i + 1
+  for i = 1, #inter do
+    for j = i + 1, #inter do
+      push(overlaps(inter[i].rect, inter[j].rect), "文本重叠: " .. inter[i].name .. " / " .. inter[j].name)
     end
   end
-  return violations
+
+  local seen, out = {}, {}
+  for _, m in ipairs(vs) do
+    if not seen[m] then seen[m], out[#out + 1] = true, m end
+  end
+  table.sort(out)
+  assert.are.same({}, out, label .. ":\n" .. table.concat(out, "\n"))
 end
 
-local SPOKE_PUBLIC_FACADE = "common.packages.spoke.api"
-
----@param path string
----@param src string
----@return string[]
-local function find_spoke_reference_violations(path, src)
-  local tokens = lex_lua_tokens(src)
-  local violations = {}
-  for i, token in ipairs(tokens) do
-    if is_name(token, "require") then
-      local prev = tokens[i - 1]
-      local is_field = is_symbol(prev, ".") or is_symbol(prev, ":")
-      if not is_field then
-        local arg_index = i + 1
-        if is_symbol(tokens[arg_index], "(") then
-          arg_index = arg_index + 1
-        end
-        local arg = tokens[arg_index]
-        if arg ~= nil and arg.kind == "string" then
-          local module_name = read_static_string_chain(tokens, arg_index)
-          if module_name:find("spoke", 1, true) and module_name ~= SPOKE_PUBLIC_FACADE then
-            violations[#violations + 1] = path .. ": 仅允许经 " .. SPOKE_PUBLIC_FACADE .. " 导入 spoke，禁止引用 " .. module_name
-          end
-        end
-      end
-    end
-  end
-  return violations
-end
-
-local function overlaps(left, right)
-  return left.x < right.x + right.w
-    and right.x < left.x + left.w
-    and left.y < right.y + right.h
-    and right.y < left.y + left.h
-end
-
----收集当前有效可见节点（祖先链全部可见）的世界矩形与语义信息。
----@param nodes table
----@param sw number
----@param sh number
----@return string[]
----@return table[]
-local function inspect_visible(nodes, sw, sh)
-  local violations = {}
-  local visible_nodes = {}
-  for _, node in ipairs(nodes) do
-    if node:is_effectively_visible() then
-      local rect = node:world_rect()
-      visible_nodes[#visible_nodes + 1] = { node = node, rect = rect }
-      if rect.x < -0.5 or rect.y < -0.5
-        or rect.x + rect.w > sw + 0.5 or rect.y + rect.h > sh + 0.5 then
-        violations[#violations + 1] = "越界: " .. tostring(node.name)
-      end
-      if rect.w <= 0 or rect.h <= 0 then
-        violations[#violations + 1] = "零尺寸: " .. tostring(node.name)
-      end
-      if node.kind == "EUITextLabel" and node.FontSize < 12 then
-        violations[#violations + 1] = "字号过小: " .. tostring(node.name)
-      end
-      if node.kind == "EUIImage" then
-        -- 按钮是「EUIImage 色块 + 文案子标签」：色块必须可点，标签必须铺满色块。
-        local label = node.children ~= nil and node.children[1] or nil
-        if node.is_button == true then
-          if node.Disabled ~= true and node.TouchEnabled ~= true then
-            violations[#violations + 1] = "可用按钮触控被关: " .. tostring(node.name)
-          end
-          if label == nil or label.kind ~= "EUITextLabel" then
-            violations[#violations + 1] = "按钮缺文案子标签: " .. tostring(node.name)
-          else
-            local label_rect = label:world_rect()
-            if math.abs(label_rect.x - rect.x) > 0.51
-              or math.abs(label_rect.y - rect.y) > 0.51
-              or math.abs(label_rect.w - rect.w) > 0.51
-              or math.abs(label_rect.h - rect.h) > 0.51
-            then
-              violations[#violations + 1] = "按钮文案未铺满色块: " .. tostring(node.name)
-            end
-            if label.TouchEnabled == true then
-              violations[#violations + 1] = "按钮文案标签拦截触控: " .. tostring(node.name)
-            end
-          end
-        end
-      end
-      if node.kind == "EUIImage" and node.StretchArea ~= nil then
-        local stretch = node.StretchArea
-        if stretch.top + stretch.bottom >= rect.h or stretch.left + stretch.right >= rect.w then
-          violations[#violations + 1] = "九宫格折叠: " .. tostring(node.name)
-        end
-      end
-    end
-  end
-  return violations, visible_nodes
-end
-
----可见文本/按钮之间不得互相压字；底板与遮罩允许与内容重叠。
----@param visible_nodes table[]
----@return string[]
-local function inspect_overlaps(visible_nodes)
-  local violations = {}
-  local interactive = {}
-  for _, entry in ipairs(visible_nodes) do
-    local kind = entry.node.kind
-    if kind == "EUITextLabel" or kind == "EUIButton" then
-      interactive[#interactive + 1] = entry
-    end
-  end
-  for i = 1, #interactive do
-    for j = i + 1, #interactive do
-      if overlaps(interactive[i].rect, interactive[j].rect) then
-        violations[#violations + 1] = "文本重叠: "
-          .. tostring(interactive[i].node.name) .. " / " .. tostring(interactive[j].node.name)
-      end
-    end
-  end
-  return violations
-end
-
-local function assert_no_violations(violations, label)
-  local unique = {}
-  for _, message in ipairs(violations) do
-    unique[message] = true
-  end
-  local compact = {}
-  for message in pairs(unique) do
-    compact[#compact + 1] = message
-  end
-  table.sort(compact)
-  assert.are.same({}, compact, label .. ":\n" .. table.concat(compact, "\n"))
-end
-
----构造注满业务数据的 HUD 快照：5 行常驻数值、6 行状态全部激活、持有头顶技能。
----@return table
-local function full_hud_snapshot()
-  local segments = {}
-  for i = 1, 12 do
-    segments[i] = { x_m = -i, y_m = 0 }
-  end
+local function full_hud_snap()
+  local segs = {}
+  for i = 1, 12 do segs[i] = { x_m = -i, y_m = 0 } end
   return {
-    tick = 120,
-    local_player = { entity_id = 7 },
-    snakes = {
-      {
-        entity_id = 7,
-        kind = Protocol.ENTITY_KINDS.PLAYER,
-        score = 1280,
-        segments = segments,
-        attributes = { speed_tier = 7, size_tier = 12, magnet_tier = 3 },
-        held_skill = "GoldenBell",
-        buffs = {
-          speed_boots_ticks = 90,
-          giantize_ticks = 60,
-          vacuum_ticks = 30,
-          golden_bell_ticks = 30,
-          protection_ticks = 60,
-          mud_slowed = true,
-        },
+    tick = 120, local_player = { entity_id = 7 },
+    snakes = { H.make_snake({
+      entity_id = 7, score = 1280, segments = segs, held_skill = "GoldenBell",
+      attributes = { speed_tier = 7, size_tier = 12, magnet_tier = 3 },
+      buffs = {
+        speed_boots_ticks = 90, giantize_ticks = 60, vacuum_ticks = 30,
+        golden_bell_ticks = 30, protection_ticks = 60, mud_slowed = true,
       },
-    },
+    }) },
   }
 end
 
----构造注满业务数据的复活等待与商城快照。
----@return table
-local function full_revive_snapshot()
-  return {
+local function full_lb_msg(bid, ver)
+  local entries, kind = {}, Protocol.ENTITY_KINDS.PLAYER
+  for i = 1, 10 do entries[i] = { rank = i, account_id = "acc-" .. bid .. "-" .. i, value = 1000 - i, kind = kind } end
+  return { type = Protocol.MESSAGE_TYPES.LEADERBOARD, board = bid, data_version = ver, entries = entries }
+end
+
+local function project_full_states(sw, sh)
+  local U, M, shop = Protocol.UPGRADES, Protocol.REVIVE_MODES, {}
+  for _, sp in ipairs({
+    { U.SNAKE_BODY, 3, 99, false }, { U.SPEED, 20, 20, true },
+    { U.SIZE, 2, 20, false }, { U.MAGNET, 1, 20, false }, { U.REVIVE_TIME_CARD, 0, 20, false },
+  }) do shop[sp[1]] = { level = sp[2], max_level = sp[3], price_gold_beans = 60, at_max_level = sp[4] } end
+  local rev = { total_ticks = 300, remaining_ticks = 150, available_modes = { M.FREE, M.PARADISE_COIN, M.KEEP_REVIVE } }
+  local rev_snap = {
     tick = 240,
-    local_player = {
-      entity_id = 7,
-      gold_beans = 320,
-      paradise_coins = 48,
-      revive = {
-        total_ticks = 300,
-        remaining_ticks = 150,
-        available_modes = {
-          Protocol.REVIVE_MODES.FREE,
-          Protocol.REVIVE_MODES.PARADISE_COIN,
-          Protocol.REVIVE_MODES.KEEP_REVIVE,
-        },
-      },
-      shop = {
-        [Protocol.UPGRADES.SNAKE_BODY] = {
-          level = 3,
-          max_level = 99,
-          price_gold_beans = 60,
-          at_max_level = false,
-        },
-        [Protocol.UPGRADES.SPEED] = {
-          level = 20,
-          max_level = 20,
-          price_gold_beans = 60,
-          at_max_level = true,
-        },
-        [Protocol.UPGRADES.SIZE] = {
-          level = 2,
-          max_level = 20,
-          price_gold_beans = 60,
-          at_max_level = false,
-        },
-        [Protocol.UPGRADES.MAGNET] = {
-          level = 1,
-          max_level = 20,
-          price_gold_beans = 60,
-          at_max_level = false,
-        },
-        [Protocol.UPGRADES.REVIVE_TIME_CARD] = {
-          level = 0,
-          max_level = 20,
-          price_gold_beans = 60,
-          at_max_level = false,
-        },
-      },
-    },
+    local_player = { entity_id = 7, gold_beans = 320, paradise_coins = 48, shop = shop, revive = rev },
   }
-end
 
----构造注满业务数据的榜单消息：单榜 10 条真人玩家记录。
----@param board_id string
----@param data_version integer
----@return table
-local function full_leaderboard_message(board_id, data_version)
-  local entries = {}
-  for i = 1, 10 do
-    entries[i] = {
-      rank = i,
-      account_id = "acc-" .. board_id .. "-" .. tostring(i),
-      value = 1000 - i,
-      kind = Protocol.ENTITY_KINDS.PLAYER,
-    }
-  end
-  return {
-    type = Protocol.MESSAGE_TYPES.LEADERBOARD,
-    board = board_id,
-    data_version = data_version,
-    entries = entries,
-  }
-end
-
----构造五个注满业务数据的界面态；每个态返回 panel 与其 UI 工厂。
----@return table[]
-local function build_full_states()
   local states = {}
-
-  local hud_factory = FakeUiFactory.new()
-  states[#states + 1] = {
-    name = "战斗 HUD",
-    factory = hud_factory,
-    panel = UiKit.HudPanel.new(hud_factory),
-    fill = function(panel)
-      panel:Update(full_hud_snapshot())
-    end,
-  }
-
-  local color_factory = FakeUiFactory.new()
-  states[#states + 1] = {
-    name = "进房选色",
-    factory = color_factory,
-    panel = UiKit.ColorPanel.new(color_factory),
-    fill = function(panel)
-      panel:Update(nil)
-    end,
-  }
-
-  local board_factory = FakeUiFactory.new()
-  local board_panel = UiKit.LeaderboardPanel.new(board_factory)
-  states[#states + 1] = {
-    name = "排行榜",
-    factory = board_factory,
-    panel = board_panel,
-    fill = function(panel)
-      panel:apply_message(full_leaderboard_message(Protocol.LEADERBOARD_BOARDS.KILLS, 1))
-      panel:apply_message(full_leaderboard_message(Protocol.LEADERBOARD_BOARDS.REVIVES, 1))
-      panel:set_visible(true)
-    end,
-  }
-
-  local revive_factory = FakeUiFactory.new()
-  states[#states + 1] = {
-    name = "复活等待与复活商城",
-    factory = revive_factory,
-    panel = UiKit.RevivePanel.new(revive_factory),
-    fill = function(panel)
-      panel:Update(full_revive_snapshot())
-    end,
-  }
-
-  local gm_factory = FakeUiFactory.new()
-  local gm_panel = UiKit.GmPanel.new(gm_factory)
-  states[#states + 1] = {
-    name = "开发期 GM 面板",
-    factory = gm_factory,
-    panel = gm_panel,
-    fill = function(panel)
-      panel:Update(full_hud_snapshot())
-      panel:set_mode(true, false)
-    end,
-  }
-
+  for _, sp in ipairs({
+    { "战斗 HUD", UiKit.HudPanel, function(p) p:Update(full_hud_snap()) end },
+    { "进房选色", UiKit.ColorPanel, function(p) p:Update(nil) end },
+    { "排行榜", UiKit.LeaderboardPanel, function(p)
+      p:apply_message(full_lb_msg(Protocol.LEADERBOARD_BOARDS.KILLS, 1))
+      p:apply_message(full_lb_msg(Protocol.LEADERBOARD_BOARDS.REVIVES, 1))
+      p:set_visible(true)
+    end },
+    { "复活等待与复活商城", UiKit.RevivePanel, function(p) p:Update(rev_snap) end },
+    { "开发期 GM 面板", UiKit.GmPanel, function(p)
+      p:Update(full_hud_snap())
+      p:set_mode(true, false)
+    end },
+  }) do
+    local f, tree = FakeUiFactory.new(), nil
+    local p = sp[2].new(f):Init()
+    if p.attach_spoke ~= nil then
+      tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(b) p:attach_spoke(b) end))
+    end
+    p:Relayout(sw, sh)
+    sp[3](p)
+    if tree ~= nil then
+      tree:flush()
+      assert.is_nil(tree.fault)
+      tree:dispose()
+    end
+    states[#states + 1] = { name = sp[1], factory = f, panel = p }
+  end
   return states
-end
-
-local function project_full_state(state, sw, sh)
-  local panel = state.panel
-  panel:Init()
-  local tree
-  if panel.attach_spoke ~= nil then
-    tree = Spoke.SpokeTree.spawn_manual(Spoke.LambdaEpoch.new(function(builder)
-      panel:attach_spoke(builder)
-    end))
-  end
-  panel:Relayout(sw, sh)
-  state.fill(panel)
-  if tree ~= nil then
-    tree:flush()
-    assert.is_nil(tree.fault)
-    tree:dispose()
-  end
 end
 
 describe("全态 UI 几何与 Token 守卫", function()
   it("HUD、选色、榜单和 DevGM 使用 Memo 投影，宿主冲刷只有统一出口", function()
     for _, path in ipairs({ PANEL_FILES[1], PANEL_FILES[2], PANEL_FILES[3], PANEL_FILES[5] }) do
-      local source = read_text(path)
-      assert.is_truthy(source:find("Spoke.Memo.new", 1, true), path)
-      assert.is_truthy(source:find("PanelRuntime.effect", 1, true), path)
+      local src = read_text(path)
+      assert.is_truthy(src:find("Spoke.Memo.new", 1, true), path)
+      assert.is_truthy(src:find("PanelBase.effect", 1, true), path)
     end
-    local source = read_text("client/gate/bootstrap.lua")
-    assert.is_falsy(source:find("reconcile_current_mode", 1, true))
-    local _, flushes = source:gsub("tree:flush%(%s*%)", "")
-    local _, exits = source:gsub("flush_ui%(session%)", "")
-    assert.are.equal(1, flushes)
-    assert.are.equal(2, exits)
+    local src = read_text("client/gate/bootstrap.lua")
+    assert.is_falsy(src:find("reconcile_current_mode", 1, true))
+    local _, flushes = src:gsub("tree:flush%(%s*%)", "")
+    local _, exits = src:gsub("flush_ui%(session%)", "")
+    assert.is_true(flushes == 1 and exits == 2)
   end)
 
   it("面板层零裸 Color.New、零未核验资源 URI、零 EUIFrame", function()
-    local violations = {}
+    local vs = {}
     for _, path in ipairs(PANEL_FILES) do
-      local src = read_text(path)
-      for _, message in ipairs(find_panel_theme_violations(path, src, UiKit.Tokens.ASSET_META)) do
-        violations[#violations + 1] = message
-      end
+      local tvs = scan_source(path, read_text(path), UiKit.Tokens.ASSET_META)
+      for _, msg in ipairs(tvs) do vs[#vs + 1] = msg end
     end
-    assert.are.same({}, violations, table.concat(violations, "\n"))
+    assert.are.same({}, vs, table.concat(vs, "\n"))
   end)
 
   it("UI 静态契约负例自测：拦截变形调用、拼接/转义资源与隐藏引用且不误报注释字符串", function()
-    local asset_meta = UiKit.Tokens.ASSET_META
+    local meta = UiKit.Tokens.ASSET_META
+
+    local function hits(vs, needle)
+      local n = 0
+      for _, m in ipairs(vs) do
+        if m:find(needle, 1, true) then n = n + 1 end
+      end
+      return n
+    end
+
     local color_bad = table.concat({
       "local a = Color . New(1, 2, 3, 4)",
       'local b = Color["New"](1, 2, 3, 4)',
       "local c = _G.Color.New(1, 2, 3, 4)",
     }, "\n")
-    local color_hits = 0
-    for _, message in ipairs(find_panel_theme_violations("fixture_color.lua", color_bad, asset_meta)) do
-      if message:find("Color.New", 1, true) then
-        color_hits = color_hits + 1
-      end
-    end
-    assert.are.equal(3, color_hits, "三种 Color.New 调用结构均应被拦截")
+    assert.are.equal(3, hits(scan_source("fixture_color.lua", color_bad, meta), "Color.New"))
 
-    local frame_bad = [=[
-local a = World:CreateUnit("EUI" .. "Frame", {})
-local b = "\x45UIFrame"
-]=]
-    local frame_hits = 0
-    for _, message in ipairs(find_panel_theme_violations("fixture_frame.lua", frame_bad, asset_meta)) do
-      if message:find("EUIFrame", 1, true) then
-        frame_hits = frame_hits + 1
-      end
-    end
-    assert.are.equal(2, frame_hits, "拼接与转义构造的 EUIFrame 均应被拦截")
-
-    local uri_bad = [=[
-local a = node:set_image("official\x3a//image/99999")
-local b = "official" .. "://image/99998"
-]=]
-    local uri_violations = find_panel_theme_violations("fixture_uri.lua", uri_bad, asset_meta)
-    local uri_text = table.concat(uri_violations, "\n")
+    local frame_bad = 'local a = World:CreateUnit("EUI" .. "Frame", {})\nlocal b = "\\x45UIFrame"\n'
+    assert.are.equal(2, hits(scan_source("fixture_frame.lua", frame_bad, meta), "EUIFrame"))
+    local uri_bad = 'local a = node:set_image("official\\x3a//image/99999")\nlocal b = "official" .. "://image/99998"\n'
+    local uri_text = table.concat(scan_source("fixture_uri.lua", uri_bad, meta), "\n")
     assert.is_truthy(uri_text:find("99999", 1, true), uri_text)
     assert.is_truthy(uri_text:find("99998", 1, true), uri_text)
 
-    local spoke_facade = [=[
-local S = require("common.packages.spoke.api")
-local Escaped = require("common.packages.s\x70oke.api")
-local Concatenated = require("common.packages." .. "spoke.api")
-]=]
-    assert.are.same({}, find_spoke_reference_violations("fixture_spoke_facade.lua", spoke_facade))
+    local spoke_ok = table.concat({
+      'local S = require("common.packages.spoke.api")',
+      [=[local E = require("common.packages.s\x70oke.api")]=],
+      [=[local C = require("common.packages." .. "spoke.api")]=],
+    }, "\n")
+    local _, ok_svs = scan_source("fixture_spoke_facade.lua", spoke_ok)
+    assert.are.same({}, ok_svs)
     for _, deep in ipairs({
       'local S = require("common.packages.spoke.runtime.epoch")',
       [=[local S = require("common.packages.s\x70oke.reactive.state")]=],
       [=[local S = require("common.packages." .. "spoke.reactive.memo")]=],
       'local S = require("common.packages.spoke_eggy.api")',
     }) do
-      local violations = find_spoke_reference_violations("fixture_spoke_deep.lua", deep)
-      assert.are.equal(1, #violations, deep)
-      assert.is_truthy(violations[1]:find("禁止引用", 1, true), violations[1])
+      local _, svs = scan_source("fixture_spoke_deep.lua", deep)
+      assert.are.equal(1, #svs, deep)
+      assert.is_truthy(svs[1]:find("禁止引用", 1, true), svs[1])
     end
 
     local clean = table.concat({
       "-- Color . New() EUIFrame require('common.packages.spoke.api') official://image/99999",
       "--[[ 注释里的 Color.New、EUIFrame 与 spoke 字样都不是调用 ]]",
-      'local note = "Color.New 与 EUIFrame 字样与 spoke 文本"',
-      'local page_note = "EUIFrame 只是说明文案"',
-      "local texture_token = Tokens.ASSET.ROUND_RECT",
-      "node:set_image(texture_token)",
+      'local note = "Color.New 与 EUIFrame 字样与 spoke 文本"', 'local page_note = "EUIFrame 只是说明文案"',
+      "local texture_token = Tokens.ASSET.ROUND_RECT", "node:set_image(texture_token)",
       'local label_handle = factory:create_label("score_value", { text = note })',
       "return page_note, label_handle",
     }, "\n")
-    assert.are.same({}, find_panel_theme_violations("clean.lua", clean, asset_meta))
-    assert.are.same({}, find_spoke_reference_violations("clean.lua", clean))
+    local ctvs, csvs = scan_source("clean.lua", clean, meta)
+    assert.are.same({}, ctvs)
+    assert.are.same({}, csvs)
   end)
 
   it("Token 表满足 4px 栅格、受控字阶、单调递增 Z 层与安全九宫格", function()
-    local tokens = UiKit.Tokens
-    for name, value in pairs(tokens.SPACE) do
-      assert.are.equal(0, value % tokens.GRID, "SPACE." .. name .. " 非 4px 栅格")
-    end
-    for name, value in pairs(tokens.FONT_SIZE) do
-      assert.are.equal(0, value % tokens.GRID, "FONT_SIZE." .. name .. " 非受控字阶")
-    end
-    local z_names = {
-      "HUD_BG", "HUD_CONTENT", "HUD_ACCENT",
-      "PANEL_BG", "PANEL_CONTENT", "PANEL_LABEL",
-      "MODAL_MASK", "MODAL_PANEL", "MODAL_CARD", "MODAL_CONTENT", "MODAL_LABEL",
-      "TOAST",
-    }
-    local last_z = -1
-    for _, name in ipairs(z_names) do
-      local value = tokens.Z[name]
-      assert.is_not_nil(value, "缺少 Z." .. name)
-      assert.is_true(value > last_z, "Z." .. name .. " 未单调递增")
-      last_z = value
+    local tokens, last_z = UiKit.Tokens, -1
+    for name, v in pairs(tokens.SPACE) do assert.are.equal(0, v % tokens.GRID, name) end
+    for name, v in pairs(tokens.FONT_SIZE) do assert.are.equal(0, v % tokens.GRID, name) end
+    for _, name in ipairs({
+      "HUD_BG", "HUD_CONTENT", "HUD_ACCENT", "PANEL_BG", "PANEL_CONTENT", "PANEL_LABEL",
+      "MODAL_MASK", "MODAL_PANEL", "MODAL_CARD", "MODAL_CONTENT", "MODAL_LABEL", "TOAST",
+    }) do
+      local v = assert(tokens.Z[name], "缺少 Z." .. name)
+      assert.is_true(v > last_z, "Z." .. name)
+      last_z = v
     end
     for uri, meta in pairs(tokens.ASSET_META) do
       if meta.stretch ~= nil then
-        assert.is_true(meta.stretch[1] + meta.stretch[2] < meta.h, uri .. " 原图纵向九宫格折叠")
-        assert.is_true(meta.stretch[3] + meta.stretch[4] < meta.w, uri .. " 原图横向九宫格折叠")
+        assert.is_true(meta.stretch[1] + meta.stretch[2] < meta.h and meta.stretch[3] + meta.stretch[4] < meta.w, uri)
       end
     end
-    for name, stretch in pairs(tokens.STRETCH) do
-      assert.is_true(stretch.top == stretch.bottom, name .. " 上下九宫格边距应对称")
-      assert.is_true(stretch.left == stretch.right, name .. " 左右九宫格边距应对称")
-    end
-    local control_source = read_text("client/gate/bootstrap.lua")
-    assert.is_nil(control_source:find("set_font_size(20)", 1, true), "技能键不得硬编码 20px 字号")
+    for name, st in pairs(tokens.STRETCH) do assert.is_true(st.top == st.bottom and st.left == st.right, name) end
+    assert.is_nil(read_text("client/gate/bootstrap.lua"):find("set_font_size(20)", 1, true))
   end)
 
   it("八档画幅下每个满数据界面态都产出可见节点且零越界零重叠", function()
-    for _, viewport in ipairs(VIEWPORTS) do
-      local sw, sh = viewport[1], viewport[2]
-      for _, state in ipairs(build_full_states()) do
-        project_full_state(state, sw, sh)
-        local violations, visible_nodes = inspect_visible(state.factory.order, sw, sh)
-        assert.is_true(
-          #visible_nodes > 0,
-          state.name .. " " .. sw .. "x" .. sh .. " 没有任何可见节点"
-        )
-        assert_no_violations(violations, state.name .. " " .. sw .. "x" .. sh)
-        assert_no_violations(
-          inspect_overlaps(visible_nodes),
-          state.name .. " 重叠 " .. sw .. "x" .. sh
-        )
+    for _, vp in ipairs(VIEWPORTS) do
+      for _, st in ipairs(project_full_states(vp[1], vp[2])) do
+        assert_clean(st.factory.order, vp[1], vp[2], st.name .. " " .. vp[1] .. "x" .. vp[2])
       end
     end
   end)
 
   it("八档画幅下四榜选择零越界零重叠且保持节点句柄", function()
-    for _, viewport in ipairs(VIEWPORTS) do
-      local sw, sh = viewport[1], viewport[2]
-      local factory = FakeUiFactory.new()
-      local panel = UiKit.LeaderboardPanel.new(factory):Init()
-      panel:Relayout(sw, sh)
-      panel:apply_message(full_leaderboard_message(Protocol.LEADERBOARD_BOARDS.KILLS, 1))
-      panel:apply_message(full_leaderboard_message(Protocol.LEADERBOARD_BOARDS.REVIVES, 1))
-      local count = factory.create_count
-      local handles = {}
-      for index, node in ipairs(factory.order) do handles[index] = node end
-      for _, board in ipairs({ "kills", "revives", "contribution", "coins" }) do
-        assert.is_true(factory.nodes["leaderboard_tab_" .. board]:simulate_click())
-        local violations, visible = inspect_visible(factory.order, sw, sh)
-        assert.is_true(#visible > 0)
-        assert_no_violations(violations, board)
-        assert_no_violations(inspect_overlaps(visible), board)
-        assert.are.equal(board == "kills", factory.nodes.leaderboard_kills_row_1_value.Visible)
-        assert.are.equal(board == "revives", factory.nodes.leaderboard_revives_row_1_value.Visible)
-        assert.are.equal(board == "contribution", factory.nodes.leaderboard_platform_contribution_card.Visible)
-        assert.are.equal(board == "coins", factory.nodes.leaderboard_platform_coins_card.Visible)
-        assert.are.equal(count, factory.create_count)
-        for index, node in ipairs(handles) do assert.are.equal(node, factory.order[index]) end
+    for _, vp in ipairs(VIEWPORTS) do
+      local sw, sh, f = vp[1], vp[2], FakeUiFactory.new()
+      local p = UiKit.LeaderboardPanel.new(f):Init()
+      p:Relayout(sw, sh)
+      p:apply_message(full_lb_msg(Protocol.LEADERBOARD_BOARDS.KILLS, 1))
+      p:apply_message(full_lb_msg(Protocol.LEADERBOARD_BOARDS.REVIVES, 1))
+      local count, handles, n = f.create_count, {}, f.nodes
+      for i, nd in ipairs(f.order) do handles[i] = nd end
+      for _, b in ipairs({ "kills", "revives", "contribution", "coins" }) do
+        assert.is_true(n["leaderboard_tab_" .. b]:simulate_click())
+        assert_clean(f.order, sw, sh, b)
+        assert.is_true(n.leaderboard_kills_row_1_value.Visible == (b == "kills")
+          and n.leaderboard_revives_row_1_value.Visible == (b == "revives")
+          and n.leaderboard_platform_contribution_card.Visible == (b == "contribution")
+          and n.leaderboard_platform_coins_card.Visible == (b == "coins") and f.create_count == count)
+        for i, nd in ipairs(handles) do assert.are.equal(nd, f.order[i]) end
       end
-      panel:dispose()
-      factory:dispose()
-      for _, node in ipairs(handles) do assert.is_true(node.disposed) end
-      assert.are.equal(0, #factory.order)
+      p:dispose()
+      f:dispose()
+      for _, nd in ipairs(handles) do assert.is_true(nd.disposed) end
+      assert.are.equal(0, #f.order)
     end
   end)
 
   it("八档画幅下 GM 五个 Tab 展开态零重叠零越界且同一时刻只有一个 Tab 可见", function()
-    for _, viewport in ipairs(VIEWPORTS) do
-      local sw, sh = viewport[1], viewport[2]
-      local factory = FakeUiFactory.new()
-      local gm = UiKit.GmPanel.new(factory)
-      gm:Init()
+    for _, vp in ipairs(VIEWPORTS) do
+      local sw, sh, f = vp[1], vp[2], FakeUiFactory.new()
+      local gm = UiKit.GmPanel.new(f):Init()
       gm:Relayout(sw, sh)
-      gm:Update(full_hud_snapshot())
+      gm:Update(full_hud_snap())
       gm:set_mode(true, false)
-      factory.nodes.gm_toggle:simulate_click()
+      f.nodes.gm_toggle:simulate_click()
       for _, tab_id in ipairs(GM_TAB_IDS) do
-        factory.nodes["gm_tab_" .. tab_id]:simulate_click()
-        local violations, visible_nodes = inspect_visible(factory.order, sw, sh)
-        assert.is_true(
-          #visible_nodes > 0,
-          "GM " .. tab_id .. " " .. sw .. "x" .. sh .. " 没有任何可见节点"
-        )
-        assert_no_violations(violations, "GM " .. tab_id .. " " .. sw .. "x" .. sh)
-        assert_no_violations(
-          inspect_overlaps(visible_nodes),
-          "GM " .. tab_id .. " 重叠 " .. sw .. "x" .. sh
-        )
-        local active_pages = 0
-        for _, other_id in ipairs(GM_TAB_IDS) do
-          local page = factory.nodes["gm_page_" .. other_id]
-          if page ~= nil and page:is_effectively_visible() then
-            active_pages = active_pages + 1
-          end
+        f.nodes["gm_tab_" .. tab_id]:simulate_click()
+        local label, active = "GM " .. tab_id .. " " .. sw .. "x" .. sh, 0
+        assert_clean(f.order, sw, sh, label)
+        for _, other in ipairs(GM_TAB_IDS) do
+          local page = f.nodes["gm_page_" .. other]
+          if page ~= nil and page:is_effectively_visible() then active = active + 1 end
         end
-        assert.are.equal(
-          1,
-          active_pages,
-          "GM " .. tab_id .. " " .. sw .. "x" .. sh .. " 同时可见多个 Tab 页"
-        )
+        assert.are.equal(1, active, label)
       end
     end
   end)
 
   it("布局计算覆盖七档视口，各热区零越界且互不重叠", function()
     local frame = UiKit.Layout.new_frame()
-    local expected_key_geometry = {
-      ["1920x1080"] = {
-        scale = 1,
-        modal_top = 204,
-        hud_card = { x = 48, y = 204, w = 264, h = 196 },
-        joystick = { x = 48, y = 896, w = 160, h = 160 },
-      },
-      ["2402x1080"] = {
-        scale = 1,
-        modal_top = 204,
-        hud_card = { x = 108, y = 204, w = 264, h = 196 },
-        joystick = { x = 108, y = 884, w = 160, h = 160 },
-      },
-      ["720x1280"] = {
-        scale = 0.55,
-        modal_top = 236,
-        hud_card = { x = 20, y = 236, w = 144, h = 112 },
-        joystick = { x = 20, y = 1148, w = 120, h = 120 },
-      },
+    local expected_geom = {
+      ["1920x1080"] = { 1, 204, { x = 48, y = 204, w = 264, h = 196 }, { x = 48, y = 896, w = 160, h = 160 } },
+      ["2402x1080"] = { 1, 204, { x = 108, y = 204, w = 264, h = 196 }, { x = 108, y = 884, w = 160, h = 160 } },
+      ["720x1280"] = { 0.55, 236, { x = 20, y = 236, w = 144, h = 112 }, { x = 20, y = 1148, w = 120, h = 120 } },
     }
-    for _, viewport in ipairs(VIEWPORTS) do
-      assert.is_true(UiKit.Layout.compute_into(viewport[1], viewport[2], frame))
-      local expected = expected_key_geometry[viewport[1] .. "x" .. viewport[2]]
-      if expected ~= nil then
-        assert.are.equal(expected.scale, frame.scale)
-        assert.are.equal(expected.modal_top, frame.modal_top)
-        assert.are.same(expected.hud_card, {
-          x = frame.hud_card.x, y = frame.hud_card.y, w = frame.hud_card.w, h = frame.hud_card.h,
-        })
-        assert.are.same(expected.joystick, {
-          x = frame.joystick.x, y = frame.joystick.y, w = frame.joystick.w, h = frame.joystick.h,
-        })
+    local zones = {
+      "hud_card", "hud_status", "hud_skill", "leaderboard_toggle",
+      "joystick", "skill_button", "gm_drawer", "gm_toggle",
+    }
+    for _, vp in ipairs(VIEWPORTS) do
+      assert.is_true(UiKit.Layout.compute_into(vp[1], vp[2], frame))
+      local exp = expected_geom[vp[1] .. "x" .. vp[2]]
+      if exp ~= nil then
+        H.assert_fields(frame, { scale = exp[1], modal_top = exp[2] })
+        H.assert_fields(frame.hud_card, exp[3])
+        H.assert_fields(frame.joystick, exp[4])
       end
-      for _, key in ipairs({
-        "hud_card", "hud_status", "hud_skill", "leaderboard_toggle",
-        "joystick", "skill_button", "gm_drawer", "gm_toggle",
-      }) do
-        local rect = frame[key]
-        assert.is_true(rect.w > 0 and rect.h > 0, key .. " 非正尺寸")
-        assert.is_true(
-          rect.x >= 0 and rect.y >= 0
-            and rect.x + rect.w <= viewport[1]
-            and rect.y + rect.h <= viewport[2],
-          key .. " 越界"
-        )
+      for _, key in ipairs(zones) do
+        local r = frame[key]
+        assert.is_true(r.w > 0 and r.h > 0 and r.x >= 0 and r.y >= 0 and r.x + r.w <= vp[1] and r.y + r.h <= vp[2], key)
       end
-      local gm = frame.gm_drawer
-      local joy = frame.joystick
-      assert.is_false(
-        gm.x < joy.x + joy.w and joy.x < gm.x + gm.w
-          and gm.y < joy.y + joy.h and joy.y < gm.y + gm.h,
-        "GM 抽屉与摇杆热区重叠"
-      )
-      local hud = frame.hud_card
-      assert.is_false(
-        gm.x < hud.x + hud.w and hud.x < gm.x + gm.w
-          and gm.y < hud.y + hud.h and hud.y < gm.y + gm.h,
-        "GM 抽屉与 HUD 热区重叠"
-      )
+      assert.is_false(overlaps(frame.gm_drawer, frame.joystick), "GM 抽屉与摇杆热区重叠")
+      assert.is_false(overlaps(frame.gm_drawer, frame.hud_card), "GM 抽屉与 HUD 热区重叠")
     end
   end)
 
   it("引擎左下原点换算与 bootstrap.lua 换算规则一致，且 dispose 后零残留", function()
     local sw, sh = 1920, 1080
-    for _, state in ipairs(build_full_states()) do
-      project_full_state(state, sw, sh)
-      for _, node in ipairs(state.factory.order) do
-        local world = node:world_rect()
-        local engine = node:engine_rect(sh)
-        assert.are.equal(world.x, engine.x, node.name .. " 引擎 X 应等于世界 X")
-        assert.are.equal(
-          sh - world.y - world.h,
-          engine.y,
-          node.name .. " 引擎 Y 应为左下原点换算值"
-        )
-        assert.is_true(
-          engine.y >= -0.5 and engine.y + engine.h <= sh + 0.5,
-          node.name .. " 引擎坐标应落在屏幕内"
-        )
+    for _, st in ipairs(project_full_states(sw, sh)) do
+      local nodes_before = {}
+      for i, nd in ipairs(st.factory.order) do
+        nodes_before[i] = nd
+        local w, e = nd:world_rect(), nd:engine_rect(sh)
+        assert.is_true(w.x == e.x and sh - w.y - w.h == e.y and e.y >= -0.5 and e.y + e.h <= sh + 0.5, nd.name)
       end
-      local nodes_before_dispose = {}
-      for index, node in ipairs(state.factory.order) do
-        nodes_before_dispose[index] = node
-      end
-      assert.is_true(#nodes_before_dispose > 0, state.name .. " 应创建了节点")
-      assert.is_true(state.factory:dispose())
-      for _, node in ipairs(nodes_before_dispose) do
-        assert.is_true(node.disposed, node.name .. " dispose 后应释放")
-        assert.is_false(node:is_effectively_visible(), node.name .. " dispose 后不应可见")
+      assert.is_true(#nodes_before > 0, st.name)
+      assert.is_true(st.factory:dispose())
+      for _, nd in ipairs(nodes_before) do
+        assert.is_true(nd.disposed, nd.name)
+        assert.is_false(nd:is_effectively_visible(), nd.name)
       end
     end
   end)
 
   it("所有面板节点均由 UiFactory 注入，client.arena_panels 仅可经 Spoke 公开门面导入", function()
-    local dir = io.popen('dir /b "client\\arena_panels\\*.lua"')
-    assert.is_not_nil(dir)
-    for filename in dir:lines() do
-      local path = "client/arena_panels/" .. filename
-      local violations = find_spoke_reference_violations(path, read_text(path))
-      if #violations > 0 then
-        error(table.concat(violations, "\n"))
-      end
+    local filenames = {}
+    for entry in lfs.dir("client/arena_panels") do
+      if entry:match("%.lua$") then filenames[#filenames + 1] = entry end
     end
-    dir:close()
-    assert.is_true(file_exists("client/arena_panels/api.lua"))
+    table.sort(filenames)
+    assert.is_true(#filenames > 0)
+    for _, filename in ipairs(filenames) do
+      local path = "client/arena_panels/" .. filename
+      local _, svs = scan_source(path, read_text(path))
+      if #svs > 0 then error(table.concat(svs, "\n")) end
+    end
+    local f = io.open("client/arena_panels/api.lua", "rb")
+    assert.is_not_nil(f)
+    f:close()
   end)
 end)

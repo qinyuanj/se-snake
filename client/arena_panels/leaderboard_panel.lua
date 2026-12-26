@@ -1,622 +1,396 @@
 -- 榜单面板：全屏 14588 遮罩 + 明亮 31003 底板 + 奶白榜单子卡与纯白平台榜单子卡。
-local LeaderboardConfig = require("client.arena_panels.leaderboard_config")
-local LeaderboardModel = require("client.arena_panels.leaderboard_model")
-local Layout = require("client.arena_panels.ui_layout")
-local LayoutUtil = require("client.arena_panels.layout_util")
-local Tokens = require("client.arena_panels.ui_tokens")
-local PanelRuntime = require("client.arena_panels.panel_runtime")
+-- 只读投影服务端 leaderboard 消息的 entries/rank/value，不本地重排或计入 NPC。
+local Protocol = require("common.arena_messages.api").Protocol
 local Spoke = require("common.packages.spoke.api")
+local Tokens = require("client.arena_panels.ui_tokens")
+local Layout = require("client.arena_panels.ui_layout")
+local PanelBase = require("client.arena_panels.panel_base")
 
-local expect = PanelRuntime.expect
-local place = PanelRuntime.place
-local require_node = PanelRuntime.require_node
+local LIMITS, ERRORS = Protocol.LIMITS, Protocol.ERRORS
+local BOARD_IDS, PLATFORM_META = Protocol.LEADERBOARD_BOARDS, Protocol.PLATFORM_LEADERBOARD_BOARDS
+local MESSAGE_TYPES = Protocol.MESSAGE_TYPES
+local PLAYER_KIND, NPC_KIND = Protocol.ENTITY_KINDS.PLAYER, Protocol.ENTITY_KINDS.NPC
+local MAX_ENTRIES, MAX_RANK, MAX_SCORE = LIMITS.MAX_LEADERBOARD_ENTRIES, LIMITS.MAX_RANK, LIMITS.MAX_SCORE
+local MAX_ACCOUNT_ID_BYTES, MAX_DISPLAY_NAME_BYTES = LIMITS.MAX_ACCOUNT_ID_BYTES, LIMITS.MAX_DISPLAY_NAME_BYTES
 
-local BOARDS = LeaderboardConfig.BOARDS
-local PLATFORM_BOARDS = LeaderboardConfig.PLATFORM_BOARDS
-local MAX_VISIBLE_ENTRIES = LeaderboardConfig.MAX_VISIBLE_ENTRIES
-local EMPTY_TEXT = LeaderboardConfig.EMPTY_NODE_TEXT
+local expect, place, s4, font, max1 = PanelBase.expect, PanelBase.place, PanelBase.s4, PanelBase.font, PanelBase.max1
+local round4, valid_resolution = Layout.Util.round4, Layout.Util.valid_resolution
+local number_text, is_int_range = PanelBase.number_text, PanelBase.is_int_range
+local set_visible_list = PanelBase.set_visible_list
 
-local MAX_PANEL_WIDTH = 1360
-local PORTRAIT_MAX_PANEL_WIDTH = 680
-local DESIGN_HEIGHT = 700
-local PANEL_PADDING = 28
-local TITLE_HEIGHT = 40
-local SUBTITLE_HEIGHT = 24
-local SECTION_GAP = 12
-local BOARD_TITLE_HEIGHT = 32
-local HEADER_HEIGHT = 24
-local ROW_HEIGHT = 26
-local ROW_GAP = 2
-local BOARD_GAP = 16
-local BOARD_PADDING = 12
-local RANK_WIDTH = 52
-local VALUE_WIDTH = 88
-local COLUMN_GAP = 8
-local PLATFORM_TITLE_HEIGHT = 24
-local PLATFORM_CARD_HEIGHT = 44
-local PLATFORM_CARD_GAP = 6
-local PLATFORM_GAP = 12
-local PLATFORM_NAME_WIDTH = 112
-local PLATFORM_SOURCE_GAP = 8
-local MIN_FONT_SIZE = 12
+local MAX_VISIBLE_ENTRIES, EMPTY_TEXT = 10, ""
+local REQUIRED_METHODS = { "create_label", "create_button" }
+local RANK_CAPTION, PLAYER_CAPTION, EMPTY_BOARD_TEXT = "排名", "玩家", "暂无上榜数据"
 
----@class ClientLeaderboardNodeAdapter
----@field set_text fun(self: ClientLeaderboardNodeAdapter, text: string)
----@field set_visible fun(self: ClientLeaderboardNodeAdapter, visible: boolean)
----@field set_position fun(self: ClientLeaderboardNodeAdapter, x: number, y: number)
----@field set_size fun(self: ClientLeaderboardNodeAdapter, width: number, height: number)
----@field set_font_size fun(self: ClientLeaderboardNodeAdapter, size: integer)
----@field set_rgba fun(self: ClientLeaderboardNodeAdapter, rgba: table)
----@field on_click fun(self: ClientLeaderboardNodeAdapter, callback: fun()): boolean
+local function cap(m) return m.source == "platform_default" and m.self_hosted == false and "平台默认 · 地图不自建" or "平台能力" end
 
----@class ClientLeaderboardUiFactory: ClientPanelFactory
----@field create_button fun(self: ClientLeaderboardUiFactory, name: string, options: table?): ClientLeaderboardNodeAdapter?
----@field create_label fun(self: ClientLeaderboardUiFactory, name: string, options: table?): ClientLeaderboardNodeAdapter?
----@field create_image fun(self: ClientLeaderboardUiFactory, name: string, options: table?): ClientLeaderboardNodeAdapter?
----@field set_layout_size (fun(self: ClientLeaderboardUiFactory, screen_width: number, screen_height: number))?
-
----@class ClientLeaderboardRowNodes
----@field rank ClientLeaderboardNodeAdapter
----@field player ClientLeaderboardNodeAdapter
----@field value ClientLeaderboardNodeAdapter
-
----@class ClientLeaderboardBoardNodes
----@field card ClientLeaderboardNodeAdapter?
----@field title ClientLeaderboardNodeAdapter
----@field rank_caption ClientLeaderboardNodeAdapter
----@field player_caption ClientLeaderboardNodeAdapter
----@field value_caption ClientLeaderboardNodeAdapter
----@field empty ClientLeaderboardNodeAdapter
----@field rows ClientLeaderboardRowNodes[]
-
----@class ClientLeaderboardPlatformNodes
----@field card ClientLeaderboardNodeAdapter?
----@field title ClientLeaderboardNodeAdapter
----@field source ClientLeaderboardNodeAdapter
+local BOARDS = {
+  { id = BOARD_IDS.KILLS, title = "人屠榜", value_caption = "击杀" },
+  { id = BOARD_IDS.REVIVES, title = "复活榜", value_caption = "复活" },
+}
+local PLATFORM_BOARDS = {
+  { meta = PLATFORM_META.CONTRIBUTION, title = "贡献榜", capability_text = cap(PLATFORM_META.CONTRIBUTION) },
+  { meta = PLATFORM_META.COINS, title = "投币榜", capability_text = cap(PLATFORM_META.COINS) },
+}
 
 ---@class ClientLeaderboardPanel: ClientPanelRuntime
----@field _factory ClientLeaderboardUiFactory
----@field _model ClientLeaderboardModel
----@field _initialized boolean
----@field _frame ClientUiLayoutFrame
+---@field _m table
 ---@field _modal_rect ClientUiRect
 ---@field _visible SpokeState
 ---@field _selected SpokeState
----@field _width SpokeState
----@field _layout_width number?
----@field _revisions SpokeState[]
----@field _tabs { id: string, button: ClientLeaderboardNodeAdapter }[]
----@field _modal_mask ClientLeaderboardNodeAdapter?
----@field _modal_bg ClientLeaderboardNodeAdapter?
----@field _title ClientLeaderboardNodeAdapter
----@field _subtitle ClientLeaderboardNodeAdapter
----@field _boards ClientLeaderboardBoardNodes[]
----@field _platform_title ClientLeaderboardNodeAdapter
----@field _platform ClientLeaderboardPlatformNodes[]
+---@field _revisions table<string, SpokeState>
 local LeaderboardPanel = {}
 LeaderboardPanel.__index = LeaderboardPanel
+PanelBase.bind_runtime(LeaderboardPanel)
 
-local round4 = LayoutUtil.round4
-local valid_resolution = LayoutUtil.valid_resolution
-local scaled_font = LayoutUtil.scaled_font
-
----@param panel ClientLeaderboardPanel
----@param node ClientLeaderboardNodeAdapter?
-local function visibility(panel, node, visible)
-  if node ~= nil then expect(panel, node, "set_visible", visible) end
+local function clbl(panel, parent, name, color, bold, align, text)
+  return PanelBase.create_label(panel, name, parent, color, bold,
+    Tokens.FONT_SIZE.CAPTION, align, Tokens.Z.MODAL_CONTENT, text, "slot")
 end
 
-local function content_label(panel, parent, name, color, bold, align_h, text)
-  return PanelRuntime.label(panel, name, {
-    parent = parent, color = color, bold = bold, font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = align_h, align_v = "center", z_order = Tokens.Z.MODAL_CONTENT,
-  }, text)
-end
-
----@param factory ClientLeaderboardUiFactory
+---@param factory ClientPanelFactory
 ---@return ClientLeaderboardPanel
 function LeaderboardPanel.new(factory)
-  if type(factory) ~= "table" or type(factory.create_label) ~= "function" or type(factory.create_button) ~= "function" then
-    error("LeaderboardPanel.new 需要注入提供 create_label/create_button 的 UI 工厂", 2)
+  local states, bviews, bviews_id, pviews = {}, {}, {}, {}
+  for i, def in ipairs(BOARDS) do
+    local pool_b, pool_v, entries = {}, {}, {}
+    for k = 1, MAX_ENTRIES do
+      local e = { rank = 0, account_id = "", value = 0, rank_text = "", value_text = "", display_text = "" }
+      pool_b[k], pool_v[k] = e, PanelBase.readonly(e)
+    end
+    local b = {
+      id = def.id, title = def.title, rank_caption = RANK_CAPTION, player_caption = PLAYER_CAPTION,
+      value_caption = def.value_caption, empty_text = EMPTY_BOARD_TEXT,
+      data_version = nil, has_data = false, entry_count = 0, entries = PanelBase.readonly(entries),
+    }
+    local view = PanelBase.readonly(b)
+    states[def.id] = { backing = b, view = view, entries = entries, pool_b = pool_b, pool_v = pool_v }
+    bviews[i], bviews_id[def.id] = view, view
   end
-  return setmetatable({
-    _factory = PanelRuntime.factory(factory),
-    _model = LeaderboardModel.new(),
-    _initialized = false,
-    _frame = Layout.new_frame(),
-    _modal_rect = Layout.new_rect(),
-    _visible = Spoke.State.new(true),
-    _selected = Spoke.State.new(assert(BOARDS[1]).id),
-    _width = Spoke.State.new(0),
-    _height = Spoke.State.new(0),
-    _retry_state = Spoke.State.new(0),
-    _projection = PanelRuntime.new_projection(),
-    _revisions = { Spoke.State.new(0), Spoke.State.new(0) },
-    _tabs = {},
-    _boards = {},
-    _platform = {},
+  for i, row in ipairs(PLATFORM_BOARDS) do
+    local meta = row.meta
+    pviews[i] = PanelBase.readonly({
+      id = meta.id, title = row.title, source = meta.source,
+      self_hosted = meta.self_hosted, capability_text = row.capability_text,
+    })
+  end
+  local backing = {
+    visible = true, selected_board = BOARD_IDS.KILLS,
+    boards = PanelBase.readonly(bviews), boards_by_id = PanelBase.readonly(bviews_id),
+    platform_boards = PanelBase.readonly(pviews),
+  }
+  return PanelBase.base(factory, "LeaderboardPanel", REQUIRED_METHODS, {
+    _m = { backing = backing, states = states, metrics = {}, chrome = {}, tabs = {}, boards = {}, platform = {} },
+    _view = PanelBase.readonly(backing), _modal_rect = Layout.new_rect(),
+    _visible = Spoke.State.new(true), _selected = Spoke.State.new(BOARDS[1].id),
+    _revisions = { [BOARD_IDS.KILLS] = Spoke.State.new(0), [BOARD_IDS.REVIVES] = Spoke.State.new(0) },
   }, LeaderboardPanel)
 end
 
 ---@return ClientLeaderboardPanel
 function LeaderboardPanel:Init()
-  if self._initialized or self._disposed then
-    return self
-  end
-  PanelRuntime.init(self)
-  local factory = self._factory
-  local modal_bg = nil
+  if not PanelBase.begin_init(self) then return self end
+  local factory, m, C, F, Z = self._factory, self._m, Tokens.COLOR, Tokens.FONT_SIZE, Tokens.Z
+  local bg = nil
   if factory.create_image ~= nil then
-    local modal_mask = require_node(factory:create_image("leaderboard_modal_mask", {
-      image = Tokens.ASSET.MODAL_MASK, color = Tokens.COLOR.TINT_WHITE, opacity = Tokens.OPACITY.MODAL_MASK,
-      touch_enabled = true, swallow_touch = true, z_order = Tokens.Z.MODAL_MASK,
-    }), "leaderboard_modal_mask")
-    PanelRuntime.init_field(self, modal_mask, "set_visible", false)
-    self._modal_mask = modal_mask
-    modal_bg = require_node(factory:create_image("leaderboard_modal_bg", {
-      image = Tokens.ASSET.MODAL_PANEL, color = Tokens.COLOR.TINT_WHITE, opacity = Tokens.OPACITY.SOLID,
-      stretch = Tokens.STRETCH.MODAL_PANEL, z_order = Tokens.Z.MODAL_PANEL,
-    }), "leaderboard_modal_bg")
-    PanelRuntime.init_field(self, modal_bg, "set_visible", false)
-    self._modal_bg = modal_bg
+    m.mask, bg = PanelBase.modal_shell(self, "leaderboard", nil, "slot", m.chrome)
+    m.bg = bg
   end
-  self._title = PanelRuntime.label(self, "leaderboard_title", {
-    parent = modal_bg, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.TITLE,
-    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  }, LeaderboardConfig.TITLE)
-  self._subtitle = PanelRuntime.label(self, "leaderboard_subtitle", {
-    parent = modal_bg, color = Tokens.COLOR.TEXT_SUB, font_size = Tokens.FONT_SIZE.CAPTION,
-    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  }, LeaderboardConfig.SUBTITLE)
+  m.title = PanelBase.create_label(self, "leaderboard_title", bg, C.TEXT_DARK, true, F.TITLE, "center",
+    Z.MODAL_LABEL, "排行榜", "slot", m.chrome)
+  m.subtitle = PanelBase.create_label(self, "leaderboard_subtitle", bg, C.TEXT_SUB, false, F.CAPTION, "center",
+    Z.MODAL_LABEL, "人屠榜与复活榜仅展示真人玩家，数值以服务端为准", "slot", m.chrome)
 
   local function add_tab(id, text)
     local name = "leaderboard_tab_" .. id
-    local button = PanelRuntime.button(self, name, {
-      parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_WHITE,
-      text_color = Tokens.COLOR.TEXT_DARK, z_order = Tokens.Z.MODAL_CONTENT,
-    }, text)
-    if not button:on_click(function()
+    local btn = PanelBase.create_button(self, name, {
+      parent = bg, image = Tokens.ASSET.ROUND_RECT, color = C.CARD_WHITE,
+      text_color = C.TEXT_DARK, z_order = Z.MODAL_CONTENT,
+    }, text, "slot")
+    if btn.on_click == nil or not btn:on_click(function()
       if self._disposed or not self._visible:now() then return end
       self._selected:set(id)
-      self._model:set_selected(id)
-      PanelRuntime.sync(self)
-      local flush = factory._flush_panel
-      if flush ~= nil then flush(factory) end
-    end) then
-      error("UI 工厂绑定榜签失败: " .. name, 2)
-    end
-    self._tabs[#self._tabs + 1] = { id = id, button = button }
+      m.backing.selected_board = id
+      PanelBase.sync(self)
+      if factory._flush_panel ~= nil then factory:_flush_panel() end
+    end) then error("UI 工厂绑定榜签失败: " .. name, 2) end
+    m.tabs[#m.tabs + 1] = { id = id, button = btn }
   end
-  for _, definition in ipairs(BOARDS) do add_tab(definition.id, definition.title) end
-  for _, definition in ipairs(PLATFORM_BOARDS) do add_tab(definition.meta.id, definition.title) end
+  for _, def in ipairs(BOARDS) do add_tab(def.id, def.title) end
+  for _, def in ipairs(PLATFORM_BOARDS) do add_tab(def.meta.id, def.title) end
 
-  for i = 1, #BOARDS do
-    local definition = BOARDS[i]
-    local prefix = "leaderboard_" .. definition.id
-    local card = nil
-    if factory.create_image ~= nil then
-      card = require_node(factory:create_image(prefix .. "_card", {
-        parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_CREAM,
-        stretch = Tokens.STRETCH.SUB_CARD, z_order = Tokens.Z.MODAL_CARD,
-      }), prefix .. "_card")
-      PanelRuntime.init_field(self, card, "set_visible", false)
-    end
-    local board_parent = card or modal_bg
-    local board_title = PanelRuntime.label(self, prefix .. "_title", {
-      parent = board_parent, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.SUBTITLE,
-      align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    }, definition.title)
-    local rank_caption = content_label(self, board_parent, prefix .. "_rank_caption",
-      Tokens.COLOR.TEXT_SUB, false, "left", LeaderboardConfig.RANK_CAPTION)
-    local player_caption = content_label(self, board_parent, prefix .. "_player_caption",
-      Tokens.COLOR.TEXT_SUB, false, "left", LeaderboardConfig.PLAYER_CAPTION)
-    local value_caption = content_label(self, board_parent, prefix .. "_value_caption",
-      Tokens.COLOR.TEXT_SUB, false, "right", definition.value_caption)
-    local empty = content_label(self, board_parent, prefix .. "_empty",
-      Tokens.COLOR.TEXT_SUB, false, "center", LeaderboardConfig.EMPTY_TEXT)
-    local rows = {}
+  local function opt_card(name, color)
+    return factory.create_image ~= nil
+      and PanelBase.create_image(self, name, PanelBase.card_opts(bg, color), "slot") or nil
+  end
+
+  for i, def in ipairs(BOARDS) do
+    local p = "leaderboard_" .. def.id
+    local card = opt_card(p .. "_card", C.CARD_CREAM)
+    local bp, rows = card or bg, {}
     for r = 1, MAX_VISIBLE_ENTRIES do
-      local row_prefix = prefix .. "_row_" .. tostring(r)
-      local rank = content_label(self, board_parent, row_prefix .. "_rank",
-        Tokens.COLOR.TEXT_DARK, true, "left", EMPTY_TEXT)
-      local player = content_label(self, board_parent, row_prefix .. "_player",
-        Tokens.COLOR.TEXT_DARK, false, "left", EMPTY_TEXT)
-      local value = content_label(self, board_parent, row_prefix .. "_value",
-        Tokens.COLOR.TEXT_GOLD, true, "right", EMPTY_TEXT)
-      rows[r] = { rank = rank, player = player, value = value }
+      local rp = p .. "_row_" .. tostring(r)
+      local rk = clbl(self, bp, rp .. "_rank", C.TEXT_DARK, true, "left", EMPTY_TEXT)
+      local pl = clbl(self, bp, rp .. "_player", C.TEXT_DARK, false, "left", EMPTY_TEXT)
+      local vl = clbl(self, bp, rp .. "_value", C.TEXT_GOLD, true, "right", EMPTY_TEXT)
+      rows[r] = { rank = rk, player = pl, value = vl, nodes = { rk, pl, vl } }
     end
-    self._boards[i] = {
-      card = card,
-      title = board_title,
-      rank_caption = rank_caption,
-      player_caption = player_caption,
-      value_caption = value_caption,
-      empty = empty,
-      rows = rows,
+    local title = PanelBase.create_label(self, p .. "_title", bp, C.TEXT_DARK, true, F.SUBTITLE, "left",
+      Z.MODAL_LABEL, def.title, "slot")
+    local rc = clbl(self, bp, p .. "_rank_caption", C.TEXT_SUB, false, "left", RANK_CAPTION)
+    local pc = clbl(self, bp, p .. "_player_caption", C.TEXT_SUB, false, "left", PLAYER_CAPTION)
+    local vc = clbl(self, bp, p .. "_value_caption", C.TEXT_SUB, false, "right", def.value_caption)
+    m.boards[i] = {
+      card = card, title = title, rc = rc, pc = pc, vc = vc, header = { title, rc, pc, vc, card }, rows = rows,
+      empty = clbl(self, bp, p .. "_empty", C.TEXT_SUB, false, "center", EMPTY_BOARD_TEXT),
     }
   end
 
-  self._platform_title = PanelRuntime.label(self, "leaderboard_platform_title", {
-    parent = modal_bg, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.BODY,
-    align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  }, LeaderboardConfig.PLATFORM_TITLE)
-  for i = 1, #PLATFORM_BOARDS do
-    local definition = PLATFORM_BOARDS[i]
-    local prefix = "leaderboard_platform_" .. definition.meta.id
-    local card = nil
-    if factory.create_image ~= nil then
-      card = require_node(factory:create_image(prefix .. "_card", {
-        parent = modal_bg, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_WHITE,
-        stretch = Tokens.STRETCH.SUB_CARD, z_order = Tokens.Z.MODAL_CARD,
-      }), prefix .. "_card")
-      PanelRuntime.init_field(self, card, "set_visible", false)
-    end
-    local card_parent = card or modal_bg
-    local platform_name = content_label(self, card_parent, prefix .. "_title",
-      Tokens.COLOR.TEXT_DARK, true, "left", definition.title)
-    local platform_source = content_label(self, card_parent, prefix .. "_source",
-      Tokens.COLOR.TEXT_SUB, false, "right", definition.capability_text)
-    self._platform[i] = { card = card, title = platform_name, source = platform_source }
+  m.platform_title = PanelBase.create_label(self, "leaderboard_platform_title", bg, C.TEXT_DARK, true, F.BODY,
+    "left", Z.MODAL_LABEL, "平台榜单", "slot")
+  for i, def in ipairs(PLATFORM_BOARDS) do
+    local p = "leaderboard_platform_" .. def.meta.id
+    local card = opt_card(p .. "_card", C.CARD_WHITE)
+    local t = clbl(self, card or bg, p .. "_title", C.TEXT_DARK, true, "left", def.title)
+    local s = clbl(self, card or bg, p .. "_source", C.TEXT_SUB, false, "right", def.capability_text)
+    m.platform[i] = { card = card, title = t, source = s, nodes = { t, s, card } }
   end
-
   self._initialized = true
   return self
-end
-
-local function assert_initialized(panel)
-  if not panel._initialized then error("LeaderboardPanel 需先调用 Init", 3) end
 end
 
 ---@param source table?
 ---@return table
 function LeaderboardPanel:Update(source)
-  assert_initialized(self)
-  if not self._disposed then
-    if source ~= nil and LeaderboardModel.is_message(source) then
-      self:apply_message(source)
-    else
-      PanelRuntime.sync(self)
-    end
+  PanelBase.assert_init(self, "LeaderboardPanel")
+  if self._disposed then return self._view end
+  if type(source) == "table" and (source.type == MESSAGE_TYPES.LEADERBOARD
+    or (source.type == nil and source.board ~= nil and source.entries ~= nil)) then
+    self:apply_message(source)
+  else
+    PanelBase.sync(self)
   end
-  return self:view()
+  return self._view
 end
 
 ---@param message table?
 ---@return boolean, string?
 function LeaderboardPanel:apply_message(message)
-  assert_initialized(self)
+  PanelBase.assert_init(self, "LeaderboardPanel")
   if self._disposed then return false, "disposed" end
-  local ok, err, changed = self._model:apply_message(message)
-  if ok then
-    if changed and message ~= nil then
-      for index, definition in ipairs(BOARDS) do
-        if definition.id == message.board then
-          local revision = assert(self._revisions[index])
-          revision:set(revision:now() + 1)
-          break
-        end
-      end
-    end
-    PanelRuntime.sync(self)
+  if type(message) ~= "table" or (message.type ~= nil and message.type ~= MESSAGE_TYPES.LEADERBOARD) then
+    return false, ERRORS.INVALID_PAYLOAD
   end
-  return ok, err
+  if message.version ~= nil and message.version ~= Protocol.VERSION then return false, ERRORS.VERSION_MISMATCH end
+  if message.channel ~= nil and message.channel ~= Protocol.CHANNELS.LEADERBOARD then
+    return false, ERRORS.CHANNEL_MISMATCH
+  end
+  local board_id, ver, raw_entries = message.board, message.data_version, message.entries
+  local state = self._m.states[board_id]
+  if state == nil or not is_int_range(ver, 0, MAX_SCORE) or type(raw_entries) ~= "table"
+    or #raw_entries > MAX_ENTRIES then return false, ERRORS.INVALID_FIELD end
+  if state.backing.data_version ~= nil and ver < state.backing.data_version then
+    return false, "stale_leaderboard_version"
+  end
+  for i = 1, #raw_entries do
+    local raw = raw_entries[i]
+    if type(raw) ~= "table" or not is_int_range(raw.rank, 1, MAX_RANK) or not is_int_range(raw.value, 0, MAX_SCORE)
+      or type(raw.account_id) ~= "string" or #raw.account_id < 1 or #raw.account_id > MAX_ACCOUNT_ID_BYTES
+      or (raw.kind ~= nil and raw.kind ~= PLAYER_KIND and raw.kind ~= NPC_KIND)
+      or (raw.display_name ~= nil and (type(raw.display_name) ~= "string" or #raw.display_name < 1
+        or #raw.display_name > MAX_DISPLAY_NAME_BYTES or raw.display_name:find("\0", 1, true) ~= nil)) then
+      return false, ERRORS.INVALID_FIELD
+    end
+  end
+
+  local entries, old_count, changed, accepted = state.entries, #state.entries, false, 0
+  for i = 1, #raw_entries do
+    local raw = raw_entries[i]
+    if raw.kind ~= NPC_KIND then
+      accepted = accepted + 1
+      local e, disp = state.pool_b[accepted], raw.display_name or raw.account_id
+      if accepted <= MAX_VISIBLE_ENTRIES and (accepted > old_count or e.rank ~= raw.rank
+        or e.value ~= raw.value or e.display_text ~= disp) then changed = true end
+      e.rank, e.account_id, e.value = raw.rank, raw.account_id, raw.value
+      e.rank_text, e.value_text, e.display_text = number_text(raw.rank), number_text(raw.value), disp
+      entries[accepted] = state.pool_v[accepted]
+    end
+  end
+  for i = accepted + 1, old_count do entries[i] = nil end
+  changed = changed or math.min(old_count, MAX_VISIBLE_ENTRIES) ~= math.min(accepted, MAX_VISIBLE_ENTRIES)
+  state.backing.data_version, state.backing.entry_count, state.backing.has_data = ver, accepted, true
+  if changed then PanelBase.bump(self._revisions[board_id]) end
+  PanelBase.sync(self)
+  return true, nil
+end
+
+-- 单一几何标量计算，写入预分配 metrics 表供 fitting Memo 与 layout_nodes 共享，避免重复计算与热路径分配。
+local function compute_metrics(frame, m)
+  local scale, portrait = frame.scale, frame.is_portrait
+  local pad, st = s4(28, scale, 16), Tokens.STRETCH.MODAL_PANEL
+  m.inset_x, m.inset_top = math.max(pad, st.left), math.max(pad, st.top)
+  m.tf, m.sf = font(Tokens.FONT_SIZE.TITLE, scale), font(Tokens.FONT_SIZE.CAPTION, scale)
+  m.btf, m.ptf = font(Tokens.FONT_SIZE.SUBTITLE, scale), font(Tokens.FONT_SIZE.BODY, scale)
+  m.th, m.h24, m.g12 = s4(40, scale, m.tf + 4), s4(24, scale, m.sf + 4), s4(12, scale, 8)
+  m.bth, m.bgap = s4(32, scale, m.btf + 4), s4(16, scale, 8)
+  m.pth, m.pcgap, m.pch = s4(24, scale, m.ptf + 4), s4(6, scale, 4), s4(44, scale, m.sf + 8)
+  local pcards_h = portrait and (m.pch * 2 + m.g12) or m.pch
+  -- 按模态可用安全高度反算可见行数与行高，保证满数据时面板与平台卡都不越出安全区。
+  local non_bh = m.inset_top + math.max(pad, st.bottom) + m.th + m.h24 + m.g12 * 2 + m.pth + m.pcgap + pcards_h
+  local avail_h = math.max(0.0, frame.modal_avail_height - non_bh)
+  local max_bh = portrait and math.floor((avail_h - m.bgap) * 0.5) or avail_h
+  local rgap, chrome, min_rh = s4(2, scale, 2), m.g12 * 2 + m.bth + m.h24, m.sf + 2
+  local block_h = max_bh - chrome
+  local fitting = math.max(1, math.min(MAX_VISIBLE_ENTRIES, math.floor((block_h + rgap) / (min_rh + rgap))))
+  m.rgap, m.chrome, m.non_bh = rgap, chrome, non_bh
+  m.rh = math.min(s4(26, scale, m.sf + 4), math.max(min_rh, math.floor((block_h - (fitting - 1) * rgap) / fitting)))
+  return fitting
+end
+
+local function card_origin(self, card, i, portrait, cx, y, w, h, gap)
+  local x, yy = (i == 2 and not portrait) and (cx + w + gap) or cx, (i == 2 and portrait) and (y + h + gap) or y
+  if card ~= nil then
+    place(self, card, x, yy, w, h)
+    return 0, 0
+  end
+  return x, yy
+end
+
+local function layout_nodes(self, sw, sh, fitting_rows)
+  Layout.compute_into(sw, sh, self._frame)
+  local frame, st = self._frame, self._m
+  local m, scale, portrait = st.metrics, frame.scale, sw < sh
+  compute_metrics(frame, m)
+  local modal = Layout.modal_frame(frame, portrait and 680 or 1360, 700, self._modal_rect)
+  local panel_w, iw = max1(modal.w), max1(max1(modal.w) - m.inset_x * 2)
+  local rw, vw, cgap = s4(52, scale, 36), s4(88, scale, 56), s4(8, scale, 4)
+  local bh = m.chrome + fitting_rows * m.rh + (fitting_rows - 1) * m.rgap
+  local bsh = portrait and (bh * 2 + m.bgap) or bh
+  local panel_h, panel_y = m.non_bh + bsh, frame.modal_top
+  if frame.modal_avail_height > panel_h then panel_y = panel_y + round4((frame.modal_avail_height - panel_h) * 0.5) end
+  place(self, st.mask, 0, 0, sw, sh, nil, sh)
+  place(self, st.bg, modal.x, panel_y, panel_w, panel_h, nil, sh)
+  local cx, ty = (st.bg ~= nil and 0 or modal.x) + m.inset_x, (st.bg ~= nil and 0 or panel_y) + m.inset_top
+  local tw = math.floor(iw / 4)
+  place(self, st.title, cx, ty, tw, m.th, m.tf)
+  local tab_w = math.floor((iw - tw - cgap * #st.tabs) / #st.tabs)
+  for i, tab in ipairs(st.tabs) do
+    place(self, tab.button, cx + tw + cgap + (i - 1) * (tab_w + cgap), ty, tab_w, m.th, m.sf)
+  end
+  local sub_y = ty + m.th
+  place(self, st.subtitle, cx, sub_y, iw, m.h24, m.sf)
+
+  local bw = portrait and iw or max1(math.floor((iw - m.bgap) * 0.5))
+  local bin_w = max1(bw - m.g12 * 2)
+  local pw, boards_y = max1(bin_w - rw - vw - cgap * 2), sub_y + m.h24 + m.g12
+  for i = 1, #st.boards do
+    local n = st.boards[i]
+    local lx, ly = card_origin(self, n.card, i, portrait, cx, boards_y, bw, bh, m.bgap)
+    local rx, hy = lx + m.g12, ly + m.g12 + m.bth
+    local px, vx, ry = rx + rw + cgap, lx + bw - m.g12 - vw, hy + m.h24
+    place(self, n.title, rx, ly + m.g12, bin_w, m.bth, m.btf)
+    place(self, n.rc, rx, hy, rw, m.h24, m.sf)
+    place(self, n.pc, px, hy, pw, m.h24, m.sf)
+    place(self, n.vc, vx, hy, vw, m.h24, m.sf)
+    place(self, n.empty, rx, ry, bin_w, m.rh, m.sf)
+    for r = 1, #n.rows do
+      local row = n.rows[r]
+      -- 超出可见行数的名次停在最后一行位置，避免隐藏节点挂出子卡边界。
+      local sy = ry + ((r > fitting_rows and fitting_rows or r) - 1) * (m.rh + m.rgap)
+      place(self, row.rank, rx, sy, rw, m.rh, m.sf)
+      place(self, row.player, px, sy, pw, m.rh, m.sf)
+      place(self, row.value, vx, sy, vw, m.rh, m.sf)
+    end
+  end
+
+  local pt_y = boards_y + bsh + m.g12
+  place(self, st.platform_title, cx, pt_y, iw, m.pth, m.ptf)
+  local pc_y, pc_w = pt_y + m.pth + m.pcgap, portrait and iw or max1(math.floor((iw - m.g12) * 0.5))
+  local cin_w = max1(pc_w - m.g12 * 2)
+  local pn_w = math.min(s4(112, scale, 64), math.max(48, math.floor(cin_w * 0.42)))
+  for i = 1, #st.platform do
+    local n = st.platform[i]
+    local lx, ly = card_origin(self, n.card, i, portrait, cx, pc_y, pc_w, m.pch, m.g12)
+    place(self, n.title, lx + m.g12, ly, pn_w, m.pch, m.sf)
+    place(self, n.source, lx + m.g12 + pn_w + cgap, ly, max1(cin_w - pn_w - cgap), m.pch, m.sf)
+  end
 end
 
 ---@param sw number
 ---@param sh number
 ---@return boolean
-function LeaderboardPanel:Relayout(sw, sh)
-  return PanelRuntime.relayout(self, sw, sh, nil, "LeaderboardPanel 需先调用 Init", false)
-end
-
----@param frame ClientUiLayoutFrame
-local function row_metrics(frame)
-  local scale, portrait = frame.scale, frame.is_portrait
-  local padding = math.max(16, round4(PANEL_PADDING * scale))
-  local stretch = Tokens.STRETCH.MODAL_PANEL
-  local inset_top = math.max(padding, stretch.top)
-  local inset_bottom = math.max(padding, stretch.bottom)
-  local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
-  local subtitle_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
-  local board_title_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
-  local row_font = subtitle_font
-  local title_height = math.max(round4(TITLE_HEIGHT * scale), title_font + 4)
-  local subtitle_height = math.max(round4(SUBTITLE_HEIGHT * scale), subtitle_font + 4)
-  local section_gap = math.max(8, round4(SECTION_GAP * scale))
-  local board_title_height = math.max(round4(BOARD_TITLE_HEIGHT * scale), board_title_font + 4)
-  local header_height = math.max(round4(HEADER_HEIGHT * scale), row_font + 4)
-  local board_gap = math.max(8, round4(BOARD_GAP * scale))
-  local board_padding = math.max(8, round4(BOARD_PADDING * scale))
-  local platform_title_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
-  local platform_title_height = math.max(round4(PLATFORM_TITLE_HEIGHT * scale), platform_title_font + 4)
-  local platform_card_gap = math.max(4, round4(PLATFORM_CARD_GAP * scale))
-  local platform_card_height = math.max(round4(PLATFORM_CARD_HEIGHT * scale), row_font + 8)
-  local platform_gap = math.max(8, round4(PLATFORM_GAP * scale))
-  local platform_cards_height = portrait and (platform_card_height * 2 + platform_gap) or platform_card_height
-  -- 按模态可用安全高度反算可见行数与行高：行高有可读下限，装不下的低位名次直接不显示，
-  -- 保证满数据时面板与平台卡都不越出安全区。
-  local non_board_height = inset_top + inset_bottom
-    + title_height
-    + subtitle_height
-    + section_gap * 2
-    + platform_title_height
-    + platform_card_gap
-    + platform_cards_height
-  local avail_boards_h = math.max(0, frame.modal_avail_height - non_board_height)
-  ---@type number
-  local max_single_board_h = portrait
-    and math.floor((avail_boards_h - board_gap) * 0.5)
-    or avail_boards_h
-  local row_gap = math.max(2, round4(ROW_GAP * scale))
-  local row_chrome = board_padding * 2 + board_title_height + header_height
-  local min_row_height = row_font + 2
-  local rows_block_height = max_single_board_h - row_chrome
-  local fitting_rows = math.floor((rows_block_height + row_gap) / (min_row_height + row_gap))
-  if fitting_rows < 1 then
-    fitting_rows = 1
-  elseif fitting_rows > MAX_VISIBLE_ENTRIES then
-    fitting_rows = MAX_VISIBLE_ENTRIES
-  end
-  local max_row_h = math.floor(
-    (rows_block_height - (fitting_rows - 1) * row_gap) / fitting_rows
-  )
-  local row_height = math.min(
-    math.max(row_font + 4, round4(ROW_HEIGHT * scale)),
-    math.max(min_row_height, max_row_h)
-  )
-  return fitting_rows, row_height, row_chrome, row_gap, non_board_height
-end
-
----@param self ClientLeaderboardPanel
----@param sw number
----@param sh number
----@param fitting_rows integer
-local function layout_nodes(self, sw, sh, fitting_rows)
-  Layout.compute_into(sw, sh, self._frame)
-  local frame = self._frame
-  local scale = frame.scale
-  local portrait = sw < sh
-  local design_width = portrait and PORTRAIT_MAX_PANEL_WIDTH or MAX_PANEL_WIDTH
-  local modal = Layout.modal_frame(frame, design_width, DESIGN_HEIGHT, self._modal_rect)
-  local panel_width = math.max(1, modal.w)
-  local padding = math.max(16, round4(PANEL_PADDING * scale))
-  local stretch = Tokens.STRETCH.MODAL_PANEL
-  local inset_x = math.max(padding, stretch.left)
-  local inset_top = math.max(padding, stretch.top)
-  local inner_width = math.max(1, panel_width - inset_x * 2)
-
-  local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
-  local subtitle_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
-  local board_title_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
-  local row_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
-  local platform_title_font = scaled_font(Tokens.FONT_SIZE.BODY, scale, MIN_FONT_SIZE)
-  local platform_font = scaled_font(Tokens.FONT_SIZE.CAPTION, scale, MIN_FONT_SIZE)
-
-  local title_height = math.max(round4(TITLE_HEIGHT * scale), title_font + 4)
-  local subtitle_height = math.max(round4(SUBTITLE_HEIGHT * scale), subtitle_font + 4)
-  local section_gap = math.max(8, round4(SECTION_GAP * scale))
-  local board_title_height = math.max(round4(BOARD_TITLE_HEIGHT * scale), board_title_font + 4)
-  local header_height = math.max(round4(HEADER_HEIGHT * scale), row_font + 4)
-  local board_gap = math.max(8, round4(BOARD_GAP * scale))
-  local board_padding = math.max(8, round4(BOARD_PADDING * scale))
-  local rank_width = math.max(36, round4(RANK_WIDTH * scale))
-  local value_width = math.max(56, round4(VALUE_WIDTH * scale))
-  local column_gap = math.max(4, round4(COLUMN_GAP * scale))
-  local platform_title_height = math.max(round4(PLATFORM_TITLE_HEIGHT * scale), platform_title_font + 4)
-  local platform_card_gap = math.max(4, round4(PLATFORM_CARD_GAP * scale))
-  local platform_card_height = math.max(round4(PLATFORM_CARD_HEIGHT * scale), platform_font + 8)
-  local platform_gap = math.max(8, round4(PLATFORM_GAP * scale))
-
-  local _, row_height, row_chrome, row_gap, non_board_height = row_metrics(frame)
-  local board_height = row_chrome + fitting_rows * row_height + (fitting_rows - 1) * row_gap
-  local boards_height = portrait and (board_height * 2 + board_gap) or board_height
-  local panel_height = non_board_height + boards_height
-
-  local panel_x = modal.x
-  local panel_y = frame.modal_top
-  if frame.modal_avail_height > panel_height then
-    panel_y = frame.modal_top + round4((frame.modal_avail_height - panel_height) * 0.5)
-  end
-  place(self, self._modal_mask, 0, 0, sw, sh, nil, sh)
-  place(self, self._modal_bg, panel_x, panel_y, panel_width, panel_height, nil, sh)
-
-  local has_bg = self._modal_bg ~= nil
-  local origin_x = has_bg and 0 or panel_x
-  local origin_y = has_bg and 0 or panel_y
-  local content_x = origin_x + inset_x
-  local title_y = origin_y + inset_top
-  local title_width = math.floor(inner_width / 4)
-  place(self, self._title, content_x, title_y, title_width, title_height, title_font)
-  local tab_width = math.floor((inner_width - title_width - column_gap * #self._tabs) / #self._tabs)
-  local first_tab_x = content_x + title_width + column_gap
-  for index, tab in ipairs(self._tabs) do
-    place(self, tab.button, first_tab_x + (index - 1) * (tab_width + column_gap), title_y,
-      tab_width, title_height, subtitle_font)
-  end
-  local subtitle_y = title_y + title_height
-  place(self, self._subtitle, content_x, subtitle_y, inner_width, subtitle_height, subtitle_font)
-
-  local board_width = portrait and inner_width or math.max(1, math.floor((inner_width - board_gap) * 0.5))
-  local board_inner_width = math.max(1, board_width - board_padding * 2)
-  local player_width = math.max(1, board_inner_width - rank_width - value_width - column_gap * 2)
-  local boards_y = subtitle_y + subtitle_height + section_gap
-  local board_nodes = self._boards
-  for i = 1, #board_nodes do
-    local nodes = board_nodes[i]
-    local board_x = content_x
-    ---@type number
-    local board_y = boards_y
-    if i == 2 then
-      if portrait then
-        board_y = boards_y + board_height + board_gap
-      else
-        board_x = content_x + board_width + board_gap
-      end
-    end
-    local local_x, local_y = board_x, board_y
-    if nodes.card ~= nil then
-      place(self, nodes.card, board_x, board_y, board_width, board_height)
-      local_x, local_y = 0, 0
-    end
-    place(self, nodes.title, local_x + board_padding, local_y + board_padding,
-      board_inner_width, board_title_height, board_title_font)
-    local header_y = local_y + board_padding + board_title_height
-    local rank_x = local_x + board_padding
-    local player_x = rank_x + rank_width + column_gap
-    local value_x = local_x + board_width - board_padding - value_width
-    place(self, nodes.rank_caption, rank_x, header_y, rank_width, header_height, row_font)
-    place(self, nodes.player_caption, player_x, header_y, player_width, header_height, row_font)
-    place(self, nodes.value_caption, value_x, header_y, value_width, header_height, row_font)
-    local rows_y = header_y + header_height
-    place(self, nodes.empty, rank_x, rows_y, board_inner_width, row_height, row_font)
-    local rows = nodes.rows
-    for r = 1, #rows do
-      local row = rows[r]
-      -- 超出可见行数的名次停在最后一行位置，避免隐藏节点挂出子卡边界。
-      local row_slot = r
-      if row_slot > fitting_rows then row_slot = fitting_rows end
-      local slot_y = rows_y + (row_slot - 1) * (row_height + row_gap)
-      place(self, row.rank, rank_x, slot_y, rank_width, row_height, row_font)
-      place(self, row.player, player_x, slot_y, player_width, row_height, row_font)
-      place(self, row.value, value_x, slot_y, value_width, row_height, row_font)
-    end
-  end
-
-  local platform_title_y = boards_y + boards_height + section_gap
-  place(self, self._platform_title, content_x, platform_title_y,
-    inner_width, platform_title_height, platform_title_font)
-  local platform_cards_y = platform_title_y + platform_title_height + platform_card_gap
-  local platform_card_width = portrait
-    and inner_width
-    or math.max(1, math.floor((inner_width - platform_gap) * 0.5))
-  local card_pad = board_padding
-  local card_inner_w = math.max(1, platform_card_width - card_pad * 2)
-  local platform_source_gap = math.max(4, round4(PLATFORM_SOURCE_GAP * scale))
-  local platform_name_width = math.min(
-    math.max(64, round4(PLATFORM_NAME_WIDTH * scale)),
-    math.max(48, math.floor(card_inner_w * 0.42))
-  )
-  local platform_source_width = math.max(1, card_inner_w - platform_name_width - platform_source_gap)
-  local platform_nodes = self._platform
-  for i = 1, #platform_nodes do
-    local nodes = platform_nodes[i]
-    local card_x, card_y = content_x, platform_cards_y
-    if i == 2 then
-      if portrait then
-        card_y = platform_cards_y + platform_card_height + platform_gap
-      else
-        card_x = content_x + platform_card_width + platform_gap
-      end
-    end
-    local local_x = card_x
-    if nodes.card ~= nil then
-      place(self, nodes.card, card_x, card_y, platform_card_width, platform_card_height)
-      local_x = 0
-    end
-    local name_x = local_x + card_pad
-    local row_y = nodes.card ~= nil and 0 or card_y
-    place(self, nodes.title, name_x, row_y, platform_name_width, platform_card_height, platform_font)
-    place(self, nodes.source, name_x + platform_name_width + platform_source_gap, row_y,
-      platform_source_width, platform_card_height, platform_font)
-  end
-end
-
----@return table
-function LeaderboardPanel:view()
-  return self._model:view()
-end
+function LeaderboardPanel:Relayout(sw, sh) return PanelBase.relayout(self, sw, sh, nil, "LeaderboardPanel", false) end
 
 ---@param visible boolean
 ---@return boolean
 function LeaderboardPanel:set_visible(visible)
-  assert_initialized(self)
+  PanelBase.assert_init(self, "LeaderboardPanel")
   if self._disposed then return true end
   self._visible:set(visible == true)
-  self._model:set_visible(visible)
-  return PanelRuntime.sync(self)
+  self._m.backing.visible = visible == true
+  return PanelBase.sync(self)
 end
-
-LeaderboardPanel.dispose = PanelRuntime.dispose
-LeaderboardPanel._projection_clean = PanelRuntime.clean
-LeaderboardPanel._projection_hidden = PanelRuntime.hidden
-LeaderboardPanel._request_projection_retry = PanelRuntime.request_retry
 
 ---@param builder ClientPanelScope
 function LeaderboardPanel:attach_spoke(builder)
-  if not self._initialized or self._spoke_attached or self._disposed then
-    error("榜单面板必须已初始化、未挂接且未释放", 2)
-  end
+  PanelBase.assert_init(self, "LeaderboardPanel", "榜单面板")
+  local st = self._m
   local fitting = builder:call(Spoke.Memo.new(function(read)
-    local width, height = read:d(self._width), read:d(self._height)
-    if valid_resolution(width) and valid_resolution(height) then
-      Layout.compute_into(width, height, self._frame)
-      local count = row_metrics(self._frame)
-      return count
+    local w, h = read:d(self._width), read:d(self._height)
+    if valid_resolution(w) and valid_resolution(h) then
+      Layout.compute_into(w, h, self._frame)
+      return compute_metrics(self._frame, st.metrics)
     end
     return MAX_VISIBLE_ENTRIES
   end))
-  local tabs, boards, platforms = {}, {}, {}
-  for i, tab in ipairs(self._tabs) do
+  local tabs, boards, revs, platforms = {}, {}, {}, {}
+  for i, tab in ipairs(st.tabs) do
     tabs[i] = builder:call(Spoke.Memo.new(function(read) return read:d(self._selected) == tab.id end))
   end
-  for i, definition in ipairs(BOARDS) do
-    local revision = assert(self._revisions[i])
+  for i, def in ipairs(BOARDS) do
+    revs[i] = self._revisions[def.id]
     boards[i] = builder:call(Spoke.Memo.new(function(read)
-      if not read:d(self._visible) or read:d(self._selected) ~= definition.id then return -1 end
-      read:d(revision)
-      return math.min(self._model:view().boards[i].entry_count, read:d(fitting))
+      if not read:d(self._visible) or read:d(self._selected) ~= def.id then return -1 end
+      read:d(revs[i])
+      return math.min(self._view.boards[i].entry_count, read:d(fitting))
     end))
   end
-  for i, definition in ipairs(PLATFORM_BOARDS) do
+  for i, def in ipairs(PLATFORM_BOARDS) do
     platforms[i] = builder:call(Spoke.Memo.new(function(read)
-      return read:d(self._visible) and read:d(self._selected) == definition.meta.id
+      return read:d(self._visible) and read:d(self._selected) == def.meta.id
     end))
   end
-  PanelRuntime.effect(self, builder, function(panel, effect)
-    local width, height = effect:d(panel._width), effect:d(panel._height)
+  PanelBase.effect(self, builder, function(panel, effect)
     local count = effect:d(fitting)
-    PanelRuntime.apply_layout(panel, width, height, layout_nodes, count)
-    local visible = effect:d(panel._visible)
-    visibility(panel, panel._modal_mask, visible)
-    visibility(panel, panel._modal_bg, visible)
-    visibility(panel, panel._title, visible)
-    visibility(panel, panel._subtitle, visible)
-    for i, tab in ipairs(panel._tabs) do
-      visibility(panel, tab.button, visible)
+    PanelBase.apply_layout(panel, effect:d(panel._width), effect:d(panel._height), layout_nodes, count)
+    local visible, view = effect:d(panel._visible), panel._view
+    set_visible_list(panel, st.chrome, visible)
+    for i, tab in ipairs(st.tabs) do
+      expect(panel, tab.button, "set_visible", visible)
       expect(panel, tab.button, "set_rgba", effect:d(tabs[i]) and Tokens.COLOR.CARD_SELECTED or Tokens.COLOR.CARD_WHITE)
     end
-    local view = panel._model:view()
-    for i, nodes in ipairs(panel._boards) do
+    for i, n in ipairs(st.boards) do
       local rows = effect:d(boards[i])
       local active = rows >= 0
-      visibility(panel, nodes.card, active)
-      visibility(panel, nodes.title, active)
-      visibility(panel, nodes.rank_caption, active)
-      visibility(panel, nodes.player_caption, active)
-      visibility(panel, nodes.value_caption, active)
-      visibility(panel, nodes.empty, rows == 0)
+      set_visible_list(panel, n.header, active)
+      expect(panel, n.empty, "set_visible", rows == 0)
       -- 同版重放可能只改变文案，不改变行数。
-      if active then effect:d(assert(panel._revisions[i])) end
-      for r, row in ipairs(nodes.rows) do
-        local entry = r <= count and view.boards[i].entries[r] or nil
-        local shown = r <= rows
-        expect(panel, row.rank, "set_text", entry and entry.rank_text or EMPTY_TEXT)
-        expect(panel, row.player, "set_text", entry and entry.display_text or EMPTY_TEXT)
-        expect(panel, row.value, "set_text", entry and entry.value_text or EMPTY_TEXT)
-        visibility(panel, row.rank, shown)
-        visibility(panel, row.player, shown)
-        visibility(panel, row.value, shown)
+      if active then effect:d(revs[i]) end
+      for r, row in ipairs(n.rows) do
+        local e, shown = r <= count and view.boards[i].entries[r] or nil, r <= rows
+        expect(panel, row.rank, "set_text", e and e.rank_text or EMPTY_TEXT)
+        expect(panel, row.player, "set_text", e and e.display_text or EMPTY_TEXT)
+        expect(panel, row.value, "set_text", e and e.value_text or EMPTY_TEXT)
+        set_visible_list(panel, row.nodes, shown)
       end
     end
-    local platform_visible = false
-    for i, nodes in ipairs(panel._platform) do
+    local pvis = false
+    for i, n in ipairs(st.platform) do
       local active = effect:d(platforms[i])
-      platform_visible = platform_visible or active
-      visibility(panel, nodes.card, active)
-      visibility(panel, nodes.title, active)
-      visibility(panel, nodes.source, active)
+      pvis = pvis or active
+      set_visible_list(panel, n.nodes, active)
     end
-    visibility(panel, panel._platform_title, platform_visible)
+    expect(panel, st.platform_title, "set_visible", pvis)
   end)
 end
 

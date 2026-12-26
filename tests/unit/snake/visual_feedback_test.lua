@@ -4,1718 +4,583 @@ local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local FakeHost = require("tests.support.fake_host")
 local FakeVisualFactory = require("tests.support.fake_visual_factory")
-local VisualSnapshots = require("tests.support.visual_snapshots")
+local ArenaHelpers = require("tests.support.arena_test_helpers")
 local FakeWorld = require("tests.support.fake_world")
 
-local function copy_table(source)
-  if type(source) ~= "table" then
-    return source
-  end
-  local copy = {}
-  for key, value in pairs(source) do
-    if type(value) == "table" then
-      copy[key] = copy_table(value)
-    else
-      copy[key] = value
-    end
-  end
-  return copy
-end
-
-local function snapshot_message(seq, tick, fields)
-  local payload = {
-    tick = tick,
-    snakes = {},
-    pickups = {},
-    placed = {},
-    projectiles = {},
-    effects = {},
-  }
-  if fields ~= nil then
-    for key, value in pairs(fields) do
-      payload[key] = value
-    end
-  end
-  return assert(Protocol.new_message(Protocol.MESSAGE_TYPES.SNAPSHOT, seq, payload))
-end
-
-local function event_message(seq, events)
-  return assert(Protocol.new_message(Protocol.MESSAGE_TYPES.EVENT, seq, { events = events }))
-end
-
-local function snapshot_snake(entity_id, x_m, y_m, color_index, golden_bell_ticks, protection_ticks)
-  return {
-    entity_id = entity_id,
-    kind = Protocol.ENTITY_KINDS.PLAYER,
-    account_id = "acc-" .. entity_id,
-    color_index = color_index,
-    x_m = x_m,
-    y_m = y_m,
-    heading_rad = 0,
-    score = 20,
-    segments = { { x_m = x_m - 1, y_m = y_m } },
-    attributes = { speed_tier = 0, size_tier = 0, magnet_tier = 0 },
-    buffs = {
-      speed_boots_ticks = 0,
-      giantize_ticks = 0,
-      vacuum_ticks = 0,
-      golden_bell_ticks = golden_bell_ticks,
-      protection_ticks = protection_ticks,
-      mud_slowed = false,
-    },
-    leaving = false,
-  }
-end
-
-local function new_visual_view(factory, config)
-  return ArenaViewApi.ArenaView.new({ config = config, factory = factory })
-end
-
-local function receive_visual(arena_view, message)
-  local accepted, error_code = arena_view:receive_message(message)
-  if message.type == Protocol.MESSAGE_TYPES.SNAPSHOT then
-    assert.is_true(accepted, error_code)
-  else
-    assert.is_false(accepted, error_code)
-    assert.is_nil(error_code)
-  end
-  return accepted, error_code
-end
-
+local CH, MT, EV, BS = Protocol.CHANNELS, Protocol.MESSAGE_TYPES, Protocol.EVENT_TYPES, ClientApp.Bootstrap
+local PSK, PK, PLK, PRK, EK =
+  Protocol.SKILLS, Protocol.PICKUP_KINDS, Protocol.PLACED_KINDS, Protocol.PROJECTILE_KINDS, Protocol.EFFECT_KINDS
+local fields, near, NIL, CFG = ArenaHelpers.assert_fields, ArenaHelpers.near, ArenaHelpers.NIL, ArenaViewApi.Config
 local APPEARANCE_FIELDS = {
-  "appearance_key",
-  "shape",
-  "model_id",
-  "mesh_id",
-  "fallback_mesh_id",
-  "using_fallback",
-  "effect_id",
-  "audio_id",
-  "icon_id",
-  "color",
-  "alpha",
-  "tint_color",
-  "material_key",
-  "skin_mode",
-  "diameter_m",
-  "center_height_m",
-  "ground_m",
+  "appearance_key", "shape", "model_id", "mesh_id", "fallback_mesh_id", "using_fallback", "effect_id", "audio_id",
+  "icon_id", "color", "alpha", "tint_color", "material_key", "skin_mode", "diameter_m", "center_height_m", "ground_m",
+}
+local SKILL_COLORS = {
+  { "InkBomb", { r = 35, g = 35, b = 48 } }, { "Scalpel", { r = 220, g = 244, b = 255 } },
+  { "GoldenBell", { r = 255, g = 205, b = 76 } }, { "Vacuum", { r = 105, g = 210, b = 255 } },
+  { "SpeedBoots", { r = 58, g = 154, b = 255 } }, { "Giantize", { r = 80, g = 200, b = 120 } },
 }
 
-local function assert_same_appearance(expected, actual)
-  for _, field in ipairs(APPEARANCE_FIELDS) do
-    assert.are.same(copy_table(expected[field]), copy_table(actual[field]), field)
-  end
+local function merge(base, extra)
+  for k, v in pairs(extra or {}) do base[k] = v end
+  return base
 end
 
-describe("client 视觉反馈配置与外观映射", function()
-  it("12 种配色全部存在且 RGB 两两可区分", function()
-    local palette = ArenaViewApi.Config.PALETTE
-    assert.are.equal(12, #palette)
-    local seen = {}
-    for index = 1, 12 do
-      local entry = palette[index]
-      assert.are.equal(index, entry.index)
-      local rgb = entry.rgb
-      assert.is_true(rgb.r >= 0 and rgb.r <= 255)
-      assert.is_true(rgb.g >= 0 and rgb.g <= 255)
-      assert.is_true(rgb.b >= 0 and rgb.b <= 255)
-      local key = rgb.r .. "," .. rgb.g .. "," .. rgb.b
-      assert.is_nil(seen[key], "配色索引不可共享同一 RGB: " .. key)
-      seen[key] = true
-    end
-  end)
+local function make_snap(seq, tick, extra)
+  return ArenaHelpers.make_snapshot(merge({ seq = seq, tick = tick }, extra))
+end
 
-  it("所有 SHAPES 与 MODELS 网格均登记实测基础尺寸、默认皮肤与轴心", function()
-    local config = ArenaViewApi.Config
-    local sources = { config.SHAPES, config.MODELS }
-    for _, source in ipairs(sources) do
-      for key, value in pairs(source) do
-        local mesh = type(value) == "table" and value.mesh or value
-        local spec = config.MESH_SPECS[mesh]
-        assert.is_not_nil(spec, "缺少 MESH_SPECS: " .. tostring(key) .. " -> " .. tostring(mesh))
-        assert.is_true(spec.size.x > 0 and spec.size.y > 0 and spec.size.z > 0)
-        assert.is_true(spec.pivot == "center" or spec.pivot == "bottom")
-        assert.is_string(spec.skin)
-        assert.is_true(spec.skin ~= "")
-        assert.is_true(spec.tint1.r >= 0 and spec.tint1.g >= 0 and spec.tint1.b >= 0)
+local function make_snake(id, x, y, color, bell, prot, extra)
+  return ArenaHelpers.make_snake(merge({
+    entity_id = id, account_id = "acc-" .. id, color_index = color, x_m = x, y_m = y, score = 20,
+    segments = { { x_m = x - 1, y_m = y } }, buffs = { golden_bell_ticks = bell or 0, protection_ticks = prot or 0 },
+  }, extra))
+end
+
+local function pickup(id, kind, x, y, pool)
+  return { entity_id = id, pickup_kind = kind, x_m = x, y_m = y, pool = pool or Protocol.PICKUP_POOLS.NATURAL }
+end
+
+local function placed_of(id, kind, x, y, rem, extra)
+  local p = { entity_id = id, kind = kind, owner_id = 7, color_index = 8, x_m = x, y_m = y, radius_m = 10,
+    remaining_ticks = rem or 900, activation_ticks = 0 }
+  if kind == PLK.AUTO_TURRET then p.cooldown_ticks = 8 end
+  return merge(p, extra)
+end
+
+local function mine(x, y)
+  local m = ArenaHelpers.disguise_mine()
+  if x ~= nil then m.x_m, m.y_m = x, y end
+  return m
+end
+
+local function ink_proj(x, y, rem, ty)
+  return { entity_id = 99, kind = PRK.INK_BOMB, owner_id = 7, x_m = x, y_m = y, target_x_m = 20, target_y_m = ty or 0,
+    radius_m = 5, remaining_ticks = rem }
+end
+
+local function ev_of(tick, eid, skill, extra, etype)
+  local e = { event_type = etype or EV.SKILL_CAST, tick = tick, entity_id = eid, skill = skill, x_m = 0, y_m = 0 }
+  if etype == nil or etype == EV.SKILL_CAST or etype == EV.SPAWN then e.heading_rad = 0 end
+  return merge(e, extra)
+end
+
+local function desc_unit(extra)
+  return merge({ id = 1, shape = "sphere", mesh_id = CFG.MODELS.SpeedPickup, fallback_mesh_id = CFG.SHAPES.sphere.mesh,
+    using_fallback = false, tint_color = true, color = { r = 58, g = 154, b = 255 }, alpha = 1, diameter_m = 1,
+    x_m = 0, y_m = 0, height_m = 0.5 }, extra)
+end
+
+local function recv(av, msg)
+  local ok, err = av:receive_message(msg)
+  if msg.type == MT.SNAPSHOT then assert.is_true(ok, err) end
+  if msg.type ~= MT.SNAPSHOT then assert.is_true(ok == false and err == nil) end
+end
+
+local function new_vf(config, f_opts)
+  local f = FakeVisualFactory.new(f_opts)
+  local av = ArenaViewApi.ArenaView.new({ config = config, factory = f })
+  return av, f,
+    function(seq, tick, extra) recv(av, make_snap(seq, tick, extra)) end,
+    function(seq, list) recv(av, assert(Protocol.new_message(MT.EVENT, seq, { events = list }))) end
+end
+
+local function check_desc(f, kind, exp, cnt)
+  local rec = assert(f:find_active(kind), "缺少视觉对象: " .. kind)
+  fields(rec.descriptor, exp, kind)
+  if cnt ~= nil then assert.are.equal(cnt, f.active_count, kind) end
+  return rec
+end
+
+local function check_u(u, f_exp, sc, sz, py)
+  if f_exp ~= nil then fields(u, f_exp) end
+  if sc ~= nil then fields(u.Scale, { x = near(sc[1], sc[4]), y = near(sc[2], sc[4]), z = near(sc[3], sc[4]) }) end
+  if sz ~= nil then fields(u.Size, { x = near(sz[1], sz[4]), y = near(sz[2], sz[4]), z = near(sz[3], sz[4]) }) end
+  if py ~= nil then assert.is_near(py[1], u.Position.y, py[2] or 1e-6) end
+end
+
+describe("client 视觉反馈配置、外观映射与生命周期", function()
+  it("12 色唯一、MESH_SPECS 全量登记、资产映射/回退与基础世界实体占位", function()
+    local palette, seen = CFG.PALETTE, {}
+    assert.are.equal(12, #palette)
+    for i = 1, 12 do
+      local c = palette[i].rgb
+      local k = c.r .. "," .. c.g .. "," .. c.b
+      assert.is_true(palette[i].index == i and c.r >= 0 and c.r <= 255 and c.g >= 0 and c.g <= 255
+        and c.b >= 0 and c.b <= 255 and seen[k] == nil, "RGB 无效或重复: " .. k)
+      seen[k] = true
+    end
+    for _, src in ipairs({ CFG.SHAPES, CFG.MODELS }) do
+      for k, v in pairs(src) do
+        local spec = assert(CFG.MESH_SPECS[type(v) == "table" and v.mesh or v], "缺少 MESH_SPECS: " .. tostring(k))
+        assert.is_true(spec.size.x > 0 and spec.size.y > 0 and spec.size.z > 0
+          and (spec.pivot == "center" or spec.pivot == "bottom") and type(spec.skin) == "string" and spec.skin ~= ""
+          and spec.tint1.r >= 0 and spec.tint1.g >= 0 and spec.tint1.b >= 0)
       end
     end
-  end)
-
-  it("可配置资产映射读取模型、特效、音效与图标并在缺失时安全回退", function()
-    local config = {
-      models = { Food5 = "custom://model/food5" },
-      effects = { Food5 = "custom://effect/food5" },
-      audio = { Food5 = "custom://audio/food5" },
-      icons = { Food5 = "custom://image/food5" },
-    }
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory, config)
-    receive_visual(arena_view, snapshot_message(1, 70, {
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    }))
-    local resolved = factory:find_active("DisguiseMine").descriptor
-    assert.are.equal("custom://model/food5", resolved.model_id)
-    assert.are.equal("custom://model/food5", resolved.mesh_id)
-    assert.are.equal("custom://effect/food5", resolved.effect_id)
-    assert.are.equal("custom://audio/food5", resolved.audio_id)
-    assert.are.equal("custom://image/food5", resolved.icon_id)
-    assert.is_false(resolved.using_fallback)
-
-    local fallback_factory = FakeVisualFactory.new()
-    local fallback_view = new_visual_view(fallback_factory, {
-      models = { Food5 = "" },
-      effects = {},
-      audio = {},
-      icons = {},
+    local _, f1, snap1 = new_vf({
+      models = { Food5 = "custom://model/food5" }, effects = { Food5 = "custom://effect/food5" },
+      audio = { Food5 = "custom://audio/food5" }, icons = { Food5 = "custom://image/food5" },
     })
-    receive_visual(fallback_view, snapshot_message(1, 70, {
-      pickups = {
-        VisualSnapshots.food5_pickup(),
-      },
-    }))
-    local fallback = fallback_factory:find_active("Pickup").descriptor
-    assert.is_true(fallback.using_fallback)
-    assert.is_nil(fallback.model_id)
-    assert.is_nil(fallback.effect_id)
-    assert.is_nil(fallback.audio_id)
-    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, fallback.mesh_id)
-    assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, fallback.fallback_mesh_id)
-    assert.are.equal(ArenaViewApi.Config.FALLBACK_ICON, fallback.icon_id)
-  end)
-end)
-
-describe("client 基础世界实体占位模型", function()
-  it("蛇头、蛇节、拾取物与头顶技能输出稳定描述并在消失时销毁", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-    local snake = snapshot_snake(7, 4, 5, 8, 0, 0)
-    snake.held_skill = Protocol.SKILLS.INK_BOMB
-    receive_visual(arena_view, snapshot_message(1, 60, {
-      snakes = {
-        snake,
-      },
-      pickups = {
-        {
-          entity_id = 9,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
-          x_m = 1,
-          y_m = 2,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
-      },
-    }))
-    assert.are.equal(4, factory.active_count)
-
-    local head = factory:find_active("SnakeHead")
-    assert.are.equal(7, head.descriptor.entity_id)
-    assert.are.equal(4, head.descriptor.x_m)
-    assert.are.equal(5, head.descriptor.y_m)
-    assert.are.same({ r = 67, g = 97, b = 238 }, copy_table(head.descriptor.color))
-
-    local segment = factory:find_active("SnakeSegment")
-    assert.are.equal(1, segment.descriptor.segment_index)
-    assert.are.equal(3, segment.descriptor.x_m)
-    assert.are.equal(0.42, segment.descriptor.alpha)
-
-    local held = factory:find_active("HeldSkill")
-    assert.are.equal(Protocol.SKILLS.INK_BOMB, held.descriptor.appearance_key)
-    assert.are.equal(2.0, held.descriptor.height_m)
-
-    local pickup = factory:find_active("Pickup")
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickup.descriptor.appearance_key)
-    assert.are.equal(0.7, pickup.descriptor.diameter_m)
-    assert.are.equal(0.35, pickup.descriptor.height_m)
-
-    receive_visual(arena_view, snapshot_message(2, 63))
-    assert.are.equal(0, factory.active_count)
-    assert.are.equal(4, factory.destroy_count)
-  end)
-end)
-
-describe("client 视觉反馈生命周期", function()
-  it("InkBomb 从飞行预警、落点爆炸到结束销毁", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-
-    assert.is_false(receive_visual(arena_view, event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 10,
-        entity_id = 7,
-        skill = Protocol.SKILLS.INK_BOMB,
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        target_x_m = 20,
-        target_y_m = 0,
-        radius_m = 5,
-        duration_ticks = 18,
-      },
-    })))
-    assert.are.equal(2, factory.active_count)
-    local warning = factory:find_active("InkBombWarning")
-    assert.are.equal("flight", warning.descriptor.phase)
-    assert.are.equal(20, warning.descriptor.x_m)
-    assert.are.equal(5, warning.descriptor.radius_m)
-    local projectile = factory:find_active("InkBombProjectile")
-    assert.are.equal(0, projectile.descriptor.x_m)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 11, {
-      projectiles = {
-        {
-          entity_id = 99,
-          kind = Protocol.PROJECTILE_KINDS.INK_BOMB,
-          owner_id = 7,
-          x_m = 10,
-          y_m = 0,
-          target_x_m = 20,
-          target_y_m = 0,
-          radius_m = 5,
-          remaining_ticks = 9,
-        },
-      },
-    })))
-    assert.are.equal(2, factory.active_count)
-    projectile = factory:find_active("InkBombProjectile")
-    assert.are.equal(10, projectile.descriptor.x_m)
-    assert.are.equal(9, projectile.descriptor.remaining_ticks)
-    assert.are.equal(99, projectile.descriptor.entity_id)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(3, 12)))
-    assert.is_false(warning.active)
-    assert.is_true(factory.records[warning.id].destroyed)
-    assert.is_true(factory.records[projectile.id].destroyed)
-    local explosion = factory:find_active("InkBombExplosion")
-    assert.are.equal("explosion", explosion.descriptor.phase)
-    assert.are.equal(20, explosion.descriptor.x_m)
-    assert.are.equal(5, explosion.descriptor.radius_m)
-    assert.are.equal(
-      ArenaViewApi.Config.TIMING.InkBombExplosionTicks,
-      explosion.descriptor.remaining_ticks
-    )
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(4, 17)))
-    assert.is_true(factory.records[explosion.id].active)
-    assert.are.equal(1, factory.records[explosion.id].descriptor.remaining_ticks)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(5, 18)))
-    assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[explosion.id].destroyed)
-  end)
-
-  it("MudSwamp 从落点预警、落地生效到到期结束", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-
-    assert.is_false(receive_visual(arena_view, event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 20,
-        entity_id = 7,
-        skill = Protocol.SKILLS.MUD_SWAMP,
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        target_x_m = 10,
-        target_y_m = 0,
-        radius_m = 10,
-        duration_ticks = 900,
-      },
-    })))
-    local landing = factory:find_active("MudSwampLanding")
-    assert.are.equal("landing", landing.descriptor.phase)
-    assert.are.equal(10, landing.descriptor.x_m)
-    assert.are.equal(10, landing.descriptor.radius_m)
-    assert.are.equal("official://audio/10739", landing.descriptor.audio_id)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 21, {
-      placed = {
-        {
-          entity_id = 50,
-          kind = Protocol.PLACED_KINDS.MUD_SWAMP,
-          owner_id = 7,
-          color_index = 1,
-          x_m = 10,
-          y_m = 0,
-          radius_m = 10,
-          remaining_ticks = 900,
-          activation_ticks = 12,
-        },
-      },
-    })))
-    landing = factory:find_active("MudSwampLanding")
-    assert.are.equal(50, landing.descriptor.entity_id)
-    assert.are.equal(12, landing.descriptor.activation_ticks)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(3, 33, {
-      placed = {
-        {
-          entity_id = 50,
-          kind = Protocol.PLACED_KINDS.MUD_SWAMP,
-          owner_id = 7,
-          color_index = 1,
-          x_m = 10,
-          y_m = 0,
-          radius_m = 10,
-          remaining_ticks = 888,
-          activation_ticks = 0,
-        },
-      },
-    })))
-    assert.is_true(factory.records[landing.id].destroyed)
-    local pool = factory:find_active("MudSwampPool")
-    assert.are.equal("active", pool.descriptor.phase)
-    assert.are.equal(50, pool.descriptor.entity_id)
-    assert.are.equal(888, pool.descriptor.remaining_ticks)
-
-    assert.is_false(receive_visual(arena_view, event_message(4, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_EXPIRE,
-        tick = 34,
-        entity_id = 50,
-        skill = Protocol.SKILLS.MUD_SWAMP,
-        x_m = 10,
-        y_m = 0,
-      },
-    })))
-    assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[pool.id].destroyed)
-  end)
-
-  it("FireRing 瞬发扩散并随权威特效结束而消失", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-
-    assert.is_false(receive_visual(arena_view, event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 30,
-        entity_id = 7,
-        skill = Protocol.SKILLS.FIRE_RING,
-        x_m = 5,
-        y_m = 6,
-        heading_rad = 0,
-        radius_m = 5,
-        duration_ticks = 9,
-      },
-    })))
-    local ring = factory:find_active("FireRing")
-    assert.are.equal("expanding", ring.descriptor.phase)
-    assert.is_true(ring.descriptor.progress > 0)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 30, {
-      effects = {
-        {
-          entity_id = 70,
-          kind = Protocol.EFFECT_KINDS.FIRE_RING,
-          owner_id = 7,
-          x_m = 5,
-          y_m = 6,
-          radius_m = 5,
-          remaining_ticks = 9,
-        },
-      },
-    })))
-    ring = factory:find_active("FireRing")
-    local first_radius = ring.descriptor.current_radius_m
-    assert.are.equal(70, ring.descriptor.entity_id)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(3, 34, {
-      effects = {
-        {
-          entity_id = 70,
-          kind = Protocol.EFFECT_KINDS.FIRE_RING,
-          owner_id = 7,
-          x_m = 5,
-          y_m = 6,
-          radius_m = 5,
-          remaining_ticks = 5,
-        },
-      },
-    })))
-    ring = factory:find_active("FireRing")
-    assert.is_true(ring.descriptor.current_radius_m > first_radius)
-    assert.are.equal(9, ring.descriptor.total_ticks)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(4, 39)))
-    assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[ring.id].destroyed)
-  end)
-
-  it("Scalpel 斩击轨迹按朝向居中显示并随效果结束销毁", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-
-    assert.is_false(receive_visual(arena_view, event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 40,
-        entity_id = 7,
-        skill = Protocol.SKILLS.SCALPEL,
-        x_m = 1,
-        y_m = 2,
-        heading_rad = math.pi / 2,
-        length_m = 10,
-        width_m = 2,
-        duration_ticks = 9,
-      },
-    })))
-    local slash = factory:find_active("ScalpelSlash")
-    assert.are.equal("trail", slash.descriptor.shape)
-    assert.is_near(1, slash.descriptor.x_m, 1e-9)
-    assert.is_near(7, slash.descriptor.y_m, 1e-9)
-    assert.are.equal(10, slash.descriptor.length_m)
-    assert.are.equal(2, slash.descriptor.width_m)
-    assert.are.equal(1, slash.descriptor.origin_x_m)
-    assert.are.equal(2, slash.descriptor.origin_y_m)
-    assert.is_near(1, slash.descriptor.target_x_m, 1e-9)
-    assert.is_near(12, slash.descriptor.target_y_m, 1e-9)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 40, {
-      effects = {
-        {
-          entity_id = 80,
-          kind = Protocol.EFFECT_KINDS.SCALPEL_SLASH,
-          owner_id = 7,
-          x_m = 1,
-          y_m = 2,
-          heading_rad = math.pi / 2,
-          length_m = 10,
-          width_m = 2,
-          remaining_ticks = 9,
-        },
-      },
-    })))
-    slash = factory:find_active("ScalpelSlash")
-    assert.are.equal(80, slash.descriptor.entity_id)
-    assert.is_near(1, slash.descriptor.x_m, 1e-9)
-    assert.is_near(7, slash.descriptor.y_m, 1e-9)
-    assert.is_near(1, slash.descriptor.target_x_m, 1e-9)
-    assert.is_near(12, slash.descriptor.target_y_m, 1e-9)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(3, 49)))
-    assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[slash.id].destroyed)
-  end)
-
-  it("AutoTurret 放置后按施放者配色显示，攻击连线随瞬时反馈结束销毁", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-
-    assert.is_false(receive_visual(arena_view, event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 50,
-        entity_id = 7,
-        skill = Protocol.SKILLS.AUTO_TURRET,
-        x_m = 2,
-        y_m = 3,
-        heading_rad = 0,
-        target_x_m = 2,
-        target_y_m = 3,
-        radius_m = 10,
-        duration_ticks = 900,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_HIT,
-        tick = 50,
-        entity_id = 90,
-        victim_id = 3,
-        skill = Protocol.SKILLS.AUTO_TURRET,
-        x_m = 5,
-        y_m = 3,
-        score_delta = -10,
-      },
-    })))
-    assert.is_not_nil(factory:find_active("AutoTurret"))
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 50, {
-      placed = {
-        {
-          entity_id = 90,
-          kind = Protocol.PLACED_KINDS.AUTO_TURRET,
-          owner_id = 7,
-          color_index = 8,
-          x_m = 2,
-          y_m = 3,
-          radius_m = 10,
-          remaining_ticks = 900,
-          activation_ticks = 0,
-          cooldown_ticks = 8,
-        },
-      },
-    })))
-    local turret = factory:find_active("AutoTurret")
-    assert.are.equal(90, turret.descriptor.entity_id)
-    assert.are.equal(8, turret.descriptor.color_index)
-    assert.are.same(ArenaViewApi.Config.PALETTE[8].rgb, copy_table(turret.descriptor.color))
-    local attack = factory:find_active("AutoTurretAttack")
-    assert.are.equal("attacking", attack.descriptor.phase)
-    assert.are.equal(2, attack.descriptor.origin_x_m)
-    assert.are.equal(5, attack.descriptor.target_x_m)
-    assert.are.equal(3, attack.descriptor.length_m)
-    assert.are.equal("official://audio/5128", attack.descriptor.audio_id)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(3, 55, {
-      placed = {
-        {
-          entity_id = 90,
-          kind = Protocol.PLACED_KINDS.AUTO_TURRET,
-          owner_id = 7,
-          color_index = 12,
-          x_m = 2,
-          y_m = 3,
-          radius_m = 10,
-          remaining_ticks = 895,
-          activation_ticks = 0,
-          cooldown_ticks = 3,
-        },
-      },
-    })))
-    assert.is_true(factory.records[attack.id].active)
-    assert.are.equal(1, factory.records[attack.id].descriptor.remaining_ticks)
-    turret = factory:find_active("AutoTurret")
-    assert.are.same(ArenaViewApi.Config.PALETTE[12].rgb, copy_table(turret.descriptor.color))
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(4, 56, {
-      placed = {
-        {
-          entity_id = 90,
-          kind = Protocol.PLACED_KINDS.AUTO_TURRET,
-          owner_id = 7,
-          color_index = 12,
-          x_m = 2,
-          y_m = 3,
-          radius_m = 10,
-          remaining_ticks = 894,
-          activation_ticks = 0,
-          cooldown_ticks = 2,
-        },
-      },
-    })))
-    assert.is_true(factory.records[attack.id].destroyed)
-    assert.are.equal(1, factory.active_count)
-
-    assert.is_false(receive_visual(arena_view, event_message(5, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_EXPIRE,
-        tick = 57,
-        entity_id = 90,
-        skill = Protocol.SKILLS.AUTO_TURRET,
-        x_m = 2,
-        y_m = 3,
-      },
-    })))
-    assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[turret.id].destroyed)
-  end)
-
-  it("GoldenBell 与出生保护护盾分别随状态开关创建和销毁", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-
-    assert.is_false(receive_visual(arena_view, event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 59,
-        entity_id = 7,
-        skill = Protocol.SKILLS.GOLDEN_BELL,
-        x_m = 4,
-        y_m = 5,
-        heading_rad = 0,
-        duration_ticks = 300,
-      },
-      {
-        event_type = Protocol.EVENT_TYPES.SPAWN,
-        tick = 60,
-        entity_id = 7,
-        kind = Protocol.ENTITY_KINDS.PLAYER,
-        color_index = 8,
-        x_m = 4,
-        y_m = 5,
-        heading_rad = 0,
-        protection_ticks = 90,
-      },
-    })))
-    local golden = factory:find_active("GoldenBellShield")
-    local protection = factory:find_active("SpawnProtectionShield")
-    assert.are.equal(7, golden.descriptor.entity_id)
-    assert.are.equal(7, protection.descriptor.entity_id)
-    assert.are_not.same(copy_table(golden.descriptor.color), copy_table(protection.descriptor.color))
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 60, {
-      snakes = { snapshot_snake(7, 4, 5, 8, 300, 90) },
-    })))
-    assert.are.equal(4, factory.active_count)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(3, 61, {
-      snakes = { snapshot_snake(7, 4, 5, 8, 0, 80) },
-    })))
-    assert.is_true(golden.destroyed)
-    protection = factory:find_active("SpawnProtectionShield")
-    assert.are.equal(80, protection.descriptor.remaining_ticks)
-    assert.are.equal(3, factory.active_count)
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(4, 62, {
-      snakes = { snapshot_snake(7, 4, 5, 8, 0, 0) },
-    })))
-    assert.are.equal(2, factory.active_count)
-    assert.is_true(protection.destroyed)
-  end)
-
-  it("DisguiseMine 的占位渲染外观与 Food5 完全一致并随快照消失", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-    local food_factory = FakeVisualFactory.new()
-    local food_view = new_visual_view(food_factory)
-    receive_visual(food_view, snapshot_message(1, 70, {
-      pickups = {
-        VisualSnapshots.food5_pickup(),
-      },
-    }))
-    local food5 = food_factory:find_active("Pickup").descriptor
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(1, 70, {
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    })))
-    local mine = factory:find_active("DisguiseMine")
-    assert.are.equal("Food5", mine.descriptor.appearance_key)
-    assert.are.equal("Food5", mine.descriptor.disguised_as)
-    assert_same_appearance(food5, mine.descriptor)
-    assert.are.equal("sphere", mine.descriptor.shape)
-    assert.are.equal(1.8, mine.descriptor.diameter_m)
-    assert.are.equal(food5.shape, mine.descriptor.shape)
-    assert.are.equal(food5.mesh_id, mine.descriptor.mesh_id)
-    assert.are.equal(food5.fallback_mesh_id, mine.descriptor.fallback_mesh_id)
-    assert.are.equal(food5.material_key, mine.descriptor.material_key)
-    assert.are.equal(food5.skin_mode, mine.descriptor.skin_mode)
-    assert.are.equal(food5.alpha, mine.descriptor.alpha)
-    assert.are.equal(food5.diameter_m, mine.descriptor.scale_x_m)
-    assert.are.equal(food5.center_height_m, mine.descriptor.height_m)
-    assert.are.same(copy_table(food5.color), copy_table(mine.descriptor.color))
-
-    assert.is_true(receive_visual(arena_view, snapshot_message(2, 71)))
-    assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[mine.id].destroyed)
-  end)
-end)
-
-describe("client ArenaView 双渲染流描述符隔离与生命周期回收", function()
-  it("实体流与技能表现流分配相同描述符 ID 时可共用工厂同时显示并分别回收", function()
-    local shared_factory = FakeVisualFactory.new({ assert_read_only = true })
-    local arena_view = new_visual_view(shared_factory)
-
-    local snake = snapshot_snake(7, 4, 5, 8, 300, 0)
-    snake.segments = {}
-    local snap1 = snapshot_message(1, 60, { snakes = { snake } })
-    assert.is_true(arena_view:receive_message(snap1))
-    assert.are.equal(2, shared_factory.active_count)
-    local head = shared_factory:find_active("SnakeHead")
-    local shield = shared_factory:find_active("GoldenBellShield")
-    assert.are_not.equal(head, shield)
-    assert.are.equal(head.id, shield.id)
-
-    local shield_updates = shield.update_count
-    local shield_read_only_updates = shield.read_only_update_count
-    local ticking_snake = snapshot_snake(7, 4, 5, 8, 299, 0)
-    ticking_snake.segments = {}
-    assert.is_true(arena_view:receive_message(snapshot_message(2, 61, { snakes = { ticking_snake } })))
-    assert.is_true(shield.update_count > shield_updates)
-    assert.is_true(shield.read_only_update_count > shield_read_only_updates)
-
-    local moved_snake = snapshot_snake(7, 6, 5, 8, 0, 0)
-    moved_snake.segments = {}
-    local snap2 = snapshot_message(3, 63, { snakes = { moved_snake } })
-    assert.is_true(arena_view:receive_message(snap2))
-    arena_view:advance(Protocol.SNAPSHOT.INTERVAL_TICKS / Kernel.Config.TICK_RATE)
-    assert.are.equal(1, shared_factory.active_count)
-    assert.is_true(shield.destroyed)
-    assert.is_false(head.destroyed)
-    assert.is_true(head.active)
-    assert.are.equal(6, head.descriptor.x_m)
-    assert.is_true(head.read_only_update_count > 0, "复用工厂更新也必须收到只读描述符")
-
-    local factory2 = FakeVisualFactory.new()
-    local arena_view2 = new_visual_view(factory2)
-    local mine_placed = {
-      entity_id = 95,
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-      owner_id = 7,
-      color_index = 8,
-      x_m = 10,
-      y_m = 12,
-      radius_m = 0,
-      remaining_ticks = 1800,
-      activation_ticks = 0,
-      disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-    }
-    local plain_snake = snapshot_snake(7, 4, 5, 8, 0, 0)
-    plain_snake.segments = {}
-    local both_snap = snapshot_message(1, 70, {
-      snakes = { plain_snake },
-      placed = { mine_placed },
+    snap1(1, 70, { placed = { mine() } })
+    check_desc(f1, "DisguiseMine", {
+      model_id = "custom://model/food5", mesh_id = "custom://model/food5", effect_id = "custom://effect/food5",
+      audio_id = "custom://audio/food5", icon_id = "custom://image/food5", using_fallback = false,
     })
-    assert.is_true(arena_view2:receive_message(both_snap))
-    assert.are.equal(2, factory2.active_count)
-    local head2 = factory2:find_active("SnakeHead")
-    local mine = factory2:find_active("DisguiseMine")
-    assert.are.equal(head2.id, mine.id)
+    local _, f2, snap2 = new_vf({ models = { Food5 = "" }, effects = {}, audio = {}, icons = {} })
+    snap2(1, 70, { pickups = { ArenaHelpers.food5_pickup() } })
+    check_desc(f2, "Pickup", {
+      using_fallback = true, model_id = NIL, effect_id = NIL, audio_id = NIL,
+      mesh_id = CFG.SHAPES.sphere.mesh, fallback_mesh_id = CFG.SHAPES.sphere.mesh, icon_id = CFG.FALLBACK_ICON,
+    })
+    local _, f3, snap3 = new_vf()
+    snap3(1, 60, { snakes = { make_snake(7, 4, 5, 8, 0, 0, { held_skill = PSK.INK_BOMB }) },
+      pickups = { pickup(9, PK.FOOD1, 1, 2) } })
+    assert.are.equal(4, f3.active_count)
+    for _, s in ipairs({
+      { "SnakeHead", { entity_id = 7, x_m = 4, y_m = 5, color = { r = 67, g = 97, b = 238 } } },
+      { "SnakeSegment", { segment_index = 1, x_m = 3, alpha = 0.42 } },
+      { "HeldSkill", { appearance_key = PSK.INK_BOMB, height_m = 2.0 } },
+      { "Pickup", { appearance_key = PK.FOOD1, diameter_m = 0.7, height_m = 0.35 } },
+    }) do check_desc(f3, s[1], s[2]) end
+    snap3(2, 63)
+    fields(f3, { active_count = 0, destroy_count = 4 })
+  end)
 
-    local mine_only_snap = snapshot_message(2, 73, { placed = { mine_placed } })
-    assert.is_true(arena_view2:receive_message(mine_only_snap))
-    assert.are.equal(1, factory2.active_count)
-    assert.is_true(head2.destroyed)
-    assert.is_false(mine.destroyed)
-    assert.is_true(mine.active)
+  it("六大技能生命周期与伪装地雷外观一致", function()
+    local _, f, snap, ev = new_vf()
+    ev(1, { ev_of(10, 7, PSK.INK_BOMB, { target_x_m = 20, target_y_m = 0, radius_m = 5, duration_ticks = 18 }) })
+    local warn = check_desc(f, "InkBombWarning", { phase = "flight", x_m = 20, radius_m = 5 }, 2)
+    check_desc(f, "InkBombProjectile", { x_m = 0 })
+    snap(2, 11, { projectiles = { ink_proj(10, 0, 9) } })
+    local proj = check_desc(f, "InkBombProjectile", { x_m = 10, remaining_ticks = 9, entity_id = 99 }, 2)
+    snap(3, 12)
+    assert.is_true(not warn.active and f.records[warn.id].destroyed and f.records[proj.id].destroyed)
+    local boom = check_desc(f, "InkBombExplosion", { phase = "explosion", x_m = 20, radius_m = 5,
+      remaining_ticks = CFG.TIMING.InkBombExplosionTicks })
+    snap(4, 17)
+    assert.is_true(f.records[boom.id].active and f.records[boom.id].descriptor.remaining_ticks == 1)
+    snap(5, 18)
+    assert.is_true(f.active_count == 0 and f.records[boom.id].destroyed)
 
-    local empty_snap = snapshot_message(3, 76)
-    assert.is_true(arena_view2:receive_message(empty_snap))
-    assert.are.equal(0, factory2.active_count)
-    assert.is_true(mine.destroyed)
-    assert.are.equal(2, factory2.destroy_count)
+    _, f, snap, ev = new_vf()
+    ev(1, { ev_of(20, 7, PSK.MUD_SWAMP, { target_x_m = 10, target_y_m = 0, radius_m = 10, duration_ticks = 900 }) })
+    check_desc(f, "MudSwampLanding", { phase = "landing", x_m = 10, radius_m = 10,
+      audio_id = "official://audio/10739" })
+    local mud = placed_of(50, PLK.MUD_SWAMP, 10, 0, 900, { color_index = 1, activation_ticks = 12 })
+    snap(2, 21, { placed = { mud } })
+    local land = check_desc(f, "MudSwampLanding", { entity_id = 50, activation_ticks = 12 })
+    mud.remaining_ticks, mud.activation_ticks = 888, 0
+    snap(3, 33, { placed = { mud } })
+    assert.is_true(f.records[land.id].destroyed)
+    local pool = check_desc(f, "MudSwampPool", { phase = "active", entity_id = 50, remaining_ticks = 888 })
+    ev(4, { ev_of(34, 50, PSK.MUD_SWAMP, { x_m = 10, y_m = 0 }, EV.SKILL_EXPIRE) })
+    assert.is_true(f.active_count == 0 and f.records[pool.id].destroyed)
+
+    _, f, snap, ev = new_vf()
+    ev(1, { ev_of(30, 7, PSK.FIRE_RING, { x_m = 5, y_m = 6, radius_m = 5, duration_ticks = 9 }) })
+    assert.is_true(check_desc(f, "FireRing", { phase = "expanding" }).descriptor.progress > 0)
+    local eff = { entity_id = 70, kind = EK.FIRE_RING, owner_id = 7, x_m = 5, y_m = 6, radius_m = 5,
+      remaining_ticks = 9 }
+    snap(2, 30, { effects = { eff } })
+    local r1 = check_desc(f, "FireRing", { entity_id = 70 }).descriptor.current_radius_m
+    eff.remaining_ticks = 5
+    snap(3, 34, { effects = { eff } })
+    local ring = check_desc(f, "FireRing", { total_ticks = 9 })
+    assert.is_true(ring.descriptor.current_radius_m > r1)
+    snap(4, 39)
+    assert.is_true(f.active_count == 0 and f.records[ring.id].destroyed)
+
+    _, f, snap, ev = new_vf()
+    ev(1, { ev_of(40, 7, PSK.SCALPEL, { x_m = 1, y_m = 2, heading_rad = math.pi / 2, length_m = 10, width_m = 2,
+      duration_ticks = 9 }) })
+    check_desc(f, "ScalpelSlash", { shape = "trail", x_m = near(1), y_m = near(7), length_m = 10, width_m = 2,
+      origin_x_m = 1, origin_y_m = 2, target_x_m = near(1), target_y_m = near(12) })
+    snap(2, 40, { effects = { { entity_id = 80, kind = EK.SCALPEL_SLASH, owner_id = 7, x_m = 1, y_m = 2,
+      heading_rad = math.pi / 2, length_m = 10, width_m = 2, remaining_ticks = 9 } } })
+    local slash = check_desc(f, "ScalpelSlash", { entity_id = 80, x_m = near(1), y_m = near(7),
+      target_x_m = near(1), target_y_m = near(12) })
+    snap(3, 49)
+    assert.is_true(f.active_count == 0 and f.records[slash.id].destroyed)
+
+    _, f, snap, ev = new_vf()
+    ev(1, {
+      ev_of(50, 7, PSK.AUTO_TURRET, { x_m = 2, y_m = 3, target_x_m = 2, target_y_m = 3, radius_m = 10,
+        duration_ticks = 900 }),
+      ev_of(50, 90, PSK.AUTO_TURRET, { victim_id = 3, x_m = 5, y_m = 3, score_delta = -10 }, EV.SKILL_HIT),
+    })
+    assert.is_not_nil(f:find_active("AutoTurret"))
+    snap(2, 50, { placed = { placed_of(90, PLK.AUTO_TURRET, 2, 3, 900) } })
+    local t = check_desc(f, "AutoTurret", { entity_id = 90, color_index = 8, color = CFG.PALETTE[8].rgb })
+    local atk = check_desc(f, "AutoTurretAttack", { phase = "attacking", origin_x_m = 2, target_x_m = 5, length_m = 3,
+      audio_id = "official://audio/5128" })
+    snap(3, 55, { placed = { placed_of(90, PLK.AUTO_TURRET, 2, 3, 895, { color_index = 12, cooldown_ticks = 3 }) } })
+    assert.is_true(f.records[atk.id].active and f.records[atk.id].descriptor.remaining_ticks == 1)
+    assert.are.same(CFG.PALETTE[12].rgb, f:find_active("AutoTurret").descriptor.color)
+    snap(4, 56, { placed = { placed_of(90, PLK.AUTO_TURRET, 2, 3, 894, { color_index = 12, cooldown_ticks = 2 }) } })
+    assert.is_true(f.records[atk.id].destroyed and f.active_count == 1)
+    ev(5, { ev_of(57, 90, PSK.AUTO_TURRET, { x_m = 2, y_m = 3 }, EV.SKILL_EXPIRE) })
+    assert.is_true(f.active_count == 0 and f.records[t.id].destroyed)
+
+    _, f, snap, ev = new_vf()
+    ev(1, {
+      ev_of(59, 7, PSK.GOLDEN_BELL, { x_m = 4, y_m = 5, duration_ticks = 300 }),
+      ev_of(60, 7, nil, { kind = Protocol.ENTITY_KINDS.PLAYER, color_index = 8, x_m = 4, y_m = 5,
+        protection_ticks = 90 }, EV.SPAWN),
+    })
+    local gold = check_desc(f, "GoldenBellShield", { entity_id = 7 })
+    local prot = check_desc(f, "SpawnProtectionShield", { entity_id = 7 })
+    assert.are_not.same(gold.descriptor.color, prot.descriptor.color)
+    snap(2, 60, { snakes = { make_snake(7, 4, 5, 8, 300, 90) } })
+    assert.are.equal(4, f.active_count)
+    snap(3, 61, { snakes = { make_snake(7, 4, 5, 8, 0, 80) } })
+    assert.is_true(gold.destroyed and f.active_count == 3)
+    check_desc(f, "SpawnProtectionShield", { remaining_ticks = 80 })
+    snap(4, 62, { snakes = { make_snake(7, 4, 5, 8, 0, 0) } })
+    assert.is_true(f.active_count == 2 and prot.destroyed)
+
+    local _, fm, msnap = new_vf()
+    local _, ff, fsnap = new_vf()
+    fsnap(1, 70, { pickups = { ArenaHelpers.food5_pickup() } })
+    local food5 = ff:find_active("Pickup").descriptor
+    msnap(1, 70, { placed = { mine() } })
+    local m = check_desc(fm, "DisguiseMine", { appearance_key = "Food5", disguised_as = "Food5", shape = "sphere",
+      diameter_m = 1.8, scale_x_m = food5.diameter_m, height_m = food5.center_height_m })
+    for _, k in ipairs(APPEARANCE_FIELDS) do assert.are.same(food5[k], m.descriptor[k], k) end
+    msnap(2, 71)
+    assert.is_true(fm.active_count == 0 and fm.records[m.id].destroyed)
+  end)
+
+  it("双渲染流同 ID 描述符隔离回收与 R1地雷头顶 跨快照复用", function()
+    local av1, f1, snap1 = new_vf(nil, { assert_read_only = true })
+    snap1(1, 60, { snakes = { make_snake(7, 4, 5, 8, 300, 0, { segments = {} }) } })
+    local head, shield = f1:find_active("SnakeHead"), f1:find_active("GoldenBellShield")
+    local su, sro = shield.update_count, shield.read_only_update_count
+    assert.is_true(head ~= shield and f1.active_count == 2 and head.id == shield.id)
+    snap1(2, 61, { snakes = { make_snake(7, 4, 5, 8, 299, 0, { segments = {} }) } })
+    assert.is_true(shield.update_count > su and shield.read_only_update_count > sro)
+    snap1(3, 63, { snakes = { make_snake(7, 6, 5, 8, 0, 0, { segments = {} }) } })
+    av1:advance(Protocol.SNAPSHOT.INTERVAL_TICKS / Kernel.Config.TICK_RATE)
+    assert.is_true(f1.active_count == 1 and shield.destroyed and not head.destroyed and head.active
+      and head.descriptor.x_m == 6 and head.read_only_update_count > 0)
+
+    local _, f2, snap2 = new_vf()
+    local mine_p = mine(10, 12)
+    snap2(1, 70, { snakes = { make_snake(7, 4, 5, 8, 0, 0, { segments = {} }) }, placed = { mine_p } })
+    local head2, m = f2:find_active("SnakeHead"), f2:find_active("DisguiseMine")
+    assert.are.equal(head2.id, m.id)
+    snap2(2, 73, { placed = { mine_p } })
+    assert.is_true(f2.active_count == 1 and head2.destroyed and not m.destroyed and m.active)
+    snap2(3, 76)
+    assert.is_true(f2.active_count == 0 and f2.destroy_count == 2 and m.destroyed)
+
+    local av3, f3, snap3 = new_vf()
+    local mine_sk = assert(PSK.DISGUISE_MINE)
+    snap3(1, 70, { snakes = { make_snake(7, 4, 5, 3, 0, 0, { segments = {}, held_skill = mine_sk }) } })
+    local held = check_desc(f3, "HeldSkill", { skill = mine_sk })
+    local held_id, created_1 = held.id, f3.create_count
+    for i = 2, 5 do
+      snap3(i, 70 + i, { snakes = { make_snake(7, 4, 5, 3, 0, 0, { segments = {}, held_skill = mine_sk }) } })
+      av3:advance(Protocol.SNAPSHOT.INTERVAL_TICKS / Kernel.Config.TICK_RATE)
+      assert.is_true(held.active and not held.destroyed
+        and f3:find_active("HeldSkill").id == held_id and f3.create_count == created_1)
+    end
+    snap3(6, 80, { snakes = { make_snake(7, 4, 5, 3, 0, 0, { segments = {}, held_skill = PSK.GOLDEN_BELL }) } })
+    local bell = check_desc(f3, "HeldSkill", { skill = PSK.GOLDEN_BELL })
+    assert.is_true(type(mine_sk) == "string" and held_id ~= bell.id and held.destroyed)
+    av3:dispose()
   end)
 end)
 
 describe("client.gate Bootstrap 视觉反馈宿主适配", function()
-  local fake
-  local restore_world
+  local fake, restore_world
 
-  before_each(function()
-    ClientApp.Bootstrap.dispose()
+  local function teardown()
+    BS.dispose()
+    if restore_world ~= nil then restore_world() end
+    if fake ~= nil then fake:uninstall() end
+    restore_world, fake = nil, nil
+  end
+
+  local function mount_world(init_opts, vf_opts)
+    teardown()
     fake = FakeHost.new()
     fake:install()
-  end)
-
-  after_each(function()
-    ClientApp.Bootstrap.dispose()
-    if restore_world ~= nil then
-      restore_world()
-      restore_world = nil
+    local world
+    world, restore_world = FakeWorld.install(fake)
+    if init_opts ~= false then
+      assert.is_true(BS.init(init_opts))
+      if vf_opts ~= false then assert.is_true(BS.attach_visual_factory(assert(BS.create_visual_factory(vf_opts)))) end
     end
-    fake:uninstall()
-  end)
+    return world
+  end
 
-  it("快照与领域事件经 Bootstrap 驱动 World:CreateUnit 占位并在结束时销毁", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    assert.is_true(ClientApp.Bootstrap.init())
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 2 }))
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+  local function mount_fac() return mount_world(false), assert(BS.create_visual_factory({ meters_to_units = 1 })) end
 
-    fake:remote(Protocol.CHANNELS.EVENT):FireAllClients(assert(Protocol.encode(event_message(1, {
-      {
-        event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-        tick = 10,
-        entity_id = 7,
-        skill = Protocol.SKILLS.INK_BOMB,
-        x_m = 0,
-        y_m = 0,
-        heading_rad = 0,
-        target_x_m = 20,
-        target_y_m = 0,
-        radius_m = 5,
-        duration_ticks = 18,
-      },
-    }))))
-    assert.are.equal(2, #world.created)
-    local warning_unit = world.created[1]
-    assert.are.equal("RenderUnit", warning_unit.unit_type)
-    assert.are.equal("official://mesh/59269", warning_unit.mesh_id)
-    assert.are.same({ x = 40, y = 0.12, z = 0 }, warning_unit.Position)
-    assert.is_near(20 / 3, warning_unit.Scale.x, 1e-9)
-    assert.is_near(0.1, warning_unit.Scale.y, 1e-9)
-    assert.is_near(20 / 3, warning_unit.Scale.z, 1e-9)
-    assert.are.equal(0, #warning_unit.color_calls, "UseSkinList=false 时不得走槽位染色而漏掉 ModelColor1")
-    assert.are.same({ r = 255, g = 72, b = 72 }, warning_unit.rendered_color1)
-    assert.are.equal(0, warning_unit.secondary_slot_writes, "写 ModelColor2~4 会把原生槽 1 重置回默认色")
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(2, 11, {
-      projectiles = {
-        {
-          entity_id = 99,
-          kind = Protocol.PROJECTILE_KINDS.INK_BOMB,
-          owner_id = 7,
-          x_m = 10,
-          y_m = 0,
-          target_x_m = 20,
-          target_y_m = 0,
-          radius_m = 5,
-          remaining_ticks = 9,
-        },
-      },
-    }))))
-    assert.are.equal(2, #world.created)
-    assert.are.same({ x = 20, y = 0.9, z = 0 }, world.created[2].Position)
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(3, 12))))
-    assert.are.equal(3, #world.created)
-    assert.is_true(world.created[1].destroyed)
-    assert.is_true(world.created[2].destroyed)
-    assert.are.equal("official://mesh/90003", world.created[3].mesh_id)
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(4, 18))))
-    assert.is_true(world.created[3].destroyed)
-    assert.are.equal(3, world.destroy_count)
-
-    local previous_world = _G.World
-    _G.World = nil
-    local unavailable, unavailable_error = ClientApp.Bootstrap.create_visual_factory()
-    _G.World = previous_world
-    assert.is_nil(unavailable)
-    assert.are.equal("visual_unavailable", unavailable_error)
-  end)
-
-  it("缺失资源时宿主工厂回退到基础几何占位模型", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    world.fail_meshes["custom://missing-food5"] = true
-    assert.is_true(ClientApp.Bootstrap.init({
-      visual_config = {
-        models = { Food5 = "custom://missing-food5" },
-        effects = {},
-        audio = {},
-        icons = {},
-      },
-    }))
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    }))))
-    assert.are.equal(1, #world.created)
-    local unit = world.created[1]
-    assert.are.same({ "custom://missing-food5", "official://mesh/54402" }, unit.mesh_attempts)
-    assert.are.equal("official://mesh/54402", unit.mesh_id)
-  end)
-
-  it("缺失模型以 official://skin/0 静默返回时也回退到基础几何", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    world.missing_skin_meshes["custom://silent-missing-food5"] = true
-    assert.is_true(ClientApp.Bootstrap.init({
-      visual_config = {
-        models = { Food5 = "custom://silent-missing-food5" },
-        effects = {},
-        audio = {},
-        icons = {},
-      },
-    }))
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    }))))
-    assert.are.equal(1, #world.created)
-    local unit = world.created[1]
-    assert.are.same({ "custom://silent-missing-food5", "official://mesh/54402" }, unit.mesh_attempts)
-    assert.are.equal("official://mesh/54402", unit.mesh_id)
-    assert.are_not.equal("official://skin/0", unit.SkinId)
-    assert.are.same({ r = 180, g = 130, b = 70 }, unit.rendered_color1)
-  end)
-
-  it("AutoTurret 使用官方加农炮并按实测包围盒等比贴地", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    assert.is_true(ClientApp.Bootstrap.init())
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
-      placed = {
-        {
-          entity_id = 90,
-          kind = Protocol.PLACED_KINDS.AUTO_TURRET,
-          owner_id = 7,
-          color_index = 8,
-          x_m = 2,
-          y_m = 3,
-          radius_m = 10,
-          remaining_ticks = 900,
-          activation_ticks = 0,
-          cooldown_ticks = 8,
-        },
-      },
-    }))))
-
-    assert.are.equal(1, #world.created)
-    local turret = world.created[1]
-    assert.are.same({ "official://mesh/57287" }, turret.mesh_attempts)
-    assert.are.equal("official://skin/57287_0", turret.SkinId)
-    assert.are.same({ x = 2, y = 0, z = 3 }, turret.Position)
-    assert.is_near(0.3, turret.Scale.x, 1e-9)
-    assert.is_near(0.3, turret.Scale.y, 1e-9)
-    assert.is_near(0.3, turret.Scale.z, 1e-9)
-    assert.is_near(0.75, turret.Size.x, 1e-6)
-    assert.is_near(1.2, turret.Size.y, 1e-6)
-    assert.is_near(1.2, turret.Size.z, 1e-6)
-    assert.are.same({ r = 210, g = 170, b = 123 }, turret.default_tint1)
-    assert.are.same({ r = 67, g = 97, b = 238 }, turret.rendered_color1)
-    assert.are.equal(0, turret.secondary_slot_writes)
-  end)
-
-  it("食物按包围盒归一并贴地保留自然槽色且伪装地雷与 Food5 完全一致", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    assert.is_true(ClientApp.Bootstrap.init())
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
-      pickups = {
-        {
-          entity_id = 11,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD3,
-          x_m = 1,
-          y_m = 2,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
-        {
-          entity_id = 12,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD5,
-          x_m = 5,
-          y_m = 6,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
-      },
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    }))))
-    assert.are.equal(3, #world.created)
-    local donut, food5, mine
-    for i = 1, #world.created do
-      local unit = world.created[i]
-      if unit.Position.x == 1 and unit.Position.z == 2 then
-        donut = unit
-      elseif unit.Position.x == 5 and unit.Position.z == 6 then
-        food5 = unit
-      else
-        mine = unit
-      end
+  local function find_u(world, a, b)
+    local is_fn = type(a) == "function"
+    for _, u in ipairs(world.created) do
+      if (is_fn and a(u)) or (not is_fn and u.Position.x == a and u.Position.z == b) then return u end
     end
-    assert.is_not_nil(donut)
-    assert.is_not_nil(food5)
-    assert.is_not_nil(mine)
+    return nil
+  end
 
-    assert.are.equal("official://mesh/58178", donut.mesh_id)
-    assert.is_near(0, donut.Position.y, 1e-9, "甜甜圈底部轴心必须贴地而非悬浮 0.6m")
-    assert.is_near(1.2, donut.Size.x, 1e-6)
-    assert.is_near(1.2 * 3.5 / 10, donut.Size.y, 1e-6, "甜甜圈必须保持自然扁平比例而非拉成 1.2m 高柱")
-    assert.is_near(1.2, donut.Size.z, 1e-6)
-    assert.are.same({ r = 229, g = 119, b = 169 }, donut.rendered_color1, "不得把默认槽 1 以外的自然配色洗掉")
-    assert.are.equal(0, donut.secondary_slot_writes)
+  local function find_head(world, x)
+    return assert(find_u(world, function(u)
+      return u.mesh_id == CFG.MODELS.SnakeHead and u.Position.x == x and u.rendered_alpha == 1
+    end))
+  end
 
-    assert.are.equal("official://mesh/58149", food5.mesh_id)
-    assert.is_near(1.8, food5.Size.x, 1e-6)
-    assert.is_near(1.8, food5.Size.z, 1e-6)
-    assert.is_near(1.8, mine.Size.x, 1e-6)
-    assert.are.equal(food5.mesh_id, mine.mesh_id)
-    assert.are.same(food5.Scale, mine.Scale)
-    assert.are.equal(food5.Position.y, mine.Position.y)
-    assert.are.same(food5.rendered_color1, mine.rendered_color1)
-    assert.are.equal(food5.rendered_alpha, mine.rendered_alpha)
-  end)
+  local function step(n, dt)
+    for _ = 1, n or 1 do fake.run_service.FrameUpdate:Fire(dt or (1 / 60)) end
+  end
 
-  it("三种属性道具为 1 米蓝绿紫球且出生保护为可透视半透明球壳", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    assert.is_true(ClientApp.Bootstrap.init())
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
+  local function fire_snap(seq, tick, f)
+    fake:remote(CH.SNAPSHOT):FireAllClients(assert(Protocol.encode(make_snap(seq, tick, f))))
+  end
 
-    local snake = snapshot_snake(7, 0, 0, 3, 0, 60)
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
-      snakes = { snake },
-      pickups = {
-        { entity_id = 21, pickup_kind = Protocol.PICKUP_KINDS.SPEED_PICKUP, x_m = 10, y_m = 0, pool = Protocol.PICKUP_POOLS.NATURAL },
-        { entity_id = 22, pickup_kind = Protocol.PICKUP_KINDS.SIZE_PICKUP, x_m = 14, y_m = 0, pool = Protocol.PICKUP_POOLS.NATURAL },
-        { entity_id = 23, pickup_kind = Protocol.PICKUP_KINDS.MAGNET_PICKUP, x_m = 18, y_m = 0, pool = Protocol.PICKUP_POOLS.NATURAL },
-      },
-    }))))
-    local by_x = {}
-    local shield = nil
-    for i = 1, #world.created do
-      local unit = world.created[i]
-      if unit.Position.x == 10 or unit.Position.x == 14 or unit.Position.x == 18 then
-        by_x[unit.Position.x] = unit
-      elseif unit.Position.x == 0 and unit.rendered_alpha < 1 then
-        shield = unit
-      end
-    end
-    assert.is_not_nil(by_x[10])
-    assert.is_not_nil(by_x[14])
-    assert.is_not_nil(by_x[18])
-    assert.is_not_nil(shield)
-    assert.are.same({ r = 58, g = 154, b = 255 }, by_x[10].rendered_color1)
-    assert.are.same({ r = 80, g = 200, b = 120 }, by_x[14].rendered_color1)
-    assert.are.same({ r = 170, g = 120, b = 255 }, by_x[18].rendered_color1)
-    for _, unit in pairs(by_x) do
-      assert.is_near(1, unit.Size.x, 1e-6)
-      assert.is_near(1, unit.Size.y, 1e-6)
-      assert.is_near(1, unit.Size.z, 1e-6)
-      assert.is_near(0.5, unit.Position.y, 1e-6)
-    end
-    assert.is_near(0.2, shield.rendered_alpha, 1e-6)
-    assert.are.same({ r = 105, g = 210, b = 255 }, shield.rendered_color1)
-    assert.is_near(1.55, shield.Size.x, 1e-6)
-    assert.is_near(0.5, shield.Position.y, 1e-6, "球壳中心必须与蛇头球心重合")
-  end)
-
-  it("Bootstrap 双渲染流分配相同描述符 ID 时同时显示、分别回收，并保持相机同步", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local CLIENT_FRAME_HZ = 60
-    local CLIENT_FRAME_DT_S = 1 / CLIENT_FRAME_HZ
-    local INTERP_SETTLE_FRAMES = math.ceil(
-      Protocol.SNAPSHOT.INTERVAL_TICKS * 2 * (CLIENT_FRAME_HZ / Kernel.Config.TICK_RATE)
+  local function fire_ev(seq, evs)
+    fake:remote(CH.EVENT):FireAllClients(
+      assert(Protocol.encode(assert(Protocol.new_message(MT.EVENT, seq, { events = evs }))))
     )
-    local account_token = Kernel.AccountToken.encode("acc-7")
-    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7", auto_mount = true }))
-
-    local snake = snapshot_snake(7, 4, 5, 8, 300, 0)
-    snake.account_id = account_token
-    snake.segments = {}
-    local mine_placed = {
-      entity_id = 95,
-      kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-      owner_id = 7,
-      color_index = 8,
-      x_m = 10,
-      y_m = 12,
-      radius_m = 0,
-      remaining_ticks = 1800,
-      activation_ticks = 0,
-      disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-    }
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(1, 60, {
-        snakes = { snake },
-        placed = { mine_placed },
-      })
-    )))
-    fake.run_service.FrameUpdate:Fire(CLIENT_FRAME_DT_S)
-    assert.is_not_nil(world.camera.CFrame)
-    local camera_focus = world.camera.Focus
-    assert.is_not_nil(camera_focus)
-    assert.is_near(4, camera_focus.x, 1e-9)
-    assert.is_near(5, camera_focus.z, 1e-9)
-
-    assert.are.equal(3, #world.created)
-    assert.are.equal(0, world.destroy_count)
-
-    local head_mesh_id = ArenaViewApi.Config.MODELS.SnakeHead
-    local head_unit = nil
-    local shield_unit = nil
-    local mine_unit = nil
-    for i = 1, #world.created do
-      local unit = world.created[i]
-      assert.is_false(unit.destroyed)
-      if unit.mesh_id == head_mesh_id and unit.Position.x == 4 and unit.rendered_alpha == 1 then
-        head_unit = unit
-      elseif unit.Position.x == 4 and unit.Position.z == 5 and unit.rendered_alpha < 1 then
-        shield_unit = unit
-      elseif unit.Position.x == 10 and unit.Position.z == 12 then
-        mine_unit = unit
-      end
-    end
-    assert.is_not_nil(head_unit)
-    assert.is_not_nil(shield_unit)
-    assert.is_not_nil(mine_unit)
-    assert.are.same({ r = 67, g = 97, b = 238 }, head_unit.rendered_color1)
-    assert.is_near(1, head_unit.Size.x, 1e-6, "默认蛇头视觉直径必须等于碰撞直径 1m")
-    assert.is_near(1, head_unit.Size.y, 1e-6)
-    assert.is_near(1, head_unit.Size.z, 1e-6)
-    assert.is_near(0.5, head_unit.Position.y, 1e-6)
-    assert.are.same({ r = 255, g = 205, b = 76 }, shield_unit.rendered_color1)
-    assert.is_near(0.2, shield_unit.rendered_alpha, 1e-6)
-    assert.is_near(1.8, shield_unit.Size.x, 1e-6)
-
-    snake.x_m = 6
-    snake.y_m = 5
-    snake.buffs.golden_bell_ticks = 0
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(2, 63, {
-        snakes = { snake },
-        placed = { mine_placed },
-      })
-    )))
-    for _ = 1, INTERP_SETTLE_FRAMES do
-      fake.run_service.FrameUpdate:Fire(CLIENT_FRAME_DT_S)
-    end
-    assert.is_true(shield_unit.destroyed)
-    assert.are.equal(1, shield_unit.destroy_calls)
-    assert.is_false(head_unit.destroyed)
-    assert.is_false(mine_unit.destroyed)
-    assert.is_near(6, head_unit.Position.x, 1e-9)
-    assert.are.equal(camera_focus, world.camera.Focus)
-    assert.is_near(6, world.camera.Focus.x, 1e-9)
-    assert.is_near(5, world.camera.Focus.z, 1e-9)
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(3, 66, {
-        snakes = {},
-        placed = { mine_placed },
-      })
-    )))
-    assert.is_true(head_unit.destroyed)
-    assert.are.equal(1, head_unit.destroy_calls)
-    assert.is_false(mine_unit.destroyed)
-    assert.are.equal(2, world.destroy_count)
-  end)
-
-  it("Bootstrap 推进一个 tick 精确落在两快照插值中点并同步 World 相机", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-1", auto_mount = true }))
-    local account_token = Kernel.AccountToken.encode("acc-1")
-    local start_snake = snapshot_snake(7, 0, 0, 3, 0, 0)
-    local end_snake = snapshot_snake(7, 2, 4, 3, 0, 0)
-    start_snake.account_id = account_token
-    end_snake.account_id = account_token
-
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(1, 10, { snakes = { start_snake } })
-    )))
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(2, 12, { snakes = { end_snake } })
-    )))
-
-    local view = assert(ClientApp.Bootstrap.view())
-    assert.are.equal(10, view.render_tick)
-    assert.are.equal(0, view.snakes[1].x_m)
-    assert.are.equal(0, view.snakes[1].y_m)
-
-    fake.run_service.FrameUpdate:Fire(1 / 30)
-    view = assert(ClientApp.Bootstrap.view())
-    assert.are.equal(11, view.render_tick)
-    assert.is_near(1, view.snakes[1].x_m, 1e-9)
-    assert.is_near(2, view.snakes[1].y_m, 1e-9)
-    assert.is_near(1, view.camera.x_m, 1e-9)
-    assert.is_near(2, view.camera.y_m, 1e-9)
-    assert.is_not_nil(world.camera.Focus)
-    assert.is_near(1, world.camera.Focus.x, 1e-9)
-    assert.is_near(2, world.camera.Focus.z, 1e-9)
-  end)
-
-  it("Bootstrap.dispose 释放实体流与技能表现流全部句柄且互不干扰", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local account_token = Kernel.AccountToken.encode("acc-7")
-    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7", auto_mount = true }))
-
-    local snake = snapshot_snake(7, 4, 5, 8, 300, 90)
-    snake.account_id = account_token
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(1, 60, {
-        snakes = { snake },
-        pickups = {
-          {
-            entity_id = 11,
-            pickup_kind = Protocol.PICKUP_KINDS.FOOD1,
-            x_m = 2,
-            y_m = 3,
-            pool = Protocol.PICKUP_POOLS.NATURAL,
-          },
-        },
-        placed = {
-          {
-            entity_id = 95,
-            kind = Protocol.PLACED_KINDS.DISGUISE_MINE,
-            owner_id = 7,
-            color_index = 8,
-            x_m = 10,
-            y_m = 12,
-            radius_m = 0,
-            remaining_ticks = 1800,
-            activation_ticks = 0,
-            disguise_as = Protocol.PICKUP_KINDS.FOOD5,
-          },
-        },
-      })
-    )))
-    fake.run_service.FrameUpdate:Fire(1 / 60)
-    assert.is_not_nil(world.camera.CFrame)
-    assert.are.equal(6, #world.created)
-    assert.are.equal(0, world.destroy_count)
-
-    assert.is_true(ClientApp.Bootstrap.dispose())
-    assert.are.equal(6, world.destroy_count)
-    for i = 1, #world.created do
-      assert.is_true(world.created[i].destroyed)
-      assert.are.equal(1, world.created[i].destroy_calls)
-    end
-
-    assert.is_true(ClientApp.Bootstrap.dispose())
-    assert.are.equal(6, world.destroy_count)
-    for i = 1, #world.created do
-      assert.are.equal(1, world.created[i].destroy_calls)
-    end
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(2, 63, { snakes = { snake } })
-    )))
-    fake:remote(Protocol.CHANNELS.EVENT):FireAllClients(assert(Protocol.encode(
-      event_message(3, {
-        {
-          event_type = Protocol.EVENT_TYPES.SKILL_CAST,
-          tick = 64,
-          entity_id = 7,
-          skill = Protocol.SKILLS.FIRE_RING,
-          x_m = 4,
-          y_m = 5,
-          heading_rad = 0,
-          radius_m = 5,
-          duration_ticks = 9,
-        },
-      })
-    )))
-    assert.are.equal(6, #world.created)
-  end)
-
-  it("稳态帧复用预分配 Vector3 并原地更新坐标，仅保留 CFrame.LookAlong 构造", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local account_token = Kernel.AccountToken.encode("acc-7")
-    assert.is_true(ClientApp.Bootstrap.init({ local_account_id = "acc-7" }))
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory())
-    assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
-
-    local snake = snapshot_snake(7, 4, 5, 8, 300, 90)
-    snake.account_id = account_token
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(1, 60, {
-        snakes = { snake },
-        projectiles = {
-          {
-            entity_id = 99,
-            kind = Protocol.PROJECTILE_KINDS.INK_BOMB,
-            owner_id = 7,
-            x_m = 4,
-            y_m = 5,
-            target_x_m = 20,
-            target_y_m = 5,
-            radius_m = 5,
-            remaining_ticks = 9,
-          },
-        },
-      })
-    )))
-    fake.run_service.FrameUpdate:Fire(1 / 60)
-    assert.is_not_nil(world.camera.CFrame)
-    local vector_calls_before = world.vector3_calls
-    local cframe_calls_before = world.cframe_lookalong_calls
-    assert.is_true(vector_calls_before > 0)
-    assert.are.equal(1, cframe_calls_before)
-
-    local head_unit = nil
-    for i = 1, #world.created do
-      local unit = world.created[i]
-      if unit.mesh_id == ArenaViewApi.Config.MODELS.SnakeHead
-        and unit.Position.x == 4
-        and unit.rendered_alpha == 1
-      then
-        head_unit = unit
-        break
-      end
-    end
-    assert.is_not_nil(head_unit)
-    local position_vector = head_unit.Position
-    local scale_vector = head_unit.Scale
-    assert.is_near(4, position_vector.x, 1e-9)
-    assert.is_near(0.5, position_vector.y, 1e-9)
-    assert.is_near(5, position_vector.z, 1e-9)
-
-    snake.x_m = 6
-    snake.y_m = 5
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(
-      snapshot_message(2, 63, {
-        snakes = { snake },
-        projectiles = {
-          {
-            entity_id = 99,
-            kind = Protocol.PROJECTILE_KINDS.INK_BOMB,
-            owner_id = 7,
-            x_m = 6,
-            y_m = 5,
-            target_x_m = 20,
-            target_y_m = 5,
-            radius_m = 5,
-            remaining_ticks = 6,
-          },
-        },
-      })
-    )))
-    assert.are.equal(vector_calls_before, world.vector3_calls)
-    for _ = 1, 10 do
-      fake.run_service.FrameUpdate:Fire(1 / 60)
-    end
-    assert.are.equal(vector_calls_before, world.vector3_calls)
-    assert.are.equal(cframe_calls_before + 10, world.cframe_lookalong_calls)
-    assert.are.equal(position_vector, head_unit.Position)
-    assert.are.equal(scale_vector, head_unit.Scale)
-    assert.is_near(6, head_unit.Position.x, 1e-9)
-    assert.is_near(0.5, head_unit.Position.y, 1e-9)
-    assert.is_near(5, head_unit.Position.z, 1e-9)
-    assert.is_near(1 / 3, head_unit.Scale.x, 1e-9)
-    assert.is_near(1 / 3, head_unit.Scale.y, 1e-9)
-    assert.is_near(1 / 3, head_unit.Scale.z, 1e-9)
-  end)
-
-  local function skill_color_cases()
-    return {
-      { key = "InkBomb", rgb = { r = 35, g = 35, b = 48 } },
-      { key = "Scalpel", rgb = { r = 220, g = 244, b = 255 } },
-      { key = "GoldenBell", rgb = { r = 255, g = 205, b = 76 } },
-      { key = "Vacuum", rgb = { r = 105, g = 210, b = 255 } },
-      { key = "SpeedBoots", rgb = { r = 58, g = 154, b = 255 } },
-      { key = "Giantize", rgb = { r = 80, g = 200, b = 120 } },
-    }
   end
 
-  local function skill_pickups(skill_colors)
-    local pickups = {}
-    for index, item in ipairs(skill_colors) do
-      pickups[index] = {
-        entity_id = 100 + index,
-        pickup_kind = item.key,
-        x_m = index * 10,
-        y_m = 0,
-        pool = Protocol.PICKUP_POOLS.NATURAL,
-      }
-    end
-    return pickups
-  end
+  after_each(teardown)
 
-  it("六种技能模型首帧与稳态保留自然槽色且不覆写 ModelColor1", function()
-    local skill_colors = skill_color_cases()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
-    local pickups = skill_pickups(skill_colors)
-    receive_visual(view, snapshot_message(1, 10, { pickups = pickups }))
-    for index, item in ipairs(skill_colors) do
-      local unit = world.created[index]
-      local spec = ArenaViewApi.Config.MESH_SPECS[unit.mesh_id]
-      assert.are.equal(ArenaViewApi.Config.MODELS[item.key], unit.mesh_id)
-      assert.are.equal(0, unit.model_color1_writes, item.key .. " 首帧自然模型不得覆写 ModelColor1")
-      assert.are.same(spec.tint1, unit.rendered_color1)
-    end
-    receive_visual(view, snapshot_message(2, 13, { pickups = pickups }))
-    for index, item in ipairs(skill_colors) do
-      assert.are.equal(0, world.created[index].model_color1_writes, item.key .. " 自然稳态不得写 ModelColor1")
-    end
-    view:dispose()
-  end)
+  it("CreateUnit 占位、缺失模型与 SkinId 回退及主回退双失败重试", function()
+    local world = mount_world(nil, { meters_to_units = 2 })
+    fire_ev(1, { ev_of(10, 7, PSK.INK_BOMB, { target_x_m = 20, target_y_m = 0, radius_m = 5, duration_ticks = 18 }) })
+    local w = world.created[1]
+    assert.is_true(#world.created == 2 and #w.color_calls == 0)
+    check_u(w, { unit_type = "RenderUnit", mesh_id = "official://mesh/59269", Position = { x = 40, y = 0.12, z = 0 },
+      rendered_color1 = { r = 255, g = 72, b = 72 }, secondary_slot_writes = 0 }, { 20 / 3, 0.1, 20 / 3 })
+    fire_snap(2, 11, { projectiles = { ink_proj(10, 0, 9) } })
+    assert.is_true(#world.created == 2 and world.created[2].Position.x == 20 and world.created[2].Position.y == 0.9
+      and world.created[2].Position.z == 0)
+    fire_snap(3, 12)
+    assert.is_true(#world.created == 3 and world.created[1].destroyed and world.created[2].destroyed
+      and world.created[3].mesh_id == "official://mesh/90003")
+    fire_snap(4, 18)
+    assert.is_true(world.created[3].destroyed and world.destroy_count == 3)
+    local pw = _G.World
+    _G.World = nil
+    local unavail, err = BS.create_visual_factory()
+    _G.World = pw
+    assert.is_true(unavail == nil and err == "visual_unavailable")
 
-  it("六种技能模型缺失时回退基础几何并写各自描述符颜色", function()
-    local skill_colors = {
-      { key = "InkBomb", rgb = { r = 35, g = 35, b = 48 } },
-      { key = "Scalpel", rgb = { r = 220, g = 244, b = 255 } },
-      { key = "GoldenBell", rgb = { r = 255, g = 205, b = 76 } },
-      { key = "Vacuum", rgb = { r = 105, g = 210, b = 255 } },
-      { key = "SpeedBoots", rgb = { r = 58, g = 154, b = 255 } },
-      { key = "Giantize", rgb = { r = 80, g = 200, b = 120 } },
-    }
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
-    local pickups = skill_pickups(skill_colors)
-    for _, item in ipairs(skill_colors) do
-      world.fail_meshes[ArenaViewApi.Config.MODELS[item.key]] = true
-    end
-    receive_visual(view, snapshot_message(1, 10, { pickups = pickups }))
-    for index, item in ipairs(skill_colors) do
-      local unit = world.created[index]
-      assert.are.equal(ArenaViewApi.Config.SHAPES.sphere.mesh, unit.mesh_id)
-      assert.are.same(item.rgb, unit.rendered_color1, item.key .. " 回退基础几何不得白模")
-      assert.are.equal(1, unit.model_color1_writes)
-    end
-    receive_visual(view, snapshot_message(2, 13, { pickups = pickups }))
-    for index in ipairs(skill_colors) do
-      assert.are.equal(1, world.created[index].model_color1_writes, "稳态不得重复写 ModelColor1")
-    end
-    view:dispose()
-  end)
-
-  it("自然模型只在染色切回自然时恢复实测 tint1 且未知网格不写猜测颜色", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local base = {
-      id = 1,
-      shape = "sphere",
-      mesh_id = "official://mesh/58178",
-      fallback_mesh_id = ArenaViewApi.Config.SHAPES.sphere.mesh,
-      using_fallback = false,
-      tint_color = true,
-      color = { r = 58, g = 154, b = 255 },
-      alpha = 1,
-      diameter_m = 1.2,
-      x_m = 0,
-      y_m = 0,
-      height_m = 0.6,
-    }
-    local handle = assert(factory:create(base))
-    local unit = world.created[1]
-    assert.are.equal(1, unit.model_color1_writes)
-    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
-
-    handle:update(base)
-    assert.are.equal(1, unit.model_color1_writes, "染色稳态不得重复写 ModelColor1")
-    base.tint_color = false
-    base.color = { r = 1, g = 2, b = 3 }
-    handle:update(base)
-    assert.are.equal(2, unit.model_color1_writes, "染色切回自然必须恢复默认皮肤 tint1 一次")
-    assert.are.same({ r = 229, g = 119, b = 169 }, unit.rendered_color1)
-    handle:update(base)
-    assert.are.equal(2, unit.model_color1_writes, "自然稳态不得重复写 ModelColor1")
-    handle:destroy()
-
-    local unknown_base = {
-      id = 2,
-      shape = "sphere",
-      mesh_id = "custom://unregistered-shared-mesh",
-      fallback_mesh_id = ArenaViewApi.Config.SHAPES.sphere.mesh,
-      using_fallback = false,
-      tint_color = true,
-      color = { r = 58, g = 154, b = 255 },
-      alpha = 1,
-      diameter_m = 1,
-      x_m = 10,
-      y_m = 0,
-      height_m = 0.5,
-    }
-    handle = assert(factory:create(unknown_base))
-    unit = world.created[2]
-    assert.are.equal("custom://unregistered-shared-mesh", unit.mesh_id)
-    assert.are.equal(1, unit.model_color1_writes)
-    unknown_base.tint_color = false
-    handle:update(unknown_base)
-    assert.are.equal(1, unit.model_color1_writes, "缺少实测 spec/tint1 时不得拿默认白色覆写槽 1")
-    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
-    handle:destroy()
-  end)
-
-  it("SetRenderMeshWithDefaultSkin 后读取 SkinId 抛错按装载失败回退基础几何", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local config = ArenaViewApi.Config
-    local primary_mesh = config.MODELS.SpeedPickup
-    world.on_read = function(target, key)
-      if key == "SkinId" and target.RenderMeshId == primary_mesh then
-        error("engine SkinId getter failed")
+    for _, c in ipairs({
+      { "fail_meshes", "custom://missing-food5", false },
+      { "missing_skin_meshes", "custom://silent-missing-food5", true },
+    }) do
+      local wm = mount_world(false)
+      wm[c[1]][c[2]] = true
+      assert.is_true(BS.init({ visual_config = { models = { Food5 = c[2] }, effects = {}, audio = {}, icons = {} } }))
+      assert.is_true(BS.attach_visual_factory(assert(BS.create_visual_factory())))
+      fire_snap(1, 70, { placed = { mine() } })
+      local u = wm.created[1]
+      assert.are.equal(1, #wm.created)
+      fields(u, { mesh_attempts = { c[2], "official://mesh/54402" }, mesh_id = "official://mesh/54402" })
+      if c[3] then
+        assert.is_true(u.SkinId ~= "official://skin/0")
+        assert.are.same({ r = 180, g = 130, b = 70 }, u.rendered_color1)
       end
     end
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local handle = factory:create({
-      id = 1,
-      shape = "sphere",
-      mesh_id = primary_mesh,
-      fallback_mesh_id = config.SHAPES.sphere.mesh,
-      using_fallback = false,
-      tint_color = true,
-      color = { r = 58, g = 154, b = 255 },
-      alpha = 1,
-      diameter_m = 1,
-      x_m = 0,
-      y_m = 0,
-      height_m = 0.5,
-    })
-    assert.is_not_nil(handle, "SkinId 读取抛错必须视为本次 mesh 装载失败并继续尝试 fallback")
-    local unit = world.created[1]
-    assert.are.equal(config.SHAPES.sphere.mesh, unit.mesh_id)
-    assert.are_not.equal("official://skin/0", unit.SkinId)
-    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
-    handle:destroy()
-  end)
 
-  it("单个 RenderUnit 颜色与透明度写入抛错不阻断兄弟 unit 且稳态不重写", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local config = ArenaViewApi.Config
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local handle = assert(factory:create({
-      id = 1,
-      shape = "line",
-      mesh_id = config.MODELS.SpeedPickup,
-      fallback_mesh_id = config.SHAPES.sphere.mesh,
-      using_fallback = false,
-      tint_color = true,
-      color = { r = 10, g = 20, b = 30 },
-      alpha = 0.5,
-      diameter_m = 0.5,
-      length_m = 3,
-      origin_x_m = 0,
-      target_x_m = 3,
-      height_m = 0.5,
-    }))
-    assert.are.equal(3, #world.created)
-    local u1, u2, u3 = world.created[1], world.created[2], world.created[3]
-
-    world.on_write = function(target, key)
-      if target == u1 and (key == "ModelColor1" or key == "ModelAlpha") then
-        error("u1 rejected " .. tostring(key))
-      end
-      if target == u2 and key == "ModelAlpha" then
-        error("u2 rejected alpha")
-      end
+    local wr, fac = mount_fac()
+    wr.on_read = function(target, key)
+      if key == "SkinId" and target.RenderMeshId == CFG.MODELS.SpeedPickup then error("engine SkinId getter failed") end
     end
-    local desc2 = {
-      id = 1,
-      shape = "line",
-      mesh_id = config.MODELS.SpeedPickup,
-      fallback_mesh_id = config.SHAPES.sphere.mesh,
-      using_fallback = false,
-      tint_color = true,
-      color = { r = 40, g = 50, b = 60 },
-      alpha = 0.8,
-      diameter_m = 0.5,
-      length_m = 3,
-      origin_x_m = 5,
-      target_x_m = 8,
-      height_m = 0.5,
-    }
-    local ok, err = pcall(handle.update, handle, desc2)
-    assert.is_true(ok, tostring(err))
-    assert.are.same({ r = 40, g = 50, b = 60 }, u2.rendered_color1, "同 unit 的 ModelAlpha 失败不得连带跳过 ModelColor1")
-    assert.are.same({ r = 40, g = 50, b = 60 }, u3.rendered_color1)
-    assert.are.equal(0.8, u3.rendered_alpha)
-    assert.is_near(7.5, u3.Position.x, 1e-9)
-    assert.is_near(5.5, u1.Position.x, 1e-9, "染色失败不得跳过本 unit 的位移变换")
+    local h = assert(fac:create(desc_unit()))
+    fields(wr.created[1], { mesh_id = CFG.SHAPES.sphere.mesh, rendered_color1 = { r = 58, g = 154, b = 255 } })
+    assert.are_not.equal("official://skin/0", wr.created[1].SkinId)
+    h:destroy()
 
-    local attempts = {}
-    world.on_write = function(_, key)
-      attempts[key] = (attempts[key] or 0) + 1
-    end
-    handle:update(desc2)
-    assert.is_nil(attempts.ModelColor1)
-    assert.is_nil(attempts.ModelAlpha)
-    assert.is_nil(attempts.Position)
-    assert.is_nil(attempts.Scale)
-    handle:destroy()
+    local w2, fac2 = mount_fac()
+    local primary, fallback, d = CFG.MODELS.SpeedPickup, CFG.SHAPES.sphere.mesh, desc_unit()
+    w2.missing_skin_meshes[primary], w2.missing_skin_meshes[fallback] = true, true
+    local h2, u2 = assert(fac2:create(d)), w2.created[1]
+    assert.is_true(u2.SkinId == "official://skin/0" and #u2.mesh_attempts == 2)
+    w2.missing_skin_meshes[primary] = nil
+    h2:update(d)
+    fields(u2, { mesh_id = primary, rendered_color1 = { r = 58, g = 154, b = 255 } })
+    assert.is_true(#u2.mesh_attempts == 3 and u2.SkinId ~= "official://skin/0")
+    for _ = 1, 2 do h2:update(d) end
+    assert.are.equal(3, #u2.mesh_attempts)
+    h2:destroy()
   end)
 
-  it("主模型与回退模型均占位失败后下次同描述符仍重试且恢复后稳态不再重载", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local config = ArenaViewApi.Config
-    local primary_mesh = config.MODELS.SpeedPickup
-    local fallback_mesh = config.SHAPES.sphere.mesh
-    world.missing_skin_meshes[primary_mesh] = true
-    world.missing_skin_meshes[fallback_mesh] = true
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local desc = {
-      id = 1,
-      shape = "sphere",
-      mesh_id = primary_mesh,
-      fallback_mesh_id = fallback_mesh,
-      using_fallback = false,
-      tint_color = true,
-      color = { r = 58, g = 154, b = 255 },
-      alpha = 1,
-      diameter_m = 1,
-      x_m = 0,
-      y_m = 0,
-      height_m = 0.5,
-    }
-    local handle = assert(factory:create(desc))
-    local unit = world.created[1]
-    assert.are.equal("official://skin/0", unit.SkinId)
-    assert.are.equal(2, #unit.mesh_attempts)
-
-    world.missing_skin_meshes[primary_mesh] = nil
-    handle:update(desc)
-    assert.are.equal(3, #unit.mesh_attempts, "上次全部装载失败时不得因缓存跳过同描述符重试")
-    assert.are.equal(primary_mesh, unit.mesh_id)
-    assert.are_not.equal("official://skin/0", unit.SkinId)
-    assert.are.same({ r = 58, g = 154, b = 255 }, unit.rendered_color1)
-
-    handle:update(desc)
-    handle:update(desc)
-    assert.are.equal(3, #unit.mesh_attempts, "装载恢复后稳态不得重复调用 SetRenderMeshWithDefaultSkin")
-    handle:destroy()
-  end)
-
-  it("Food5 与 Food10 按独立实测基准尺寸等比缩放且底面贴地", function()
-    local world
-    world, restore_world = FakeWorld.install(fake)
-    local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
-    receive_visual(view, snapshot_message(1, 10, {
+  it("官模包围盒贴地：AutoTurret、食物地雷、三属性球保护壳与 Food5/Food10 缩放", function()
+    local world = mount_world()
+    fire_snap(1, 70, {
+      snakes = { make_snake(7, 0, 0, 3, 0, 60) },
+      placed = { placed_of(90, PLK.AUTO_TURRET, 2, 3, 900), mine(30, 30) },
       pickups = {
-        { entity_id = 1, pickup_kind = Protocol.PICKUP_KINDS.FOOD5, x_m = 3, y_m = 4, pool = Protocol.PICKUP_POOLS.NATURAL },
-        { entity_id = 2, pickup_kind = Protocol.PICKUP_KINDS.FOOD10, x_m = 8, y_m = 9, pool = Protocol.PICKUP_POOLS.DROP },
+        pickup(11, PK.FOOD3, 1, 2), pickup(12, PK.FOOD5, 5, 6), pickup(13, PK.FOOD10, 8, 9, Protocol.PICKUP_POOLS.DROP),
+        pickup(21, PK.SPEED_PICKUP, 10, 0), pickup(22, PK.SIZE_PICKUP, 14, 0), pickup(23, PK.MAGNET_PICKUP, 18, 0),
       },
-    }))
-    assert.are.equal(2, #world.created)
-    local food5, food10 = world.created[1], world.created[2]
-    assert.are.equal("official://mesh/58149", food5.mesh_id)
-    assert.is_near(1.8 / 6.5, food5.Scale.x, 1e-9, "Food5 实测包围盒最大边 6.5m，目标 1.8m")
-    assert.is_near(1.8 / 6.5, food5.Scale.y, 1e-9)
-    assert.is_near(1.8 / 6.5, food5.Scale.z, 1e-9)
-    assert.is_near(0, food5.Position.y, 1e-9, "Food5 底面必须贴地 y=0")
-
-    assert.are.equal("official://mesh/58068", food10.mesh_id)
-    assert.is_near(1.0 / 1.54, food10.Scale.x, 1e-9, "Food10 实测包围盒最大边 1.54m，目标 1.0m")
-    assert.is_near(1.0 / 1.54, food10.Scale.y, 1e-9)
-    assert.is_near(1.0 / 1.54, food10.Scale.z, 1e-9)
-    assert.is_near(0, food10.Position.y, 1e-9, "Food10 底面必须贴地 y=0")
-    view:dispose()
+    })
+    check_u(assert(find_u(world, 2, 3)), {
+      mesh_attempts = { "official://mesh/57287" }, SkinId = "official://skin/57287_0",
+      Position = { x = 2, y = 0, z = 3 }, default_tint1 = { r = 210, g = 170, b = 123 },
+      rendered_color1 = { r = 67, g = 97, b = 238 }, secondary_slot_writes = 0,
+    }, { 0.3, 0.3, 0.3 }, { 0.75, 1.2, 1.2, 1e-6 })
+    local food5, m = assert(find_u(world, 5, 6)), assert(find_u(world, 30, 30))
+    check_u(assert(find_u(world, 1, 2)), {
+      mesh_id = "official://mesh/58178", rendered_color1 = { r = 229, g = 119, b = 169 }, secondary_slot_writes = 0,
+    }, nil, { 1.2, 1.2 * 3.5 / 10, 1.2, 1e-6 }, { 0, 1e-9 })
+    check_u(food5, { mesh_id = "official://mesh/58149" }, { 1.8 / 6.5, 1.8 / 6.5, 1.8 / 6.5 }, nil, { 0, 1e-9 })
+    fields(food5.Size, { x = near(1.8, 1e-6), z = near(1.8, 1e-6) })
+    check_u(assert(find_u(world, 8, 9)), { mesh_id = "official://mesh/58068" },
+      { 1.0 / 1.54, 1.0 / 1.54, 1.0 / 1.54 }, nil, { 0, 1e-9 })
+    assert.is_true(math.abs(m.Size.x - 1.8) < 1e-6 and m.Position.y == food5.Position.y)
+    fields(m, { mesh_id = food5.mesh_id, Scale = food5.Scale, rendered_color1 = food5.rendered_color1,
+      rendered_alpha = food5.rendered_alpha })
+    for _, c in ipairs({
+      { 10, { r = 58, g = 154, b = 255 } }, { 14, { r = 80, g = 200, b = 120 } }, { 18, { r = 170, g = 120, b = 255 } },
+    }) do check_u(assert(find_u(world, c[1], 0)), { rendered_color1 = c[2] }, nil, { 1, 1, 1, 1e-6 }, { 0.5, 1e-6 }) end
+    local shield = assert(find_u(world, function(u) return u.Position.x == 0 and u.rendered_alpha < 1 end))
+    fields(shield, { rendered_alpha = near(0.2, 1e-6), rendered_color1 = { r = 105, g = 210, b = 255 } })
+    assert.is_true(math.abs(shield.Size.x - 1.55) < 1e-6 and math.abs(shield.Position.y - 0.5) < 1e-6)
   end)
-end)
 
-describe("R1地雷头顶：逻辑技能身份与渲染外观别名解耦", function()
-  it("R1地雷头顶：DisguiseMine 持有期间跨快照复用同一渲染描述，切换技能才替换", function()
-    local factory = FakeVisualFactory.new()
-    local arena_view = new_visual_view(factory)
-    local function snake_with_skill(skill)
-      local snake = snapshot_snake(7, 4, 5, 3, 0, 0)
-      snake.segments = {}
-      snake.held_skill = skill
-      return snake
+  it("六种技能自然槽色/回退着色、自然模型切回 tint1 与单 unit 写抛错容错", function()
+    for _, fail_all in ipairs({ false, true }) do
+      local world, fac = mount_fac()
+      local view, pickups = assert(ArenaViewApi.ArenaView.new({ factory = fac })), {}
+      for i, item in ipairs(SKILL_COLORS) do
+        pickups[i] = pickup(100 + i, item[1], i * 10, 0)
+        if fail_all then world.fail_meshes[CFG.MODELS[item[1]]] = true end
+      end
+      recv(view, make_snap(1, 10, { pickups = pickups }))
+      local exp_w = fail_all and 1 or 0
+      for i, item in ipairs(SKILL_COLORS) do
+        local u = world.created[i]
+        local exp_mesh, exp_col = CFG.MODELS[item[1]], CFG.MESH_SPECS[u.mesh_id].tint1
+        if fail_all then exp_mesh, exp_col = CFG.SHAPES.sphere.mesh, item[2] end
+        fields(u, { mesh_id = exp_mesh, rendered_color1 = exp_col, model_color1_writes = exp_w }, item[1])
+      end
+      recv(view, make_snap(2, 13, { pickups = pickups }))
+      for i, item in ipairs(SKILL_COLORS) do assert.are.equal(exp_w, world.created[i].model_color1_writes, item[1]) end
+      view:dispose()
     end
 
-    local mine_skill = Protocol.SKILLS.DISGUISE_MINE
-    assert.is_string(mine_skill)
-    receive_visual(arena_view, snapshot_message(1, 70, {
-      snakes = { snake_with_skill(mine_skill) },
-    }))
-    local held = factory:find_active("HeldSkill")
-    local held_id = held.id
-    local create_after_first = factory.create_count
-    assert.are.equal(mine_skill, held.descriptor.skill)
-
-    for index = 2, 5 do
-      receive_visual(arena_view, snapshot_message(index, 70 + index, {
-        snakes = { snake_with_skill(mine_skill) },
-      }))
-      arena_view:advance(Protocol.SNAPSHOT.INTERVAL_TICKS / Kernel.Config.TICK_RATE)
-      assert.is_true(held.active, "同种头顶地雷持有期间不得被销毁")
-      assert.is_false(held.destroyed)
-      assert.are.equal(held_id, factory:find_active("HeldSkill").id)
-      assert.are.equal(create_after_first, factory.create_count)
+    local world, fac = mount_fac()
+    for i, c in ipairs({
+      { { mesh_id = "official://mesh/58178", diameter_m = 1.2, height_m = 0.6 },
+        { model_color1_writes = 2, rendered_color1 = { r = 229, g = 119, b = 169 } } },
+      { { id = 2, mesh_id = "custom://unregistered-shared-mesh", x_m = 10 },
+        { model_color1_writes = 1, rendered_color1 = { r = 58, g = 154, b = 255 } } },
+    }) do
+      local d = desc_unit(c[1])
+      local h, u = assert(fac:create(d)), world.created[i]
+      fields(u, { mesh_id = d.mesh_id, model_color1_writes = 1, rendered_color1 = { r = 58, g = 154, b = 255 } })
+      h:update(d)
+      assert.are.equal(1, u.model_color1_writes)
+      d.tint_color, d.color = false, { r = 1, g = 2, b = 3 }
+      h:update(d)
+      fields(u, c[2])
+      h:update(d)
+      assert.are.equal(c[2].model_color1_writes, u.model_color1_writes)
+      h:destroy()
     end
 
-    receive_visual(arena_view, snapshot_message(6, 80, {
-      snakes = { snake_with_skill(Protocol.SKILLS.GOLDEN_BELL) },
-    }))
-    assert.is_true(held.destroyed, "切换为金钟罩后旧头顶描述应回收")
-    local bell = factory:find_active("HeldSkill")
-    assert.are_not.equal(held_id, bell.id)
-    assert.are.equal(Protocol.SKILLS.GOLDEN_BELL, bell.descriptor.skill)
-    arena_view:dispose()
+    local wl, facl = mount_fac()
+
+    local function line_desc(col, a, ox, tx)
+      return desc_unit({ shape = "line", color = col, alpha = a, diameter_m = 0.5, length_m = 3,
+        origin_x_m = ox, target_x_m = tx })
+    end
+
+    local hl = assert(facl:create(line_desc({ r = 10, g = 20, b = 30 }, 0.5, 0, 3)))
+    assert.are.equal(3, #wl.created)
+    local u1, u2, u3 = wl.created[1], wl.created[2], wl.created[3]
+    wl.on_write = function(target, key)
+      if target == u1 and (key == "ModelColor1" or key == "ModelAlpha") then error("u1 rejected " .. tostring(key)) end
+      if target == u2 and key == "ModelAlpha" then error("u2 rejected alpha") end
+    end
+    local desc2 = line_desc({ r = 40, g = 50, b = 60 }, 0.8, 5, 8)
+    local ok, err = pcall(hl.update, hl, desc2)
+    fields(u3, { rendered_color1 = { r = 40, g = 50, b = 60 }, rendered_alpha = 0.8 })
+    assert.is_true(ok and math.abs(u3.Position.x - 7.5) < 1e-9 and math.abs(u1.Position.x - 5.5) < 1e-9, tostring(err))
+    assert.are.same({ r = 40, g = 50, b = 60 }, u2.rendered_color1)
+    local attempts = {}
+    wl.on_write = function(_, key) attempts[key] = (attempts[key] or 0) + 1 end
+    hl:update(desc2)
+    for _, k in ipairs({ "ModelColor1", "ModelAlpha", "Position", "Scale" }) do assert.is_nil(attempts[k], k) end
+    hl:destroy()
+  end)
+
+  it("双流同 ID 相机同步、单 tick 插值、dispose 幂等与稳态零 Vector3 分配", function()
+    local tok7, mine_p = Kernel.AccountToken.encode("acc-7"), mine(10, 12)
+
+    local function s7(bell, prot, segs)
+      return make_snake(7, 4, 5, 8, bell, prot, { account_id = tok7, segments = segs })
+    end
+
+    local world, snake = mount_world({ local_account_id = "acc-7", auto_mount = true }, false), s7(300, 0, {})
+    local settle = math.ceil(Protocol.SNAPSHOT.INTERVAL_TICKS * 2 * (60 / Kernel.Config.TICK_RATE))
+    fire_snap(1, 60, { snakes = { snake }, placed = { mine_p } })
+    step(1)
+    local focus = assert(world.camera.Focus)
+    assert.is_true(world.camera.CFrame ~= nil and #world.created == 3 and world.destroy_count == 0)
+    fields(focus, { x = near(4), z = near(5) })
+    for _, u in ipairs(world.created) do assert.is_false(u.destroyed) end
+    local head_u, mine_u = find_head(world, 4), assert(find_u(world, 10, 12))
+    local shield_u = assert(find_u(world, function(u)
+      return u.Position.x == 4 and u.Position.z == 5 and u.rendered_alpha < 1
+    end))
+    check_u(head_u, { rendered_color1 = { r = 67, g = 97, b = 238 } }, nil, { 1, 1, 1, 1e-6 }, { 0.5, 1e-6 })
+    fields(shield_u, { rendered_color1 = { r = 255, g = 205, b = 76 }, rendered_alpha = near(0.2, 1e-6) })
+    assert.is_near(1.8, shield_u.Size.x, 1e-6)
+    snake.x_m, snake.y_m, snake.buffs.golden_bell_ticks = 6, 5, 0
+    fire_snap(2, 63, { snakes = { snake }, placed = { mine_p } })
+    step(settle)
+    fields(shield_u, { destroyed = true, destroy_calls = 1 })
+    assert.is_true(not head_u.destroyed and not mine_u.destroyed and world.camera.Focus == focus
+      and math.abs(head_u.Position.x - 6) < 1e-9)
+    fields(focus, { x = near(6), z = near(5) })
+    fire_snap(3, 66, { snakes = {}, placed = { mine_p } })
+    fields(head_u, { destroyed = true, destroy_calls = 1 })
+    assert.is_true(not mine_u.destroyed and world.destroy_count == 2)
+
+    local wi = mount_world({ local_account_id = "acc-1", auto_mount = true }, false)
+    local tok1 = Kernel.AccountToken.encode("acc-1")
+    fire_snap(1, 10, { snakes = { make_snake(7, 0, 0, 3, 0, 0, { account_id = tok1 }) } })
+    fire_snap(2, 12, { snakes = { make_snake(7, 2, 4, 3, 0, 0, { account_id = tok1 }) } })
+    local v = assert(BS.view())
+    assert.is_true(v.render_tick == 10 and v.snakes[1].x_m == 0 and v.snakes[1].y_m == 0)
+    step(1, 1 / 30)
+    assert.are.equal(11, v.render_tick)
+    for _, t in ipairs({ v.snakes[1], v.camera }) do fields(t, { x_m = near(1), y_m = near(2) }) end
+    fields(assert(wi.camera.Focus), { x = near(1), z = near(2) })
+
+    local wd, sd = mount_world({ local_account_id = "acc-7", auto_mount = true }, false), s7(300, 90)
+    fire_snap(1, 60, { snakes = { sd }, pickups = { pickup(11, PK.FOOD1, 2, 3) }, placed = { mine_p } })
+    step(1)
+    assert.is_true(wd.camera.CFrame ~= nil and #wd.created == 6 and wd.destroy_count == 0)
+    for _ = 1, 2 do
+      local disposed = BS.dispose()
+      assert.is_true(disposed and wd.destroy_count == 6)
+      for _, u in ipairs(wd.created) do assert.is_true(u.destroyed and u.destroy_calls == 1) end
+    end
+    fire_snap(2, 63, { snakes = { sd } })
+    fire_ev(3, { ev_of(64, 7, PSK.FIRE_RING, { x_m = 4, y_m = 5, radius_m = 5, duration_ticks = 9 }) })
+    assert.are.equal(6, #wd.created)
+
+    local ws, ss = mount_world({ local_account_id = "acc-7" }), s7(300, 90)
+    fire_snap(1, 60, { snakes = { ss }, projectiles = { ink_proj(4, 5, 9, 5) } })
+    step(1)
+    local v3_before, cf_before, hu = ws.vector3_calls, ws.cframe_lookalong_calls, find_head(ws, 4)
+    local pos_v, scale_v = hu.Position, hu.Scale
+    assert.is_true(ws.camera.CFrame ~= nil and v3_before > 0 and cf_before == 1)
+    fields(pos_v, { x = near(4), y = near(0.5), z = near(5) })
+    ss.x_m, ss.y_m = 6, 5
+    fire_snap(2, 63, { snakes = { ss }, projectiles = { ink_proj(6, 5, 6, 5) } })
+    assert.are.equal(v3_before, ws.vector3_calls)
+    step(10)
+    assert.is_true(ws.vector3_calls == v3_before and ws.cframe_lookalong_calls == cf_before + 10
+      and hu.Position == pos_v and hu.Scale == scale_v)
+    check_u(hu, nil, { 1 / 3, 1 / 3, 1 / 3 })
+    fields(hu.Position, { x = near(6), y = near(0.5), z = near(5) })
   end)
 end)

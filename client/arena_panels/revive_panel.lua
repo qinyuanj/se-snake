@@ -1,545 +1,591 @@
 -- 复活等待与 ReviveShop 面板：14588 全屏遮罩 + 31003 明亮底板 + 11081 奶白子卡，全部节点在 Init 经注入工厂创建。
-local ReviveConfig = require("client.arena_panels.revive_config")
-local ReviveModel = require("client.arena_panels.revive_model")
-local Layout = require("client.arena_panels.ui_layout")
-local LayoutUtil = require("client.arena_panels.layout_util")
-local PanelRuntime = require("client.arena_panels.panel_runtime")
-local Tokens = require("client.arena_panels.ui_tokens")
+local Kernel = require("common.arena_rules.api")
+local Protocol = require("common.arena_messages.api").Protocol
 local Spoke = require("common.packages.spoke.api")
+local Tokens = require("client.arena_panels.ui_tokens")
+local Layout = require("client.arena_panels.ui_layout")
+local PanelBase = require("client.arena_panels.panel_base")
 
-local MODE_ROWS = ReviveConfig.MODE_ROWS
-local SHOP_ROWS = ReviveConfig.SHOP_ROWS
-local EMPTY_TEXT = ReviveConfig.STATUS_EMPTY
+local Config = Kernel.Config
+local TICK_RATE, REVIVE, UPGRADES = Config.TICK_RATE, Config.REVIVE, Config.PERMANENT_UPGRADES
+local MAX_WAIT_TENTHS = math.tointeger(REVIVE.WAIT_MAX_S * 10) or 600
+local REVIVE_MODES, UPGRADE_IDS = Protocol.REVIVE_MODES, Protocol.UPGRADES
+local REASONS, MSG_TYPES = Protocol.REJECTION_REASONS, Protocol.MESSAGE_TYPES
+local TIME_CARD, PURCHASE_TIMEOUT = UPGRADE_IDS.REVIVE_TIME_CARD, REASONS.PURCHASE_TIMEOUT
+local MAX_TRACKED_REQUESTS = Protocol.LIMITS.MAX_TRACKED_REQUESTS
 
-local HEADER_HEIGHT = 36
-local COUNTDOWN_EFFECT_HEIGHT = 28
-local MODE_CARD_HEIGHT = 224
-local MODE_TITLE_HEIGHT = 36
-local MODE_PRICE_HEIGHT = 28
-local MODE_EFFECT_HEIGHT = 28
-local SHOP_TITLE_HEIGHT = 36
-local SHOP_ROW_HEIGHT = 44
-local FEEDBACK_HEIGHT = 32
-local GAP_SM = 8
-local GAP_MD = 12
-local GAP_LG = 16
-local CARD_PAD = 12
-local CARD_GAP = 4
-local BUTTON_HEIGHT = 44
-local MIN_BUTTON_HEIGHT = 36
-local SHOP_BUTTON_WIDTH = 220
-local COUNTDOWN_CAPTION_WIDTH = 208
-local COUNTDOWN_VALUE_WIDTH = 120
-local INLINE_GAP = 8
-local MIN_FONT_SIZE = 12
+local expect, place, s4, font, max1 = PanelBase.expect, PanelBase.place, PanelBase.s4, PanelBase.font, PanelBase.max1
+local round4, pair_text, set_visible_list = Layout.Util.round4, PanelBase.pair_text, PanelBase.set_visible_list
 
----@class ClientReviveNodeAdapter
----@field set_text fun(self: ClientReviveNodeAdapter, text: string)
----@field set_visible fun(self: ClientReviveNodeAdapter, visible: boolean)
----@field set_position fun(self: ClientReviveNodeAdapter, x: number, y: number)
----@field set_size fun(self: ClientReviveNodeAdapter, width: number, height: number)
----@field set_font_size fun(self: ClientReviveNodeAdapter, size: integer)
----@field set_disabled (fun(self: ClientReviveNodeAdapter, disabled: boolean))?
----@field on_click (fun(self: ClientReviveNodeAdapter, callback: fun()))?
+local REQUIRED_METHODS = { "create_container", "create_label", "create_image", "create_button" }
+local EMPTY_TEXT, GOLD_BEAN_UNIT, PARADISE_COIN_UNIT = "", " 金豆", " 乐园币"
+local STATUS_PENDING, STATUS_READY, STATUS_UNAVAILABLE, STATUS_BUY = "待确认", "可复活", "不可用", "购买"
+local STATUS_MAX_LEVEL, STATUS_PURCHASE_OK, STATUS_REVIVE_OK = "已满级", "购买成功", "复活成功"
+local STATUS_PURCHASE_FAILED, STATUS_REVIVE_FAILED = "购买失败", "复活失败"
+-- 三种复活方式的效果说明分别展示在各自区域（对齐 docs/design/gameplay-spec.md 第 5.4 节）。
+local COUNTDOWN_EFFECT_TEXT = "倒计时结束自动复活，重置本局成长属性，仅保留商城永久强化"
 
----@class ClientReviveUiFactory: ClientPanelFactory
----@field create_container fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
----@field create_label fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
----@field create_image fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
----@field create_button fun(self: ClientReviveUiFactory, name: string, options: table?): ClientReviveNodeAdapter?
----@field set_layout_size (fun(self: ClientReviveUiFactory, screen_width: number, screen_height: number))?
----@field dispose (fun(self: ClientReviveUiFactory))?
+-- 免费复活倒计时结束自动触发，不再作为界面选项卡片展示。
+local MODE_ROWS = {
+  { id = REVIVE_MODES.PARADISE_COIN, label = "乐园币复活",
+    price_text = pair_text("p", REVIVE.PARADISE_COIN_REVIVE_PRICE, PARADISE_COIN_UNIT, ""),
+    effect_text = "立即复活，重置本局成长属性，仅保留商城永久强化" },
+  { id = REVIVE_MODES.KEEP_REVIVE, label = "保级复活",
+    price_text = pair_text("p", REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS, GOLD_BEAN_UNIT, ""),
+    effect_text = "跳过倒计时立即复活，保留阵亡前全部状态" },
+}
+local SHOP_ROWS = {
+  { id = UPGRADE_IDS.SNAKE_BODY, label = "永久蛇身", effect_text = "出生蛇身 +1 节", cfg = UPGRADES.SNAKE_BODY },
+  { id = UPGRADE_IDS.SIZE, label = "永久变大", effect_text = "体型间距 +10%", cfg = UPGRADES.SIZE },
+  { id = UPGRADE_IDS.SPEED, label = "永久加速", effect_text = "出生速度 +10%", cfg = UPGRADES.SPEED },
+  { id = UPGRADE_IDS.MAGNET, label = "永久吸力", effect_text = "吸收半径 +0.5m", cfg = UPGRADES.MAGNET },
+  { id = TIME_CARD, label = "减时卡", effect_text = "复活等待 -5s", cfg = UPGRADES.REVIVE_TIME_CARD },
+}
+for _, row in ipairs(SHOP_ROWS) do
+  pair_text("p", row.cfg.PRICE_GOLD_BEANS, GOLD_BEAN_UNIT, "")
+  for lv = 0, row.cfg.MAX_LEVELS do pair_text("l", lv, row.cfg.MAX_LEVELS, "/") end
+end
 
----@class ClientReviveModeRow
----@field id string
----@field card ClientReviveNodeAdapter
----@field label ClientReviveNodeAdapter
----@field price ClientReviveNodeAdapter
----@field effect ClientReviveNodeAdapter
----@field status ClientReviveNodeAdapter
----@field button ClientReviveNodeAdapter
-
----@class ClientReviveShopRow
----@field id string
----@field name ClientReviveNodeAdapter
----@field price ClientReviveNodeAdapter
----@field level ClientReviveNodeAdapter
----@field status ClientReviveNodeAdapter
----@field button ClientReviveNodeAdapter
+local REASON_LABELS = {
+  [REASONS.INVALID_STATE] = "当前状态不可操作", [REASONS.INSUFFICIENT_FUNDS] = "余额不足",
+  [REASONS.MAX_LEVEL] = "已满级", [REASONS.NOT_FOUND] = "商品不存在",
+  [REASONS.NOT_FOR_SALE] = "商品未在售", [REASONS.DUPLICATE] = "请勿重复提交",
+  [REASONS.RATE_LIMITED] = "操作过快", [REASONS.CONFLICT] = "请求冲突",
+  [REASONS.INVALID_PAYLOAD] = "请求参数无效", [REASONS.STALE_SEQUENCE] = "请求已过期",
+  [REASONS.EXPIRED] = "请求已超时", [PURCHASE_TIMEOUT] = "付款已超时",
+}
+local PURCHASE_FAIL_TEXT, REVIVE_FAIL_TEXT = {}, {}
+for reason, label in pairs(REASON_LABELS) do
+  PURCHASE_FAIL_TEXT[reason] = STATUS_PURCHASE_FAILED .. ": " .. label
+  REVIVE_FAIL_TEXT[reason] = STATUS_REVIVE_FAILED .. ": " .. label
+end
 
 ---@class ClientRevivePanel: ClientPanelRuntime
----@field _factory ClientReviveUiFactory
+---@field _m table
+---@field _revision SpokeState
 ---@field _mode_visible SpokeState
----@field _width SpokeState
----@field _layout_width number?
----@field _visibility_nodes ClientReviveNodeAdapter[]
----@field _model ClientReviveModel
----@field _on_revive (fun(mode: string))?
----@field _on_purchase (fun(product: string))?
----@field _initialized boolean
----@field _frame ClientUiLayoutFrame
----@field _root ClientReviveNodeAdapter
----@field _modal_mask ClientReviveNodeAdapter
----@field _modal_bg ClientReviveNodeAdapter
----@field _countdown_card ClientReviveNodeAdapter
----@field _countdown_caption ClientReviveNodeAdapter
----@field _countdown_value ClientReviveNodeAdapter
----@field _countdown_effect ClientReviveNodeAdapter
----@field _shop_title ClientReviveNodeAdapter
----@field _shop_card ClientReviveNodeAdapter
----@field _feedback_text ClientReviveNodeAdapter
----@field _mode_rows ClientReviveModeRow[]
----@field _shop_rows ClientReviveShopRow[]
 local RevivePanel = {}
 RevivePanel.__index = RevivePanel
+PanelBase.bind_runtime(RevivePanel)
 
-local round4 = LayoutUtil.round4
-local scaled_font = LayoutUtil.scaled_font
-local expect = PanelRuntime.expect
-local place = PanelRuntime.place
-local require_node = PanelRuntime.require_node
+local function set_countdown(b, ticks)
+  local rem = (ticks or 0) > 0 and ticks or 0
+  b.remaining_ticks, b.countdown_text = rem, PanelBase.ticks_text(rem, TICK_RATE, MAX_WAIT_TENTHS)
+end
 
----@param factory ClientReviveUiFactory
+local function sync_summary(panel, compare)
+  local m = panel._m
+  local out, b, n = compare and m.after_sum or m.before_sum, m.backing, 6
+  out[1], out[2], out[3], out[4], out[5], out[6] = b.visible, b.countdown_text, b.feedback_text,
+    b.remaining_ticks, b.total_ticks, b.session_revive_count
+  for i = 1, #MODE_ROWS do
+    local e = m.modes[MODE_ROWS[i].id]
+    out[n + 1], out[n + 2], out[n + 3], n = e.available, e.enabled, e.status_text, n + 3
+  end
+  for i = 1, #SHOP_ROWS do
+    local e = m.shops[SHOP_ROWS[i].id]
+    out[n + 1], out[n + 2], out[n + 3], out[n + 4], out[n + 5], out[n + 6], n =
+      e.level, e.price_text, e.level_text, e.status_text, e.enabled, e.unavailable, n + 6
+  end
+  out.count = n
+  if not compare then return end
+  for i = 1, m.before_sum.count or 0 do
+    if m.before_sum[i] ~= out[i] then
+      PanelBase.bump(panel._revision)
+      return
+    end
+  end
+end
+
+local function refresh_shop_one(m, id)
+  local e = m.shops[id]
+  local pending, at_max = m.pending_purchases[id] ~= nil, e.at_max_level
+  e.pending, e.grayed = pending, at_max
+  e.enabled = m.backing.visible and not at_max and not pending and not e.unavailable
+  e.status_text = at_max and STATUS_MAX_LEVEL
+    or (pending and STATUS_PENDING or (e.enabled and STATUS_BUY or STATUS_UNAVAILABLE))
+end
+
+local function refresh_modes(m)
+  local vis, pm = m.backing.visible, m.pending_revive and m.pending_revive.key
+  for i = 1, #MODE_ROWS do
+    local id = MODE_ROWS[i].id
+    local e, allowed, pending = m.modes[id], vis and m.allowed[id] == true, pm == id
+    e.available, e.pending, e.enabled = allowed, pending, allowed and pm == nil
+    e.status_text = pending and STATUS_PENDING or (allowed and STATUS_READY or STATUS_UNAVAILABLE)
+  end
+end
+
+local function reset_waiting(m, refresh_all_flag)
+  m.backing.visible, m.backing.total_ticks = false, 0
+  set_countdown(m.backing, 0)
+  for i = 1, #MODE_ROWS do m.allowed[MODE_ROWS[i].id] = false end
+  if refresh_all_flag then
+    for i = 1, #SHOP_ROWS do refresh_shop_one(m, SHOP_ROWS[i].id) end
+    refresh_modes(m)
+  end
+end
+
+local function defer_req(m, req)
+  m.deferred[#m.deferred + 1] = req
+  if #m.deferred > MAX_TRACKED_REQUESTS then table.remove(m.deferred, 1) end
+end
+
+local function clear_pending(m, include_revive)
+  for i = 1, #SHOP_ROWS do
+    local id = SHOP_ROWS[i].id
+    if m.pending_purchases[id] ~= nil then
+      defer_req(m, m.pending_purchases[id])
+      m.pending_purchases[id] = nil
+    end
+  end
+  if include_revive then
+    m.waiting, m.remaining_tick = false, nil
+    if m.pending_revive ~= nil then
+      defer_req(m, m.pending_revive)
+      m.pending_revive = nil
+    end
+  end
+end
+
+---@param factory ClientPanelFactory
 ---@param options table?
 ---@return ClientRevivePanel
 function RevivePanel.new(factory, options)
-  if type(factory) ~= "table"
-    or type(factory.create_container) ~= "function"
-    or type(factory.create_label) ~= "function"
-    or type(factory.create_image) ~= "function"
-    or type(factory.create_button) ~= "function"
-  then
-    error("RevivePanel.new 需要注入提供 create_container/create_label/create_image/create_button 的 UI 工厂", 2)
+  local modes, mode_v, mode_list, allowed, shops, shop_v, shop_list = {}, {}, {}, {}, {}, {}, {}
+  for i, r in ipairs(MODE_ROWS) do
+    local e = {
+      id = r.id, label = r.label, price_text = r.price_text, effect_text = r.effect_text,
+      available = false, pending = false, enabled = false, status_text = STATUS_UNAVAILABLE,
+    }
+    modes[r.id], mode_v[r.id], allowed[r.id] = e, PanelBase.readonly(e), false
+    mode_list[i] = mode_v[r.id]
   end
-  local on_revive = nil
-  local on_purchase = nil
-  if type(options) == "table" then
-    on_revive = options.on_revive
-    on_purchase = options.on_purchase
+  for i, r in ipairs(SHOP_ROWS) do
+    local cfg = r.cfg
+    local e = {
+      id = r.id, label = r.label, effect_text = r.effect_text, level = 0, max_level = cfg.MAX_LEVELS,
+      level_text = pair_text("l", 0, cfg.MAX_LEVELS, "/"), price_gold_beans = cfg.PRICE_GOLD_BEANS,
+      price_text = pair_text("p", cfg.PRICE_GOLD_BEANS, GOLD_BEAN_UNIT, ""), at_max_level = false,
+      unavailable = false, pending = false, enabled = false, grayed = false, status_text = STATUS_UNAVAILABLE,
+    }
+    shops[r.id], shop_v[r.id] = e, PanelBase.readonly(e)
+    shop_list[i] = shop_v[r.id]
   end
-  return setmetatable({
-    _factory = PanelRuntime.factory(factory),
-    _model = ReviveModel.new(),
-    _mode_visible = Spoke.State.new(),
-    _width = Spoke.State.new(0),
-    _height = Spoke.State.new(0),
-    _retry_state = Spoke.State.new(0),
-    _projection = PanelRuntime.new_projection(),
-    _visibility_nodes = {},
-    _on_revive = on_revive,
-    _on_purchase = on_purchase,
-    _initialized = false,
-    _frame = Layout.new_frame(),
-    _mode_rows = {},
-    _shop_rows = {},
-  }, RevivePanel)
-end
-
-local function track_hidden(panel, node)
-  panel._visibility_nodes[#panel._visibility_nodes + 1] = node
-  return node
-end
-
-local function init_hidden(panel, node)
-  PanelRuntime.init_field(panel, node, "set_visible", false)
-  return track_hidden(panel, node)
-end
-
-local function init_label(panel, name, options, text)
-  return track_hidden(panel, PanelRuntime.label(panel, name, options, text))
-end
-
-local function init_button(panel, name, options, text)
-  local button = track_hidden(panel, PanelRuntime.button(panel, name, options, text))
-  if button.set_disabled ~= nil then
-    PanelRuntime.init_field(panel, button, "set_disabled", true)
-  end
-  return button
-end
-
-local function card_options(parent)
-  return {
-    parent = parent, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.CARD_CREAM,
-    opacity = Tokens.OPACITY.SOLID, stretch = Tokens.STRETCH.SUB_CARD, z_order = Tokens.Z.MODAL_CARD,
+  local backing = {
+    visible = false, session_revive_count = 0, remaining_ticks = 0, total_ticks = 0,
+    countdown_text = PanelBase.ticks_text(0, TICK_RATE, MAX_WAIT_TENTHS),
+    countdown_effect_text = COUNTDOWN_EFFECT_TEXT, feedback_text = EMPTY_TEXT,
+    modes = PanelBase.readonly(mode_list), modes_by_id = PanelBase.readonly(mode_v),
+    shop = PanelBase.readonly(shop_list), shop_by_id = PanelBase.readonly(shop_v),
   }
+  local o = type(options) == "table" and options or nil
+  return PanelBase.base(factory, "RevivePanel", REQUIRED_METHODS, {
+    _m = {
+      backing = backing, modes = modes, allowed = allowed, shops = shops,
+      pending_purchases = {}, deferred = {}, episode = 0, waiting = false, req_order = 0, fb_order = 0,
+      shop_ticks = {}, before_sum = {}, after_sum = {}, vis = {}, mode_rows = {}, shop_rows = {},
+      on_revive = o and o.on_revive or nil, on_purchase = o and o.on_purchase or nil,
+    },
+    _view = PanelBase.readonly(backing), _revision = Spoke.State.new(0), _mode_visible = Spoke.State.new(),
+  }, RevivePanel)
 end
 
 ---@return ClientRevivePanel
 function RevivePanel:Init()
-  if self._initialized or self._disposed then
-    return self
+  if not PanelBase.begin_init(self) then return self end
+  local m, C, F, Z = self._m, Tokens.COLOR, Tokens.FONT_SIZE, Tokens.Z
+  local vis = m.vis
+
+  local function lbl(name, parent, col, bold, sz, align, text, empty_init)
+    return PanelBase.create_label(self, name, parent, col, bold, sz, align,
+      Z.MODAL_LABEL, text, "slot", vis, empty_init and EMPTY_TEXT or nil)
   end
-  PanelRuntime.init(self)
-  local factory = self._factory
-  local root = init_hidden(self, require_node(factory:create_container("revive_root", {
-    z_order = Tokens.Z.MODAL_MASK,
-  }), "revive_root"))
-  self._root = root
 
-  local modal_mask = init_hidden(self, require_node(factory:create_image("revive_modal_mask", {
-    parent = root, image = Tokens.ASSET.MODAL_MASK, color = Tokens.COLOR.TINT_WHITE,
-    opacity = Tokens.OPACITY.MODAL_MASK, touch_enabled = true, swallow_touch = true, z_order = Tokens.Z.MODAL_MASK,
-  }), "revive_modal_mask"))
-  self._modal_mask = modal_mask
+  local function card(name, parent)
+    local opts = PanelBase.card_opts(parent, C.CARD_CREAM, Z.MODAL_CARD, Tokens.STRETCH.SUB_CARD, Tokens.OPACITY.SOLID)
+    return PanelBase.create_image(self, name, opts, "slot", vis)
+  end
 
-  local modal_bg = init_hidden(self, require_node(factory:create_image("revive_modal_bg", {
-    parent = root, image = Tokens.ASSET.MODAL_PANEL, color = Tokens.COLOR.TINT_WHITE, opacity = Tokens.OPACITY.SOLID,
-    stretch = Tokens.STRETCH.MODAL_PANEL, z_order = Tokens.Z.MODAL_PANEL,
-  }), "revive_modal_bg"))
-  self._modal_bg = modal_bg
-
-  local countdown_card = init_hidden(self, require_node(
-    factory:create_image("revive_countdown_card", card_options(modal_bg)), "revive_countdown_card"))
-  self._countdown_card = countdown_card
-  self._countdown_caption = init_label(self, "revive_countdown_caption", {
-    parent = countdown_card, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.TITLE,
-    align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  }, ReviveConfig.COUNTDOWN_CAPTION)
-  self._countdown_value = init_label(self, "revive_countdown_value", {
-    parent = countdown_card, text = EMPTY_TEXT, color = Tokens.COLOR.TEXT_GOLD, bold = true,
-    font_size = Tokens.FONT_SIZE.TITLE, align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  })
-  self._countdown_effect = init_label(self, "revive_countdown_effect", {
-    parent = countdown_card, color = Tokens.COLOR.TEXT_DARK, font_size = Tokens.FONT_SIZE.SUBTITLE,
-    align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  }, ReviveConfig.COUNTDOWN_EFFECT_TEXT)
-
-  for i = 1, #MODE_ROWS do
-    local row = MODE_ROWS[i]
-    local prefix = "revive_mode_" .. row.id
-    local card = init_hidden(self, require_node(factory:create_image(prefix .. "_card", card_options(modal_bg)), prefix .. "_card"))
-    local label = init_label(self, prefix .. "_label", {
-      parent = card, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.TITLE,
-      align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    }, row.label)
-    local price = init_label(self, prefix .. "_price", {
-      parent = card, color = Tokens.COLOR.TEXT_GOLD, font_size = Tokens.FONT_SIZE.SUBTITLE,
-      align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    }, row.price_text)
-    local effect = init_label(self, prefix .. "_effect", {
-      parent = card, color = Tokens.COLOR.TEXT_DARK, font_size = Tokens.FONT_SIZE.SUBTITLE,
-      align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    }, row.effect_text)
-    local status = init_label(self, prefix .. "_status", {
-      parent = card, text = EMPTY_TEXT, color = Tokens.COLOR.TEXT_SUB, font_size = Tokens.FONT_SIZE.SUBTITLE,
-      align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    })
-    local button = init_button(self, prefix .. "_button", {
-      parent = card, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.BTN_GOLD,
-      disable_color = Tokens.COLOR.BTN_DISABLED, text_color = Tokens.COLOR.BTN_GOLD_TEXT,
-      font_size = Tokens.FONT_SIZE.HEADING, stretch = Tokens.STRETCH.BUTTON,
-      z_order = Tokens.Z.MODAL_CONTENT, disabled = true,
-    }, row.label)
-    if button.on_click ~= nil then
-      local mode_id = row.id
-      button:on_click(function()
-        ---@type table?
-        local entry = self._model:view().modes_by_id[mode_id]
-        if not self._disposed and self._mode_visible:now() ~= false and entry ~= nil and entry.enabled and self._on_revive ~= nil then
-          self._on_revive(mode_id)
+  local function mk_btn(name, parent, color, tc, init_t, opt_t, map_key, id, cb_key)
+    local btn = PanelBase.create_button(self, name, {
+      parent = parent, image = Tokens.ASSET.ROUND_RECT, color = color, disable_color = C.BTN_DISABLED,
+      text_color = tc, text = opt_t, font_size = F.HEADING, stretch = Tokens.STRETCH.BUTTON,
+      z_order = Z.MODAL_CONTENT, disabled = true,
+    }, init_t, "slot", true, vis)
+    if btn.on_click ~= nil then
+      btn:on_click(function()
+        local e, cb = self._view[map_key][id], m[cb_key]
+        if not self._disposed and self._mode_visible:now() ~= false and e ~= nil and e.enabled and cb ~= nil then
+          cb(id)
         end
       end)
     end
-    self._mode_rows[i] = {
-      id = row.id, card = card, label = label, price = price,
-      effect = effect, status = status, button = button,
+    return btn
+  end
+  m.root = PanelBase.create_container(self, "revive_root", { z_order = Z.MODAL_MASK }, "slot", vis)
+  m.mask, m.bg = PanelBase.modal_shell(self, "revive", m.root, "slot", vis)
+  local bg = m.bg
+  m.cd_card = card("revive_countdown_card", bg)
+  m.cd_cap = lbl("revive_countdown_caption", m.cd_card, C.TEXT_DARK, true, F.TITLE, "left", "复活倒计时")
+  m.cd_val = lbl("revive_countdown_value", m.cd_card, C.TEXT_GOLD, true, F.TITLE, "left", nil, true)
+  m.cd_eff = lbl("revive_countdown_effect", m.cd_card, C.TEXT_DARK, false, F.SUBTITLE, "left", COUNTDOWN_EFFECT_TEXT)
+  for i, row in ipairs(MODE_ROWS) do
+    local id = row.id
+    local p = "revive_mode_" .. id
+    local mcard = card(p .. "_card", bg)
+    m.mode_rows[i] = {
+      card = mcard,
+      button = mk_btn(p .. "_button", mcard, C.BTN_GOLD, C.BTN_GOLD_TEXT, row.label, nil,
+        "modes_by_id", id, "on_revive"),
+      label = lbl(p .. "_label", mcard, C.TEXT_DARK, true, F.TITLE, "center", row.label),
+      price = lbl(p .. "_price", mcard, C.TEXT_GOLD, false, F.SUBTITLE, "center", row.price_text),
+      effect = lbl(p .. "_effect", mcard, C.TEXT_DARK, false, F.SUBTITLE, "center", row.effect_text),
+      status = lbl(p .. "_status", mcard, C.TEXT_SUB, false, F.SUBTITLE, "center", nil, true),
     }
   end
-
-  self._shop_title = init_label(self, "revive_shop_title", {
-    parent = modal_bg, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.TITLE,
-    align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  }, ReviveConfig.SHOP_TITLE)
-  self._shop_card = init_hidden(self, require_node(
-    factory:create_image("revive_shop_card", card_options(modal_bg)), "revive_shop_card"))
-
-  for i = 1, #SHOP_ROWS do
-    local row = SHOP_ROWS[i]
-    local prefix = "revive_shop_" .. row.id
-    local shop_card = self._shop_card
-    local name = init_label(self, prefix .. "_name", {
-      parent = shop_card, color = Tokens.COLOR.TEXT_DARK, bold = true, font_size = Tokens.FONT_SIZE.HEADING,
-      align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    }, row.label)
-    local price = init_label(self, prefix .. "_price", {
-      parent = shop_card, text = EMPTY_TEXT, color = Tokens.COLOR.TEXT_GOLD, font_size = Tokens.FONT_SIZE.HEADING,
-      align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    })
-    local level = init_label(self, prefix .. "_level", {
-      parent = shop_card, text = EMPTY_TEXT, color = Tokens.COLOR.TEXT_DARK, font_size = Tokens.FONT_SIZE.HEADING,
-      align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    })
-    local status = init_label(self, prefix .. "_status", {
-      parent = shop_card, color = Tokens.COLOR.TEXT_SUB, font_size = Tokens.FONT_SIZE.HEADING,
-      align_h = "left", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-    }, row.effect_text)
-    local button = init_button(self, prefix .. "_button", {
-      parent = shop_card, image = Tokens.ASSET.ROUND_RECT, color = Tokens.COLOR.BTN_BLUE,
-      disable_color = Tokens.COLOR.BTN_DISABLED, text_color = Tokens.COLOR.BTN_BLUE_TEXT,
-      text = ReviveConfig.STATUS_BUY, font_size = Tokens.FONT_SIZE.HEADING, stretch = Tokens.STRETCH.BUTTON,
-      z_order = Tokens.Z.MODAL_CONTENT, disabled = true,
-    })
-    if button.on_click ~= nil then
-      local product_id = row.id
-      button:on_click(function()
-        ---@type table?
-        local entry = self._model:view().shop_by_id[product_id]
-        if not self._disposed and self._mode_visible:now() ~= false and entry ~= nil and entry.enabled and self._on_purchase ~= nil then
-          self._on_purchase(product_id)
-        end
-      end)
-    end
-    self._shop_rows[i] = { id = row.id, name = name, price = price, level = level, status = status, button = button }
+  m.shop_title = lbl("revive_shop_title", bg, C.TEXT_DARK, true, F.TITLE, "left", "复活商城")
+  m.shop_card = card("revive_shop_card", bg)
+  for i, row in ipairs(SHOP_ROWS) do
+    local id = row.id
+    local p = "revive_shop_" .. id
+    m.shop_rows[i] = {
+      button = mk_btn(p .. "_button", m.shop_card, C.BTN_BLUE, C.BTN_BLUE_TEXT, nil, STATUS_BUY,
+        "shop_by_id", id, "on_purchase"),
+      name = lbl(p .. "_name", m.shop_card, C.TEXT_DARK, true, F.HEADING, "left", row.label),
+      price = lbl(p .. "_price", m.shop_card, C.TEXT_GOLD, false, F.HEADING, "left", nil, true),
+      level = lbl(p .. "_level", m.shop_card, C.TEXT_DARK, false, F.HEADING, "left", nil, true),
+      status = lbl(p .. "_status", m.shop_card, C.TEXT_SUB, false, F.HEADING, "left", row.effect_text),
+    }
   end
-
-  self._feedback_text = init_label(self, "revive_feedback_text", {
-    parent = modal_bg, text = EMPTY_TEXT, color = Tokens.COLOR.TEXT_DARK, font_size = Tokens.FONT_SIZE.HEADING,
-    align_h = "center", align_v = "center", z_order = Tokens.Z.MODAL_LABEL,
-  })
+  m.fb_text = lbl("revive_feedback_text", bg, C.TEXT_DARK, false, F.HEADING, "center", nil, true)
   self._initialized = true
   return self
 end
 
-local function assert_initialized(panel)
-  if not panel._initialized then error("RevivePanel 需先调用 Init", 3) end
+local function layout_nodes(self, sw, sh)
+  Layout.compute_into(sw, sh, self._frame)
+  local f, m = self._frame, self._m
+  local scale = f.scale
+  -- 全屏复活底板铺满视口，内部内容区落入 CoreGui 与安全区之内。
+  place(self, m.root, 0, 0, sw, sh, nil, sh)
+  place(self, m.mask, 0, 0, sw, sh)
+  place(self, m.bg, 0, 0, sw, sh)
+  -- 复活界面字号整体上调两档受控字阶（4px 栅格：24->32、20->28、16->24）。
+  local tf, bf = font(Tokens.FONT_SIZE.TITLE, scale), font(Tokens.FONT_SIZE.HEADING, scale)
+  local cf, cx, iw = font(Tokens.FONT_SIZE.SUBTITLE, scale), f.margin, max1(f.modal_avail_width)
+  local g_sm, g_md, g_lg = s4(8, scale, 8), s4(12, scale, 8), s4(16, scale, 8)
+  local cg, ig, fbh = s4(4, scale, 4), s4(8, scale, 4), s4(32, scale, bf + 4)
+  local h36, h28, h44 = s4(36, scale, tf + 4), s4(28, scale, cf + 4), math.max(36, round4(44 * scale), bf + 12)
+  local sch, cd_ch = g_md * 2 + #SHOP_ROWS * h44 + (#SHOP_ROWS - 1) * cg, g_md * 2 + h36 + cg + h28
+  local mch = math.max(round4(224 * scale), g_md * 2 + h36 + h28 * 3 + h44 + cg * 4)
+  local ch, top = h36 + g_sm + sch + g_lg + cd_ch + g_md + mch + g_sm + fbh, f.modal_top
+  if f.modal_avail_height > ch then
+    top = top + math.floor((f.modal_avail_height - ch) * 0.5)
+  elseif sh > ch then
+    top = math.floor((sh - ch) * 0.5)
+  end
+  -- 复活商城在上，复活区域（倒计时自动复活区 + 付费复活选项卡）在下。
+  local scy, cdy = top + h36 + g_sm, top + h36 + g_sm + sch + g_lg
+  local mode_y, srw = cdy + cd_ch + g_md, max1(iw - g_md * 2)
+  place(self, m.shop_title, cx, top, iw, h36, tf)
+  place(self, m.shop_card, cx, scy, iw, sch)
+  local sbw = math.min(math.floor(srw), math.max(64, math.floor(round4(220 * scale))))
+  local rem = math.max(4.0, srw - sbw - ig * 4)
+  local nw, pw, lw = math.floor(rem * 0.28), math.floor(rem * 0.22), math.floor(rem * 0.18)
+  local px, lx, sx = g_md + nw + ig, g_md + nw + pw + ig * 2, g_md + nw + pw + lw + ig * 3
+  for i = 1, #m.shop_rows do
+    local row, ry = m.shop_rows[i], g_md + (i - 1) * (h44 + cg)
+    place(self, row.name, g_md, ry, nw, h44, bf)
+    place(self, row.price, px, ry, pw, h44, bf)
+    place(self, row.level, lx, ry, lw, h44, bf)
+    place(self, row.status, sx, ry, rem - nw - pw - lw, h44, bf)
+    place(self, row.button, g_md + srw - sbw, ry, sbw, h44, bf)
+  end
+  place(self, m.cd_card, cx, cdy, iw, cd_ch)
+  local cinw = max1(math.floor(iw) - math.floor(g_md * 2))
+  local ccw = math.floor(math.min(round4(208 * scale), cinw))
+  local cvw = math.floor(math.min(round4(120 * scale), max1(cinw - ccw - ig)))
+  place(self, m.cd_cap, g_md, g_md, ccw, h36, tf)
+  place(self, m.cd_val, g_md + ccw + ig, g_md, cvw, h36, tf)
+  place(self, m.cd_eff, g_md, g_md + h36 + cg, cinw, h28, cf)
+
+  local mn = #m.mode_rows
+  local mw = max1(math.floor((iw - g_md * (mn - 1)) / mn))
+  local miw, py = max1(mw - g_md * 2), g_md + h36 + cg
+  local ey, sy, by = py + h28 + cg, py + (h28 + cg) * 2, py + (h28 + cg) * 3
+  for i = 1, mn do
+    local row = m.mode_rows[i]
+    place(self, row.card, cx + (i - 1) * (mw + g_md), mode_y, mw, mch)
+    place(self, row.label, g_md, g_md, miw, h36, tf)
+    place(self, row.price, g_md, py, miw, h28, cf)
+    place(self, row.effect, g_md, ey, miw, h28, cf)
+    place(self, row.status, g_md, sy, miw, h28, cf)
+    place(self, row.button, g_md, by, miw, h44, bf)
+  end
+  place(self, m.fb_text, cx, mode_y + mch + g_sm, iw, fbh, bf)
 end
 
-local project
+local function project(panel, width, height, visible)
+  local view, m = panel._view, panel._m
+  if width == nil then
+    width, height = panel._width:now(), panel._height:now()
+    visible = panel._mode_visible:now() ~= false and view.visible == true
+  end
+  PanelBase.apply_layout(panel, width, height, layout_nodes)
+  set_visible_list(panel, m.vis, visible)
+  expect(panel, m.cd_val, "set_text", view.countdown_text)
+  local fb = (not view.visible and view.feedback_text ~= STATUS_REVIVE_OK) and EMPTY_TEXT or view.feedback_text
+  expect(panel, m.fb_text, "set_text", fb)
+  for i, row in ipairs(m.mode_rows) do
+    local e = view.modes[i]
+    expect(panel, row.status, "set_text", e.status_text)
+    if row.button.set_disabled ~= nil then expect(panel, row.button, "set_disabled", not visible or not e.enabled) end
+  end
+  for i, row in ipairs(m.shop_rows) do
+    local e = view.shop[i]
+    expect(panel, row.price, "set_text", e.price_text)
+    expect(panel, row.level, "set_text", e.level_text)
+    expect(panel, row.button, "set_text", e.status_text)
+    if row.button.set_disabled ~= nil then expect(panel, row.button, "set_disabled", not visible or not e.enabled) end
+  end
+end
 
 ---@param source table?
 ---@return table
 function RevivePanel:Update(source)
-  assert_initialized(self)
-  if self._disposed then return self:view() end
-  local view = self._model:update(source)
-  PanelRuntime.sync(self, project)
-  return view
+  PanelBase.assert_init(self, "RevivePanel")
+  if self._disposed then return self._view end
+  local m = self._m
+  local b = m.backing
+  sync_summary(self, false)
+  local has_src = type(source) == "table"
+  local tick = has_src and (type(source.latest_tick) == "number" and source.latest_tick
+    or (type(source.tick) == "number" and source.tick or nil)) or nil
+  if tick ~= nil then m.last_tick = tick end
+  local lp, was_vis = has_src and source.local_player or nil, b.visible
+  local revive_prot = m.revive_tick ~= nil and (tick == nil or tick <= m.revive_tick)
+  if type(lp) ~= "table" then
+    if not revive_prot then
+      m.revive_tick, b.session_revive_count = nil, 0
+      if was_vis then b.feedback_text = EMPTY_TEXT end
+      reset_waiting(m, true)
+      sync_summary(self, true)
+    end
+    PanelBase.sync(self, project)
+    return self._view
+  end
+  if not revive_prot then
+    m.revive_tick = nil
+    local revive, rc = lp.revive, lp.session_revive_count
+    if type(revive) == "table" then
+      if not m.waiting or (rc ~= nil and m.session_rc ~= nil and rc ~= m.session_rc) then
+        clear_pending(m, true)
+        m.episode, m.waiting, b.feedback_text = m.episode + 1, true, EMPTY_TEXT
+      end
+      b.visible, b.total_ticks = true, revive.total_ticks or 0
+      if m.remaining_tick == nil or (tick ~= nil and tick > m.remaining_tick) then
+        m.remaining_tick = nil
+        set_countdown(b, revive.remaining_ticks or 0)
+      end
+      local modes = type(revive.available_modes) == "table" and revive.available_modes or nil
+      for i = 1, #MODE_ROWS do
+        local id, found = MODE_ROWS[i].id, false
+        if modes ~= nil then
+          for k = 1, #modes do
+            if modes[k] == id then
+              found = true
+              break
+            end
+          end
+        end
+        m.allowed[id] = found
+      end
+    else
+      clear_pending(m, true)
+      reset_waiting(m, false)
+    end
+    m.session_rc, b.session_revive_count = rc, rc or 0
+  end
+
+  local shop, upgrades = lp.shop, lp.upgrades
+  for i = 1, #SHOP_ROWS do
+    local row = SHOP_ROWS[i]
+    local id, cfg = row.id, row.cfg
+    local e, st = m.shops[id], m.shop_ticks[id]
+    if st == nil or (tick ~= nil and tick > st) then
+      m.shop_ticks[id] = nil
+      local item = type(shop) == "table" and shop[id] or nil
+      local has = type(item) == "table"
+      local lv = has and (item.level or 0) or (type(upgrades) == "table" and (upgrades[id] or 0) or 0)
+      local mlv = has and (item.max_level or cfg.MAX_LEVELS) or cfg.MAX_LEVELS
+      local price = has and (item.price_gold_beans or cfg.PRICE_GOLD_BEANS) or cfg.PRICE_GOLD_BEANS
+      e.level, e.max_level, e.price_gold_beans = lv, mlv, price
+      e.level_text, e.price_text = pair_text("l", lv, mlv, "/"), pair_text("p", price, GOLD_BEAN_UNIT, "")
+      e.at_max_level, e.unavailable = (has and item.at_max_level == true) or lv >= mlv, has and item.unavailable == true
+    end
+    refresh_shop_one(m, id)
+  end
+  refresh_modes(m)
+  if was_vis and not b.visible then b.feedback_text = EMPTY_TEXT end
+  sync_summary(self, true)
+  PanelBase.sync(self, project)
+  return self._view
 end
 
-local function apply(panel, reduce, first, second)
-  assert_initialized(panel)
-  if panel._disposed then return false end
-  local accepted = reduce(panel._model, first, second)
-  if accepted then PanelRuntime.sync(panel, project) end
-  return accepted
+local function commit(panel)
+  PanelBase.bump(panel._revision)
+  PanelBase.sync(panel, project)
+  return true
 end
 
-function RevivePanel:begin_purchase(product, request_id)
-  return apply(self, ReviveModel.begin_purchase, product, request_id)
+local function begin_action(panel, is_revive, key, rid)
+  PanelBase.assert_init(panel, "RevivePanel")
+  local m = panel._m
+  local ok = not panel._disposed and m.backing.visible and type(rid) == "string" and #rid > 0
+  if not ok or (is_revive and m.pending_revive ~= nil) then return false end
+  local e = (is_revive and m.modes or m.shops)[key]
+  if e == nil or (is_revive and not e.available) or (not is_revive and not e.enabled) then return false end
+  m.req_order = m.req_order + 1
+  local req = { id = rid, key = key, is_revive = is_revive, episode = m.episode, order = m.req_order }
+  if is_revive then
+    m.pending_revive = req
+    refresh_modes(m)
+  else
+    m.pending_purchases[key] = req
+    refresh_shop_one(m, key)
+  end
+  return commit(panel)
 end
 
-function RevivePanel:begin_revive(mode, request_id)
-  return apply(self, ReviveModel.begin_revive, mode, request_id)
+---@param product string
+---@param request_id string
+---@return boolean
+function RevivePanel:begin_purchase(product, request_id) return begin_action(self, false, product, request_id) end
+
+---@param mode string
+---@param request_id string
+---@return boolean
+function RevivePanel:begin_revive(mode, request_id) return begin_action(self, true, mode, request_id) end
+
+local function set_fb(m, req, text)
+  if req.order >= m.fb_order then m.fb_order, m.backing.feedback_text = req.order, text end
 end
 
-function RevivePanel:apply_purchase_result(receipt)
-  return apply(self, ReviveModel.apply_purchase_result, receipt)
+local function take_receipt(panel, receipt, is_revive, key_field)
+  PanelBase.assert_init(panel, "RevivePanel")
+  if panel._disposed or type(receipt) ~= "table" then return nil, nil end
+  local key, rid = receipt[key_field], receipt.request_id
+  if key == nil or type(rid) ~= "string" or #rid == 0 then return nil, nil end
+  local m, timeout = panel._m, receipt.ok == false and receipt.reason == PURCHASE_TIMEOUT
+  if (is_revive and m.modes or m.shops)[key] == nil then return nil, nil end
+  local req = m.pending_purchases[key]
+  if is_revive then req = m.pending_revive end
+  if req ~= nil and req.key == key and req.id == rid then
+    if is_revive then
+      m.pending_revive = nil
+      refresh_modes(m)
+    else
+      m.pending_purchases[key] = nil
+    end
+    if timeout then
+      req.timed_out = true
+      defer_req(m, req)
+    end
+    return req, key
+  end
+  for idx = #m.deferred, 1, -1 do
+    local item = m.deferred[idx]
+    if item.is_revive == is_revive and item.key == key and item.id == rid then
+      if timeout then
+        if item.timed_out then return nil, nil end
+        item.timed_out = true
+      else
+        table.remove(m.deferred, idx)
+      end
+      return item, key
+    end
+  end
+  return nil, nil
 end
 
-function RevivePanel:apply_revive_result(receipt)
-  return apply(self, ReviveModel.apply_revive_result, receipt)
+local function apply_result(panel, receipt, is_revive)
+  local req, key = take_receipt(panel, receipt, is_revive, is_revive and "mode" or "product")
+  if req == nil or receipt == nil then return false end
+  local m = panel._m
+  local b, cur_ep, tick = m.backing, m.waiting and req.episode == m.episode, m.last_tick or -1
+  if is_revive and not cur_ep then return commit(panel) end
+  if receipt.ok ~= true then
+    if cur_ep then
+      set_fb(m, req, (is_revive and REVIVE_FAIL_TEXT or PURCHASE_FAIL_TEXT)[receipt.reason]
+        or (is_revive and STATUS_REVIVE_FAILED or STATUS_PURCHASE_FAILED))
+    end
+    if is_revive then
+      refresh_modes(m)
+    else
+      refresh_shop_one(m, key)
+    end
+  elseif is_revive then
+    m.revive_tick, m.waiting, m.remaining_tick = tick, false, nil
+    set_fb(m, req, STATUS_REVIVE_OK)
+    clear_pending(m, false)
+    reset_waiting(m, true)
+  else
+    local e = m.shops[key]
+    if e ~= nil and receipt.level ~= nil and receipt.level > e.level then
+      local lv, mlv = receipt.level, receipt.max_level ~= nil and receipt.max_level or e.max_level
+      e.level, e.max_level, e.level_text, e.at_max_level, m.shop_ticks[key] = lv, mlv, pair_text("l", lv, mlv, "/"),
+        lv >= mlv, tick
+    end
+    if cur_ep and b.visible and key == TIME_CARD and receipt.revive_remaining_ticks ~= nil
+      and receipt.revive_remaining_ticks < b.remaining_ticks then
+      set_countdown(b, receipt.revive_remaining_ticks)
+      m.remaining_tick = tick
+      refresh_modes(m)
+    end
+    if cur_ep then set_fb(m, req, STATUS_PURCHASE_OK) end
+    refresh_shop_one(m, key)
+  end
+  return commit(panel)
 end
 
+---@param receipt table?
+---@return boolean
+function RevivePanel:apply_purchase_result(receipt) return apply_result(self, receipt, false) end
+
+---@param receipt table?
+---@return boolean
+function RevivePanel:apply_revive_result(receipt) return apply_result(self, receipt, true) end
+
+---@param message table?
+---@return boolean
 function RevivePanel:apply_receipt(message)
-  return apply(self, ReviveModel.apply_receipt, message)
+  PanelBase.assert_init(self, "RevivePanel")
+  if self._disposed or type(message) ~= "table" then return false end
+  if message.type == MSG_TYPES.PURCHASE_RESULT then return apply_result(self, message, false) end
+  if message.type == MSG_TYPES.REVIVE_RESULT then return apply_result(self, message, true) end
+  return false
 end
 
 ---@param sw number
 ---@param sh number
 ---@return boolean
-function RevivePanel:Relayout(sw, sh)
-  return PanelRuntime.relayout(self, sw, sh, nil, "RevivePanel 需先调用 Init", false)
-end
+function RevivePanel:Relayout(sw, sh) return PanelBase.relayout(self, sw, sh, nil, "RevivePanel", false) end
 
-local function layout_nodes(self, sw, sh)
-  Layout.compute_into(sw, sh, self._frame)
-  local frame = self._frame
-  local scale = frame.scale
-
-  -- 全屏复活底板铺满视口，内部内容区落入 CoreGui 与安全区之内。
-  place(self, self._root, 0, 0, sw, sh, nil, sh)
-  place(self, self._modal_mask, 0, 0, sw, sh)
-  place(self, self._modal_bg, 0, 0, sw, sh)
-
-  -- 复活界面字号整体上调两档受控字阶（4px 栅格：24->32、20->28、16->24）。
-  local title_font = scaled_font(Tokens.FONT_SIZE.TITLE, scale, MIN_FONT_SIZE)
-  local body_font = scaled_font(Tokens.FONT_SIZE.HEADING, scale, MIN_FONT_SIZE)
-  local button_font = body_font
-  local caption_font = scaled_font(Tokens.FONT_SIZE.SUBTITLE, scale, MIN_FONT_SIZE)
-
-  local content_x = frame.margin
-  local inner_w = math.max(1, frame.modal_avail_width)
-  local gap_sm = math.max(8, round4(GAP_SM * scale))
-  local gap_md = math.max(8, round4(GAP_MD * scale))
-  local gap_lg = math.max(8, round4(GAP_LG * scale))
-  local card_pad = math.max(8, round4(CARD_PAD * scale))
-  local card_gap = math.max(4, round4(CARD_GAP * scale))
-  local inline_gap = math.max(4, round4(INLINE_GAP * scale))
-
-  local shop_title_h = math.max(round4(SHOP_TITLE_HEIGHT * scale), title_font + 4)
-  local shop_row_h = math.max(MIN_BUTTON_HEIGHT, round4(SHOP_ROW_HEIGHT * scale), body_font + 12)
-  local row_gap = card_gap
-  local shop_card_h = card_pad * 2 + #SHOP_ROWS * shop_row_h + (#SHOP_ROWS - 1) * row_gap
-
-  local countdown_header_h = math.max(round4(HEADER_HEIGHT * scale), title_font + 4)
-  local countdown_effect_h = math.max(round4(COUNTDOWN_EFFECT_HEIGHT * scale), caption_font + 4)
-  local countdown_card_h = card_pad * 2 + countdown_header_h + card_gap + countdown_effect_h
-
-  local mode_title_h = math.max(round4(MODE_TITLE_HEIGHT * scale), title_font + 4)
-  local mode_price_h = math.max(round4(MODE_PRICE_HEIGHT * scale), caption_font + 4)
-  local mode_effect_h = math.max(round4(MODE_EFFECT_HEIGHT * scale), caption_font + 4)
-  local mode_status_h = mode_price_h
-  local button_h = math.max(MIN_BUTTON_HEIGHT, round4(BUTTON_HEIGHT * scale), button_font + 12)
-  local mode_card_h = math.max(
-    round4(MODE_CARD_HEIGHT * scale),
-    card_pad * 2 + mode_title_h + mode_price_h + mode_effect_h + mode_status_h + button_h + card_gap * 4
-  )
-  local feedback_h = math.max(round4(FEEDBACK_HEIGHT * scale), body_font + 4)
-  local content_h = shop_title_h + gap_sm + shop_card_h + gap_lg + countdown_card_h
-    + gap_md + mode_card_h + gap_sm + feedback_h
-  local avail_h = frame.modal_avail_height
-  local content_top = frame.modal_top
-  if avail_h > content_h then
-    content_top = content_top + math.floor((avail_h - content_h) * 0.5)
-  elseif sh > content_h then
-    content_top = math.floor((sh - content_h) * 0.5)
-  end
-
-  -- 复活商城在上，复活区域（倒计时自动复活区 + 付费复活选项卡）在下。
-  local shop_title_y = content_top
-  local shop_card_y = shop_title_y + shop_title_h + gap_sm
-  local countdown_y = shop_card_y + shop_card_h + gap_lg
-  local mode_y = countdown_y + countdown_card_h + gap_md
-  local feedback_y = mode_y + mode_card_h + gap_sm
-
-  place(self, self._shop_title, content_x, shop_title_y, inner_w, shop_title_h, title_font)
-  place(self, self._shop_card, content_x, shop_card_y, inner_w, shop_card_h)
-  local shop_row_w = math.max(1, inner_w - card_pad * 2)
-  local shop_button_w = math.min(math.floor(shop_row_w), math.max(64, math.floor(round4(SHOP_BUTTON_WIDTH * scale))))
-  local col_gap = math.max(4, round4(GAP_SM * scale))
-  local columns_rem = math.max(4, shop_row_w - shop_button_w - col_gap * 4)
-  local name_w = math.floor(columns_rem * 0.28)
-  local price_w = math.floor(columns_rem * 0.22)
-  local level_w = math.floor(columns_rem * 0.18)
-  local status_w = columns_rem - name_w - price_w - level_w
-  local name_x = card_pad
-  local price_x = name_x + name_w + col_gap
-  local level_x = price_x + price_w + col_gap
-  local status_x = level_x + level_w + col_gap
-  local shop_button_x = card_pad + shop_row_w - shop_button_w
-  local shop_rows = self._shop_rows
-  for i = 1, #shop_rows do
-    local row = shop_rows[i]
-    local row_y = card_pad + (i - 1) * (shop_row_h + row_gap)
-    place(self, row.name, name_x, row_y, name_w, shop_row_h, body_font)
-    place(self, row.price, price_x, row_y, price_w, shop_row_h, body_font)
-    place(self, row.level, level_x, row_y, level_w, shop_row_h, body_font)
-    place(self, row.status, status_x, row_y, status_w, shop_row_h, body_font)
-    place(self, row.button, shop_button_x, row_y, shop_button_w, shop_row_h, button_font)
-  end
-
-  place(self, self._countdown_card, content_x, countdown_y, inner_w, countdown_card_h)
-  local countdown_inner_w = math.max(1, math.floor(inner_w) - math.floor(card_pad * 2))
-  local countdown_caption_w = math.floor(math.min(round4(COUNTDOWN_CAPTION_WIDTH * scale), countdown_inner_w))
-  local countdown_value_w = math.floor(math.min(
-    round4(COUNTDOWN_VALUE_WIDTH * scale),
-    math.max(1, countdown_inner_w - countdown_caption_w - inline_gap)
-  ))
-  local countdown_value_x = card_pad + countdown_caption_w + inline_gap
-  local countdown_effect_y = card_pad + countdown_header_h + card_gap
-  place(self, self._countdown_caption, card_pad, card_pad, countdown_caption_w, countdown_header_h, title_font)
-  place(self, self._countdown_value, countdown_value_x, card_pad, countdown_value_w, countdown_header_h, title_font)
-  place(self, self._countdown_effect, card_pad, countdown_effect_y, countdown_inner_w, countdown_effect_h, caption_font)
-
-  local mode_rows = self._mode_rows
-  local mode_count = #mode_rows
-  local mode_gap = gap_md
-  local mode_card_w = math.max(1, math.floor((inner_w - mode_gap * (mode_count - 1)) / mode_count))
-  local mode_inner_w = math.max(1, mode_card_w - card_pad * 2)
-  local mode_card_x = content_x
-  for i = 1, mode_count do
-    local row = mode_rows[i]
-    place(self, row.card, mode_card_x, mode_y, mode_card_w, mode_card_h)
-    place(self, row.label, card_pad, card_pad, mode_inner_w, mode_title_h, title_font)
-    local price_y = card_pad + mode_title_h + card_gap
-    place(self, row.price, card_pad, price_y, mode_inner_w, mode_price_h, caption_font)
-    local effect_y = price_y + mode_price_h + card_gap
-    place(self, row.effect, card_pad, effect_y, mode_inner_w, mode_effect_h, caption_font)
-    local status_y = effect_y + mode_effect_h + card_gap
-    place(self, row.status, card_pad, status_y, mode_inner_w, mode_status_h, caption_font)
-    local button_y = status_y + mode_status_h + card_gap
-    place(self, row.button, card_pad, button_y, mode_inner_w, button_h, button_font)
-    mode_card_x = mode_card_x + mode_card_w + mode_gap
-  end
-
-  place(self, self._feedback_text, content_x, feedback_y, inner_w, feedback_h, body_font)
-end
-
----@return table
-function RevivePanel:view()
-  return self._model:view()
-end
-
+---@param visible boolean?
 function RevivePanel:set_visible(visible)
   if self._disposed then return end
   self._mode_visible:set(visible)
-  if self._initialized then PanelRuntime.sync(self, project) end
+  if self._initialized then PanelBase.sync(self, project) end
 end
-
-local function button_disabled(panel, button, disabled)
-  if button.set_disabled ~= nil then
-    expect(panel, button, "set_disabled", disabled)
-  end
-end
-
-local function project_layout(panel, width, height)
-  PanelRuntime.apply_layout(panel, width, height, layout_nodes)
-end
-
-local function project_content(panel, visible, view)
-  for _, node in ipairs(panel._visibility_nodes) do
-    expect(panel, node, "set_visible", visible)
-  end
-  expect(panel, panel._countdown_value, "set_text", view.countdown_text)
-  local feedback = view.feedback_text
-  if not view.visible and feedback ~= ReviveConfig.STATUS_REVIVE_OK then feedback = EMPTY_TEXT end
-  expect(panel, panel._feedback_text, "set_text", feedback)
-  for index, row in ipairs(panel._mode_rows) do
-    local entry = view.modes[index]
-    expect(panel, row.status, "set_text", entry.status_text)
-    button_disabled(panel, row.button, not visible or not entry.enabled)
-  end
-  for index, row in ipairs(panel._shop_rows) do
-    local entry = view.shop[index]
-    expect(panel, row.price, "set_text", entry.price_text)
-    expect(panel, row.level, "set_text", entry.level_text)
-    expect(panel, row.button, "set_text", entry.status_text)
-    button_disabled(panel, row.button, not visible or not entry.enabled)
-  end
-end
-
-project = function(panel)
-  local view = panel._model:view()
-  project_layout(panel, panel._width:now(), panel._height:now())
-  project_content(panel, panel._mode_visible:now() ~= false and view.visible == true, view)
-end
-
-RevivePanel.dispose = PanelRuntime.dispose
-RevivePanel._projection_clean = PanelRuntime.clean
-RevivePanel._projection_hidden = PanelRuntime.hidden
-RevivePanel._request_projection_retry = PanelRuntime.request_retry
 
 ---@param builder ClientPanelScope
 function RevivePanel:attach_spoke(builder)
-  if not self._initialized or self._spoke_attached or self._disposed then
-    error("复活面板必须已初始化、未挂接且未释放", 2)
-  end
-  local model = self._model
-  PanelRuntime.effect(self, builder, function(panel, effect)
-    effect:d(model._revision)
-    project_layout(panel, effect:d(panel._width), effect:d(panel._height))
-    local view = model:view()
-    project_content(panel, effect:d(panel._mode_visible) ~= false and view.visible == true, view)
+  PanelBase.assert_init(self, "RevivePanel", "复活面板")
+  PanelBase.effect(self, builder, function(panel, effect)
+    effect:d(panel._revision)
+    project(panel, effect:d(panel._width), effect:d(panel._height),
+      effect:d(panel._mode_visible) ~= false and panel._view.visible == true)
   end)
 end
 

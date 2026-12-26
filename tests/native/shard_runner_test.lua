@@ -3,7 +3,7 @@ local fs = require("tests.support.fs_fixture")
 local interpreter = require("tests.support.interpreter")
 local seam = require("tools.seam")
 local test = require("tools.test")
-local test_weights = require("tools.test_weights")
+local test_weights = test.WEIGHTS
 
 local REPO = fs.repo_root()
 -- 进程级唯一沙箱标签：避免嵌套测试进程或并行分片同时运行时互相清理沙箱目录。
@@ -24,6 +24,7 @@ local function ensure_async_probes()
     .. "local fs = require('tests.support.fs_fixture')\n"
     .. "local interpreter = require('tests.support.interpreter')\n"
     .. "local seam = require('tools.seam')\n"
+    .. "local child_meter = require('tests.support.measure_child')\n"
     .. "local REPO = " .. string.format("%q", REPO) .. "\n"
 
   -- 1. multi_lane 子驱动
@@ -135,7 +136,7 @@ fs.write_file(]] .. string.format("%q", ml_out) .. [[, json.encode(res))
     "seam.sleep(550)",
   }, "\n") .. "\n")
   fs.write_file(sl_driver, wrap_header .. [[
-local m = assert(seam.measure_child({
+local m = assert(child_meter.measure_child({
   argv = { interpreter.path(), ]] .. string.format("%q", sl_probe) .. [[ },
   sample_ms = 350,
   ready_file = ]] .. string.format("%q", sl_ready) .. [[,
@@ -163,19 +164,31 @@ fs.write_file(]] .. string.format("%q", sl_out) .. [[, json.encode(m))
     "package.loaded[\"system\"] = nil",
     "assert(not pcall(require, \"system\"))",
     "local seam = require(\"tools.seam\")",
+    "local ps_spawns = 0",
+    "local raw_spawn = seam.spawn",
+    "seam.spawn = function(spec)",
+    "  local exe = tostring(spec and spec.argv and spec.argv[1] or \"\"):lower()",
+    "  if exe:find(\"powershell\", 1, true) or exe:find(\"pwsh\", 1, true) then ps_spawns = ps_spawns + 1 end",
+    "  return raw_spawn(spec)",
+    "end",
     "local t1 = obs_time()",
+    "local fast_ps_before = ps_spawns",
     "seam.wait_any_bg({ { done = " .. string.format("%q", wf_done) .. " } }, 3000)",
+    "local fast_ps = ps_spawns - fast_ps_before",
     "local fast_s = obs_time() - t1",
     "local t2 = obs_time()",
+    "local slow_ps_before = ps_spawns",
     "seam.wait_any_bg({ { done = " .. string.format("%q", wf_missing) .. " } }, 150)",
+    "local slow_ps = ps_spawns - slow_ps_before",
     "local slow_s = obs_time() - t2",
-    "print(string.format(\"%.3f,%.3f\", fast_s, slow_s))",
+    "print(string.format(\"%.3f,%.3f,%d,%d\", fast_s, slow_s, fast_ps, slow_ps))",
   }, "\n") .. "\n")
   fs.write_file(wf_driver, wrap_header .. [[
 local code, out = seam.capture({ argv = { interpreter.path(), ]] .. string.format("%q", wf_probe) .. [[ }, cwd = REPO, tmp_dir = ]] .. string.format("%q", wf_dir) .. [[ })
-local fast_s, slow_s = out:match("([%d%.]+),([%d%.]+)")
+local fast_s, slow_s, fast_ps, slow_ps = out:match("([%d%.]+),([%d%.]+),(%d+),(%d+)")
 fs.write_file(]] .. string.format("%q", wf_out) .. [[, json.encode({
   code = code, out = out, fast_s = tonumber(fast_s), slow_s = tonumber(slow_s),
+  fast_ps = tonumber(fast_ps), slow_ps = tonumber(slow_ps),
 }))
 ]])
 
@@ -249,7 +262,7 @@ return {
     "os.exit(0)",
   }, "\n") .. "\n")
   fs.write_file(to_driver, wrap_header .. [[
-local m = assert(seam.measure_child({
+local m = assert(child_meter.measure_child({
   argv = { interpreter.path(), ]] .. string.format("%q", to_entry) .. [[ },
   sample_ms = 600,
   ready_file = ]] .. string.format("%q", to_ready) .. [[,
@@ -263,13 +276,24 @@ local log_dir = out:match("日志目录 ([^%s\r\n]+)")
 local log_dir_exists = (log_dir ~= nil) and seam.is_dir(log_dir) or false
 local out_log_exists = (log_dir ~= nil) and seam.exists(log_dir .. "/out.log") or false
 local pid = log_dir and tonumber((seam.read_file(log_dir .. "/pid.txt") or ""):match("%d+")) or nil
+local is_posix = package.config:sub(1, 1) == "/"
 local alive_code, alive_has_pid, alive_out = nil, nil, ""
 if pid and pid > 0 then
   for attempt = 1, 7 do
-    alive_code, alive_out = seam.capture({
-      argv = { "tasklist", "/FI", "PID eq " .. tostring(pid), "/NH" },
-      cwd = REPO, tmp_dir = ]] .. string.format("%q", to_dir) .. [[,
-    })
+    if is_posix then
+      alive_code, alive_out = seam.capture({
+        argv = {
+          "sh", "-c",
+          "st=$(ps -p " .. tostring(pid) .. " -o stat= 2>/dev/null); case \"$st\" in ''|Z*) ;; *) echo " .. tostring(pid) .. " ;; esac",
+        },
+        cwd = REPO, tmp_dir = ]] .. string.format("%q", to_dir) .. [[,
+      })
+    else
+      alive_code, alive_out = seam.capture({
+        argv = { "tasklist", "/FI", "PID eq " .. tostring(pid), "/NH" },
+        cwd = REPO, tmp_dir = ]] .. string.format("%q", to_dir) .. [[,
+      })
+    end
     alive_has_pid = (alive_out or ""):find(tostring(pid), 1, true) ~= nil
     if alive_code ~= 0 or not alive_has_pid or attempt == 7 then break end
     seam.sleep(50)
@@ -452,10 +476,10 @@ describe("tools.test 历史耗时权重基线与本地分桶", function()
   it("基线模块加载结果损坏时静默回退字节数估算且不报错", function()
     local f = "tests/baseline_corrupt_probe_test.lua"
     fs.write_file(SANDBOX .. "/" .. f, string.rep("z", 500))
-    local saved = package.loaded["tools.test_weights"]
-    package.loaded["tools.test_weights"] = "损坏的基线"
+    local saved = test.WEIGHTS
+    test.WEIGHTS = "损坏的基线"
     local ok, res = pcall(test.shard_files, SANDBOX, { f }, 1, nil)
-    package.loaded["tools.test_weights"] = saved
+    test.WEIGHTS = saved
     assert.is_true(ok)
     assert.are.equal(5, res[1].weight)
   end)
@@ -735,6 +759,32 @@ describe("分片轮询非忙等睡眠与超时清理", function()
     assert.are.equal(0, wf.code, wf.out)
     assert.is_true(type(wf.fast_s) == "number" and wf.fast_s < 0.5, "回退下已有标记应立即返回: " .. wf.out)
     assert.is_true(type(wf.slow_s) == "number" and wf.slow_s >= 0.1 and wf.slow_s < 6.0, "回退下应按墙钟等待: " .. wf.out)
+    assert.are.equal(0, wf.fast_ps, "已有完成标记不得派生 PowerShell: " .. wf.out)
+    assert.is_true(type(wf.slow_ps) == "number" and wf.slow_ps <= 1,
+      "无 luasystem 回退不得每 50ms 重复派生 PowerShell: " .. wf.out)
+  end)
+
+  it("无 luasystem 的 wait_any_bg 按实际墙钟截止，不累计请求睡眠时长", function()
+    local missing = SANDBOX .. "/never-done-deadline.txt"
+    local body = [[
+package.preload["system"] = function() error("no luasystem") end
+package.loaded["system"] = nil
+local seam = require("tools.seam")
+local now = 1000
+local sleeps = {}
+seam.find_on_path = function() return {} end
+seam.wall_time = function() return now end
+seam.sleep = function(ms)
+  sleeps[#sleeps + 1] = ms
+  now = now + 0.4
+end
+seam.wait_any_bg({ { done = ]] .. string.format("%q", missing) .. [[ } }, 150)
+io.stdout:write(json.encode({ sleeps = #sleeps, first_ms = sleeps[1], elapsed_s = now - 1000 }))
+]]
+    local res = run_driver_json(SANDBOX, "wait_deadline", body)
+    assert.are.equal(1, res.sleeps)
+    assert.are.equal(50, res.first_ms)
+    assert.is_true(math.abs(res.elapsed_s - 0.4) < 1e-6, tostring(res.elapsed_s))
   end)
 
   it("run_shards 超时覆盖含最后分片在内的全部桶、终止子进程树、保留日志目录且父进程不忙等", function()

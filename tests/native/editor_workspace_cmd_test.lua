@@ -145,6 +145,31 @@ describe("editor status / open 多实例定向", function()
     assert.are.same({ "C:/tools/editor-cli.exe", "--json", "status" }, argvs[1])
   end)
 
+  it("目标实例未进图时 open 的 start 与复查 status 都定向同一实例", function()
+    local argvs, calls = {}, 0
+    local not_open = '{"ok":true,"running":true,"ready":false,"role":"editor"}'
+    with_seam({
+      editor_cli = function() return "C:/tools/editor-cli.exe" end,
+      capture = function(spec)
+        calls = calls + 1
+        argvs[#argvs + 1] = spec.argv
+        if calls == 1 then return 0, not_open end
+        if calls == 2 then return 0, '{"ok":true,"map_id":"m1"}' end
+        return 0, READY
+      end,
+    }, function()
+      assert.are.equal(0, editor.main({ "open", "--map", "m1", "--editor-instance", "19859" }, {}))
+    end)
+    assert.are.equal(3, #argvs)
+    assert.are.same({
+      "C:/tools/editor-cli.exe", "--json", "--editor-instance", "19859",
+      "start", "--map", "m1", "--wait-timeout", "120", "--keep-on-timeout",
+    }, argvs[2])
+    assert.are.same({
+      "C:/tools/editor-cli.exe", "--json", "--editor-instance", "19859", "status",
+    }, argvs[3])
+  end)
+
   it("--editor-instance 缺值时返回用法错误且不调用 CLI", function()
     local calls = 0
     with_seam({

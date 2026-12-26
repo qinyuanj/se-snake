@@ -1,247 +1,126 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local ClientApp = require("client.gate.api")
+local ArenaHelpers = require("tests.support.arena_test_helpers")
 
 local TICK_S = 1 / Kernel.Config.TICK_RATE
+local MT, ERR, VERDICT = Protocol.MESSAGE_TYPES, Protocol.ERRORS, Protocol.VERDICTS
+local REQ_PATTERN, fields, near = "^[A-Za-z0-9_%.:@%-]+$", ArenaHelpers.assert_fields, ArenaHelpers.near
 
-local function new_capturing_input()
-  local sent = {}
-  local current_tick = 0
+local function new_input()
+  local sent, tick = {}, 0
   local input = assert(ClientApp.Input, "client.gate.api 应公开 Input 模块").new({
-    send = function(message)
-      sent[#sent + 1] = { message = message, tick = current_tick }
+    send = function(msg)
+      sent[#sent + 1] = { message = msg, tick = tick }
       return true
     end,
   })
-  local function advance(delta_seconds)
-    local first_appended = #sent + 1
-    current_tick = input:advance(delta_seconds)
-    for i = first_appended, #sent do
-      sent[i].tick = current_tick
-    end
+  return input, sent, function(dt)
+    local start = #sent + 1
+    tick = input:advance(dt)
+    for i = start, #sent do sent[i].tick = tick end
   end
-  return input, sent, advance
 end
 
-local function assert_legal_commands(sent)
-  local gate = Protocol.CommandGate.new()
-  local last_seq = 0
-  for i = 1, #sent do
-    local entry = sent[i]
-    local message = entry.message
-    assert.is_true(message.seq > last_seq, "指令序号必须单调递增")
-    last_seq = message.seq
-    local wire, encode_error = Protocol.encode(message)
-    assert.is_nil(encode_error, tostring(encode_error))
-    local decoded = assert(Protocol.decode(wire))
-    assert.are.equal(message.type, decoded.type)
-    assert.are.equal(message.seq, decoded.seq)
-    assert.are.equal(Protocol.VERDICTS.ACCEPT, gate:check("local_client", message, entry.tick))
+local function assert_legal(sent)
+  local gate, last_seq = Protocol.CommandGate.new(), 0
+  for _, entry in ipairs(sent) do
+    local msg = entry.message
+    assert.is_true(msg.seq > last_seq, "指令序号必须单调递增")
+    last_seq = msg.seq
+    local wire, err = Protocol.encode(msg)
+    assert.is_nil(err, tostring(err))
+    fields(assert(Protocol.decode(wire)), { type = msg.type, seq = msg.seq })
+    assert.are.equal(VERDICT.ACCEPT, gate:check("local_client", msg, entry.tick))
   end
+end
+
+local function check_cmd(ok, err, msg, exp_ok, exp_info, seen)
+  assert.are.equal(exp_ok, ok)
+  if not exp_ok then
+    assert.are.equal(exp_info, err)
+    return
+  end
+  local id = msg.request_id
+  assert.is_true(err == nil and type(id) == "string" and #id <= Protocol.LIMITS.MAX_REQUEST_ID_BYTES
+    and id:match(REQ_PATTERN) ~= nil and seen[id] == nil)
+  seen[id] = true
+  if exp_info ~= nil then fields(msg, exp_info) end
+end
+
+local function run_dir(steps)
+  local input, sent, advance = new_input()
+  for _, s in ipairs(steps) do
+    if s[1] > 0 then advance(s[1] * TICK_S) end
+    if s[2] ~= nil then
+      local ok, err = input:set_direction(s[2], s[3])
+      assert.is_true(ok == s[4] and (s[4] and err == nil or not s[4] and err == s[5]))
+    end
+    assert.are.equal(s[6], #sent)
+    if type(s[5]) == "table" then fields(sent[s[6]].message, s[5]) end
+  end
+  assert_legal(sent)
 end
 
 describe("client.gate Input 输入采集与节流", function()
-  it("采集摇杆方向并归一化到单位圆，死区归零，非法值不上报", function()
-    local input, sent, advance = new_capturing_input()
+  it("方向归一化、死区归零、非法值拦截与限频节流合并", function()
+    local d = math.sqrt(0.5)
+    run_dir({
+      { 0, 1, 1, true, { direction_x = near(d), direction_y = near(d), type = MT.DIRECTION_INPUT,
+        version = Protocol.VERSION, channel = Protocol.CHANNELS.COMMAND }, 1 },
+      { 0, 2, 0, true, { direction_x = near(1), direction_y = near(0) }, 2 },
+      { 1, 0.5, 0, true, { direction_x = near(0.5), direction_y = near(0) }, 3 },
+      { 1, 0.01, 0.02, true, { direction_x = near(0), direction_y = near(0) }, 4 },
+      { 1, 0 / 0, 0, false, ERR.INVALID_FIELD, 4 }, { 0, math.huge, 0, false, ERR.INVALID_FIELD, 4 },
+    })
 
-    assert.is_true(input:set_direction(1, 1))
-    assert.are.equal(1, #sent)
-    local first = sent[1].message
-    assert.are.equal(Protocol.MESSAGE_TYPES.DIRECTION_INPUT, first.type)
-    assert.are.equal(Protocol.VERSION, first.version)
-    assert.are.equal(Protocol.CHANNELS.COMMAND, first.channel)
-    assert.is_near(math.sqrt(0.5), first.direction_x, 1e-9)
-    assert.is_near(math.sqrt(0.5), first.direction_y, 1e-9)
-
-    assert.is_true(input:set_direction(2, 0))
-    assert.are.equal(1, sent[2].message.direction_x)
-    assert.are.equal(0, sent[2].message.direction_y)
-
-    advance(TICK_S)
-    assert.is_true(input:set_direction(0.5, 0))
-    assert.are.equal(0.5, sent[3].message.direction_x)
-    assert.are.equal(0, sent[3].message.direction_y)
-
-    advance(TICK_S)
-    assert.is_true(input:set_direction(0.01, 0.02))
-    assert.are.equal(0, sent[4].message.direction_x)
-    assert.are.equal(0, sent[4].message.direction_y)
-
-    advance(TICK_S)
-    local ok, err = input:set_direction(0 / 0, 0)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-
-    ok, err = input:set_direction(math.huge, 0)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-    assert.are.equal(4, #sent)
-
-    assert_legal_commands(sent)
+    run_dir({
+      { 0, 1, 0, true, nil, 1 }, { 0, 0, 1, true, { direction_y = 1 }, 2 },
+      { 0, -1, 0, false, VERDICT.RATE_LIMITED, 2 }, { 0, 0, -1, false, VERDICT.RATE_LIMITED, 2 },
+      { 1, nil, nil, nil, { direction_x = 0, direction_y = -1 }, 3 },
+      { 1, 0, -1, false, ClientApp.Input.REASONS.UNCHANGED, 3 }, { 1, 1, 0, true, nil, 4 },
+    })
   end)
 
-  it("方向变化按协议限频节流并合并到最新意图，无变化不重复上报", function()
-    local input, sent, advance = new_capturing_input()
-    assert.is_true(input:set_direction(1, 0))
-    assert.is_true(input:set_direction(0, 1))
-    assert.are.equal(2, #sent)
-
-    local ok, err = input:set_direction(-1, 0)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
-    assert.are.equal(2, #sent)
-    assert.are.equal(1, sent[2].message.direction_y)
-
-    ok, err = input:set_direction(0, -1)
-    assert.is_false(ok)
-    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
-    assert.are.equal(2, #sent)
-
-    advance(TICK_S)
-    assert.are.equal(3, #sent)
-    assert.are.equal(0, sent[3].message.direction_x)
-    assert.are.equal(-1, sent[3].message.direction_y)
-
-    advance(TICK_S)
-    assert.are.equal(3, #sent)
-
-    ok, err = input:set_direction(0, -1)
-    assert.is_false(ok)
-    assert.are.equal(ClientApp.Input.REASONS.UNCHANGED, err)
-    assert.are.equal(3, #sent)
-
-    advance(TICK_S)
-    assert.is_true(input:set_direction(1, 0))
-    assert.are.equal(4, #sent)
-
-    assert_legal_commands(sent)
-  end)
-
-  it("技能与非方向指令按字段约束和独立限频桶生成合法协议消息", function()
-    local input, sent, advance = new_capturing_input()
-    local ok, err, message = input:cast_skill("InkBomb")
-    assert.is_true(ok)
-    assert.is_nil(err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.CAST_SKILL, message.type)
-    assert.are.equal("InkBomb", message.skill)
-    assert.is_string(message.request_id)
-    assert.is_truthy(message.request_id:match("^[A-Za-z0-9_%.:@%-]+$"))
-    assert.are.equal(1, #sent)
-
-    ok, err = input:cast_skill("NotASkill")
-    assert.is_false(ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, err)
-    assert.are.equal(1, #sent)
-
-    assert.is_true(input:cast_skill("FireRing"))
-    assert.is_true(input:cast_skill("Scalpel"))
-    assert.are.equal(3, #sent)
-
-    ok, err = input:cast_skill("GoldenBell")
-    assert.is_false(ok)
-    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
-    assert.are.equal(3, #sent)
-
+  it("技能独立限频桶、非方向指令字段约束与跨会话 request_id 唯一性", function()
     -- 技能默认桶容量 3、每 6 tick 补充 1 次：耗尽后累计 5 tick 仍拒绝，第 6 tick 第一条才放行。
-    assert.are.equal(6, Protocol.RATE_LIMITS[Protocol.MESSAGE_TYPES.CAST_SKILL].refill_ticks)
-    advance(5 * TICK_S)
-    ok, err = input:cast_skill("GoldenBell")
-    assert.is_false(ok)
-    assert.are.equal(Protocol.VERDICTS.RATE_LIMITED, err)
-
-    advance(TICK_S)
-    ok, err, message = input:cast_skill("GoldenBell")
-    assert.is_true(ok)
-    assert.is_nil(err)
-    assert.are.equal("GoldenBell", message.skill)
-    assert.are.equal(4, #sent)
-
-    local request_ids = {}
-    for i = 1, #sent do
-      local request_id = sent[i].message.request_id
-      assert.is_nil(request_ids[request_id], "技能请求 ID 必须唯一")
-      request_ids[request_id] = true
-    end
-    assert_legal_commands(sent)
-
-    local other_input, other_sent = new_capturing_input()
-
-    local other_ok, other_err, other_message = other_input:enter_room()
-    assert.is_true(other_ok)
-    assert.is_nil(other_err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.ENTER_ROOM, other_message.type)
-    assert.is_string(other_message.request_id)
-
-    other_ok, other_err, other_message = other_input:select_color(12)
-    assert.is_true(other_ok)
-    assert.is_nil(other_err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.SELECT_COLOR, other_message.type)
-    assert.are.equal(12, other_message.color_index)
-
-    other_ok, other_err = other_input:select_color(13)
-    assert.is_false(other_ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, other_err)
-
-    other_ok, other_err, other_message = other_input:choose_revive("keep_revive")
-    assert.is_true(other_ok)
-    assert.is_nil(other_err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.CHOOSE_REVIVE, other_message.type)
-    assert.are.equal("keep_revive", other_message.mode)
-
-    other_ok, other_err = other_input:choose_revive("bad_mode")
-    assert.is_false(other_ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, other_err)
-
-    other_ok, other_err, other_message = other_input:purchase_request("SNAKE_BODY")
-    assert.is_true(other_ok)
-    assert.is_nil(other_err)
-    assert.are.equal(Protocol.MESSAGE_TYPES.PURCHASE_REQUEST, other_message.type)
-    assert.are.equal("SNAKE_BODY", other_message.product)
-
-    other_ok, other_err = other_input:purchase_request("BAD_PRODUCT")
-    assert.is_false(other_ok)
-    assert.are.equal(Protocol.ERRORS.INVALID_FIELD, other_err)
-
-    assert.are.equal(4, #other_sent)
-    assert_legal_commands(other_sent)
-  end)
-
-  it("跨会话 Input 实例默认 request_id 不重复且显式幂等键保持原语义", function()
-    local first_input, first_sent = new_capturing_input()
-    local second_input, second_sent = new_capturing_input()
-
-    assert.is_true(first_input:enter_room())
-    assert.is_true(second_input:enter_room())
-    assert.is_true(first_input:select_color(1))
-    assert.is_true(second_input:select_color(2))
-    assert.is_true(first_input:purchase_request("SNAKE_BODY"))
-    assert.is_true(second_input:purchase_request("SPEED"))
-
-    assert.are.equal(3, #first_sent)
-    assert.are.equal(3, #second_sent)
+    assert.are.equal(6, Protocol.RATE_LIMITS[MT.CAST_SKILL].refill_ticks)
+    local input, sent, advance = new_input()
     local seen = {}
-    for i = 1, 3 do
-      local a = first_sent[i].message.request_id
-      local b = second_sent[i].message.request_id
-      assert.are_not.equal(a, b, "两个新会话的默认 request_id 必须不同")
-      assert.is_true(seen[a] == nil, "同一实例默认 request_id 不得重复")
-      assert.is_true(seen[b] == nil, "跨实例默认 request_id 不得重复（会话持久化按 request_id 去重会吞单）")
-      seen[a] = true
-      seen[b] = true
-      for _, id in ipairs({ a, b }) do
-        assert.is_true(#id <= Protocol.LIMITS.MAX_REQUEST_ID_BYTES)
-        assert.is_truthy(id:match("^[A-Za-z0-9_%.:@%-]+$"))
-      end
+    for _, c in ipairs({
+      { 0, "InkBomb", true, { type = MT.CAST_SKILL, skill = "InkBomb" }, 1 },
+      { 0, "NotASkill", false, ERR.INVALID_FIELD, 1 },
+      { 0, "FireRing", true, { type = MT.CAST_SKILL, skill = "FireRing" }, 2 },
+      { 0, "Scalpel", true, { type = MT.CAST_SKILL, skill = "Scalpel" }, 3 },
+      { 0, "GoldenBell", false, VERDICT.RATE_LIMITED, 3 }, { 5, "GoldenBell", false, VERDICT.RATE_LIMITED, 3 },
+      { 1, "GoldenBell", true, { type = MT.CAST_SKILL, skill = "GoldenBell" }, 4 },
+    }) do
+      if c[1] > 0 then advance(c[1] * TICK_S) end
+      local ok, err, msg = input:cast_skill(c[2])
+      check_cmd(ok, err, msg, c[3], c[4], seen)
+      assert.are.equal(c[5], #sent)
     end
-    assert_legal_commands(first_sent)
-    assert_legal_commands(second_sent)
+    assert_legal(sent)
 
-    local explicit_ok, explicit_err, explicit_msg = first_input:purchase_request("SNAKE_BODY", "fixed-req-9")
-    assert.is_true(explicit_ok)
-    assert.is_nil(explicit_err)
-    assert.are.equal("fixed-req-9", explicit_msg.request_id)
-    local dup_ok, dup_err = first_input:purchase_request("SNAKE_BODY", "fixed-req-9")
-    assert.is_false(dup_ok)
-    assert.are.equal(Protocol.VERDICTS.DUPLICATE, dup_err)
+    local a, a_sent = new_input()
+    local b, b_sent = new_input()
+    for _, c in ipairs({
+      { a, "enter_room", nil, nil, true, { type = MT.ENTER_ROOM } }, { b, "enter_room", nil, nil, true },
+      { a, "select_color", 12, nil, true, { type = MT.SELECT_COLOR, color_index = 12 } },
+      { b, "select_color", 2, nil, true }, { a, "select_color", 13, nil, false, ERR.INVALID_FIELD },
+      { a, "choose_revive", "keep_revive", nil, true, { type = MT.CHOOSE_REVIVE, mode = "keep_revive" } },
+      { a, "choose_revive", "bad_mode", nil, false, ERR.INVALID_FIELD }, { b, "purchase_request", "SPEED", nil, true },
+      { a, "purchase_request", "SNAKE_BODY", nil, true, { type = MT.PURCHASE_REQUEST, product = "SNAKE_BODY" } },
+      { a, "purchase_request", "BAD_PRODUCT", nil, false, ERR.INVALID_FIELD },
+      { a, "purchase_request", "SNAKE_BODY", "fixed-req-9", true, { request_id = "fixed-req-9" } },
+      { a, "purchase_request", "SNAKE_BODY", "fixed-req-9", false, VERDICT.DUPLICATE },
+    }) do
+      local ok, err, msg = c[1][c[2]](c[1], c[3], c[4])
+      check_cmd(ok, err, msg, c[5], c[6], seen)
+    end
+    assert.is_true(#a_sent == 5 and #b_sent == 3)
+    for i = 1, 3 do assert.are_not.equal(a_sent[i].message.request_id, b_sent[i].message.request_id) end
+    assert_legal(a_sent)
+    assert_legal(b_sent)
   end)
 end)
