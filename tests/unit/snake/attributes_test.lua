@@ -1,3 +1,4 @@
+local Helpers = require("tests.support.arena_test_helpers")
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
@@ -432,9 +433,7 @@ describe("server.arena 公开门面：StatPickup 与三层属性上限", functio
     assert.are.equal(6, before_revive.attributes.speed_tier)
     assert.are.same({ speed = 1, size = 0, magnet = 0 }, before_revive.stat_pickup_counts)
 
-    while #sim:snapshot().snakes > 0 do
-      sim:step()
-    end
+    Helpers.kill_at(sim, "acc-1", Helpers.SPAWN_TICK + Helpers.SPAWN_PROTECTION_TICKS)
     local waiting = sim:snapshot("acc-1").local_player.revive
     assert.is_not_nil(waiting)
     for _ = 1, waiting.remaining_ticks do

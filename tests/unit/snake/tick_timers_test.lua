@@ -239,7 +239,7 @@ describe("server.arena 固定 tick 第⑨阶段计时", function()
     Helpers.submit_spawns(sim, { spawn })
     assert.are.equal(1, sim:step())
     local death_tick = 1 + PROTECTION_FULL_TICKS
-    Helpers.step_to(sim, death_tick)
+    Helpers.kill_at(sim, "acc-revive", death_tick)
 
     local on_death = sim:snapshot("acc-revive")
     assert.are.equal(0, #on_death.snakes)

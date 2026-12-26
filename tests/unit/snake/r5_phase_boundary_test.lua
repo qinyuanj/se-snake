@@ -830,7 +830,9 @@ describe("R5技能与放置物节拍边界", function()
         if npc ~= nil and caster_row ~= nil then
           submit_dir(driver, "r5-gb-caster", npc.x_m - caster_row.x_m, npc.y_m - caster_row.y_m, next_tick)
         end
-        if next_tick == fire_tick - 1 then
+        if next_tick == 250 then
+          submit_gm(driver, "r5-gb-caster", "attr.speed.delta", { value = -25 }, next_tick)
+        elseif next_tick == fire_tick - 1 then
           submit_gm(driver, "r5-gb-caster", "skill.grant", {
             skill = Protocol.SKILLS.FIRE_RING,
           }, next_tick)

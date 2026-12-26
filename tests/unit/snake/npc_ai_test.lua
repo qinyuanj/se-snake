@@ -371,6 +371,44 @@ describe("server.arena 公开门面：NPC AI 边界回场", function()
     return sim, face.npc_id, out_x, out_y, lure_id
   end
 
+  it("高速 NPC 主动回场仍触及东墙时沿墙转向，下一拍继续回场", function()
+    local rng = new_script_rng()
+    rng.float_default = 0.99
+    local sim = Core.Simulation.new({ seed = 20261222, rng = rng })
+    spawn_observer(sim, rng)
+    local npc_id = 3
+    -- 前两次刷新提供金钟罩、飞毛腿，之后在前方两拍处放速度道具。
+    for tick = 2, 464 do
+      if tick % 6 == 0 then
+        local npc = assert(find_snake(sim:snapshot(), npc_id))
+        local step_m = Kernel.Formulas.effectiveSpeedMps(
+          0, npc.attributes.speed_tier, npc.buffs.speed_boots_ticks > 0, false, false
+        ) / TICK_RATE
+        local x = npc.x_m + math.cos(npc.heading_rad) * step_m * 2
+        local y = npc.y_m + math.sin(npc.heading_rad) * step_m * 2
+        if math.abs(x) <= NATURAL_MAX_X_M and math.abs(y) <= NATURAL_MAX_Y_M then
+          rng:push_int(tick == 6 and 901 or tick == 12 and 941 or 651)
+          rng:push_float(unit_for_natural_x(x))
+          rng:push_float(unit_for_natural_y(y))
+        end
+      end
+      sim:step()
+    end
+    local before = assert(find_snake(sim:snapshot(), npc_id))
+    assert.are.equal(Protocol.ENTITY_KINDS.NPC, before.kind)
+    assert.are.equal(24, before.attributes.speed_tier)
+    assert.is_true(before.buffs.speed_boots_ticks > 0)
+    assert.is_true(before.x_m > 95 and before.x_m < 99.5)
+    sim:step()
+    local contact = assert(find_snake(sim:snapshot(), npc_id))
+    assert.is_near(99.5, contact.x_m, 1e-9)
+    assert.is_near(-math.pi / 2, contact.heading_rad, 1e-9)
+    sim:step()
+    local inside = assert(find_snake(sim:snapshot(), npc_id))
+    assert.is_near(math.rad(-102), inside.heading_rad, 1e-9)
+    assert.is_near(99.5 - 44 / 30 * math.sin(math.rad(12)), inside.x_m, 1e-9)
+  end)
+
   for _, face in ipairs(WALL_FACES) do
     it("固定种子脚本化：接近 " .. face.name .. " 边界小于 5 m 的 NPC 强制朝场内转向且不撞墙", function()
       local sim, chosen_id, out_x, out_y, lure_id = edge_lure(face, 0)

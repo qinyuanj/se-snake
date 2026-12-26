@@ -196,7 +196,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
       assert.is_near(caster_before.y_m - PLACE_BEHIND_M, mine.y_m, EPSILON)
     end
     do
-      -- 出生保护期内贴墙滑行至 x = -99.5，转向 +X 后释放，身后 2 m 越界应钳制至 -100。
+      -- 西墙自动转向 +Y，向 +X 转过 48° 后释放，身后 2 m 越界应钳制至 -100。
       local edge_spawn = { x_m = -90, y_m = 0, heading_rad = math.pi }
       local rng = build_rng({ edge_spawn }, {
         { roll = DISGUISE_MINE_ROLL, at_spawn = edge_spawn },
@@ -208,7 +208,7 @@ describe("server.arena 公开门面：DisguiseMine 伪装地雷", function()
       assert.are.equal(Protocol.SKILLS.DISGUISE_MINE, at_wall.held_skill)
       assert.is_true(at_wall.buffs.protection_ticks > 0)
       assert.is_near(-HALF_WIDTH_M + Config.SNAKE.BASE_COLLISION_RADIUS_M, at_wall.x_m, EPSILON)
-      local cast_tick = 47
+      local cast_tick = 40
       for tick = 36, cast_tick - 1 do
         assert.is_true(sim:submit(
           "acc-caster",

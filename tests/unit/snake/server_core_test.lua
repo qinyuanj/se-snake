@@ -1,3 +1,4 @@
+local Helpers = require("tests.support.arena_test_helpers")
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
@@ -427,23 +428,10 @@ describe("server.arena 公开门面：权威模拟骨架", function()
 
     sim:step()
     local expired = sim:snapshot().snakes[1]
-    if expired ~= nil then
-      assert.are.equal(0, expired.buffs.protection_ticks)
-    end
-    local death_event = nil
-    for _ = 1, 20 do
-      if death_event ~= nil then
-        break
-      end
-      sim:step()
-      for _, event in ipairs(sim:drain_events()) do
-        if event.event_type == Protocol.EVENT_TYPES.DEATH then
-          death_event = event
-        end
-      end
-    end
-    assert.is_not_nil(death_event, "出生保护到期解除无敌后应真实撞墙死亡")
-    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_event.cause)
+    assert.are.equal(0, expired.buffs.protection_ticks)
+    assert.is_near(99.5, expired.x_m, 1e-9)
+    assert.is_near(-17.5, expired.y_m, 1e-9)
+    assert.are.same({}, sim:drain_events())
   end)
 
   it("同一会话复活沿用已选配色，并在其他存活蛇净空之外重新出生", function()
@@ -467,9 +455,7 @@ describe("server.arena 公开门面：权威模拟骨架", function()
     sim:drain_events()
 
     local death_tick = 1 + Config.SPAWN.PROTECTION_S * Config.TICK_RATE
-    for tick = 2, death_tick do
-      assert.are.equal(tick, sim:step())
-    end
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local waiting_entry = sim:snapshot("acc-1").local_player.revive
     assert.is_not_nil(waiting_entry)

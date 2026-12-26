@@ -1,3 +1,4 @@
+local Helpers = require("tests.support.arena_test_helpers")
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
@@ -80,11 +81,11 @@ local function step_until_revive_ready(sim, account_id)
   return snapshot.tick
 end
 
-local function die_at_wall(sim, account_id)
+local function spawn_and_kill(sim, account_id)
   spawn_at_wall(sim, account_id)
   local dead_entity_id = sim:snapshot().snakes[1].entity_id
   local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-  step_until_tick(sim, death_tick)
+  Helpers.kill_at(sim, account_id, death_tick)
   sim:drain_events()
   local waiting = get_local_revive(sim, account_id)
   assert.is_not_nil(waiting)
@@ -95,7 +96,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
   it("阵亡等待期间购买永久蛇身会扣费升级，并在本次复活出生时生效", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = 20 }))
-    local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
+    local death_tick, dead_entity_id = spawn_and_kill(sim, "acc-1")
 
     local purchase_tick = death_tick + 1
     assert.are.equal(true, sim:submit(
@@ -150,7 +151,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       gold_beans = price * 3,
       permanent_levels = { SNAKE_BODY = max_body - 1 },
     }))
-    local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
+    local death_tick, dead_entity_id = spawn_and_kill(sim, "acc-1")
 
     local before = sim:snapshot("acc-1").local_player.shop
     assert.are.same({
@@ -224,7 +225,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       * Config.TICK_RATE
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price * 3 }))
-    local death_tick, dead_entity_id, initial_waiting = die_at_wall(sim, "acc-1")
+    local death_tick, dead_entity_id, initial_waiting = spawn_and_kill(sim, "acc-1")
     assert.are.equal(Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, initial_waiting.total_ticks)
 
     step_many(sim, 60)
@@ -263,7 +264,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     sim:drain_events()
 
     local next_death_tick = revive_tick + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, next_death_tick)
+    Helpers.kill_at(sim, "acc-1", next_death_tick)
     local next_waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(next_waiting)
     assert.are.equal(
@@ -278,7 +279,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price }))
-    local death_tick, _, initial_waiting = die_at_wall(sim, "acc-1")
+    local death_tick, _, initial_waiting = spawn_and_kill(sim, "acc-1")
 
     local remaining_before_buy = 30
     step_many(sim, initial_waiting.remaining_ticks - remaining_before_buy)
@@ -306,7 +307,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local card_price = Config.PERMANENT_UPGRADES.REVIVE_TIME_CARD.PRICE_GOLD_BEANS
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = card_price * 2 }))
-    local death_tick = die_at_wall(sim, "acc-1")
+    local death_tick = spawn_and_kill(sim, "acc-1")
 
     assert.is_true(sim:submit("acc-1", purchase_message(3, "card-partial-1", Protocol.UPGRADES.REVIVE_TIME_CARD), death_tick + 1))
     assert.are.equal(death_tick + 1, sim:step())
@@ -352,7 +353,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     spawn_at_wall(sim, "acc-cap")
     local expected_death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
     for revive_index = 1, 30 do
-      step_until_tick(sim, expected_death_tick)
+      Helpers.kill_at(sim, "acc-cap", expected_death_tick)
       assert.is_not_nil(sim:snapshot("acc-cap").local_player.revive)
       sim:drain_events()
       local revive_tick = expected_death_tick + 1
@@ -367,7 +368,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     end
 
     local death_tick = expected_death_tick
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-cap", death_tick)
     local waiting_before = sim:snapshot("acc-cap").local_player.revive
     assert.are.equal(1800, waiting_before.total_ticks)
     assert.are.equal(1800, waiting_before.remaining_ticks)
@@ -391,7 +392,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local initial_gold = body_price * body_levels + speed_price * speed_levels + keep_price
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-keep-body", { gold_beans = initial_gold }))
-    local death_tick = die_at_wall(sim, "acc-keep-body")
+    local death_tick = spawn_and_kill(sim, "acc-keep-body")
 
     local products = {
       Protocol.UPGRADES.SNAKE_BODY, Protocol.UPGRADES.SNAKE_BODY,
@@ -463,7 +464,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
     local poor_sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(poor_sim:set_account_context("acc-1", { gold_beans = body_price - 1 }))
-    local death_tick, dead_entity_id, initial_waiting = die_at_wall(poor_sim, "acc-1")
+    local death_tick, dead_entity_id, initial_waiting = spawn_and_kill(poor_sim, "acc-1")
     local purchase_tick = death_tick + 1
     assert.are.equal(true, poor_sim:submit(
       "acc-1",
@@ -497,7 +498,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     local body_price = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     assert.is_true(sim:set_account_context("acc-1", { gold_beans = body_price * 4 }))
-    local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
+    local death_tick, dead_entity_id = spawn_and_kill(sim, "acc-1")
     local purchase_tick = death_tick + 1
     assert.are.equal(true, sim:submit(
       "acc-1",
@@ -566,7 +567,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
 
       local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
       assert.is_true(sim:set_account_context("acc-1", { gold_beans = expected.price }))
-      local death_tick, dead_entity_id = die_at_wall(sim, "acc-1")
+      local death_tick, dead_entity_id = spawn_and_kill(sim, "acc-1")
       local purchase_tick = death_tick + 1
       assert.are.equal(true, sim:submit(
         "acc-1",
@@ -602,7 +603,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       gold_beans = Config.PERMANENT_UPGRADES.SNAKE_BODY.PRICE_GOLD_BEANS,
       permanent_levels = { SNAKE_BODY = 98 },
     }))
-    local body_death_tick = die_at_wall(body_sim, "acc-1")
+    local body_death_tick = spawn_and_kill(body_sim, "acc-1")
     local body_purchase_tick = body_death_tick + 1
     assert.are.equal(true, body_sim:submit(
       "acc-1",
@@ -623,7 +624,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       gold_beans = 50,
       permanent_levels = { SPEED = 29, SIZE = 29, MAGNET = 29 },
     }))
-    local attr_death_tick = die_at_wall(attr_sim, "acc-1")
+    local attr_death_tick = spawn_and_kill(attr_sim, "acc-1")
     assert.is_true(attr_sim:submit(
       "acc-1",
       purchase_message(3, "buy-speed-30", Protocol.UPGRADES.SPEED),
@@ -666,7 +667,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       gold_beans = card_price * 2,
       permanent_levels = { REVIVE_TIME_CARD = 11 },
     }))
-    local death_tick, dead_entity_id, waiting = die_at_wall(sim, "acc-1")
+    local death_tick, dead_entity_id, waiting = spawn_and_kill(sim, "acc-1")
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, waiting.total_ticks)
 
     local purchase_tick = death_tick + 1
@@ -725,7 +726,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
     assert.are.equal(SPAWN_TICK, sim:snapshot().tick)
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local quote = sim:validate_purchase("acc-1", Protocol.UPGRADES.SNAKE_BODY)
     assert.is_true(quote.ok)
@@ -811,7 +812,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
       assert.is_string(err)
     end
 
-    die_at_wall(sim, "acc-strict")
+    spawn_and_kill(sim, "acc-strict")
     local lp = sim:snapshot("acc-strict").local_player
     assert.are.same({
       SNAKE_BODY = 0,
@@ -845,7 +846,7 @@ describe("server.arena 公开门面：ReviveShop 永久强化与购买校验", f
         REVIVE_TIME_CARD = 12,
       },
     }))
-    die_at_wall(sim, "acc-order")
+    spawn_and_kill(sim, "acc-order")
 
     local snap = sim:snapshot("acc-order")
     local encoder = Protocol.SnapshotEncoder.new()

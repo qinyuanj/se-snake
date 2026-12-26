@@ -344,7 +344,6 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(0, still_guarded.buffs.protection_ticks)
     assert.are.equal(full_ticks - (protection_expired_tick - cast_tick), still_guarded.buffs.golden_bell_ticks)
 
-    -- 继续直行撞向东墙（x=100）：金钟罩生效期间保护到期后仍免疫撞墙死亡；金钟罩归零后立即撞墙阵亡。
     step_to(sim, cast_tick + full_ticks - 1)
     local wall_guarded = sim:snapshot().snakes[1]
     assert.is_not_nil(wall_guarded)
@@ -354,10 +353,11 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     sim:drain_events()
 
     step_to(sim, cast_tick + full_ticks)
-    assert.is_nil(sim:snapshot().snakes[1])
-    local death_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
-    assert.are.equal(1, #death_events)
-    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_events[1].cause)
+    local expired = assert(sim:snapshot().snakes[1])
+    assert.are.equal(0, expired.buffs.golden_bell_ticks)
+    assert.is_near(99.5, expired.x_m, 1e-9)
+    assert.is_near(wall_guarded.y_m - BASE_STEP_M, expired.y_m, 1e-9)
+    assert.are.same({}, sim:drain_events())
   end)
 
   it("重复释放同种 Buff 只刷新满时长整数 tick 且不叠加", function()
@@ -595,7 +595,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     local half_width_m = Config.ARENA.WIDTH_M / 2
     local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
 
-    -- 1. 满档 SIZE=30 + Giantize：碰撞半径 2.5 m（直径 5 m），无敌贴墙钳制在 x=97.5 并在保护结束后撞墙死亡。
+    -- 1. 满档 SIZE=30 + Giantize：碰撞半径 2.5 m（直径 5 m），保护结束前后均沿 x=97.5 前进。
     local wall_spawn = { account_id = "acc-gw", x_m = 80, y_m = 0, heading_rad = 0 }
     local gx = Helpers.position_at_tick(wall_spawn, 7)
     local wall_sim = Core.Simulation.new({
@@ -613,14 +613,14 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(1, at_90.buffs.protection_ticks)
     assert.is_true(at_90.buffs.giantize_ticks > 0)
     assert.is_near(half_width_m - 2.5, at_90.x_m, 1e-9, "巨大化满档贴墙内缘应为 97.5 m（半径 2.5 m）")
-    assert.is_near(5.0, at_90.x_m - at_90.segments[1].x_m, 1e-9)
+    assert.is_near(5.0, at_90.segments[1].y_m - at_90.y_m, 1e-9)
     wall_sim:drain_events()
     assert.are.equal(91, wall_sim:step())
-    local wall_deaths = Helpers.events_of_type(wall_sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
-    assert.are.equal(1, #wall_deaths)
-    assert.are.equal(Protocol.DEATH_CAUSES.WALL, wall_deaths[1].cause)
-    assert.is_true(wall_deaths[1].x_m >= half_width_m - 2.5 - 1e-9)
-    assert.is_true(wall_deaths[1].x_m <= half_width_m - 2.5 + step_m + 1e-9)
+    local at_91 = assert(wall_sim:snapshot().snakes[1])
+    assert.are.equal(0, at_91.buffs.protection_ticks)
+    assert.is_near(97.5, at_91.x_m, 1e-9)
+    assert.is_near(at_90.y_m - step_m, at_91.y_m, 1e-9)
+    assert.are.same({}, wall_sim:drain_events())
 
     -- 2. 头身合半径 = 2.5 + 0.5 = 3.0 m：2.85 m 侧距在巨大化后撞蛇身死亡；3.15 m 贴近幸存；不施放巨大化时 2.85 m 幸存。
     local function run_body_case(dy, cast_giantize)
@@ -756,7 +756,7 @@ describe("server.arena 公开门面：技能持有与自身 Buff", function()
     assert.are.equal(Protocol.SKILLS.GOLDEN_BELL, sim:snapshot().snakes[1].held_skill)
 
     local death_tick = SPAWN_TICK + Config.SPAWN.PROTECTION_S * Config.TICK_RATE
-    step_to(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     assert.are.same({}, sim:snapshot().snakes)
     sim:drain_events()
 
@@ -806,7 +806,9 @@ describe("R3技能到期边界：Giantize 与 Vacuum 在 expires_tick 当拍停�
       assert.is_near(spawn_y, spawned.y_m, 1e-6)
       sim:drain_events()
       for tick = 2, expire_tick do
-        if tick == 50 then
+        if tick == expire_tick then
+          assert(sim:submit("acc-giant", Helpers.direction_message(4, -1, 0), tick))
+        elseif tick == 50 then
           assert.is_true(sim:submit_gm("acc-giant", Protocol.new_message(
             Protocol.MESSAGE_TYPES.GM_COMMAND,
             tick,
@@ -834,12 +836,12 @@ describe("R3技能到期边界：Giantize 与 Vacuum 在 expires_tick 当拍停�
           assert.is_true(snake.buffs.golden_bell_ticks > 0, "贴墙内缩对照需保持金钟罩无敌")
           if tick == expire_tick - 1 then
             assert.are.equal(1, snake.buffs.giantize_ticks)
-            assert.is_near(99.0, snake.x_m, 1e-6, "巨大化直径 2m 时无敌贴墙内缘为 99m")
+            assert.is_near(-99.0, snake.x_m, 1e-6, "巨大化直径 2m 时西墙内缘为 -99m")
             prev_x = snake.x_m
           else
             assert.are.equal(0, snake.buffs.giantize_ticks)
             assert.is_near(
-              prev_x + BASE_STEP_M,
+              prev_x - BASE_STEP_M * math.sin(math.rad(12)),
               snake.x_m,
               1e-6,
               "expires_tick 当拍直径恢复 1m 后贴墙钳制半径须恢复 0.5m"

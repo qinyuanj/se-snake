@@ -1,3 +1,4 @@
+local Helpers = require("tests.support.arena_test_helpers")
 local Core = require("tests.support.player_core")
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
@@ -104,7 +105,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     local spawned = sim:snapshot().snakes[1]
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
 
     local snapshot = sim:snapshot("acc-1")
     assert.are.same({}, snapshot.snakes)
@@ -121,16 +122,16 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal("integer", math.type(waiting.remaining_ticks))
 
     local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-    local expected_death_x_m = HALF_WIDTH_M - BASE_COLLISION_RADIUS_M + step_m
+    local expected_death_x_m = HALF_WIDTH_M - BASE_COLLISION_RADIUS_M
     assert.is_near(expected_death_x_m, waiting.death_x_m, EPSILON)
-    assert.is_near(0, waiting.death_y_m, EPSILON)
+    assert.is_near(9.5 - SPAWN_PROTECTION_TICKS * step_m, waiting.death_y_m, EPSILON)
   end)
 
   it("倒计时按整数 tick 递减，归零前 choose_revive 不复活且归零拍自动触发免费复活", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-1")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
 
     local total_ticks = Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE
     assert.are.equal(total_ticks, get_local_revive(sim, "acc-1").remaining_ticks)
@@ -174,7 +175,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(Config.SCORE.INITIAL + Config.FOOD.Food1.SCORE, grown.score)
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local old_entity_id = grown.entity_id
 
@@ -236,7 +237,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     spawn_at_wall(sim, "acc-1")
     local dead_entity_id = sim:snapshot().snakes[1].entity_id
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
 
     local snapshot = sim:snapshot("acc-1")
     local player = snapshot.local_player
@@ -258,9 +259,9 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(expected_total_ticks, player.revive.remaining_ticks)
     assert.are.equal(expected_total_ticks, player.revive.total_ticks)
     local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-    local expected_death_x_m = HALF_WIDTH_M - BASE_COLLISION_RADIUS_M + step_m
+    local expected_death_x_m = HALF_WIDTH_M - BASE_COLLISION_RADIUS_M
     assert.is_near(expected_death_x_m, player.revive.death_x_m, EPSILON)
-    assert.is_near(0, player.revive.death_y_m, EPSILON)
+    assert.is_near(9.5 - SPAWN_PROTECTION_TICKS * step_m, player.revive.death_y_m, EPSILON)
     assert.are.same({ Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE }, player.revive.available_modes)
 
     local wire, encode_err = Protocol.encode(Protocol.new_message(
@@ -322,7 +323,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(Formulas.initialScore(upgrades.SNAKE_BODY) + Config.FOOD.Food1.SCORE, grown.score)
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local waiting = get_local_revive(sim, "acc-1")
     assert.are.equal(Config.REVIVE.WAIT_MIN_S * Config.TICK_RATE, waiting.total_ticks)
@@ -350,7 +351,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     spawn_at_wall(sim, "acc-1")
     local death_delay_ticks = SPAWN_PROTECTION_TICKS
 
-    step_many(sim, death_delay_ticks)
+    Helpers.kill_at(sim, "acc-1", sim:snapshot().tick + death_delay_ticks)
     local first_player = sim:snapshot("acc-1").local_player
     assert.are.equal(0, first_player.session_revive_count)
     assert.are.equal(Config.REVIVE.WAIT_BASE_S * Config.TICK_RATE, first_player.revive.total_ticks)
@@ -359,7 +360,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.equal(1, sim:snapshot("acc-1").local_player.session_revive_count)
     sim:drain_events()
 
-    step_many(sim, death_delay_ticks)
+    Helpers.kill_at(sim, "acc-1", sim:snapshot().tick + death_delay_ticks)
     local second_player = sim:snapshot("acc-1").local_player
     assert.is_not_nil(second_player.revive)
     assert.are.equal(1, second_player.session_revive_count)
@@ -389,7 +390,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.is_true(sim:set_account_context("acc-1", { permanent_levels = upgrades }))
     spawn_at_wall(sim, "acc-1")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     step_until_auto_revive(sim, "acc-1")
     assert.are.equal(1, sim:snapshot("acc-1").local_player.session_revive_count)
@@ -416,7 +417,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.same(upgrades, rejoined.local_player.upgrades)
 
     sim:drain_events()
-    step_many(sim, SPAWN_PROTECTION_TICKS)
+    Helpers.kill_at(sim, "acc-1", sim:snapshot().tick + SPAWN_PROTECTION_TICKS)
     local next_player = sim:snapshot("acc-1").local_player
     assert.is_not_nil(next_player.revive)
     assert.are.equal(0, next_player.session_revive_count)
@@ -438,7 +439,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.are.same({}, sim:drain_events())
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(waiting)
@@ -470,7 +471,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     local old_entity_id = sim:snapshot().snakes[1].entity_id
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(waiting)
@@ -509,7 +510,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
       },
     }))
     spawn_at_wall(sim, "acc-1")
-    step_until_tick(sim, SPAWN_TICK + SPAWN_PROTECTION_TICKS)
+    Helpers.kill_at(sim, "acc-1", SPAWN_TICK + SPAWN_PROTECTION_TICKS)
 
     local snapshot = sim:snapshot("acc-1")
     local player = snapshot.local_player
@@ -541,7 +542,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
   it("历史余额不影响复活方式", function()
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-1")
-    step_until_tick(sim, SPAWN_TICK + SPAWN_PROTECTION_TICKS)
+    Helpers.kill_at(sim, "acc-1", SPAWN_TICK + SPAWN_PROTECTION_TICKS)
     assert.are.same({ Protocol.REVIVE_MODES.FREE, Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE }, sim:snapshot("acc-1").local_player.revive.available_modes)
   end)
 
@@ -576,7 +577,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
       assert.is_string(err)
     end
     spawn_at_wall(sim, "acc-1")
-    step_until_tick(sim, SPAWN_TICK + SPAWN_PROTECTION_TICKS)
+    Helpers.kill_at(sim, "acc-1", SPAWN_TICK + SPAWN_PROTECTION_TICKS)
     local player = sim:snapshot("acc-1").local_player
     assert.are.equal(9, player.gold_beans)
     assert.are.equal(120, player.paradise_coins)
@@ -632,7 +633,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     )
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(waiting)
@@ -808,7 +809,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     assert.is_true(before_death.buffs.giantize_ticks > 0)
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     assert.are.same({}, sim:snapshot().snakes)
     sim:drain_events()
     assert.are.same({
@@ -934,7 +935,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     }))
     spawn_at_wall(sim, "acc-1")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local waiting_before = get_local_revive(sim, "acc-1")
 
@@ -976,7 +977,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     }))
     spawn_at_wall(sim, "acc-1")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
 
     local revive_tick = death_tick + 1
@@ -1027,7 +1028,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     spawn_at_wall(sim, "acc-1")
 
     local first_death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, first_death_tick)
+    Helpers.kill_at(sim, "acc-1", first_death_tick)
     sim:drain_events()
     assert.are.same({
       Protocol.REVIVE_MODES.FREE,
@@ -1043,7 +1044,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     sim:drain_events()
 
     local second_death_tick = first_death_tick + 1 + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, second_death_tick)
+    Helpers.kill_at(sim, "acc-1", second_death_tick)
     sim:drain_events()
     local second_waiting = sim:snapshot("acc-1")
     assert.are.equal(Config.REVIVE.KEEP_REVIVE_PRICE_GOLD_BEANS, second_waiting.local_player.gold_beans)
@@ -1061,7 +1062,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
     sim:drain_events()
 
     local third_death_tick = second_death_tick + 1 + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, third_death_tick)
+    Helpers.kill_at(sim, "acc-1", third_death_tick)
     sim:drain_events()
     local third_waiting = sim:snapshot("acc-1")
     assert.are.equal(Config.REVIVE.PARADISE_COIN_REVIVE_PRICE, third_waiting.local_player.paradise_coins)
@@ -1111,7 +1112,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
 
     -- 阵亡进入第一次 ReviveWaiting（8 秒 = 240 拍），等待期重复选色同样被拒绝。
     local death_tick = 3 + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-1", death_tick)
     sim:drain_events()
     local initial_waiting = get_local_revive(sim, "acc-1")
     assert.is_not_nil(initial_waiting)
@@ -1157,7 +1158,7 @@ describe("server.arena 公开门面：阵亡与免费复活", function()
 
     -- 第二次阵亡（会话复活次数 1，1 张卡 → (8+2-5)*30 = 150 拍），过 30 拍后重载为 2 张卡（保底 30 拍）剩余立即归零，下拍自动复活。
     local second_death_tick = death_tick + 90 + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, second_death_tick)
+    Helpers.kill_at(sim, "acc-1", second_death_tick)
     sim:drain_events()
     assert.are.equal(150, get_local_revive(sim, "acc-1").total_ticks)
     step_many(sim, 30)

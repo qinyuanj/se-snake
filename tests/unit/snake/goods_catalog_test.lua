@@ -1,6 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Host = require("server.gate.api").Host
+local PersistenceHelpers = require("tests.support.persistence_helpers")
 local FakeHost = require("tests.support.fake_host")
 local Helpers = require("tests.support.host_test_helpers")
 local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
@@ -8,7 +9,6 @@ local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
 local Config = Kernel.Config
 local Upgrade, Mode = Protocol.UPGRADES, Protocol.REVIVE_MODES
 local Message = Protocol.MESSAGE_TYPES
-local SNAPSHOT_STEP_S = (1 / Config.TICK_RATE) * Protocol.SNAPSHOT.INTERVAL_TICKS
 
 -- 预期商品键集合来自协议常量而非商品目录自身，避免真源自证。
 local EXPECTED_PRODUCTS = {
@@ -162,7 +162,7 @@ describe("正式商品 RawId 单一真源契约", function()
       fake = FakeHost.new()
       fake:install()
       store, commodity, seq = fake:account_store(), fake.commodity_service, 0
-      assert.is_true(Host.mount())
+      PersistenceHelpers.mount_with_gm()
     end)
 
     after_each(function()
@@ -182,14 +182,8 @@ describe("正式商品 RawId 单一真源契约", function()
       fake:add_player(player)
       send(player, Message.ENTER_ROOM, account_id .. "-enter", {})
       send(player, Message.SELECT_COLOR, account_id .. "-color", { color_index = 1 })
-      for _ = 1, 500 do
-        fake:advance_time(SNAPSHOT_STEP_S)
-        local snap = Helpers.latest_snapshot_for(fake, player, { include_broadcast = true })
-        if snap and snap.local_player and snap.local_player.revive then
-          return player
-        end
-      end
-      error("未等到复活等待快照: " .. account_id)
+      PersistenceHelpers.wait_until_revive_waiting(fake, player)
+      return player
     end
 
     it("经 Host 发起 7 项购买时 CommodityService 收到的 raw_goods_id 与真源完全一致", function()

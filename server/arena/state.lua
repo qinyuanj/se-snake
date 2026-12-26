@@ -80,6 +80,7 @@ local function new_snake_slot()
     leaving = false,
     spawn_tick = 0,
     has_direction_input = false,
+    last_move_input_rad = false,
     release_after_move = false,
     target_heading_rad = 0,
     path_x_m = nil,
@@ -136,6 +137,7 @@ local function reset_snake_runtime(snake)
   snake.leaving = false
   snake.spawn_tick = 0
   snake.has_direction_input = false
+  snake.last_move_input_rad = false
   snake.release_after_move = false
   snake.last_direction_input_tick = nil
   snake.target_heading_rad = 0

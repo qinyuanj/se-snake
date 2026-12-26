@@ -1,4 +1,4 @@
--- 蛇头边界、蛇身与双蛇头碰撞判定及击杀归属。
+-- 蛇身与双蛇头碰撞判定及击杀归属。
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Events = require("server.arena.events")
@@ -8,23 +8,11 @@ local DropPool = require("server.arena.drop_pool")
 local SpatialGrid = require("server.arena.spatial_grid")
 
 local Config = Kernel.Config
-local HALF_WIDTH_M = Config.ARENA.WIDTH_M / 2
-local HALF_HEIGHT_M = Config.ARENA.HEIGHT_M / 2
 local MAX_HEAD_RADIUS_M = Config.ATTRIBUTES.SIZE.TEMP_MAX_DIAMETER_M / 2
 local GRID_COLS = SpatialGrid.GRID_COLS
 local SEGMENT_STRIDE = SpatialGrid.SEGMENT_STRIDE
 
 local Collision = {}
-
-local function clamp(value, lower, upper)
-  if value < lower then
-    return lower
-  end
-  if value > upper then
-    return upper
-  end
-  return value
-end
 
 local function buffs_of(snake)
   return snake.buffs or snake
@@ -81,47 +69,6 @@ function Collision.effective_radius_m(snake, tick)
     return 0
   end
   return Attributes.head_collision_radius_m(snake, tick)
-end
-
----@param snake table?
----@param tick integer?
----@return boolean
-function Collision.is_wall_contact(snake, tick)
-  if snake == nil then
-    return false
-  end
-  local radius_m = Collision.effective_radius_m(snake, tick)
-  return snake.x_m - radius_m <= -HALF_WIDTH_M
-    or snake.x_m + radius_m >= HALF_WIDTH_M
-    or snake.y_m - radius_m <= -HALF_HEIGHT_M
-    or snake.y_m + radius_m >= HALF_HEIGHT_M
-end
-
----@param snake table?
----@param tick integer?
----@return boolean
-function Collision.is_wall_lethal(snake, tick)
-  if snake == nil or snake.in_use == false then
-    return false
-  end
-  return not Collision.is_invulnerable(snake, tick) and Collision.is_wall_contact(snake, tick)
-end
-
--- 无敌蛇贴墙滑行时钳制到接触内缘；非无敌蛇仅维持协议坐标范围，交由碰撞阶段判死。
----@param snake table?
----@param tick integer?
-function Collision.clamp_to_arena(snake, tick)
-  if snake == nil then
-    return
-  end
-  local inset_m = 0.0
-  if Collision.is_invulnerable(snake, tick) then
-    inset_m = Collision.effective_radius_m(snake, tick)
-  end
-  local max_x_m = HALF_WIDTH_M - inset_m
-  local max_y_m = HALF_HEIGHT_M - inset_m
-  snake.x_m = clamp(snake.x_m, -max_x_m, max_x_m)
-  snake.y_m = clamp(snake.y_m, -max_y_m, max_y_m)
 end
 
 ---@param first table?
@@ -342,15 +289,6 @@ function Collision.step(state)
   local tick = state.tick
   local snakes = state.snakes
   local capacity = state.snake_capacity
-  for i = 1, capacity do
-    local snake = snakes[i]
-    if snake ~= nil
-      and is_active_snake(snake)
-      and Collision.is_wall_lethal(snake, tick)
-    then
-      mark_death_fields(snake, Protocol.DEATH_CAUSES.WALL, 0, nil, nil)
-    end
-  end
   local grid = SpatialGrid.ensure(state)
   SpatialGrid.rebuild_snakes(grid, state)
   local segment_head = grid.segment_head
