@@ -45,7 +45,6 @@ State.PHASES = Kernel.freeze({
   "collision_kill", "death_drop", "refresh", "npc", "timers", "snapshot_events",
 }, "PHASES 为只读顺序表，禁止修改: ")
 
--- 区块一：确定性伪随机数生成器（不依赖全局随机状态）。
 ---@class SnakeRng
 ---@field _state integer
 local Rng = {}
@@ -71,7 +70,7 @@ function Rng:next_unit() return self:next_u32() / UINT32_RANGE end
 function Rng:range_float(min_value, max_value) return min_value + (max_value - min_value) * self:next_unit() end
 function Rng:range_int(min_value, max_value) return min_value + (self:next_u32() % (max_value - min_value + 1)) end
 
--- 区块二：预分配领域事件队列（建槽预置 40 键固定 Lua 5.4 hash 容量，防止热路径扩容分配）。
+-- 建槽时预置 40 个键，避免 Lua 5.4 在热路径扩容哈希表。
 ---@class SnakeEventQueue
 ---@field _slots table[]
 ---@field _capacity integer
@@ -131,7 +130,6 @@ function Events.drain(queue)
   return result
 end
 
--- 区块三：属性结算（永久等级与局内拾取共用基础上限，有效值统一经 Formulas 计算）。
 local Attributes = {}
 local ATTR_FIELDS = {
   SPEED = { pickup = "speed_pickup_count", perm = "permanent_speed_levels", tier = "speed_tier" },
@@ -205,7 +203,6 @@ function Attributes.apply_stat_pickup(snake, pickup_kind)
   return assert(math.tointeger(count))
 end
 
--- 区块四：账号上下文（余额、累计复活次数与永久强化的唯一真源）。
 ---@class SnakeAccountContext
 ---@field gold_beans integer
 ---@field paradise_coins integer
@@ -290,7 +287,6 @@ function Accounts.product_spec(product)
   return cfg.MAX_LEVELS, cfg.PRICE_GOLD_BEANS
 end
 
--- 区块五：复活等待状态（阵亡保留死亡坐标，以整数 tick 计算免费复活倒计时）。
 local Revive = {}
 local OPTIONAL_REVIVE_MODES = { Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE }
 
@@ -354,7 +350,6 @@ function Revive.remaining_ticks(state, session)
   return remaining <= 0 and 0 or assert(math.tointeger(remaining))
 end
 
--- 区块六：公共预分配槽位池（pickups / projectiles / effects 共用空闲栈分配与回收）。
 ---@class ArenaSlotPool
 ---@field slots table[]
 ---@field capacity integer
@@ -490,7 +485,6 @@ function PickupPool:evict_oldest(pool)
   return math.tointeger(oldest_id)
 end
 
--- 区块七：蛇实体预分配槽位与状态生命周期。
 local function reset_snake_runtime(s)
   s.kind, s.account_id, s.color_index = nil, nil, 1
   s.x_m, s.y_m, s.heading_rad, s.score, s.pre_death_score, s.segment_count = 0, 0, 0, 0, nil, 0

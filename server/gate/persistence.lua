@@ -57,7 +57,6 @@ table.sort(UPGRADE_LIMITS, function(a, b) return a.key < b.key end)
 ---@field queued? boolean
 ---@field in_flight_owner? fun(): boolean
 
--- 区块一：纯数据深拷贝、校验与档案/榜单元归一化。
 local function deep_copy(v)
   if type(v) ~= "table" then return v end
   local copy = {}
@@ -160,7 +159,6 @@ local function normalize_record(raw)
   return ok and rec or nil, err
 end
 
--- 区块二：Persistence 核心实例、重试管道与统一 _atomic_update。
 ---@class SnakePersistence
 ---@field _account_store? table
 ---@field _stores table<string, table?>
@@ -384,7 +382,6 @@ function Persistence:update_account(aid, transform_fn, is_current)
   return true, deep_copy(self._records[aid]), nil, aborted, src
 end
 
--- 区块三：榜单投影、榜单元版本、双写 4 阶段状态机与有序读取。
 function Persistence:set_leaderboard_value(board, aid, int_val, is_current)
   if not valid_aid(aid) then return false, "invalid_account_id" end
   if self:get_status(aid) ~= STATUS.LOADED then
@@ -559,7 +556,6 @@ function Persistence:read_leaderboard(board, limit, is_current)
   return true, { board = board, data_version = meta.boards[board].data_version, entries = entries }, nil
 end
 
--- 区块四：内聚 Spoke 事务协作者（账号加载门控与榜单串行写入器）。
 ---@param builder SpokeEffectBuilder
 function Persistence:bind_account_gate(builder, aid, is_current, arena, ports)
   ---@type table?

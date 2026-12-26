@@ -549,19 +549,6 @@ describe("tools/ci_scope.lua 命令行入口", function()
     return seam.capture({ argv = argv, cwd = REPO, tmp_dir = SANDBOX })
   end
 
-  local function run_scope_inproc(args)
-    local chunks = {}
-    local sink = { write = function(self, s) chunks[#chunks + 1] = tostring(s); return self end }
-    local real_out, real_err = io.stdout, io.stderr
-    -- luacheck: push ignore 122
-    io.stdout, io.stderr = sink, sink
-    local ok, code = pcall(ci_scope.main, args)
-    io.stdout, io.stderr = real_out, real_err
-    -- luacheck: pop
-    if not ok then error(tostring(code), 0) end
-    return code, table.concat(chunks)
-  end
-
   it("读取文件列表输出 JSON 与 GITHUB_OUTPUT 全部约定键", function()
     local files_path = SANDBOX .. "/files.txt"
     local out_path = SANDBOX .. "/gh-out.txt"
@@ -610,12 +597,12 @@ describe("tools/ci_scope.lua 命令行入口", function()
       f = assert(io.open(nul_path, "wb"))
       f:write(bad_body)
       f:close()
-      code, out = run_scope_inproc({ "--event", "pull_request", "--files-nul", nul_path })
+      code, out = run_scope_cli({ "--event", "pull_request", "--files-nul", nul_path })
       assert.are.equal(0, code, out)
       assert.are.equal("T3", assert(json.decode(out)).tier)
     end
 
-    code, out = run_scope_inproc({
+    code, out = run_scope_cli({
       "--event", "pull_request", "--files-nul", nul_path,
       "--github-output", SANDBOX .. "/missing-dir/out.txt",
     })
@@ -637,7 +624,7 @@ describe("tools/ci_scope.lua 命令行入口", function()
       { "--event", "push", "--files-file", empty_path },
       { "--event", "pull_request", "--files-file", SANDBOX .. "/does-not-exist.txt" },
     }) do
-      local code, out = run_scope_inproc(args)
+      local code, out = run_scope_cli(args)
       assert.are.equal(0, code, out)
       local decoded = assert(json.decode(out))
       assert.are.equal("T3", decoded.tier)
@@ -649,15 +636,10 @@ describe("tools/ci_scope.lua 命令行入口", function()
     end
 
     for _, bad in ipairs({ { "--unknown" }, { "--event" }, {} }) do
-      local code, out = run_scope_inproc(bad)
+      local code, out = run_scope_cli(bad)
       assert.are.equal(2, code, out)
       assert.is_not_nil(out:find("[\228-\233][\128-\191][\128-\191]"), out)
     end
-
-    -- 保留真实 CLI 子进程冒烟验证参数转发与退出码 2。
-    local cli_code, cli_out = run_scope_cli({ "--unknown" })
-    assert.are.equal(2, cli_code, cli_out)
-    assert.is_not_nil(cli_out:find("[\228-\233][\128-\191][\128-\191]"), cli_out)
   end)
 end)
 

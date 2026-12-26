@@ -349,10 +349,29 @@ add_run("scene_death_revive_steady", function(r, c)
   Bootstrap.send_gm({ action = "skill.clear" })
   r:assert("gm_quick_kill_sent", Bootstrap.send_gm({ action = "quick.kill" }) == true)
 end, 0.3)
+local function revive_ui_ready(rev)
+  if not rev or (rev.remaining_ticks or 0) <= 0 or TF.findNode("revive_mode_free_button") ~= nil
+    or not node_visible("revive_root") or not node_visible("revive_countdown_value") then return false end
+  local seconds = PH.parse_seconds(prop(TF.findNode("revive_countdown_value"), "Text"))
+  if not seconds or seconds <= 0 or type(rev.available_modes) ~= "table" then return false end
+  local colors = UiKit.Tokens.COLOR
+  for _, mode in ipairs({ Protocol.REVIVE_MODES.PARADISE_COIN, Protocol.REVIVE_MODES.KEEP_REVIVE }) do
+    local name = "revive_mode_" .. mode .. "_button"
+    local button = TF.findNode(name)
+    local enabled = false
+    for _, available in ipairs(rev.available_modes) do
+      if available == mode then enabled = true end
+    end
+    if not node_visible(name) or prop(button, "TouchEnabled") ~= enabled
+      or not color_near(prop(button, "Color"), enabled and colors.BTN_GOLD or colors.BTN_DISABLED) then
+      return false
+    end
+  end
+  return true
+end
+
 add_wait("enter_revive_waiting_state", function()
-  local rev = revive_of(Bootstrap.view())
-  return rev ~= nil and (rev.remaining_ticks or 0) > 0 and TF.findNode("revive_mode_free_button") == nil
-    and node_visible("revive_root") and node_visible("revive_countdown_value")
+  return revive_ui_ready(revive_of(Bootstrap.view()))
 end, 8)
 
 for idx = 1, 4 do
@@ -362,8 +381,7 @@ for idx = 1, 4 do
     c.samples[#c.samples + 1] = {
       rem = rev and rev.remaining_ticks or nil, max_d = max_d, ru = scan_units(nil, nil),
       sn = type(view) == "table" and type(view.snakes) == "table" and #view.snakes or -1,
-      ok = clip_ok and TF.findNode("revive_mode_free_button") == nil
-        and node_visible("revive_root") and node_visible("revive_countdown_value"),
+      ok = clip_ok and revive_ui_ready(rev),
     }
   end, idx == 1 and 0.1 or 0.5)
 end

@@ -31,7 +31,7 @@ local REJECTION_REASONS = Protocol.REJECTION_REASONS
 local Commands = {}
 Commands.__index = Commands
 
--- 区块一：出生装配与出生保护计时（复用模块级扁平阻挡缓冲，避免每次出生建数百临时表）。
+-- 复用扁平阻挡缓冲，避免每次出生创建数百张临时表。
 ---@type number[]
 local blocker_x = {}
 ---@type number[]
@@ -169,7 +169,6 @@ function Commands.advance_protection(state, tick)
   end
 end
 
--- 区块二：会话进房、选色、复活与离房。
 local function enter_session(state, account_id)
   if not Accounts.valid_account_id(account_id) then return nil end
   local existing = state.sessions[account_id]
@@ -255,7 +254,6 @@ function Commands.leave(state, account_id)
   return true
 end
 
--- 区块三：永久强化商店预检、生效与回执事件。
 function Commands.quote_purchase(state, account_id, product)
   local max_level, price_gold_beans = Accounts.product_spec(product)
   local result = {
@@ -314,7 +312,7 @@ function Commands.push_purchase_result(events, tick, account_id, request_id, res
   return event
 end
 
--- 区块四：开发期 GM 权威操作（仅改写局内状态，绝不污染永久强化或出生保护）。
+-- GM 操作只改写局内状态，永久强化与出生保护不受影响。
 local GM_ATTR_FIELDS = {
   SPEED = { permanent = "permanent_speed_levels", pickup = "speed_pickup_count", max_tiers = Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS, label = "速度" },
   SIZE = { permanent = "permanent_size_levels", pickup = "size_pickup_count", max_tiers = Config.ATTRIBUTES.SIZE.MAX_BASE_TIERS, label = "体型" },
@@ -444,7 +442,6 @@ local function execute_gm(state, events, entry, tick)
   end
 end
 
--- 区块五：指令队列入队、闸门限频与阶段①/阶段⑨结算。
 local DEV_GM_GATE_OPTIONS = {
   limits = { [Protocol.MESSAGE_TYPES.GM_COMMAND] = { capacity = 60, refill_ticks = 1 } },
 }

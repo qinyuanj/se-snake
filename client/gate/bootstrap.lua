@@ -137,14 +137,54 @@ local function write_raw(node, field, ctor, a, b, c, d)
   node[field] = ctor(a, b, c, d)
 end
 
-local function write_ui(fac, node, field, ctor, a, b, c, d)
-  if fac._disposed or fac._writes_stopped then return false end
-  return (pcall(write_raw, node, field, ctor, a, b, c, d))
+-- 引擎 setter 可重入。同一属性以最后一次请求为准，只有成功写入的值可以跳过。
+local function apply_field(slot)
+  local fac = slot.adapter._factory
+  local session = not fac._dedicated_panel and fac._session
+  repeat
+    if fac._disposed or fac._writes_stopped then
+      if session then session.pending_controls[slot] = nil end
+      return false
+    end
+    local revision, previous = slot.revision, slot.writing
+    slot.writing = revision
+    local ok = pcall(write_raw, slot.adapter._node, slot.field, slot.ctor, slot.a, slot.b, slot.c, slot.d)
+    slot.writing = previous
+    slot.clean = ok and revision == slot.revision
+  until revision == slot.revision
+  if session then
+    if slot.clean then
+      session.pending_controls[slot] = nil
+    else
+      session.pending_controls[slot] = session.control_pass
+    end
+  end
+  return slot.clean
 end
 
-local function write_rgba(fac, node, field, c)
+local function write_ui(ad, field, ctor, a, b, c, d)
+  local fac = ad._factory
+  if fac._disposed or fac._writes_stopped then return false end
+  -- 面板由 PanelBase 按方法去重。父级重排和触摸反馈还会直接写坐标与颜色。
+  if fac._dedicated_panel and field ~= "Position" and field ~= "Color" then
+    return (pcall(write_raw, ad._node, field, ctor, a, b, c, d))
+  end
+  local slot = ad._fields[field]
+  if not slot then
+    slot = { adapter = ad, field = field, revision = 0 }
+    ad._fields[field] = slot
+  end
+  if slot.ctor ~= ctor or slot.a ~= a or slot.b ~= b or slot.c ~= c or slot.d ~= d then
+    slot.ctor, slot.a, slot.b, slot.c, slot.d = ctor, a, b, c, d
+    slot.clean, slot.revision = false, slot.revision + 1
+  end
+  if slot.clean or slot.writing == slot.revision then return true end
+  return apply_field(slot)
+end
+
+local function write_rgba(ad, field, c)
   if type(c) ~= "table" or Color == nil or Color.New == nil then return nil end
-  return write_ui(fac, node, field, Color.New, c[1], c[2], c[3], c[4] or 255)
+  return write_ui(ad, field, Color.New, c[1], c[2], c[3], c[4] or 255)
 end
 
 local function copy_rgba(c)
@@ -154,16 +194,9 @@ local function copy_rgba(c)
     and { r, g, b, a } or nil
 end
 
--- 按钮 4 标量写成功缓存：保证同色触摸零 Color.New 零写入，拒写后清缓存以便补写。
 local function apply_btn_color(ad, rgba)
   if rgba == nil or Color == nil or Color.New == nil then return true end
-  local r, g, b, a, fac = rgba[1], rgba[2], rgba[3], rgba[4] or 255, ad._factory
-  if fac._disposed or fac._writes_stopped then return false end
-  if ad._cr == r and ad._cg == g and ad._cb == b and ad._ca == a then return true end
-  ad._cr = nil
-  local ok = pcall(write_raw, ad._node, "Color", Color.New, r, g, b, a)
-  if ok then ad._cr, ad._cg, ad._cb, ad._ca = r, g, b, a end
-  return ok
+  return write_rgba(ad, "Color", rgba)
 end
 
 ---统一 EUI 节点与按钮适配器：
@@ -182,10 +215,7 @@ end
 ---@field _press_rgba table?
 ---@field _disable_rgba table?
 ---@field _stretch table?
----@field _cr number?
----@field _cg number?
----@field _cb number?
----@field _ca number?
+---@field _fields table<string, table>
 local UiNode = {}
 UiNode.__index = UiNode
 
@@ -195,12 +225,7 @@ local function apply_position(ad)
   local ch = parent ~= nil and parent._height or (layout ~= nil and layout.height or 0)
   local x, y = ad._logical_x, ad._logical_y
   if ch > 0 then y = ch - y - ad._height end
-  local depth = ad._pos_depth or 0
-  if depth == 0 and ad._pos_x == x and ad._pos_y == y then return true end
-  ad._pos_depth = depth + 1
-  local ok = write_ui(ad._factory, ad._node, "Position", Vector2.New, x, y)
-  ad._pos_depth, ad._pos_x, ad._pos_y = depth, ok and x or nil, ok and y or nil
-  return ok
+  return write_ui(ad, "Position", Vector2.New, x, y)
 end
 
 function UiNode:set_position(x, y)
@@ -210,11 +235,11 @@ end
 
 function UiNode:set_size(w, h)
   self._width, self._height = w, h
-  local ok = write_ui(self._factory, self._node, "Size", Vector2.New, w, h) == true
+  local ok = write_ui(self, "Size", Vector2.New, w, h)
   if self._stretch ~= nil and Vector4 ~= nil and Vector4.New ~= nil then
     -- SE 的 StretchArea 默认按比例解释，Token 的九宫格边距使用像素。
-    ok = (write_ui(self._factory, self._node, "StretchAreaPercentEnabled", nil, false)
-      and write_ui(self._factory, self._node, "StretchArea", to_stretch, self._stretch, w, h)) == true and ok
+    ok = write_ui(self, "StretchAreaPercentEnabled", nil, false)
+      and write_ui(self, "StretchArea", to_stretch, self._stretch, w, h) and ok
   end
   ok = apply_position(self) == true and ok
   if self._children ~= nil then
@@ -241,26 +266,25 @@ for method, spec in pairs({
       if self._label == nil then return nil end
       return self._label[method](self._label, value)
     end
-    if is_col then return write_rgba(self._factory, self._node, field, value) end
-    return write_ui(self._factory, self._node, field, nil, value)
+    if is_col then return write_rgba(self, field, value) end
+    return write_ui(self, field, nil, value)
   end
 end
 
 function UiNode:set_visible(v)
-  self._visible = v
-  local ok = write_ui(self._factory, self._node, "Visible", nil, v)
+  local ok = write_ui(self, "Visible", nil, v)
   return (self._label == nil or self._label:set_visible(v)) and ok
 end
 
 function UiNode:set_disabled(dis)
-  if not self._is_button then return write_ui(self._factory, self._node, "TouchEnabled", nil, dis ~= true) end
+  if not self._is_button then return write_ui(self, "TouchEnabled", nil, dis ~= true) end
   self._disabled = dis == true
-  local ok = write_ui(self._factory, self._node, "TouchEnabled", nil, not self._disabled)
+  local ok = write_ui(self, "TouchEnabled", nil, not self._disabled)
   return apply_btn_color(self, self._disabled and self._disable_rgba or self._normal_rgba) and ok
 end
 
 function UiNode:set_rgba(rgba)
-  if not self._is_button then return write_rgba(self._factory, self._node, "Color", rgba) end
+  if not self._is_button then return write_rgba(self, "Color", rgba) end
   local copied = copy_rgba(rgba)
   if copied == nil then return end
   self._normal_rgba = copied
@@ -269,7 +293,7 @@ end
 
 function UiNode:set_color(r, g, b)
   if Color == nil or Color.New == nil then return nil end
-  return write_ui(self._factory, self._node, "Color", Color.New, r, g, b, 255)
+  return write_ui(self, "Color", Color.New, r, g, b, 255)
 end
 
 function UiNode:on_click(cb) return self._factory:connect(self._node.OnClicked, cb) end
@@ -321,7 +345,7 @@ local function create_unit_node(fac, unit_type, name, opts, def_z, values, col, 
   if node == nil then return nil end
   local ad = setmetatable({
     _factory = fac, _node = node, _parent_adapter = p_ad,
-    _logical_x = 0, _logical_y = 0, _width = 0, _height = 0, _visible = false, _stretch = stretch,
+    _logical_x = 0, _logical_y = 0, _width = 0, _height = 0, _fields = {}, _stretch = stretch,
   }, UiNode)
   if p_ad ~= nil then
     p_ad._children = p_ad._children or {}
@@ -362,7 +386,11 @@ function EuiUiFactory:create_button(name, opts)
   local ad = create_unit_node(self, "EUIImage", name, opts, T.Z.MODAL_CONTENT,
     { Image = img, TouchEnabled = not dis_f, SwallowTouchEnabled = true }, app, nil, stretch)
   if ad == nil then return nil end
-  ad._is_button, ad._disabled, ad._cr, ad._cg, ad._cb, ad._ca = true, dis_f, app[1], app[2], app[3], app[4] or 255
+  ad._is_button, ad._disabled = true, dis_f
+  ad._fields.Color = {
+    adapter = ad, field = "Color", ctor = Color and Color.New, clean = true, revision = 0,
+    a = app[1], b = app[2], c = app[3], d = app[4] or 255,
+  }
   ad._normal_rgba, ad._press_rgba, ad._disable_rgba = copy_rgba(norm), copy_rgba(press), copy_rgba(dis)
   local lbl = self:create_label(name .. "_text", {
     parent = ad, text = opts.text or "", color = opts.text_color or C.BTN_BLUE_TEXT,
@@ -895,6 +923,8 @@ end
 ---@field init_error string?
 ---@field project_modal boolean?
 ---@field revive_sending boolean?
+---@field pending_controls table<table, integer>
+---@field control_pass integer
 
 local SERVER_CHANNELS = { CH.EVENT, CH.LEADERBOARD, CH.REVIVE, CH.SHOP, CH.SNAPSHOT }
 local channel = Channel.new()
@@ -919,6 +949,7 @@ local function flush_ui(session)
 end
 
 local function drive_control(session)
+  session.control_pass = session.control_pass + 1
   if active_session == session then
     session.channel:drain(assert(session.consume))
     if session.joystick ~= nil and (not session.js_vis_ok or not session.js_touch_ok) then mark_sync(session) end
@@ -928,6 +959,10 @@ local function drive_control(session)
     end
   end
   flush_ui(session)
+  -- 先投影新状态，再补写上次失败的独立按钮。面板自身由 PanelBase 重试。
+  for slot, pass in pairs(session.pending_controls) do
+    if pass < session.control_pass and active_session == session then apply_field(slot) end
+  end
 end
 
 flush_control = function(s)
@@ -1097,6 +1132,7 @@ function Bootstrap.init(options)
   ---@type ClientBootstrapSession
   local s = {
     channel = channel, cleanups = {}, sync_rev = Spoke.State.new(0), visual_attached = false, gm_seq = 0,
+    pending_controls = {}, control_pass = 0,
     frame_counter = 0, screen_w = 0, screen_h = 0, waiting_for_room = false, enter_retry_elapsed = 0,
     in_arena = false, color_confirmed = false, revive_waiting = false, release_capture = false, reconcile_dirty = true,
   }
@@ -1348,7 +1384,7 @@ install_auto_mount = function(builder, s)
   local function mount_ui(slot, parent, scope)
     local fac = assert(make_ui_factory(parent, s, s))
     scope:use(fac)
-    fac._slot_key, fac._dedicated_panel = slot.key, true
+    fac._slot_key, fac._dedicated_panel = slot.key, not slot.control
     local res, knob = slot.create(s, fac, scope)
     assert(res, knob or "ui_slot_unavailable")
     if not slot.control then

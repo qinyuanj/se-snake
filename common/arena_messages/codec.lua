@@ -13,7 +13,6 @@ local function to_set(tbl)
 end
 local KNOWN_CHANNELS, KNOWN_ERRORS = to_set(definitions.CHANNELS), to_set(ERRORS)
 
--- 区块一：加载期模式编译器与字段键 token 预生成。
 ---@type table<string, string>
 local KEY_TOKENS = {}
 local function compile(node)
@@ -54,7 +53,6 @@ if table.concat(SNAPSHOT_SCHEMA.order, ",") ~= "tick,snakes,pickups,placed,proje
   error("快照流式编码器要求固定字段顺序")
 end
 
--- 区块二：统一缓冲写出原语（零额外分配，服务于通用编码与流式快照编码）。
 ---@type string[]
 local DIGIT_CHARS = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" }
 ---@type string[]
@@ -179,7 +177,6 @@ local function serialize_value(enc, spec, value)
   end
 end
 
--- 区块三：模式校验、信封拆包与编解码入口。
 ---@return never
 local function abort(code) error(code, 0) end
 
@@ -387,7 +384,6 @@ function M.decode_payload(payload)
   return M.decode(encoded)
 end
 
--- 区块四：零分配流式快照编码器（JUD-2，复用预分配缓冲与行记录）。
 ---@class SnapshotEncoder
 ---@field out string[]
 ---@field count integer

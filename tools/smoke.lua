@@ -181,7 +181,7 @@ end
 function M.usage()
   return "用法: lua tools/cli.lua smoke [--no-restart] [--timeout <秒>] [--allow-warnings] [--expect-mode <dev|prod>]\n"
     .. "      [--release-check] [--tier <quick|core|matrix|pointer>] [--screenshot] [--pointer-check]\n"
-    .. "      [--scenes <csv>] [--viewports <csv>] | --clean-evidence <YYYYMMDD-HHMMSS[-序号]>\n"
+    .. "      [--scenes <csv>] [--viewports <csv>] [--editor-instance <id>] | --clean-evidence <YYYYMMDD-HHMMSS[-序号]>\n"
     .. "说明：Ratio4X3/WxH；SendInput skipped 退出码 0；evidence/playtest-<时间戳>。\n"
 end
 
@@ -283,6 +283,9 @@ function M.parse_args(args)
       if not list then return nil, str(err) end
       o[a:sub(3)], csv, dirty, i = list, true, true, i + 1
     elseif a == "--clean-evidence" and valid_stamp(v) then o.clean_evidence, i = v, i + 1
+    elseif a == "--editor-instance" then
+      if not non_empty(v) then return nil, "--editor-instance 不能为空" end
+      o.editor_instance, i = v, i + 1
     else return nil, "参数非法: " .. str(a) end
     i = i + 1
   end
@@ -300,6 +303,10 @@ function M.parse_args(args)
     end
   end
   return o
+end
+
+function M.parse_viewports(value)
+  return parse_csv(value, "viewports")
 end
 
 -- 依赖装配、CLI/JSON、轮询与会话起停。
@@ -335,8 +342,20 @@ local function decode_json(stdout)
   return val
 end
 
+local function call_cli(d, exe, tail)
+  local argv = { exe }
+  if non_empty(d.editor_instance) then
+    argv[#argv + 1] = "--editor-instance"
+    argv[#argv + 1] = str(d.editor_instance)
+  end
+  for i = 1, #tail do
+    if tail[i] ~= nil then argv[#argv + 1] = tail[i] end
+  end
+  return d.capture_split({ argv = argv })
+end
+
 local function cli_json(d, exe, tail, label)
-  local code, out, err = d.capture_split({ argv = { exe, table.unpack(tail) } })
+  local code, out, err = call_cli(d, exe, tail)
   local body, jerr = decode_json(out or "")
   if code ~= 0 or not body or body.success == false or body.ok == false then
     local det = str((err and err ~= "") and err or out or ""):sub(1, 200)
@@ -358,23 +377,21 @@ local function poll_client(d, exe, ts, ms, code)
   return poll_until(ts, ms, d, function() return exec_client(d, exe, code) == true, true end) == true
 end
 
+local function is_outcome_unknown(value)
+  if is_s(value) then value = decode_json(value) end
+  return tbl(value) ~= nil and (value.outcome_certainty == "indeterminate"
+    or (tbl(value.error) ~= nil and value.error.code == "OUTCOME_UNKNOWN"))
+end
+
 local function play_cmd(d, exe, act, ts)
   local t = str(max(M.PLAY_COMMAND_TIMEOUT_MIN_S, math.ceil(ts)))
-  local code, out, err = d.capture_split({ argv = { exe, "play", act, "--json", "--timeout", t } })
-  local dec = tbl(decode_json(out or ""))
-  if code == 0 or (dec and (dec.outcome_certainty == "indeterminate"
-    or (tbl(dec.error) and dec.error.code == "OUTCOME_UNKNOWN"))) then return true end
+  local code, out, err = call_cli(d, exe, { "play", act, "--json", "--timeout", t })
+  if code == 0 or is_outcome_unknown(out) then return true end
   local msg = str((err and err ~= "") and err or out or ""):sub(1, 200)
   return log_fail(d, "play " .. act .. " 退出码 " .. str(code) .. " " .. msg, false, "play 失败")
 end
 
-local function start_session(d, exe, opts, init, ts)
-  local in_rt, started, prev = init and init.in_game_runtime == true, false, nil
-  if not (opts.no_restart and in_rt) then
-    local ok, err = play_cmd(d, exe, in_rt and "restart" or "start", ts)
-    if not ok then return nil, false, err end
-    started, prev = true, init and init.play_session or nil
-  end
+local function wait_until_playing(d, exe, ts, prev)
   local saw, detail = not non_empty(prev), "无状态"
   local sid = poll_until(ts, M.POLL_INTERVAL_MS, d, function()
     local st, err = cli_status(d, exe)
@@ -387,6 +404,17 @@ local function start_session(d, exe, opts, init, ts)
     detail = str(st.editor_state) .. "/" .. str(st.play_session) .. (not saw and "（仍在旧会话）" or "")
     return saw and playing and valid and (not non_empty(prev) or st.play_session ~= prev), st.play_session
   end)
+  return sid, detail
+end
+
+local function start_session(d, exe, opts, init, ts)
+  local in_rt, started, prev = init and init.in_game_runtime == true, false, nil
+  if not (opts.no_restart and in_rt) then
+    local ok, err = play_cmd(d, exe, in_rt and "restart" or "start", ts)
+    if not ok then return nil, false, err end
+    started, prev = true, init and init.play_session or nil
+  end
+  local sid, detail = wait_until_playing(d, exe, ts, prev)
   if not sid then return log_fail(d, "等待 playing 超时（" .. str(detail) .. "）", nil, started, "未进入会话") end
   if not poll_client(d, exe, ts, M.MOUNT_POLL_INTERVAL_MS, MOUNT_CODE) then
     return log_fail(d, "客户端未挂载", sid, started, "客户端未挂载")
@@ -511,17 +539,16 @@ local function capture_shot(d, exe, dir, label, rep, shots_out)
     return d.file_size(p) ~= nil or has_item(rep.screenshots, p)
   end)
   for att = 1, M.SCREENSHOT_RETRIES do
-    local code, out = d.capture_split({ argv = { exe, "screenshot", "game", "--output", path,
-      "--raw", "--timeout", "30", "--json" } })
+    local code, out = call_cli(d, exe, { "screenshot", "game", "--output", path,
+      "--raw", "--timeout", "30", "--json" })
     local sz = code == 0 and d.file_size(path) or nil
     if code == 0 and is_n(sz) and sz > 0 then
       rep.screenshots[#rep.screenshots + 1] = path
-      if shots_out then
-        local dec = tbl(decode_json(out or ""))
-        local inn = dec and (tbl(dec.data) or dec) or {}
-        shots_out[#shots_out + 1] = { path = path, width = ton(inn.width), height = ton(inn.height) }
-      end
-      return true
+      local dec = tbl(decode_json(out or ""))
+      local inn = dec and (tbl(dec.data) or dec) or {}
+      local shot = { path = path, width = ton(inn.width), height = ton(inn.height), bytes = sz }
+      if shots_out then shots_out[#shots_out + 1] = shot end
+      return true, shot
     end
     if att < M.SCREENSHOT_RETRIES then d.sleep(500) end
   end
@@ -684,10 +711,33 @@ local function run_matrix(d, exe, opts, rep, ev_dir, ts)
   return (passed_r == #rounds and #rounds > 0 and rep.failed == 0) and 0 or 1
 end
 
+function M.create_perf_host()
+  return {
+    call_cli = call_cli,
+    decode_json = decode_json,
+    query_status = cli_status,
+    is_outcome_unknown = is_outcome_unknown,
+    wait_until_playing = wait_until_playing,
+    wait_until_mounted = function(d, exe, ts)
+      return poll_client(d, exe, ton(ts) or 120, M.MOUNT_POLL_INTERVAL_MS, MOUNT_CODE)
+    end,
+    exec_platform = exec_plat,
+    sample_tick = function(d, exe)
+      local tick, err = exec_client(d, exe, TICK_CODE)
+      if is_n(tick) then return tick end
+      return nil, err or "latest_tick 非数字"
+    end,
+    read_trace = read_trace,
+    capture_screenshot = capture_shot,
+    stop_play = stop_play,
+  }
+end
+
 function M.run(d, opts, env)
   opts = opts or {}
   local ts, aw = ton(opts.timeout) or 120, opts.allow_warnings == true
   d = make_deps(d, env)
+  if opts.editor_instance ~= nil then d.editor_instance = opts.editor_instance end
   local repo_root = norm_root(d.repo_root)
   if opts.clean_evidence ~= nil then
     if not valid_stamp(opts.clean_evidence) then return 2 end

@@ -48,7 +48,6 @@ for _, reason in pairs(RR) do VALID_REASONS[reason] = true end
 ---@field seen_prompted { ids: table<string, boolean>, order: string[] }
 ---@field sent_receipts { ids: table<string, boolean>, order: string[] }
 
--- 区块一：纯数据与集合辅助。
 local function is_state_free(p) return VALID_PRODUCTS[p] and p ~= Protocol.UPGRADES.REVIVE_TIME_CARD end
 
 local function deep_copy(v)
@@ -103,7 +102,6 @@ local function build_failure_receipt(aid, rid, quote, reason)
   }
 end
 
--- 区块二：编排器实例、玩家会话绑定、去重与回执 Outbox。
 ---@class SnakePurchase
 ---@field _persistence SnakePersistence
 ---@field _commerce table
@@ -314,7 +312,6 @@ function Purchase:_emit_receipt(fields, is_timeout)
   return self:_send_outbox_item(key, item)
 end
 
--- 区块三：心跳超时推进、商品校验、开窗请求与扣费后提交/补偿闭环。
 -- 心跳推进：空表 O(1) 零分配早退，满足千次零脏心跳分配基线。
 function Purchase:advance(delta_seconds)
   local now = self._time_s + delta_seconds

@@ -61,7 +61,6 @@ local function failed(reason, msg, res, tail)
   return { status = "failed", reason = reason, message = msg, exit = t and t.exit, error_code = e and e.code }
 end
 
--- 动态转发到 seam.editor_cli，确保测试期对 seam.editor_cli 的运行时 stub 生效。
 function M.locate(deps) return seam.editor_cli(deps) end
 function M.has_project(ws) return seam.exists(eggy_path(ws)) and not seam.is_dir(eggy_path(ws)) end
 
@@ -327,7 +326,8 @@ end
 
 function M.usage()
   return "用法: lua tools/cli.lua editor [open|status|stop|code-diff|code-push]\n"
-    .. "  [--workspace <路径>] [--map <id|目录>] [--wait <秒>]\n"
+    .. "  [--workspace <路径>] [--map <id|目录>] [--editor-instance <id>] [--wait <秒>]\n"
+    .. "  --editor-instance  指定目标编辑器实例（地图名、pid 或 HTTP 端口）；多实例并存时必填\n"
 end
 
 function M.parse_json(out)
@@ -355,11 +355,33 @@ function M.default_map()
   return h and M.parse_map_ledger(seam.read_file(h .. "/.eggitor/cli/map_ledger.json")) or nil
 end
 
-function M.status(exe)
-  local err
-  if not exe then exe, err = M.locate() end
+local function describe_cli_error(parsed)
+  local e = parsed.error
+  if not is_tbl(e) then return "editor-cli 返回失败" end
+  local parts = {}
+  if e.code ~= nil then parts[#parts + 1] = tostring(e.code) end
+  if e.message ~= nil then parts[#parts + 1] = tostring(e.message) end
+  local text = #parts > 0 and concat(parts, "：") or "editor-cli 返回失败"
+  if e.hint ~= nil and e.hint ~= "" then text = text .. "（" .. tostring(e.hint) .. "）" end
+  return text
+end
+
+function M.status(instance)
+  local exe, err = M.locate()
   if not exe then return nil, err end
-  return cli_json(exe, "status")
+  local argv = { exe, "--json" }
+  if instance ~= nil and instance ~= "" then
+    argv[#argv + 1] = "--editor-instance"
+    argv[#argv + 1] = tostring(instance)
+  end
+  argv[#argv + 1] = "status"
+  local _, out = seam.capture({ argv = argv })
+  local parsed, json_err = M.parse_json(out)
+  if not parsed then return nil, json_err end
+  if parsed.ok == false and parsed.error ~= nil then
+    return nil, describe_cli_error(parsed)
+  end
+  return parsed
 end
 
 function M.summary(s)
@@ -370,24 +392,34 @@ function M.summary(s)
   return string.format("未进图：role=%s mode=%s ready=%s", tostring(s.role), tostring(s.editor_mode), tostring(s.ready))
 end
 
-function M.open(target, wait)
+function M.open(target, wait, instance)
   local exe, err = M.locate()
   if not exe then return err_exit(err) end
-  local cur = M.status(exe)
-  if is_open(cur) then
-    print("无需启动，" .. M.summary(cur))
+  local current, current_err = M.status(instance)
+  if not current then
+    return err_exit("无法确认编辑器状态：" .. tostring(current_err))
+  end
+  if is_open(current) then
+    print("无需启动，" .. M.summary(current))
     return 0
   end
   local map = not target and M.default_map() or nil
   target = target or (map and (map.id or map.dir))
   if not target then return err_exit("无法确定地图，请用 --map <id|目录>") end
-  local res, jerr = cli_json(exe, "start", "--map", target,
-    "--wait-timeout", tostring(wait or 120), "--keep-on-timeout")
-  if not res or res.error then
+  local start_args = { "start", "--map", target,
+    "--wait-timeout", tostring(wait or 120), "--keep-on-timeout" }
+  if instance ~= nil and instance ~= "" then
+    start_args = cat({ "--editor-instance", tostring(instance) }, start_args)
+  end
+  local res, jerr = cli_json(exe, table.unpack(start_args))
+  if not res or res.error or res.ok == false then
     local e = res and res.error
     return err_exit("start 失败：" .. (e and (tostring(e.code) .. "：" .. tostring(e.message)) or tostring(jerr)))
   end
-  local after = M.status(exe)
+  local after, after_err = M.status(instance)
+  if not after then
+    return err_exit("启动后无法确认编辑器状态：" .. tostring(after_err))
+  end
   print(M.summary(after))
   if is_open(after) then return 0 end
   return err_exit("start 已提交但地图未就绪")
@@ -431,7 +463,8 @@ function M.code_push(opts) return run_code_cmd("push", opts) end
 function M.main(args, env)
   local o, i = { act = "open", wait = 120 }, 1
   local acts = { open = 1, status = 1, stop = 1, ["code-diff"] = 1, ["code-push"] = 1 }
-  local vops = { ["--workspace"] = "ws", ["--map"] = "target", ["--wait"] = "wait" }
+  local vops = { ["--workspace"] = "ws", ["--map"] = "target", ["--wait"] = "wait",
+    ["--editor-instance"] = "instance" }
   while i <= #(args or {}) do
     local a = args[i]
     if a == "--help" or a == "-h" then
@@ -440,7 +473,9 @@ function M.main(args, env)
     elseif acts[a] then o.act = a
     elseif vops[a] then
       i = i + 1
-      if i > #args then return err_exit(M.usage(), 2) end
+      if i > #args or (a == "--editor-instance" and (args[i] == nil or args[i] == "")) then
+        return err_exit(M.usage(), 2)
+      end
       o[vops[a]] = args[i]
     elseif o.act == "stop" and not o.target then o.target = a
     else return err_exit("未知参数 " .. a .. "\n" .. M.usage(), 2) end
@@ -448,10 +483,10 @@ function M.main(args, env)
   end
   local w = tonumber(o.wait)
   if not w or w <= 0 then return err_exit("--wait 需正数", 2) end
-  if o.act == "open" then return M.open(o.target, w) end
+  if o.act == "open" then return M.open(o.target, w, o.instance) end
   if o.act == "stop" then return M.stop(o.target) end
   if o.act == "status" then
-    local s, err = M.status()
+    local s, err = M.status(o.instance)
     if not s then return err_exit(err) end
     print(M.summary(s))
     return is_open(s) and 0 or 1

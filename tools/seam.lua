@@ -478,18 +478,33 @@ function M.wait_any_bg(handles, max_ms)
     if type(p) == "string" and p ~= "" then paths[#paths + 1] = p end
   end
   if #paths == 0 then return M.sleep(limit) end
-  local sys = load_system()
-  local has_sys = sys and type(sys.sleep) == "function"
-  local start, slept = has_sys and M.wall_time() or 0, 0
-  while true do
+  local function any_done()
     for _, p in ipairs(paths) do
-      if M.exists(p) then return end
+      if M.exists(p) then return true end
     end
-    local rem = limit - (has_sys and ((M.wall_time() - start) * 1000) or slept)
+    return false
+  end
+  if any_done() then return end
+  local sys = load_system()
+  local native = sys and type(sys.sleep) == "function"
+  local deadline = M.wall_time() + limit / 1000
+  if not native and not IS_POSIX and ps_exe() then
+    local quoted = {}
+    for i, p in ipairs(paths) do
+      quoted[i] = "'" .. M.normalize(p):gsub("'", "''") .. "'"
+    end
+    local ms = math.max(1, math.ceil(limit))
+    local script = "$sw=[Diagnostics.Stopwatch]::StartNew();$paths=@(" .. table.concat(quoted, ",") .. ");"
+      .. "while($true){foreach($p in $paths){if([IO.File]::Exists($p)){exit 0}};"
+      .. "$left=" .. ms .. "-$sw.ElapsedMilliseconds;if($left -le 0){exit 0};"
+      .. "[Threading.Thread]::Sleep([int][Math]::Min(25,$left))}"
+    if run_ps({ "-Command", script }) == 0 then return end
+  end
+  while not any_done() do
+    local rem = (deadline - M.wall_time()) * 1000
     if rem <= 0 then return end
-    local sl = math.min(POLL_SLICE_MS, rem)
-    if has_sys then sys.sleep(sl / 1000) else M.sleep(sl) end
-    slept = slept + sl
+    local slice = math.min(POLL_SLICE_MS, rem)
+    if native then sys.sleep(slice / 1000) else M.sleep(slice) end
   end
 end
 

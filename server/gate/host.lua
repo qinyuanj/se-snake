@@ -81,7 +81,6 @@ table.sort(SERVER_TO_CLIENT_CHANNELS)
 ---@type SnakeHostSession?, SnakeHostSession?
 local active_session, mounting_session = nil, nil
 
--- 区块一：宿主安全反射、控制面冲刷、任务派发与消息收发。
 local function session_alive(s) return active_session == s or (mounting_session == s and not s.cancelled) end
 
 local function owns_player(s, ep) return session_alive(s) and s.players[ep.account_id] == ep end
@@ -239,7 +238,6 @@ local function send_new(s, msg_type, fields, player)
   return send_msg(s, msg, player, player == nil)
 end
 
--- 区块二：榜单昵称清洗、刷新缓存与有序存储端口适配。
 -- 纯字节 UTF-8 昵称清洗：零外部库依赖，剔除控制字符、校验多字节序列并按完整字符边界截断 <= 64 字节。
 local function sanitize_display_name(value)
   if type(value) ~= "string" or #value == 0 then return nil end
@@ -380,7 +378,6 @@ local function build_ordered_port(store)
   }
 end
 
--- 区块三：玩家会话生命周期、GM 权威校验与固定步长推进。
 local function revoke_join(s, player, aid)
   s.offline_players[player] = true
   for id, intent in pairs(aid and { [aid] = s.pending_joins[aid] } or s.pending_joins) do
@@ -625,7 +622,6 @@ local function advance_frame(s, dt)
   end
 end
 
--- 区块四：会话信号连接、资源初始化与公开 Host 运维 API（精确 11 键，无元表）。
 local function connect_session_signals(s, builder, services, command, gm)
   local function on_player_added(player)
     local aid = session_alive(s) and player and resolve_account_id(player) or nil

@@ -325,7 +325,6 @@ local function write_res(panel, w, h)
   panel._height:set(h)
 end
 
--- disposed_first 区分两组既有边界契约：选色/HUD 释放后不检查初始化直接校验画幅，其余先检查初始化。
 function PanelBase.relayout(panel, sw, sh, fallback, name, disposed_first)
   if disposed_first and panel._disposed then return valid_resolution(sw) and valid_resolution(sh) end
   if not panel._initialized then error(name .. " 需先调用 Init", 3) end
