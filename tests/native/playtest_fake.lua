@@ -280,7 +280,10 @@ function M.make(state)
   }
   local eui_manager = {
     GetRootNode = function() refresh_nodes(); return ui_root end,
-    GetDeviceResolution = function() return { x = view_w, y = view_h } end,
+    GetDeviceResolution = function()
+      refresh_nodes()
+      return { x = root_w, y = root_h }
+    end,
   }
   local function gm_container_children()
     if state.dev_channel_node_exists then return { { Name = Kernel.DevConfig.GM_CHANNEL or "snake_gm_dev" } } end

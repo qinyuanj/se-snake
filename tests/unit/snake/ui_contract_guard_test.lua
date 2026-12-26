@@ -661,6 +661,38 @@ local Concatenated = require("common.packages." .. "spoke.api")
     end
   end)
 
+  it("复活内容在实测 1280×720 和 4:3 相机画面内避开原生购物车", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    panel:Update(full_revive_snapshot())
+    for _, shot in ipairs({
+      { w = 1280, h = 720, root_h = 1080, cart = { x = 32, y = 214, w = 58, h = 60 } },
+      { w = 1345, h = 1009, root_h = 1441, cart = { x = 32, y = 224, w = 64, h = 64 } },
+    }) do
+      local root_w = 1920
+      assert.is_true(panel:Relayout(root_w, shot.root_h))
+      local violations, nodes = inspect_visible(factory.order, root_w, shot.root_h)
+      assert_no_violations(violations, "复活等待")
+      assert_no_violations(inspect_overlaps(nodes), "复活等待")
+      local bg = factory.nodes.revive_modal_bg
+      local content_count = 0
+      for _, entry in ipairs(nodes) do
+        if entry.node.parent == bg then content_count = content_count + 1 end
+        if entry.node ~= bg and entry.node ~= factory.nodes.revive_modal_mask and entry.node ~= factory.nodes.revive_root then
+          local rect = entry.rect
+          local pixels = {
+            x = rect.x * shot.w / root_w, y = rect.y * shot.h / shot.root_h,
+            w = rect.w * shot.w / root_w, h = rect.h * shot.h / shot.root_h,
+          }
+          assert.is_false(overlaps(pixels, shot.cart), entry.node.name .. " 被购物车遮挡")
+        end
+      end
+      assert.are.equal(6, content_count, "倒计时、商城标题和商品卡、两张复活卡、反馈")
+    end
+    panel:dispose()
+  end)
+
   it("复活等待跨八档画幅原地重排，七组图标与完整金额均在安全区内", function()
     local factory = FakeUiFactory.new()
     local panel = UiKit.RevivePanel.new(factory)

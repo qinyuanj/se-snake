@@ -40,17 +40,23 @@ describe("client.arena_panels 布局公共工具", function()
     end
   end)
 
-  it("四个面板与 bootstrap 均复用共享 LayoutUtil，不再复制本地 helper 定义", function()
+  it("面板、共享布局与 bootstrap 复用布局工具，复活面板仅投影共享布局", function()
     local consumers = {
       "client/arena_panels/color_panel.lua",
       "client/arena_panels/hud_panel.lua",
       "client/arena_panels/leaderboard_panel.lua",
       "client/arena_panels/revive_panel.lua",
+      "client/arena_panels/ui_layout.lua",
       "client/gate/bootstrap.lua",
     }
     for _, path in ipairs(consumers) do
       local source = read_source(path)
-      assert.is_truthy(source:find("LayoutUtil", 1, true), path)
+      if path == "client/arena_panels/revive_panel.lua" then
+        assert.is_truthy(source:find("Layout.compute_revive_into(", 1, true), path)
+        assert.is_nil(source:find("LayoutUtil", 1, true), path)
+      else
+        assert.is_truthy(source:find("LayoutUtil", 1, true), path)
+      end
       assert.is_nil(source:find("local function valid_resolution", 1, true), path)
       assert.is_nil(source:find("local function round", 1, true), path)
       assert.is_nil(source:find("local function scaled_font", 1, true), path)

@@ -27,7 +27,6 @@ local MODE_EFFECTS = {
   [KEEP_MODE] = "跳过倒计时立即复活，保留阵亡前全部状态",
 }
 local COUNTDOWN_EFFECT_TEXT = "倒计时结束自动复活，重置本局成长属性，仅保留商城永久强化"
-local MODE_STATUS = { [""] = true, ["不可用"] = true, ["待确认"] = true }
 local SHOP_STATUS = { ["购买"] = true, ["已满级"] = true, ["待确认"] = true, ["不可用"] = true }
 local SHOP_EFFECTS = {
   SNAKE_BODY = "出生蛇身 +1 节", SPEED = "出生速度 +10%", SIZE = "体型间距 +10%",
@@ -245,7 +244,20 @@ local steps = {
     r.shared.countdown_first = seconds
   end },
   { name = "check_live_revive_modes", delay = 0.3, fn = function(r)
+    local view = Bootstrap.view()
+    local player = view and view.local_player
+    local modes = player and player.revive and player.revive.available_modes
+    r:assert("live_available_modes_present", type(modes) == "table")
+    if type(modes) ~= "table" then return end
+    -- 本轮真实阵亡后未发起付费请求，待确认及其对另一按钮的互斥由手动实例覆盖。
     for _, def in ipairs(MODE_DEFS) do
+      local is_ready = false
+      for _, mode in ipairs(modes) do
+        if mode == def.id then
+          is_ready = true
+          break
+        end
+      end
       local prefix = "revive_mode_" .. def.id
       r:assertVisible(prefix .. "_card_visible", TF.findNode(prefix .. "_card"))
       local label_node = TF.findNodeOrFail(r, prefix .. "_label", prefix .. "_label")
@@ -261,9 +273,8 @@ local steps = {
         r:assertVisible(prefix .. "_status_visible", status)
         r:assertVisible(prefix .. "_button_visible", button)
         r:assertVisible(prefix .. "_button_text_visible", button_text)
-        r:assert(prefix .. "_status_known", MODE_STATUS[status.Text] == true, "status=" .. tostring(status.Text))
+        r:assertText(prefix .. "_status_text", status, is_ready and "" or "不可用")
         r:assertText(prefix .. "_button_text", button_text, def.label)
-        local is_ready = status.Text == ""
         r:assertTouchEnabled(prefix .. "_touch_matches_ready", button, is_ready)
         PH.assert_button_color(r, prefix .. "_live_btn", button, is_ready and COLOR.BTN_GOLD or COLOR.BTN_DISABLED)
       end
