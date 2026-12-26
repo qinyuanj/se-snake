@@ -27,6 +27,7 @@ M.commands = {
   { name = "docs", mod = "tools.docs", summary = "同步并离线检索 SE 官方手册与 API 存根：docs sync / docs search <查询> / docs get <条目> / docs stub <类型[.成员]>" },
   { name = "editor", mod = "tools.editor", summary = "编辑器与地图操作：editor [open|status|stop|code-diff|code-push] [--map <id|目录>] [--workspace <宿主路径>]" },
   { name = "smoke", mod = "tools.smoke", summary = "实机试玩门禁：smoke [--tier <quick|core|matrix|pointer>] [--no-restart] [--timeout <秒>]，覆盖快速门禁、核心深检、多画幅矩阵与指针抽检" },
+  { name = "perf", mod = "tools.perf", summary = "实机性能基线：perf sample 采集双端回调间隔与工作证明；perf compare 执行至少五对 A/A 或 A/B 对照" },
   { name = "screenshot", mod = "tools.screenshot", summary = "抓画面存 PNG（缺省后台 PrintWindow，窗口被遮挡也能取当前帧）；--info 只报显示路径与选中的窗口" },
   { name = "emmylua", mod = "tools.emmylua", summary = "EmmyLua 诊断门禁：emmylua [--update-baseline]（基线外诊断失败）" },
   { name = "git-hook-init", mod = "tools.git_hooks", summary = "安装本地 pre-commit（提交前依次运行 test fast --compact 与 emmylua 门禁；幂等且不覆盖其他 hook）" },
