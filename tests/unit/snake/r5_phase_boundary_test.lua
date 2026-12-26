@@ -810,6 +810,9 @@ describe("R5技能与放置物节拍边界", function()
     end
 
     local cast_tick = 7
+    local chase_slowdown_tick = 250
+    local fire_range_speed_tier = 5
+    local chase_speed_delta = fire_range_speed_tier - Config.ATTRIBUTES.SPEED.MAX_BASE_TIERS
     local function run_fire_at(driver, fire_tick)
       local npc_death = nil
       local cast_event_tick = nil
@@ -830,8 +833,8 @@ describe("R5技能与放置物节拍边界", function()
         if npc ~= nil and caster_row ~= nil then
           submit_dir(driver, "r5-gb-caster", npc.x_m - caster_row.x_m, npc.y_m - caster_row.y_m, next_tick)
         end
-        if next_tick == 250 then
-          submit_gm(driver, "r5-gb-caster", "attr.speed.delta", { value = -25 }, next_tick)
+        if next_tick == chase_slowdown_tick then
+          submit_gm(driver, "r5-gb-caster", "attr.speed.delta", { value = chase_speed_delta }, next_tick)
         elseif next_tick == fire_tick - 1 then
           submit_gm(driver, "r5-gb-caster", "skill.grant", {
             skill = Protocol.SKILLS.FIRE_RING,
@@ -840,6 +843,10 @@ describe("R5技能与放置物节拍边界", function()
           submit_cast(driver, "r5-gb-caster", Protocol.SKILLS.FIRE_RING, next_tick)
         end
         local after, events = step_one(driver)
+        if next_tick == chase_slowdown_tick then
+          local caster = assert(find_snake_by_account(after, "r5-gb-caster"))
+          assert.are.equal(fire_range_speed_tier, caster.attributes.speed_tier, "追击减速后须维持火环覆盖")
+        end
         before = after
         for _, event in ipairs(events) do
           if event.event_type == Protocol.EVENT_TYPES.SKILL_CAST

@@ -153,8 +153,13 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
       Helpers.step_to(sim, 98)
       local corner_x = face.x > 0 and 99.5 or -99.5
       local corner_y = face.y > 0 and 99.5 or -99.5
-      for tick = 99, 118 do
-        assert(sim:submit("acc-wall", direction_message(tick, math.cos(angle), math.sin(angle)), tick))
+      for tick = 99, 138 do
+        local dx, dy = math.cos(angle), math.sin(angle)
+        if tick > 118 then
+          dx = (face.x > 0 and 1 or -1) * (tick % 2 == 0 and 0.70 or 0.71)
+          dy = face.y > 0 and 0.70 or -0.70
+        end
+        assert(sim:submit("acc-wall", direction_message(tick, dx, dy), tick))
         assert.are.equal(tick, sim:step())
         local snake = assert(sim:snapshot().snakes[1])
         local past_m = (tick - 1) / 3 - 19.5 * math.sqrt(2) - 5
@@ -186,23 +191,99 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     end
   end)
 
-  it("沿东墙向南时改推东北，当拍改沿北向全速前进，正推与松手都保持北向", function()
+  it("首次斜撞先顺入射切线，持续反向外推后改沿输入切线前进", function()
+    local spawn = { x_m = 60, y_m = 0, heading_rad = math.rad(-30) }
+    local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+    spawn_snake(sim, "acc-wall", 5)
+    Helpers.step_to(sim, 137)
+    assert(sim:submit("acc-wall", direction_message(3, 0.6, 0.8), 138))
+    sim:step()
+    local hit = assert(sim:snapshot().snakes[1])
+    assert.is_near(99.5, hit.x_m, EPSILON)
+    assert.is_near(-math.pi / 2, hit.heading_rad, EPSILON)
+    Helpers.step_to(sim, 170)
+    local after = assert(sim:snapshot().snakes[1])
+    assert.is_near(math.pi / 2, after.heading_rad, EPSILON)
+    assert.is_near(99.5, after.x_m, EPSILON)
+    assert.is_true(after.y_m > hit.y_m)
+  end)
+
+  it("沿东墙向南时快拨东北并同拍松手，只向场内转 12 度再直行", function()
     local sim = Core.Simulation.new({ rng = spawn_rng({ { x_m = 60, y_m = 0, heading_rad = 0 } }) })
     spawn_snake(sim, "acc-wall", 5)
-    assert(sim:submit("acc-wall", direction_message(3, 1, 0), 2))
     Helpers.step_to(sim, 130)
     local before = assert(sim:snapshot().snakes[1])
     assert.is_near(-math.pi / 2, before.heading_rad, EPSILON)
+    assert(sim:submit("acc-wall", direction_message(3, 0.6, 0.8), 131))
+    assert(sim:submit("acc-wall", direction_message(4, 0, 0), 131))
+    for tick = 131, 135 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.rad(-102), snake.heading_rad, EPSILON)
+      assert.is_near((tick - 130) / 3, Helpers.distance_between(snake, before), EPSILON)
+    end
+  end)
+
+  it("沿墙反向在场内全速掉头，蛇身节不重叠，重新贴墙后正推与松手均保持新方向", function()
+    local sim = Core.Simulation.new({ rng = spawn_rng({ { x_m = 60, y_m = 0, heading_rad = 0 } }) })
+    Helpers.submit_spawns(sim, { "acc-wall" }, { ["acc-wall"] = { SNAKE_BODY = 2 } })
+    assert(sim:submit("acc-wall", direction_message(3, 1, 0), 2))
+    Helpers.step_to(sim, 129)
+    local before = assert(sim:snapshot().snakes[1])
+    assert.are.equal(3, #before.segments)
+    assert.is_near(-math.pi / 2, before.heading_rad, EPSILON)
     assert.is_near(99.5, before.x_m, EPSILON)
-    assert(sim:submit("acc-wall", direction_message(4, 0.6, 0.8), 131))
-    assert(sim:submit("acc-wall", direction_message(5, 1, 0), 133))
-    assert(sim:submit("acc-wall", direction_message(6, 0, 0), 135))
-    for tick = 131, 140 do
+    assert(sim:submit("acc-wall", direction_message(4, 0.6, 0.8), 130))
+    local prior = before
+    for tick = 130, 161 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      local segments = snake.segments
+      assert.is_true(Helpers.distance_between(segments[1], segments[3]) > 1)
+      for i = 1, 3 do
+        local ahead = i == 1 and snake or segments[i - 1]
+        local separation = Helpers.distance_between(ahead, segments[i])
+        assert.is_true(separation > 0.9 and separation <= 1 + EPSILON)
+      end
+      assert.is_true(math.abs(normalize_angle(snake.heading_rad - prior.heading_rad)) <= math.rad(12) + EPSILON)
+      local step_m = Helpers.distance_between(snake, prior)
+      if prior.x_m < 99.5 and snake.x_m == 99.5 then
+        local to_wall_m = (99.5 - prior.x_m) / math.cos(prior.heading_rad)
+        step_m = to_wall_m + snake.y_m - prior.y_m - to_wall_m * math.sin(prior.heading_rad)
+      end
+      assert.is_near(1 / 3, step_m, EPSILON)
+      prior = snake
+    end
+    assert.is_near(math.pi / 2, prior.heading_rad, EPSILON)
+    assert.is_near(99.5, prior.x_m, EPSILON)
+    assert.is_true(prior.y_m > before.y_m)
+    assert(sim:submit("acc-wall", direction_message(5, 1, 0), 162))
+    assert(sim:submit("acc-wall", direction_message(6, 0, 0), 164))
+    for tick = 162, 171 do
       assert.are.equal(tick, sim:step())
       local snake = assert(sim:snapshot().snakes[1])
       assert.is_near(math.pi / 2, snake.heading_rad, EPSILON)
       assert.is_near(99.5, snake.x_m, EPSILON)
-      assert.is_near(before.y_m + (tick - 130) / 3, snake.y_m, EPSILON)
+      assert.is_near(prior.y_m + (tick - 161) / 3, snake.y_m, EPSILON)
+    end
+  end)
+
+  it("沿墙掉头期间改推场内，当拍停止掉头并按新方向转向", function()
+    local sim = Core.Simulation.new({ rng = spawn_rng({ { x_m = 60, y_m = 0, heading_rad = 0 } }) })
+    spawn_snake(sim, "acc-wall", 5)
+    Helpers.step_to(sim, 129)
+    assert(sim:submit("acc-wall", direction_message(3, 0.6, 0.8), 130))
+    Helpers.step_to(sim, 134)
+    local prior = assert(sim:snapshot().snakes[1])
+    assert.is_near(math.rad(-150), prior.heading_rad, EPSILON)
+    assert(sim:submit("acc-wall", direction_message(4, -0.7, -0.7), 135))
+    for tick = 135, 142 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.rad(tick == 135 and -138 or -135), snake.heading_rad, EPSILON)
+      assert.is_true(snake.x_m < prior.x_m)
+      assert.is_near(1 / 3, Helpers.distance_between(snake, prior), EPSILON)
+      prior = snake
     end
   end)
 

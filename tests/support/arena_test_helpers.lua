@@ -201,6 +201,10 @@ end
 function Helpers.kill_at(sim, account_id, tick)
   Helpers.step_to(sim, tick - 1)
   local accounts = type(account_id) == "table" and account_id or { account_id }
+  local before = sim:snapshot()
+  for _, target in ipairs(accounts) do
+    assert.is_not_nil(Helpers.find_snake(before, target), "阵亡前目标未在场：" .. target)
+  end
   for _, target in ipairs(accounts) do
     assert(sim:submit_gm(target, Protocol.new_message(Protocol.MESSAGE_TYPES.GM_COMMAND, tick, {
       request_id = "kill-" .. target .. "-" .. tick,
@@ -213,6 +217,10 @@ function Helpers.kill_at(sim, account_id, tick)
   Kernel.DevConfig.GM_ENABLED = previous
   assert(ok, result)
   assert.are.equal(tick, result)
+  for _, target in ipairs(accounts) do
+    local player = assert(sim:snapshot(target).local_player)
+    assert.is_table(player.revive, "目标未进入复活等待：" .. target)
+  end
 end
 
 function Helpers.find_snake(snapshot, account_id)
