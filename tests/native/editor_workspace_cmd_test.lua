@@ -83,3 +83,77 @@ describe("editor code-diff / code-push 工作区命令", function()
     assert.matches("code-diff", editor.usage(), 1, true)
   end)
 end)
+
+describe("editor status / open 多实例定向", function()
+  local AMBIGUOUS = '{"ok":false,"error":{"code":"INSTANCE_AMBIGUOUS",'
+    .. '"message":"3 editor instances are running","hint":"Specify --editor-instance"}}'
+  local READY = '{"ok":true,"running":true,"ready":true,"role":"editor","map_name":"百人贪吃蛇大战",'
+    .. '"editor_mode":"se","map_id":"6b25ec3e50507692e8741006"}'
+
+  it("实例歧义时 status 返回 1 并输出错误，不误报没有实例", function()
+    local argvs = {}
+    with_seam({
+      editor_cli = function() return "C:/tools/editor-cli.exe" end,
+      capture = function(spec)
+        argvs[#argvs + 1] = spec.argv
+        return 0, AMBIGUOUS
+      end,
+    }, function()
+      assert.are.equal(1, editor.main({ "status" }, {}))
+      local status, err = editor.status()
+      assert.is_nil(status)
+      assert.matches("INSTANCE_AMBIGUOUS", err, 1, true)
+    end)
+    assert.are.same({ "C:/tools/editor-cli.exe", "--json", "status" }, argvs[1])
+  end)
+
+  it("--editor-instance 透传到 status，并打开目标实例地图", function()
+    local argvs = {}
+    with_seam({
+      editor_cli = function() return "C:/tools/editor-cli.exe" end,
+      capture = function(spec)
+        argvs[#argvs + 1] = spec.argv
+        return 0, READY
+      end,
+    }, function()
+      assert.are.equal(0, editor.main({ "status", "--editor-instance", "19859" }, {}))
+      assert.are.equal(0, editor.main({ "open", "--editor-instance", "19859" }, {}))
+    end)
+    assert.are.same({
+      "C:/tools/editor-cli.exe", "--json", "--editor-instance", "19859", "status",
+    }, argvs[1])
+    assert.are.equal(2, #argvs)
+    for _, argv in ipairs(argvs) do
+      for _, arg in ipairs(argv) do
+        assert.are_not.equal("start", arg)
+      end
+    end
+  end)
+
+  it("实例歧义时 open 直接失败，不再启动新的编辑器进程", function()
+    local argvs = {}
+    with_seam({
+      editor_cli = function() return "C:/tools/editor-cli.exe" end,
+      capture = function(spec)
+        argvs[#argvs + 1] = spec.argv
+        return 0, AMBIGUOUS
+      end,
+    }, function()
+      assert.are.equal(1, editor.main({ "open" }, {}))
+    end)
+    assert.are.equal(1, #argvs)
+    assert.are.same({ "C:/tools/editor-cli.exe", "--json", "status" }, argvs[1])
+  end)
+
+  it("--editor-instance 缺值时返回用法错误且不调用 CLI", function()
+    local calls = 0
+    with_seam({
+      editor_cli = function() return "C:/tools/editor-cli.exe" end,
+      capture = function() calls = calls + 1 return 0, READY end,
+    }, function()
+      assert.are.equal(2, editor.main({ "status", "--editor-instance" }, {}))
+      assert.are.equal(2, editor.main({ "status", "--editor-instance", "" }, {}))
+    end)
+    assert.are.equal(0, calls)
+  end)
+end)
