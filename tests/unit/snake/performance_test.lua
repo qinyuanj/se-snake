@@ -327,55 +327,36 @@ describe("满员性能与热路径契约", function()
     )
   end)
 
-  it("致死撞墙与死亡掉落边界拍在单拍步进下零新增堆分配并产出完整事件", function()
+  it("触边并过角的单拍全速转向零新增堆分配且不产生死亡掉落", function()
     local sim = Core.Simulation.new({
       npc_enabled = false,
-      rng = scripted_rng({ 0, 88, 0 }),
+      rng = scripted_rng({ 0, 69.4, -89.9 }),
     })
-    assert(sim:submit("wall-victim", enter_room_message(1, "wall-enter"), 1))
-    assert(sim:submit("wall-victim", select_color_message(2, "wall-color", 1), 1))
-    sim:step()
-    local snake = assert(find_snake_by_account(sim:snapshot(), "wall-victim"))
-    local snake_id = snake.entity_id
+    assert(sim:submit("wall-runner", enter_room_message(1, "wall-enter"), 1))
+    assert(sim:submit("wall-runner", select_color_message(2, "wall-color", 1), 1))
+    for _ = 1, 91 do
+      sim:step()
+    end
+    local before = assert(find_snake_by_account(sim:snapshot(), "wall-runner"))
+    assert.are.equal(0, before.buffs.protection_ticks)
     sim:drain_events()
 
-    for _ = 2, SPAWN_PROTECTION_TICKS do
+    for tick = 92, 121 do
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before_kb = heap_kb()
       sim:step()
-      sim:drain_events()
+      local delta_kb = heap_kb() - before_kb
+      collectgarbage("restart")
+      assert.is_true(delta_kb <= 0.5, "触边第 " .. tick .. " 拍堆增长 " .. delta_kb .. " KB")
     end
-    assert.is_not_nil(find_snake_by_account(sim:snapshot(), "wall-victim"))
+
+    local after = assert(find_snake_by_account(sim:snapshot(), "wall-runner"))
+    assert.are.equal(before.entity_id, after.entity_id)
+    assert.is_near(99.2, after.x_m, 1e-9)
+    assert.is_near(-99.5, after.y_m, 1e-9)
+    assert.is_near(math.pi, after.heading_rad, 1e-9)
     assert.are.same({}, sim:drain_events())
-
-    collectgarbage("collect")
-    collectgarbage("collect")
-    collectgarbage("stop")
-    local before_kb = heap_kb()
-    sim:step()
-    local delta_kb = heap_kb() - before_kb
-    collectgarbage("restart")
-
-    local drained = sim:drain_events()
-    local death_event = nil
-    local drop_event = nil
-    for i = 1, #drained do
-      local event = drained[i]
-      if event.event_type == Protocol.EVENT_TYPES.DEATH then
-        death_event = event
-      elseif event.event_type == Protocol.EVENT_TYPES.DROP then
-        drop_event = event
-      end
-    end
-    assert.is_not_nil(death_event, "撞墙边界拍必须产出死亡事件")
-    assert.are.equal(snake_id, death_event.entity_id)
-    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_event.cause)
-    assert.is_not_nil(drop_event, "撞墙死亡边界拍必须产出死亡掉落事件")
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop_event.pickup_kind)
-    assert.are.equal(snake_id, drop_event.source_entity_id)
-    assert.are.same({}, sim:drain_events(), "真实排空后事件队列必须清空")
-    assert.is_true(
-      delta_kb <= 0.5,
-      "致死撞墙边界拍堆增长应接近 0 KB，实际 " .. tostring(delta_kb) .. " KB"
-    )
   end)
 
   it("真人有主头撞身致死、归属、击杀与榜单热分支在边界拍零新增堆分配", function()
@@ -899,9 +880,9 @@ describe("宿主快照广播定标行为", function()
     local sim = Core.Simulation.new({
       npc_enabled = false,
       rng = scripted_rng({
-        -- 本地蛇在右侧贴墙出生，保护到期即撞右墙进入真实复活等待
+        -- 本地蛇沿东墙向南前进至 (99.5, -18.5) 时触发阵亡
         0, 88, 0,
-        -- 近处蛇沿 +X 行进 90 拍后约在 (60, -20)，距死亡点 (99.5, 0) 约 44 m < 50 m
+        -- 近处蛇沿 +X 行进 90 拍后约在 (60, -20)，距死亡点约 40 m < 50 m
         0, 30, -20,
         -- 远处蛇沿 -X 行进，距死亡点超过 150 m > 50 m
         math.pi, -40, -20,
@@ -920,9 +901,8 @@ describe("宿主快照广播定标行为", function()
     local near_entity_id = assert(find_snake_by_account(initial, "acc-near")).entity_id
     local far_entity_id = assert(find_snake_by_account(initial, "acc-far")).entity_id
 
-    for _ = 1, SPAWN_PROTECTION_TICKS + 1 do
-      sim:step()
-    end
+    local Helpers = require("tests.support.arena_test_helpers")
+    Helpers.kill_at(sim, "acc-local", SPAWN_PROTECTION_TICKS + 1)
     local waiting_full = sim:snapshot("acc-local")
     assert.is_not_nil(waiting_full.local_player.revive)
     assert.is_number(waiting_full.local_player.revive.death_x_m)

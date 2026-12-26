@@ -1,4 +1,5 @@
 -- 真实引擎宿主适配测试：入口启动、Players 生命周期、GM 自定义事件、Task 异步与 UI/摇杆挂载。
+local PersistenceHelpers = require("tests.support.persistence_helpers")
 local FakeHost = require("tests.support.fake_host")
 local FakeServices = require("tests.support.fake_services")
 local Kernel = require("common.arena_rules.api")
@@ -290,17 +291,8 @@ local function enter_and_select(fake, color_index)
 end
 
 local function drive_until_revive_waiting(fake)
-  local max_ticks = math.ceil((Config.ARENA.WIDTH_M / Config.MOVEMENT.BASE_SPEED_MPS + 10) * Config.TICK_RATE)
-  local max_rounds = math.ceil(max_ticks / Protocol.SNAPSHOT.INTERVAL_TICKS)
-  for _ = 1, max_rounds do
-    fake:advance_time(FIXED_STEP_S * Protocol.SNAPSHOT.INTERVAL_TICKS)
-    local out = fake:outbound(Protocol.CHANNELS.SNAPSHOT)
-    local snap = assert(Protocol.decode(out[#out].payload))
-    if snap.local_player ~= nil and snap.local_player.revive ~= nil then
-      return snap
-    end
-  end
-  error("玩家未在预期时间内进入复活等待态")
+  PersistenceHelpers.wait_until_revive_waiting(fake, fake.local_player)
+  return PersistenceHelpers.latest_snapshot_for(fake, fake.local_player)
 end
 
 describe("真实引擎宿主接入与入口启动", function()
@@ -569,7 +561,7 @@ describe("真实引擎宿主接入与入口启动", function()
     account_store.on_call = observe
     revives_store.on_call = observe
 
-    assert.is_true(ServerApp.Host.mount())
+    PersistenceHelpers.mount_with_gm()
     fake:add_player(fake.local_player)
     enter_and_select(fake, 4)
     drive_until_revive_waiting(fake)
@@ -668,7 +660,7 @@ describe("真实引擎宿主接入与入口启动", function()
   it("每玩家快照携带 local_player 并在复活成功后回传 REVIVE_RESULT 回执", function()
     local account_store = fake:account_store()
     account_store.data["acc-1"] = make_account_record(20, 100, nil, 0, 0)
-    assert.is_true(ServerApp.Host.mount())
+    PersistenceHelpers.mount_with_gm()
     fake:add_player(fake.local_player)
     enter_and_select(fake, 6)
     local dead = drive_until_revive_waiting(fake)
@@ -1554,7 +1546,7 @@ describe("真实引擎宿主接入与入口启动", function()
     local account_store = fake:account_store()
     account_store.data["acc-1"] = make_account_record(50, 100, nil, 0, 0)
     fake.commodity_service.auto_complete = true
-    assert.is_true(ServerApp.Host.mount())
+    PersistenceHelpers.mount_with_gm()
     fake:add_player(fake.local_player)
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
 
@@ -2718,7 +2710,7 @@ describe("真实引擎宿主接入与入口启动", function()
   it("client 榜单默认隐藏、可经 EUI 按钮切换并在选色与复活期间让位", function()
     local engine
     engine, restore_engine = install_fake_engine(fake)
-    assert.is_true(ServerApp.Host.mount())
+    PersistenceHelpers.mount_with_gm()
     fake:add_player(fake.local_player)
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
 
@@ -2755,7 +2747,7 @@ describe("真实引擎宿主接入与入口启动", function()
       MAGNET = 0,
       REVIVE_TIME_CARD = 0,
     }, 0, 0)
-    assert.is_true(ServerApp.Host.mount())
+    PersistenceHelpers.mount_with_gm()
     fake:add_player(fake.local_player)
     assert.is_true(ClientApp.Bootstrap.init({ auto_mount = true }))
 

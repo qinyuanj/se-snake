@@ -254,34 +254,13 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     }
 
     local score_at_25
-    local last_segment_count = 1
-    for _ = 1, 600 do
-      local next_tick = sim:snapshot().tick + 1
+    for next_tick = 2, 32 do
       local feed = natural_by_spawn_tick[next_tick]
       if feed ~= nil then
         enqueue({ feed.x_m, spawn_y_m }, { feed.roll })
       end
       sim:step()
-      local snapshot = sim:snapshot()
-      local events = sim:drain_events()
-      victim = find_account_snake(snapshot, account_id)
-      if victim == nil then
-        local death_event
-        for _, event in ipairs(events) do
-          if event.event_type == Protocol.EVENT_TYPES.DEATH and event.entity_id == victim_id then
-            death_event = event
-          end
-        end
-        return {
-          sim = sim,
-          victim_id = victim_id,
-          death_event = death_event,
-          segment_count = last_segment_count,
-          death_tick_events = events,
-          enqueue = enqueue,
-        }
-      end
-      last_segment_count = #victim.segments
+      victim = assert(find_account_snake(sim:snapshot(), account_id))
       if next_tick == 25 then
         assert.are.equal(4, victim.stat_pickup_counts.speed)
         score_at_25 = victim.score
@@ -290,10 +269,25 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
         assert.are.equal(score_at_25 + Config.FOOD.Food5.SCORE, victim.score)
       end
     end
-    error("撞墙测试蛇未在预期时间内死亡")
+    Helpers.step_to(sim, SPAWN_PROTECTION_TICKS)
+    victim = assert(find_account_snake(sim:snapshot(), account_id))
+    assert.is_near(99.5, victim.x_m, 1e-9)
+    sim:drain_events()
+    Helpers.kill_at(sim, account_id, SPAWN_PROTECTION_TICKS + 1)
+    local events = sim:drain_events()
+    local death = assert(events_of_type(events, Protocol.EVENT_TYPES.DEATH)[1])
+    assert.are.equal(victim_id, death.entity_id)
+    return {
+      sim = sim,
+      victim_id = victim_id,
+      death_event = death,
+      segment_count = #victim.segments,
+      death_tick_events = events,
+      enqueue = enqueue,
+    }
   end
 
-  it("撞墙死亡全部爆出物内缩到自然安全线且墙边属性道具先拾取不撞墙死", function()
+  it("沿墙阵亡全部爆出物内缩到自然安全线且墙边属性道具可拾取", function()
     local case = build_right_wall_victim()
     local sim = case.sim
     assert.is_not_nil(case.death_event)
@@ -421,7 +415,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
         end
         assert.is_false(
           eater_died,
-          "永久速度档 " .. tostring(permanent_speed) .. " 观察者不应撞墙死亡 " .. failure_detail
+          "永久速度档 " .. tostring(permanent_speed) .. " 观察者应存活 " .. failure_detail
         )
       end
       assert.is_true(picked, "永久速度档 " .. tostring(permanent_speed) .. " 观察者未吃到墙边属性道具")
@@ -433,7 +427,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     spawn_at_wall(sim, "acc-drop-1")
     local dead = sim:snapshot().snakes[1]
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-drop-1", death_tick)
 
     local snapshot = sim:snapshot()
     assert.are.same({}, snapshot.snakes)
@@ -518,18 +512,20 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     sim:drain_events()
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-grow", death_tick)
     local snapshot = sim:snapshot()
     assert.are.same({}, snapshot.snakes)
     local drops = pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.DROP)
+    local events = sim:drain_events()
+    local death = assert(events_of_type(events, Protocol.EVENT_TYPES.DEATH)[1])
     local expected_food10 = 3
     assert.are.equal(expected_food10, #drops)
     for _, drop in ipairs(drops) do
       assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop.pickup_kind)
       assert.is_true(math.abs(drop.x_m - HALF_WIDTH_M) < 6 + EPSILON)
-      assert.is_true(math.abs(drop.y_m) < 6 + EPSILON)
+      assert.is_true(math.abs(drop.y_m - death.y_m) < 6 + EPSILON)
     end
-    local drop_events = events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DROP)
+    local drop_events = events_of_type(events, Protocol.EVENT_TYPES.DROP)
     assert.are.equal(expected_food10, #drop_events)
     for _, event in ipairs(drop_events) do
       assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, event.pickup_kind)
@@ -578,17 +574,8 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     }, grown.stat_pickup_counts)
     sim:drain_events()
 
-    local death_tick = nil
-    for _ = 1, 1000 do
-      sim:step()
-      local snap = sim:snapshot()
-      if #snap.snakes == 0 then
-        death_tick = snap.tick
-        break
-      end
-    end
-    assert.is_not_nil(death_tick)
-    assert.is_true(death_tick > 97)
+    local death_tick = 98
+    Helpers.kill_at(sim, "acc-stat", death_tick)
 
     local snapshot = sim:snapshot()
     local drops = pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.DROP)
@@ -643,7 +630,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     sim:drain_events()
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-skill", death_tick)
     local snapshot = sim:snapshot()
     local drops = pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.DROP)
     local counts = count_drops_by_kind(drops)
@@ -678,7 +665,7 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
     local sim = Core.Simulation.new({ rng = wall_spawn_rng() })
     spawn_at_wall(sim, "acc-expire")
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_until_tick(sim, death_tick)
+    Helpers.kill_at(sim, "acc-expire", death_tick)
     local snapshot = sim:snapshot()
     local drops = pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.DROP)
     local naturals = pickups_in_pool(snapshot, Protocol.PICKUP_POOLS.NATURAL)
@@ -922,14 +909,9 @@ describe("server.arena 公开门面：DropPool 阵亡掉落与生命周期", fun
       assert.are.equal(per_wave, #sim:snapshot().snakes)
       record_snapshot_drops(sim:snapshot())
 
-      for _ = 1, 130 do
-        sim:step()
-        sim:drain_events()
-        record_snapshot_drops(sim:snapshot())
-        if #sim:snapshot().snakes == 0 then
-          break
-        end
-      end
+      Helpers.kill_at(sim, accounts, submit_tick + SPAWN_PROTECTION_TICKS)
+      sim:drain_events()
+      record_snapshot_drops(sim:snapshot())
       assert.are.equal(0, #sim:snapshot().snakes)
       for _, account_id in ipairs(accounts) do
         assert.is_true(sim:leave(account_id))

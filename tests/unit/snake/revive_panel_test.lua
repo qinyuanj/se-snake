@@ -195,11 +195,11 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.are.same(baseline, setter_counts())
 
     local item = current.local_player.shop.SPEED
-    item.level, item.price_gold_beans = 2, 42
+    item.level, item.price_gold_beans = 2, 42.0
     panel:Update(current)
     flush()
     assert.are.equal("2/30", factory.nodes.revive_shop_SPEED_level.Text)
-    assert.are.equal("42 金豆", factory.nodes.revive_shop_SPEED_price.Text)
+    assert.are.equal("42", factory.nodes.revive_shop_SPEED_price.Text)
     baseline.revive_shop_SPEED_level[1] = baseline.revive_shop_SPEED_level[1] + 1
     baseline.revive_shop_SPEED_price[1] = baseline.revive_shop_SPEED_price[1] + 1
     assert.are.same(baseline, setter_counts())
@@ -365,6 +365,27 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     end)
   end)
 
+  it("两张付费复活卡以原色货币图标和配置金额展示价格", function()
+    local factory = FakeUiFactory.new()
+    local panel = UiKit.RevivePanel.new(factory)
+    panel:Init()
+    panel:Update(waiting_snapshot())
+    for _, expected in ipairs({
+      { mode = "paradise_coin", image = "official://image/15056", amount = "100" },
+      { mode = "keep_revive", image = "official://image/15055", amount = "5" },
+    }) do
+      local prefix = "revive_mode_" .. expected.mode
+      local icon = assert(factory.nodes[prefix .. "_price_icon"], prefix)
+      assert_asset_registered(icon, expected.image, prefix)
+      assert.are.same({ w = 156, h = 156, icon = true }, Tokens.ASSET_META[expected.image])
+      assert_color(icon, Tokens.COLOR.TINT_WHITE, prefix)
+      assert.are.equal(factory.nodes[prefix .. "_card"], icon.parent)
+      assert.is_true(icon:is_effectively_visible())
+      assert.is_false(icon.TouchEnabled)
+      assert.are.equal(expected.amount, factory.nodes[prefix .. "_price"].Text)
+    end
+  end)
+
   it("Update 原地刷新文案、有效可见性、触控状态与基于 model enabled 的点击 gate", function()
     local requested_revives = {}
     local requested_purchases = {}
@@ -424,14 +445,14 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     )
     assert.are.equal("不可用", factory.nodes.revive_mode_paradise_coin_status.Text)
     assert_button_state(keep_button, true, Tokens.COLOR.BTN_GOLD, "保级复活按钮")
-    assert.are.equal("可复活", factory.nodes.revive_mode_keep_revive_status.Text)
-    assert.are.equal("100 乐园币", factory.nodes.revive_mode_paradise_coin_price.Text)
-    assert.are.equal("5 金豆", factory.nodes.revive_mode_keep_revive_price.Text)
+    assert.are.equal("", factory.nodes.revive_mode_keep_revive_status.Text)
+    assert.are.equal("100", factory.nodes.revive_mode_paradise_coin_price.Text)
+    assert.are.equal("5", factory.nodes.revive_mode_keep_revive_price.Text)
     assert.are.equal("乐园币复活", button_label(coin_button).Text)
     assert.are.equal("保级复活", button_label(keep_button).Text)
 
     assert.are.equal("永久蛇身", factory.nodes.revive_shop_SNAKE_BODY_name.Text)
-    assert.are.equal("5 金豆", factory.nodes.revive_shop_SNAKE_BODY_price.Text)
+    assert.are.equal("5", factory.nodes.revive_shop_SNAKE_BODY_price.Text)
     assert.are.equal("99/99", factory.nodes.revive_shop_SNAKE_BODY_level.Text)
     assert.are.equal("出生蛇身 +1 节", factory.nodes.revive_shop_SNAKE_BODY_status.Text)
     assert.are.equal("已满级", button_label(body_button).Text)
@@ -439,7 +460,7 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert.is_false(body_button:simulate_click())
 
     assert.are.equal("2/30", factory.nodes.revive_shop_SPEED_level.Text)
-    assert.are.equal("15 金豆", factory.nodes.revive_shop_SPEED_price.Text)
+    assert.are.equal("15", factory.nodes.revive_shop_SPEED_price.Text)
     assert.are.equal("出生速度 +10%", factory.nodes.revive_shop_SPEED_status.Text)
     assert.are.equal("购买", button_label(factory.nodes.revive_shop_SPEED_button).Text)
     assert_button_state(
@@ -606,22 +627,28 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     coin_button = factory.nodes.revive_mode_paradise_coin_button
     assert_button_state(coin_button, true, Tokens.COLOR.BTN_GOLD, "乐园币复活按钮")
     assert.are.equal("乐园币复活", button_label(coin_button).Text)
-    assert.are.equal("100 乐园币", factory.nodes.revive_mode_paradise_coin_price.Text)
-    assert.are.equal("可复活", factory.nodes.revive_mode_paradise_coin_status.Text)
+    assert.are.equal("100", factory.nodes.revive_mode_paradise_coin_price.Text)
+    assert.are.equal("", factory.nodes.revive_mode_paradise_coin_status.Text)
     assert_button_state(keep_button, false, Tokens.COLOR.BTN_GOLD, "保级复活按钮")
     assert.are.equal("不可用", factory.nodes.revive_mode_keep_revive_status.Text)
 
     local shop_expectations = {
-      { id = "SNAKE_BODY", label = "永久蛇身", price = "5 金豆", level = "99/99", effect = "出生蛇身 +1 节", status = "已满级", disabled = true },
-      { id = "SIZE", label = "永久变大", price = "10 金豆", level = "30/30", effect = "体型间距 +10%", status = "已满级", disabled = true },
-      { id = "SPEED", label = "永久加速", price = "15 金豆", level = "3/30", effect = "出生速度 +10%", status = "购买", disabled = false },
-      { id = "MAGNET", label = "永久吸力", price = "20 金豆", level = "1/30", effect = "吸收半径 +0.5m", status = "不可用", disabled = true },
-      { id = "REVIVE_TIME_CARD", label = "减时卡", price = "5 金豆", level = "2/12", effect = "复活等待 -5s", status = "购买", disabled = false },
+      { id = "SNAKE_BODY", label = "永久蛇身", price = "5", level = "99/99", effect = "出生蛇身 +1 节", status = "已满级", disabled = true },
+      { id = "SIZE", label = "永久变大", price = "10", level = "30/30", effect = "体型间距 +10%", status = "已满级", disabled = true },
+      { id = "SPEED", label = "永久加速", price = "15", level = "3/30", effect = "出生速度 +10%", status = "购买", disabled = false },
+      { id = "MAGNET", label = "永久吸力", price = "20", level = "1/30", effect = "吸收半径 +0.5m", status = "不可用", disabled = true },
+      { id = "REVIVE_TIME_CARD", label = "减时卡", price = "5", level = "2/12", effect = "复活等待 -5s", status = "购买", disabled = false },
     }
     for i, expected in ipairs(shop_expectations) do
       assert.are.equal(expected.id, ready_view.shop[i].id)
       local prefix = "revive_shop_" .. expected.id
       assert.are.equal(expected.label, factory.nodes[prefix .. "_name"].Text)
+      local icon = assert(factory.nodes[prefix .. "_price_icon"], prefix)
+      assert_asset_registered(icon, "official://image/15055", prefix)
+      assert_color(icon, Tokens.COLOR.TINT_WHITE, prefix)
+      assert.are.equal(factory.nodes.revive_shop_card, icon.parent)
+      assert.is_true(icon:is_effectively_visible())
+      assert.is_false(icon.TouchEnabled)
       assert.are.equal(expected.price, factory.nodes[prefix .. "_price"].Text)
       assert.are.equal(expected.level, factory.nodes[prefix .. "_level"].Text)
       assert.are.equal(expected.effect, factory.nodes[prefix .. "_status"].Text, expected.label .. " 状态列展示效果说明")
@@ -949,7 +976,10 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
     assert_button_state(keep_button, true, Tokens.COLOR.BTN_GOLD, "保级复活按钮")
     assert_button_state(coin_button, true, Tokens.COLOR.BTN_GOLD, "乐园币复活按钮")
 
+    assert.are.equal("", factory.nodes.revive_mode_keep_revive_status.Text)
+    assert.are.equal("", factory.nodes.revive_mode_paradise_coin_status.Text)
     assert.is_true(panel:begin_revive(Protocol.REVIVE_MODES.KEEP_REVIVE, "keep-lock-1"))
+    assert.are.equal("待确认", factory.nodes.revive_mode_keep_revive_status.Text)
     assert_button_state(keep_button, false, Tokens.COLOR.BTN_GOLD, "保级复活按钮")
     assert_button_state(coin_button, false, Tokens.COLOR.BTN_GOLD, "乐园币复活按钮")
     assert.is_false(coin_button:simulate_click())
@@ -1033,13 +1063,14 @@ describe("client.arena_panels RevivePanel 复活等待与商城面板", function
         card_rects[#card_rects + 1] = { name = card.name, rect = card_rect }
       end
 
-      -- 分区顺序：复活商城在上，倒计时自动复活区居中，乐园币/保级复活选项卡在下且与反馈区不重叠。
+      local shop_title_rect = factory.nodes.revive_shop_title:world_rect()
       local shop_card_rect = factory.nodes.revive_shop_card:world_rect()
       local countdown_card_rect = factory.nodes.revive_countdown_card:world_rect()
       local coin_card_rect = factory.nodes.revive_mode_paradise_coin_card:world_rect()
       local keep_card_rect = factory.nodes.revive_mode_keep_revive_card:world_rect()
-      assert.is_true(shop_card_rect.y + shop_card_rect.h < countdown_card_rect.y, "复活商城须在复活区域上方")
-      assert.is_true(countdown_card_rect.y + countdown_card_rect.h < coin_card_rect.y, "倒计时区须在付费复活区上方")
+      assert.is_true(countdown_card_rect.y + countdown_card_rect.h < shop_title_rect.y, "倒计时须在商城标题上方")
+      assert.is_true(shop_title_rect.y + shop_title_rect.h < shop_card_rect.y, "商城标题须在商品上方")
+      assert.is_true(shop_card_rect.y + shop_card_rect.h < coin_card_rect.y, "商城须在付费复活区上方")
       assert.are.equal(coin_card_rect.y, keep_card_rect.y, "两张付费复活卡应同排")
       assert.is_true(coin_card_rect.x + coin_card_rect.w < keep_card_rect.x, "乐园币卡须在保级复活卡左侧")
       assert.is_true(factory.nodes.revive_shop_SIZE_name:world_rect().y < factory.nodes.revive_shop_SPEED_name:world_rect().y, "永久变大须在永久加速上方")

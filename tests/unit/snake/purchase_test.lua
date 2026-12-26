@@ -1,6 +1,7 @@
 local Kernel = require("common.arena_rules.api")
 local Protocol = require("common.arena_messages.api").Protocol
 local Host = require("server.gate.api").Host
+local PersistenceHelpers = require("tests.support.persistence_helpers")
 local FakeHost = require("tests.support.fake_host")
 local Helpers = require("tests.support.host_test_helpers")
 local GoodsCatalog = require("tests.support.server_gate_harness").GoodsCatalog
@@ -32,7 +33,7 @@ describe("ReviveShop 购买编排公开门面契约", function()
     fake = FakeHost.new()
     fake:install()
     store, commodity, seq = fake:account_store(), fake.commodity_service, 0
-    assert.is_true(Host.mount())
+    PersistenceHelpers.mount_with_gm()
   end)
 
   after_each(function()
@@ -50,17 +51,6 @@ describe("ReviveShop 购买编排公开门面契约", function()
     return Helpers.latest_snapshot_for(fake, player, { include_broadcast = true })
   end
 
-  local function waiting(player)
-    for _ = 1, 500 do
-      fake:advance_time(SNAPSHOT_STEP_S)
-      local snap = snapshot(player)
-      if snap and snap.local_player and snap.local_player.revive then
-        return snap
-      end
-    end
-    error("未等到复活等待快照")
-  end
-
   local function join(balance, account_id)
     local account = account_id or ACCOUNT
     store.data[account] = Helpers.make_account_record(balance or 0, 0, nil, 0, 0)
@@ -69,7 +59,7 @@ describe("ReviveShop 购买编排公开门面契约", function()
     assert.are.equal("loaded", Host.get_account_status(account))
     send(player, Message.ENTER_ROOM, account .. "-enter", {})
     send(player, Message.SELECT_COLOR, account .. "-color", { color_index = 1 })
-    waiting(player)
+    PersistenceHelpers.wait_until_revive_waiting(fake, player)
     return player
   end
 
@@ -178,7 +168,7 @@ describe("ReviveShop 购买编排公开门面契约", function()
     assert.are.equal(Reason.INVALID_STATE, list[1].reason)
     assert.are.equal(0, store.data[ACCOUNT].permanent_levels.SNAKE_BODY)
 
-    waiting(player)
+    PersistenceHelpers.wait_until_revive_waiting(fake, player)
     commodity.goods[RAW_SPEED].IsForSale = false
     buy(player, "not-for-sale", Upgrade.SPEED)
     list = receipts()
@@ -314,7 +304,7 @@ describe("ReviveShop 购买编排公开门面契约", function()
     assert.is_true(Host.load_account(current))
     send(current, Message.ENTER_ROOM, "rejoin-enter", {})
     send(current, Message.SELECT_COLOR, "rejoin-color", { color_index = 3 })
-    waiting(current)
+    PersistenceHelpers.wait_until_revive_waiting(fake, current)
     buy(current, "after-rejoin", Upgrade.SPEED)
     assert.are.equal(2, #commodity.prompt_calls)
 

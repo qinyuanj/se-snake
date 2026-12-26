@@ -153,15 +153,17 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
       assert.is_number(round.device_resolution.width)
       assert.is_number(round.root_size.width)
       assert.is_number(round.camera_viewport_size.width)
-      assert.are.equal(round.device_resolution.width, round.screenshot_size.width)
-      assert.are.equal(round.device_resolution.height, round.screenshot_size.height)
+      assert.are.same(round.camera_viewport_size, round.screenshot_size)
+      assert.are.same(round.device_resolution, round.root_size)
       assert.is_true(#round.geom >= 1)
       assert.is_true(#round.screenshots >= 1)
       assert.are.equal(0, round.summary.errorCount)
       assert.are.equal(0, round.summary.warningCount)
     end
-    assert.are.equal(1166, report.rounds[1].device_resolution.width)
-    assert.are.equal(1280, report.rounds[6].device_resolution.width)
+    assert.are.equal(1166, report.rounds[1].camera_viewport_size.width)
+    assert.are.equal(1280, report.rounds[6].camera_viewport_size.width)
+    assert.are.equal(1920, report.rounds[1].device_resolution.width)
+    assert.are.equal(1920, report.rounds[6].device_resolution.width)
 
     local injections = file_injections(calls)
     assert.are.equal(10, #injections)
@@ -392,23 +394,77 @@ describe("smoke --tier matrix 多画幅编排与证据汇总", function()
     assert.are_not.equal(r.screenshots[1], r.screenshots[2])
   end)
 
-  it("A3：camera_viewport_size 与截图 PNG 尺寸偏离请求画幅时该轮判失败", function()
+  local function run_dimensions(viewport, resolution, png)
     local deps, calls = fake.make({
-      log_pages_by_call = { {
-        matches = { "[TEST:BEGIN] color_panel", "[TEST:END] color_panel | passed=3 failed=0" },
-        cursor = { fileIdentity = "f", offset = 10 },
-      } },
+      preset_width = 1345, preset_height = 1009,
+      log_pages_by_call = end_pages(1, 3, { "revive" }),
       exec_hook = function(code)
         if type(code) == "string" and code:find("GetDeviceResolution", 1, true) then
-          return { device_width = 1280, device_height = 720, camera_width = 640, camera_height = 360, dpi = 1 }
+          return true, 0, dkjson.encode({ success = true, execution_mode = "sync_eval", result = resolution })
         end
-        return nil
       end,
     })
-    assert.are.equal(1, smoke.run(deps, { tier = "matrix", scenes = { "color" }, viewports = "1280x720", timeout = 5 }))
-    local round = report_of(calls).rounds[1]
+    if png then
+      local read_file = deps.read_file
+      deps.read_file = function(path)
+        if calls.shot_files[path] then calls.shot_dims[path] = png end
+        return read_file(path)
+      end
+    end
+    local code = smoke.run(deps, { tier = "matrix", scenes = { "revive" }, viewports = viewport, timeout = 5 })
+    return code, report_of(calls).rounds[1]
+  end
+
+  it("A3：实测两档复活画幅中 EUI 根用设计尺寸，截图匹配物理视口", function()
+    for _, case in ipairs({
+      { label = "1280x720", width = 1280, height = 720, root_h = 1080 },
+      { label = "4x3", width = 1345, height = 1009, root_h = 1441 },
+    }) do
+      local code, round = run_dimensions(case.label, {
+        device_width = 1920, device_height = case.root_h,
+        root_width = 1920, root_height = case.root_h,
+        camera_width = case.width, camera_height = case.height,
+      })
+      assert.are.equal(0, code, round.error)
+      assert.is_true(round.ok)
+      assert.are.equal(1920, round.device_resolution.width)
+      assert.are.equal(case.root_h, round.root_size.height)
+      assert.are.equal(case.width, round.screenshot_size.width)
+      assert.are.equal(case.height, round.screenshot_size.height)
+    end
+  end)
+
+  it("A3：相机偏离请求或 PNG 偏离相机时分别失败", function()
+    local resolution = {
+      device_width = 1920, device_height = 1080, root_width = 1920, root_height = 1080,
+      camera_width = 640, camera_height = 360,
+    }
+    local code, round = run_dimensions("1280x720", resolution)
+    assert.are.equal(1, code)
     assert.is_false(round.ok)
-    assert.is_string(round.error)
+    assert.matches("A3 相机视口", round.error)
+    resolution.camera_width, resolution.camera_height = 1280, 720
+    code, round = run_dimensions("1280x720", resolution, { width = 1920, height = 1080 })
+    assert.are.equal(1, code)
+    assert.is_false(round.ok)
+    assert.matches("A3 截图 PNG", round.error)
+  end)
+
+  it("A3：物理画幅正确时仍拒绝 EUI 比例错误、根尺寸不符和根缺失", function()
+    local resolution = {
+      device_width = 1920, device_height = 1440, root_width = 1920, root_height = 1440,
+      camera_width = 1280, camera_height = 720,
+    }
+    local code, round = run_dimensions("1280x720", resolution)
+    assert.are.equal(1, code)
+    assert.matches("A3 EUI 比例", round.error)
+    resolution.device_height = 1080
+    for _, root_height in ipairs({ 1440, 0 }) do
+      resolution.root_height = root_height
+      code, round = run_dimensions("1280x720", resolution)
+      assert.are.equal(1, code)
+      assert.matches("A3 EUI 根尺寸", round.error)
+    end
   end)
 
   it("A4：轮次 errors/warnings 标注 viewport/scene 合并到总报告顶层", function()

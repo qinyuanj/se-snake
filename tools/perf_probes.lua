@@ -35,7 +35,7 @@ local CLEAR_KEEPALIVE = table.concat({
   "end",
 }, "\n")
 
--- 采样期间通过公开输入接口沿以场心为圆心的轨道绕行，避免本地蛇在窗口内撞墙阵亡。
+-- 采样期间通过公开输入接口沿以场心为圆心的轨道绕行，避免触边转向改变采样轨迹。
 local KEEPALIVE_FN = table.concat({
   "local KEEPALIVE_INTERVAL_S = 0.1",
   "local KEEPALIVE_RADIUS_M = 30",

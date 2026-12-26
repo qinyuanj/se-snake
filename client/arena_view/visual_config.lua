@@ -2,6 +2,7 @@
 local Kernel = require("common.arena_rules.api")
 
 local TICK_RATE = Kernel.Config.TICK_RATE
+local BASE_DIAMETER_M = Kernel.Config.SNAKE.BASE_DIAMETER_M
 local VisualConfig = {}
 
 VisualConfig.PALETTE = {
@@ -196,6 +197,19 @@ VisualConfig.ICONS = {
   DisguiseMine = "official://image/14107",
 }
 
+---@param material_key string?
+local function food_appearance(color, material_key)
+  return {
+    shape = "sphere",
+    diameter_m = BASE_DIAMETER_M,
+    center_height_m = BASE_DIAMETER_M / 2,
+    ground_m = 0,
+    color = color,
+    alpha = 1,
+    material_key = material_key,
+  }
+end
+
 VisualConfig.APPEARANCE = {
   SnakeHead = {
     shape = "sphere",
@@ -215,39 +229,10 @@ VisualConfig.APPEARANCE = {
     tint_color = true,
     material_key = "jelly",
   },
-  Food1 = {
-    shape = "sphere",
-    diameter_m = 0.7,
-    center_height_m = 0.35,
-    ground_m = 0,
-    color = { r = 240, g = 96, b = 96 },
-    alpha = 1,
-  },
-  Food3 = {
-    shape = "sphere",
-    diameter_m = 1.2,
-    center_height_m = 0.6,
-    ground_m = 0,
-    color = { r = 250, g = 170, b = 80 },
-    alpha = 1,
-  },
-  Food5 = {
-    shape = "sphere",
-    diameter_m = 1.8,
-    center_height_m = 0.9,
-    ground_m = 0,
-    color = { r = 180, g = 130, b = 70 },
-    alpha = 1,
-    material_key = "solid",
-  },
-  Food10 = {
-    shape = "sphere",
-    diameter_m = 1.0,
-    center_height_m = 0.5,
-    ground_m = 0,
-    color = { r = 255, g = 215, b = 90 },
-    alpha = 1,
-  },
+  Food1 = food_appearance({ r = 240, g = 96, b = 96 }),
+  Food3 = food_appearance({ r = 250, g = 170, b = 80 }),
+  Food5 = food_appearance({ r = 180, g = 130, b = 70 }, "solid"),
+  Food10 = food_appearance({ r = 255, g = 215, b = 90 }),
   SpeedPickup = {
     shape = "sphere",
     diameter_m = 1.0,

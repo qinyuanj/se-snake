@@ -212,40 +212,39 @@ local function merge_report(report, round)
 end
 
 local function check_a3_dimensions(deps, round, vp, shots)
-  round.screenshot_details = {}
-  local first_dims = nil
+  local details = {}
+  round.screenshot_details = details
   for _, shot in ipairs(shots or {}) do
-    local dims = png_dimensions(deps, shot.path)
-      or ((tonumber(shot.width) and tonumber(shot.height)) and { width = tonumber(shot.width), height = tonumber(shot.height) } or nil)
-    if dims then
-      round.screenshot_details[#round.screenshot_details + 1] = { path = shot.path, width = dims.width, height = dims.height }
-      if first_dims == nil then first_dims = dims end
-    else
-      round.screenshot_details[#round.screenshot_details + 1] = { path = shot.path }
-    end
+    local dims = png_dimensions(deps, shot.path) or {}
+    dims.path = shot.path
+    details[#details + 1] = dims
   end
-  if first_dims == nil then
-    return false, "未获取到截图 PNG 实测尺寸"
+  if not details[1] then return false, "未获取到截图 PNG 实测尺寸" end
+  round.screenshot_size = { width = details[1].width, height = details[1].height }
+
+  -- #158 实测 1280×720 相机对应 1920×1080 EUI，设计尺寸与物理像素按各自来源核对。
+  local dev, root, cam = round.device_resolution, round.root_size, round.camera_viewport_size
+  local aspect = vp.ratio == "Free" and vp.width / vp.height or 4 / 3
+  if not near_aspect(dev.width, dev.height, aspect) then
+    return false, string.format("A3 EUI 比例偏离请求画幅 %s：device=%sx%s", vp.label, dev.width, dev.height)
   end
-  round.screenshot_size = { width = first_dims.width, height = first_dims.height }
-  local dev = round.device_resolution or {}
-  local cam = round.camera_viewport_size or {}
+  if not positive_pair(root) or math.abs(root.width - dev.width) > 1 or math.abs(root.height - dev.height) > 1 then
+    return false, string.format("A3 EUI 根尺寸与设计分辨率不一致：root=%sx%s device=%sx%s",
+      tostring(root.width), tostring(root.height), dev.width, dev.height)
+  end
   if vp.ratio == "Free" then
-    if math.abs(dev.width - vp.width) > 1 or math.abs(dev.height - vp.height) > 1 then
-      return false, string.format("A3 画幅不符：请求 %s，实测 device_resolution=%sx%s", vp.label, tostring(dev.width), tostring(dev.height))
-    end
     if math.abs(cam.width - vp.width) > 2 or math.abs(cam.height - vp.height) > 2 then
-      return false, string.format("A3 相机视口与请求画幅不符：请求 %s，camera_viewport_size=%sx%s", vp.label, tostring(cam.width), tostring(cam.height))
+      return false, string.format("A3 相机视口与请求画幅不符：请求 %s，camera_viewport_size=%sx%s", vp.label, cam.width, cam.height)
     end
-  else
-    if not near_aspect(dev.width, dev.height, 4 / 3) or not near_aspect(cam.width, cam.height, 4 / 3) then
-      return false, string.format("A3 画幅比例偏离 4x3：device=%sx%s camera=%sx%s", tostring(dev.width), tostring(dev.height), tostring(cam.width), tostring(cam.height))
-    end
+  elseif not near_aspect(cam.width, cam.height, aspect) then
+    return false, string.format("A3 相机视口比例偏离 4x3：camera=%sx%s", cam.width, cam.height)
   end
-  if math.abs(first_dims.width - dev.width) > 2 or math.abs(first_dims.height - dev.height) > 2
-    or math.abs(first_dims.width - cam.width) > 2 or math.abs(first_dims.height - cam.height) > 2 then
-    return false, string.format("A3 截图 PNG 尺寸与运行时视口不一致：png=%sx%s device=%sx%s camera=%sx%s",
-      tostring(first_dims.width), tostring(first_dims.height), tostring(dev.width), tostring(dev.height), tostring(cam.width), tostring(cam.height))
+  for _, dims in ipairs(details) do
+    if not positive_pair(dims) then return false, "未获取到截图 PNG 实测尺寸：" .. tostring(dims.path) end
+    if math.abs(dims.width - cam.width) > 2 or math.abs(dims.height - cam.height) > 2 then
+      return false, string.format("A3 截图 PNG 尺寸与相机视口不一致：png=%sx%s camera=%sx%s 文件 %s",
+        dims.width, dims.height, cam.width, cam.height, dims.path)
+    end
   end
   return true
 end

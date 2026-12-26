@@ -61,13 +61,15 @@
 | --- | --- | --- | --- |
 | `revive_root` | EUILayout | 无 | 复活界面根容器 |
 | `revive_modal_mask` / `revive_modal_bg` | EUIImage | `revive_root` | 全屏遮罩与全屏底板 |
-| `revive_shop_title` / `revive_shop_card` | EUITextLabel / EUIImage | `revive_modal_bg` | 复活商城标题与卡片（位于复活区上方；商品顺序 `SNAKE_BODY` / `SIZE` / `SPEED` / `MAGNET` / `REVIVE_TIME_CARD`，其中 `SNAKE_BODY` 上限 `99`） |
+| `revive_countdown_card` | EUIImage | `revive_modal_bg` | 倒计时自动复活子卡（位于内容区顶部） |
+| `revive_countdown_caption` / `revive_countdown_value` / `revive_countdown_effect` | EUITextLabel | `revive_countdown_card` | 倒计时标题、剩余秒数与自动免费复活效果说明（无免费复活按钮） |
+| `revive_shop_title` / `revive_shop_card` | EUITextLabel / EUIImage | `revive_modal_bg` | 复活商城标题与卡片（位于倒计时下方；商品顺序 `SNAKE_BODY` / `SIZE` / `SPEED` / `MAGNET` / `REVIVE_TIME_CARD`，其中 `SNAKE_BODY` 上限 `99`） |
+| `revive_shop_<KEY>_price_icon` | EUIImage | `revive_shop_card` | 金豆原色方图 `official://image/15055`，右侧 `_price` 依次为 5、10、15、20、5，快照提供报价时以 `price_gold_beans` 为准 |
 | `revive_shop_<KEY>_name` / `_price` / `_status` | EUITextLabel | `revive_shop_card` | 商品名、金豆价格与静态效果说明文案（`_status` 展示 `effect_text`） |
 | `revive_shop_<KEY>_level` | EUITextLabel | `revive_shop_card` | 永久强化当前等级 |
 | `revive_shop_<KEY>_button` | EUIImage + 子 EUITextLabel（`revive_shop_<KEY>_button_text`） | `revive_shop_card` | 购买按钮；动态状态文案在 `revive_shop_<KEY>_button_text`（「购买 / 已满级 / 待确认 / 不可用」），禁用态 `TouchEnabled=false` 且染色 `BTN_DISABLED` |
-| `revive_countdown_card` | EUIImage | `revive_modal_bg` | 倒计时自动复活子卡（位于商城下方） |
-| `revive_countdown_caption` / `revive_countdown_value` / `revive_countdown_effect` | EUITextLabel | `revive_countdown_card` | 倒计时标题、剩余秒数与自动免费复活效果说明（无免费复活按钮） |
-| `revive_mode_<mode>_card` | EUIImage | `revive_modal_bg` | 两张付费复活方式子卡（仅 `paradise_coin` / `keep_revive`，同排位于倒计时区下方） |
+| `revive_mode_<mode>_card` | EUIImage | `revive_modal_bg` | 两张付费复活方式子卡（仅 `paradise_coin` / `keep_revive`，同排位于商城下方） |
+| `revive_mode_<mode>_price_icon` | EUIImage | `revive_mode_<mode>_card` | 乐园币 `official://image/15056` 配 `100`，保级复活用金豆 `official://image/15055` 配 `5` |
 | `revive_mode_<mode>_label` / `_price` / `_effect` / `_status` / `_button` / `_button_text` | EUITextLabel / EUIImage | `revive_mode_<mode>_card` | 方式卡内标题、价格、静态效果说明（`_effect`）、状态（`_status`）、按钮与按钮文案；禁用态 `TouchEnabled=false` 且染色 `BTN_DISABLED` |
 | `revive_feedback_text` | EUITextLabel | `revive_modal_bg` | 购买反馈 |
 
@@ -95,7 +97,7 @@
 - **HUD**：数值与状态行随快照刷新；持有头顶技能时右上技能卡显示技能名与图标，无技能时整卡隐藏、右下技能键置灰。
 - **榜单**：`btn_toggle_leaderboard` 点击切换榜单模态；榜单展开时收起 GM 抽屉并隐藏 GM 入口。4 个榜签互斥切换：同一时刻只显示一个人屠/复活子卡或一张平台展示卡；满 10 条数据时按模态安全高度计算可见行数（横屏目标画幅 10 行全显），所有行与子卡不得越出底板安全区。
 - **榜单满数据自测**：`leaderboard_playtest` 在真实 4 Tab 联动断言后关闭自动榜单，用公开 `Bootstrap.create_leaderboard_panel` 创建手动实例并注入两榜各 10 条合法榜单消息；脚本通过按节点稳定 `UnitId` 对 `GetRootNode():GetDescendants()` 做的创建前后差集收集本实例节点，避免与自动实例同名节点混淆，脚本结束后随下一轮试玩重启回收。
-- **复活**：玩家阵亡后 `revive_root` 全屏展示复活商城（上）、倒计时自动复活区（中）与乐园币/保级两张付费复活卡（下），不展示免费复活卡与合并惩罚卡。倒计时归零后服务端自动触发免费复活并关闭面板；商城按钮动态文案在子标签 `revive_shop_<KEY>_button_text`（「购买 / 已满级 / 待确认 / 不可用」），`_status` 为静态效果说明；方式卡效果说明在 `_effect`，状态在 `_status`。自测脚本先经真实 GM 击杀验证服务端正倒计时严格递减、两张付费卡实时状态与全屏底板和内部卡片安全区，再用公开 `Bootstrap.create_revive_panel` 手动实例先验默认 Z 层顺序，再临时 `+1000` 局部 Z 避免与底层自动复活面板叠绘，覆盖「已满级 / 不可用 / 待确认 / 购买」组合态并截图；可用/禁用态同时核对 `TouchEnabled` 与按钮颜色（`BTN_GOLD`/`BTN_BLUE` vs `BTN_DISABLED`）。
+- **复活**：玩家阵亡后 `revive_root` 全屏展示倒计时自动复活区（顶部）、复活商城、乐园币与保级两张付费复活卡及底部反馈，不展示免费复活卡与合并惩罚卡。倒计时归零后服务端自动触发免费复活并关闭面板；商城按钮动态文案在子标签 `revive_shop_<KEY>_button_text`（「购买 / 已满级 / 待确认 / 不可用」），`_status` 为静态效果说明；方式卡效果说明在 `_effect`，可用时 `_status.Text=""`，提交后显示「待确认」，服务端禁止时显示「不可用」。七处价格图标原图均为 156×156，白色原色渲染，按 1:1 缩放，与右侧纯数字金额垂直居中，检查横竖屏下完整可读、无重叠、无越界。自测脚本先经真实 GM 击杀验证服务端正倒计时严格递减、两张付费卡实时状态与全屏底板和内部卡片安全区，再用公开 `Bootstrap.create_revive_panel` 手动实例先验默认 Z 层顺序，再临时 `+1000` 局部 Z 避免与底层自动复活面板叠绘，验证保级复活待确认时两张卡都禁用、失败后恢复，再覆盖商城「已满级 / 不可用 / 待确认 / 购买」组合态并截图；可用/禁用态同时核对 `TouchEnabled` 与按钮颜色（`BTN_GOLD`/`BTN_BLUE` vs `BTN_DISABLED`）。
 - **GM 抽屉**：`gm_toggle` 点击展开/收起；Tab 按钮切换页容器，同一时刻只有一个页可见；控件点击通过开发通道发送指令，客户端状态行先显示「已发送：<动作>」，随后被服务端 `GM_INJECT` 回执覆盖为实际结果（如「速度档位 → 1」「无敌锁开启 10 秒」）。
 - **GM 联动**：属性加档、改分、发技能、开无敌后，服务端权威状态回灌快照，HUD 的速度档位、积分、头顶技能卡与增益行（金钟罩倒计时）必须同步变化。
 - **按钮结构**：`EUIImage` 色块承载点击与染色（`TouchEnabled` + `OnClicked`），文案一律挂在子 `EUITextLabel`（`<name>_text`），因此按钮自身的 `FontSize` 为空，字号断言必须读子标签。

@@ -787,6 +787,43 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     assert.are.same({}, sim:drain_events())
   end)
 
+  it("火环命中沿墙蛇时普通蛇阵亡，金钟罩蛇免伤并继续前进", function()
+    for _, guarded in ipairs({ false, true }) do
+      local runner = { account_id = "runner", x_m = 80, y_m = 0, heading_rad = 0 }
+      local caster = { account_id = "caster", x_m = 65.5, y_m = -10.5, heading_rad = 0 }
+      local spawns = { runner, caster }
+      local sim = Core.Simulation.new({
+        rng = build_rng(spawns, {
+          [1] = { roll = FIRE_RING_ROLL, at_spawn = caster },
+          [2] = { roll = GOLDEN_BELL_ROLL, at_spawn = runner },
+        }),
+      })
+      Helpers.submit_spawns(sim, spawns)
+      if guarded then
+        assert(submit_cast(sim, "runner", 3, Protocol.SKILLS.GOLDEN_BELL, 14))
+      end
+      step_to(sim, 90)
+      local before = assert(find_snake(sim:snapshot(), "runner"))
+      assert.is_near(99.5, before.x_m, EPSILON)
+      assert.is_near(-math.pi / 2, before.heading_rad, EPSILON)
+      sim:drain_events()
+      assert(submit_cast(sim, "caster", 3, Protocol.SKILLS.FIRE_RING, 91))
+      sim:step()
+      local events = sim:drain_events()
+      assert.are.equal(Protocol.SKILLS.FIRE_RING, events[1].skill)
+      local deaths = Helpers.events_of_type(events, Protocol.EVENT_TYPES.DEATH)
+      local after = find_snake(sim:snapshot(), "runner")
+      if guarded then
+        assert.are.same({}, deaths)
+        assert.is_near(-10.5, after.y_m, EPSILON)
+      else
+        assert.is_nil(after)
+        assert.are.equal(Protocol.DEATH_CAUSES.FIRE_RING, deaths[1].cause)
+        assert.are.equal(before.entity_id, deaths[1].entity_id)
+      end
+    end
+  end)
+
   it("阵亡后 InkBomb 与 FireRing 释放均被服务端拒绝且无残留", function()
     local caster_spawn = { x_m = 88, y_m = 0, heading_rad = 0 }
     local pickup_x_m, pickup_y_m = snake_position_after_moves(caster_spawn, NATURAL_SPAWN_INTERVAL_TICKS)
@@ -803,7 +840,7 @@ describe("server.arena 公开门面：InkBomb 与 FireRing", function()
     sim:drain_events()
 
     local death_tick = SPAWN_TICK + SPAWN_PROTECTION_TICKS
-    step_to(sim, death_tick)
+    Helpers.kill_at(sim, "acc-caster", death_tick)
     assert.are.same({}, sim:snapshot().snakes)
     sim:drain_events()
 

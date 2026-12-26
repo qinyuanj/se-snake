@@ -77,6 +77,40 @@ local function orbit_b_to(sim, target_tick, center_x_m, center_y_m, on_before_st
 end
 
 describe("server.arena 公开门面：MudSwamp 控场与减速优先级", function()
+  it("持续外推沿墙时飞毛腿与永久速度叠加，进入敌方泥坑后按 5 m/s 推进", function()
+    local runner = { account_id = "runner", x_m = 80, y_m = 0, heading_rad = 0 }
+    -- 前 12 拍 15 m/s，之后 77 拍 25 m/s，扣除到东墙的 19.5 m。
+    local mud_y = 19.5 - 6 - 77 * 25 / 30
+    local caster = { account_id = "caster", x_m = 87.5, y_m = mud_y, heading_rad = 0 }
+    local sim = Core.Simulation.new({
+      rng = Helpers.build_rng({ runner, caster }, {
+        [1] = { roll = MUD_SWAMP_ROLL, at_spawn = caster },
+        [2] = { roll = SPEED_BOOTS_ROLL, x_m = 86, y_m = 0 },
+      }),
+    })
+    Helpers.submit_spawns(sim, { runner, caster }, { runner = { SPEED = 5, SNAKE_BODY = 3 } })
+    assert(Helpers.submit_cast(sim, "caster", 3, Protocol.SKILLS.MUD_SWAMP, 8))
+    assert(Helpers.submit_cast(sim, "runner", 3, Protocol.SKILLS.SPEED_BOOTS, 14))
+    assert(sim:submit("runner", direction_message(4, 1, 0), 15))
+    step_to(sim, 89)
+    local before = assert(find_snake(sim:snapshot(), "runner"))
+    sim:step()
+    local fast = assert(find_snake(sim:snapshot(), "runner"))
+    assert.is_near(25 / 30, before.y_m - fast.y_m, 1e-9)
+    assert.is_near(mud_y, fast.y_m, 1e-9)
+    assert.are.equal(4, #fast.segments)
+    for index, segment in ipairs(fast.segments) do
+      assert.is_near(99.5, segment.x_m, 1e-9)
+      assert.is_near(mud_y + index, segment.y_m, 1e-9)
+    end
+    sim:step()
+    local slowed = assert(find_snake(sim:snapshot(), "runner"))
+    assert.is_true(slowed.buffs.mud_slowed)
+    assert.is_true(slowed.buffs.speed_boots_ticks > 0)
+    assert.is_near(99.5, slowed.x_m, 1e-9)
+    assert.is_near(5 / 30, fast.y_m - slowed.y_m, 1e-9)
+  end)
+
   it("释放泥巴沼泽在前进方向 10 m 生成落点，12 tick 落地、900 tick 后消失并产出领域事件", function()
     local pickup_x_m = FIRST_NATURAL_SPAWN_TICK * BASE_STEP_M + COLLISION_OFFSET_M
     local rng = FakeRng.new({
@@ -190,7 +224,7 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     local last_tick = sim:snapshot()
     assert.are.equal(1, #last_tick.placed)
     assert.are.equal(1, last_tick.placed[1].remaining_ticks)
-    assert.are.equal(0, #last_tick.snakes)
+    assert.are.equal(1, #last_tick.snakes)
     sim:drain_events()
 
     step_to(sim, cast_tick + landing_ticks + duration_ticks)
@@ -754,10 +788,10 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
     assert.are.equal(old_entity_id, mud.owner_id)
     local mud_x_m, mud_y_m = mud.x_m, mud.y_m
 
-    -- 引导 acc-enemy 保持在泥坑附近，等第 91 拍出生保护到期让贴墙的 acc-owner 真实撞墙阵亡。
+    -- 引导 acc-enemy 保持在泥坑附近，第 91 拍令原释放者阵亡。
     local death_tick = 1 + Helpers.SPAWN_PROTECTION_TICKS
     local tick = sim:snapshot().tick
-    while tick < death_tick do
+    while tick < death_tick - 1 do
       local snap = sim:snapshot()
       local enemy = find_snake(snap, "acc-enemy")
       if enemy ~= nil and distance_between(enemy, { x_m = mud_x_m, y_m = mud_y_m }) > 1.0 then
@@ -765,7 +799,8 @@ describe("server.arena 公开门面：MudSwamp 控场与减速优先级", functi
       end
       tick = sim:step()
     end
-    assert.is_nil(find_snake(sim:snapshot(), "acc-owner"), "acc-owner 应在保护到期后真实撞墙阵亡")
+    Helpers.kill_at(sim, "acc-owner", death_tick)
+    assert.is_nil(find_snake(sim:snapshot(), "acc-owner"))
 
     -- 立即经公开协议 choose_revive 复活，获得新实体 ID，并保持两蛇在泥坑中直到复活保护期结束。
     local revive_tick = death_tick + 1

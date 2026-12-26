@@ -137,7 +137,7 @@ function Helpers.find_local_snake()
   return nil, view
 end
 
--- 开发构建下经公开门面为无操控试玩蛇续无敌，防止多步观察期间自然撞墙中断。
+-- 开发构建下经公开门面为无操控试玩蛇续无敌，防止多步观察期间遇敌阵亡中断。
 function Helpers.ensure_dev_immortal(seconds)
   if Kernel.DevConfig.GM_ENABLED == true then
     return Bootstrap.send_gm({ action = "immortal.on", value = seconds or 120 })

@@ -115,68 +115,287 @@ local function events_of_type(events, event_type)
 end
 
 describe("server.arena 公开门面：碰撞、边界与击杀归属", function()
-  it("出生保护期间贴墙滑行不越界不死，保护到期后撞墙自尽且无击杀归属", function()
-    local heading_rad = math.pi / 4
-    local spawn = { x_m = 80, y_m = 0, heading_rad = heading_rad }
-    local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
-    spawn_snake(sim, "acc-wall", 5)
-    assert.are.equal(SPAWN_TICK, sim:step())
-    sim:drain_events()
+  it("普通蛇斜向触及四边时顺着切线全速前进，松手后保持朝向", function()
+    for _, face in ipairs({
+      { x = 75.5, y = 0, angle = 45, turn = 90, end_x = 99.5, end_y = 25 },
+      { x = 0, y = -75.5, angle = -45, turn = 0, end_x = 25, end_y = -99.5 },
+      { x = -75.5, y = 0, angle = -135, turn = -90, end_x = -99.5, end_y = -25 },
+      { x = 0, y = 75.5, angle = 135, turn = 180, end_x = -25, end_y = 99.5 },
+    }) do
+      local angle = math.rad(face.angle)
+      local spawn = { x_m = face.x, y_m = face.y, heading_rad = angle }
+      local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+      spawn_snake(sim, "acc-wall", 5)
+      assert(sim:submit("acc-wall", direction_message(3, math.cos(angle), math.sin(angle)), 2))
+      Helpers.step_to(sim, 104)
+      assert(sim:submit("acc-wall", direction_message(4, 0, 0), 105))
+      Helpers.step_to(sim, 107)
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.rad(face.turn), snake.heading_rad, EPSILON)
+      local extra_m = 106 / 3 - 24 * math.sqrt(2) - 1
+      assert.is_near(face.end_x + math.cos(math.rad(face.turn)) * extra_m, snake.x_m, EPSILON)
+      assert.is_near(face.end_y + math.sin(math.rad(face.turn)) * extra_m, snake.y_m, EPSILON)
+    end
+  end)
 
-    local max_center_x_m = HALF_WIDTH_M - Config.SNAKE.BASE_COLLISION_RADIUS_M
-    local touching_tick = nil
-    local touching_y_m = nil
-    for tick = SPAWN_TICK + 1, SPAWN_PROTECTION_TICKS do
-      assert.are.equal(tick, sim:step())
-      local snap = sim:snapshot()
-      assert.are.equal(1, #snap.snakes)
-      local snake = snap.snakes[1]
-      assert.is_true(snake.x_m <= max_center_x_m + EPSILON)
-      if snake.x_m >= max_center_x_m - EPSILON then
-        if touching_tick == nil then
-          touching_tick = tick
-          touching_y_m = snake.y_m
-        elseif tick == touching_tick + 1 then
-          assert.is_near(max_center_x_m, snake.x_m, EPSILON)
-          assert.is_true(snake.y_m > touching_y_m + EPSILON)
+  it("斜向外推跨越四个墙角后连续多拍沿相邻边全速推进，蛇身节走过拐点", function()
+    for _, face in ipairs({
+      { x = 80, y = 75, angle = 45, turn = 180, dx = -1, dy = 0 },
+      { x = -75, y = 80, angle = 135, turn = -90, dx = 0, dy = -1 },
+      { x = -80, y = -75, angle = -135, turn = 0, dx = 1, dy = 0 },
+      { x = 75, y = -80, angle = -45, turn = 90, dx = 0, dy = 1 },
+    }) do
+      local angle = math.rad(face.angle)
+      local spawn = { x_m = face.x, y_m = face.y, heading_rad = angle }
+      local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+      spawn_snake(sim, "acc-wall", 5)
+      assert(sim:submit("acc-wall", direction_message(3, math.cos(angle), math.sin(angle)), 2))
+      Helpers.step_to(sim, 98)
+      local corner_x = face.x > 0 and 99.5 or -99.5
+      local corner_y = face.y > 0 and 99.5 or -99.5
+      for tick = 99, 138 do
+        local dx, dy = math.cos(angle), math.sin(angle)
+        if tick > 118 then
+          dx = (face.x > 0 and 1 or -1) * (tick % 2 == 0 and 0.70 or 0.71)
+          dy = face.y > 0 and 0.70 or -0.70
         end
+        assert(sim:submit("acc-wall", direction_message(tick, dx, dy), tick))
+        assert.are.equal(tick, sim:step())
+        local snake = assert(sim:snapshot().snakes[1])
+        local past_m = (tick - 1) / 3 - 19.5 * math.sqrt(2) - 5
+        assert.is_near(math.rad(face.turn), snake.heading_rad, EPSILON)
+        assert.is_near(corner_x + face.dx * past_m, snake.x_m, EPSILON)
+        assert.is_near(corner_y + face.dy * past_m, snake.y_m, EPSILON)
+        local segment = assert(snake.segments[1])
+        local after_m = math.max(0, past_m - 1)
+        local before_m = math.max(0, 1 - past_m)
+        assert.is_near(corner_x + face.dx * after_m - face.dy * before_m, segment.x_m, EPSILON)
+        assert.is_near(corner_y + face.dy * after_m + face.dx * before_m, segment.y_m, EPSILON)
       end
     end
-    assert.is_not_nil(touching_tick)
-    assert.is_true(touching_tick < SPAWN_PROTECTION_TICKS)
-    assert.is_true(sim:snapshot().snakes[1].buffs.protection_ticks > 0)
-    assert.are.same({}, sim:drain_events())
+  end)
 
-    local before_expiry = sim:snapshot().snakes[1]
-    local speed_mps = Formulas.effectiveSpeedMps(0, 0, false, false, false)
-    local axis_step_m = speed_mps / Config.TICK_RATE * math.cos(heading_rad)
-    local expected_x_m = before_expiry.x_m + axis_step_m
-    local expected_y_m = before_expiry.y_m + axis_step_m
+  it("斜向同时触及两边时沿竖边离开角点，持续外推不折返", function()
+    local spawn = { x_m = 70, y_m = 70, heading_rad = math.pi / 4 }
+    local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+    spawn_snake(sim, "acc-wall", 5)
+    assert(sim:submit("acc-wall", direction_message(3, 0.7, 0.7), 2))
+    Helpers.step_to(sim, 126)
+    for tick = 127, 146 do
+      assert(sim:submit("acc-wall", direction_message(tick, 0.7, 0.7), tick))
+      sim:step()
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(-math.pi / 2, snake.heading_rad, EPSILON)
+      assert.is_near(99.5, snake.x_m, EPSILON)
+      assert.is_near(99.5 - ((tick - 1) / 3 - 29.5 * math.sqrt(2)), snake.y_m, EPSILON)
+    end
+  end)
 
-    assert.are.equal(SPAWN_PROTECTION_TICKS + 1, sim:step())
-    assert.are.same({}, sim:snapshot().snakes)
-    local events = sim:drain_events()
-    assert.are.equal(2, #events)
-    local death = events[1]
-    assert.are.equal(Protocol.EVENT_TYPES.DEATH, death.event_type)
-    assert.are.equal(SPAWN_PROTECTION_TICKS + 1, death.tick)
-    assert.are.equal(before_expiry.entity_id, death.entity_id)
-    assert.are.equal(Protocol.DEATH_CAUSES.WALL, death.cause)
-    assert.is_nil(death.killer_id)
-    assert.is_near(expected_x_m, death.x_m, EPSILON)
-    assert.is_near(expected_y_m, death.y_m, EPSILON)
-    assert.are.same({}, events_of_type(events, Protocol.EVENT_TYPES.KILL))
-    assert.are.same({}, events_of_type(events, Protocol.EVENT_TYPES.LEADERBOARD_DELTA))
-    local drop_event = events[2]
-    assert.are.equal(Protocol.EVENT_TYPES.DROP, drop_event.event_type)
-    assert.are.equal(Protocol.PICKUP_KINDS.FOOD10, drop_event.pickup_kind)
-    assert.are.equal(before_expiry.entity_id, drop_event.source_entity_id)
+  it("首次斜撞先顺入射切线，持续反向外推后改沿输入切线前进", function()
+    local spawn = { x_m = 60, y_m = 0, heading_rad = math.rad(-30) }
+    local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+    spawn_snake(sim, "acc-wall", 5)
+    Helpers.step_to(sim, 137)
+    assert(sim:submit("acc-wall", direction_message(3, 0.6, 0.8), 138))
+    sim:step()
+    local hit = assert(sim:snapshot().snakes[1])
+    assert.is_near(99.5, hit.x_m, EPSILON)
+    assert.is_near(-math.pi / 2, hit.heading_rad, EPSILON)
+    Helpers.step_to(sim, 170)
+    local after = assert(sim:snapshot().snakes[1])
+    assert.is_near(math.pi / 2, after.heading_rad, EPSILON)
+    assert.is_near(99.5, after.x_m, EPSILON)
+    assert.is_true(after.y_m > hit.y_m)
+  end)
 
-    free_revive(sim, "acc-wall")
-    local revived = sim:snapshot().snakes[1]
-    assert.is_not_nil(revived)
-    assert.are.equal(5, revived.color_index)
-    assert.are.equal(SPAWN_PROTECTION_TICKS, revived.buffs.protection_ticks)
+  it("沿东墙向南时快拨东北并同拍松手，只向场内转 12 度再直行", function()
+    local sim = Core.Simulation.new({ rng = spawn_rng({ { x_m = 60, y_m = 0, heading_rad = 0 } }) })
+    spawn_snake(sim, "acc-wall", 5)
+    Helpers.step_to(sim, 130)
+    local before = assert(sim:snapshot().snakes[1])
+    assert.is_near(-math.pi / 2, before.heading_rad, EPSILON)
+    assert(sim:submit("acc-wall", direction_message(3, 0.6, 0.8), 131))
+    assert(sim:submit("acc-wall", direction_message(4, 0, 0), 131))
+    for tick = 131, 135 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.rad(-102), snake.heading_rad, EPSILON)
+      assert.is_near((tick - 130) / 3, Helpers.distance_between(snake, before), EPSILON)
+    end
+  end)
+
+  it("沿墙反向在场内全速掉头，蛇身节不重叠，重新贴墙后正推与松手均保持新方向", function()
+    local sim = Core.Simulation.new({ rng = spawn_rng({ { x_m = 60, y_m = 0, heading_rad = 0 } }) })
+    Helpers.submit_spawns(sim, { "acc-wall" }, { ["acc-wall"] = { SNAKE_BODY = 2 } })
+    assert(sim:submit("acc-wall", direction_message(3, 1, 0), 2))
+    Helpers.step_to(sim, 129)
+    local before = assert(sim:snapshot().snakes[1])
+    assert.are.equal(3, #before.segments)
+    assert.is_near(-math.pi / 2, before.heading_rad, EPSILON)
+    assert.is_near(99.5, before.x_m, EPSILON)
+    assert(sim:submit("acc-wall", direction_message(4, 0.6, 0.8), 130))
+    local prior = before
+    for tick = 130, 161 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      local segments = snake.segments
+      assert.is_true(Helpers.distance_between(segments[1], segments[3]) > 1)
+      for i = 1, 3 do
+        local ahead = i == 1 and snake or segments[i - 1]
+        local separation = Helpers.distance_between(ahead, segments[i])
+        assert.is_true(separation > 0.9 and separation <= 1 + EPSILON)
+      end
+      assert.is_true(math.abs(normalize_angle(snake.heading_rad - prior.heading_rad)) <= math.rad(12) + EPSILON)
+      local step_m = Helpers.distance_between(snake, prior)
+      if prior.x_m < 99.5 and snake.x_m == 99.5 then
+        local to_wall_m = (99.5 - prior.x_m) / math.cos(prior.heading_rad)
+        step_m = to_wall_m + snake.y_m - prior.y_m - to_wall_m * math.sin(prior.heading_rad)
+      end
+      assert.is_near(1 / 3, step_m, EPSILON)
+      prior = snake
+    end
+    assert.is_near(math.pi / 2, prior.heading_rad, EPSILON)
+    assert.is_near(99.5, prior.x_m, EPSILON)
+    assert.is_true(prior.y_m > before.y_m)
+    assert(sim:submit("acc-wall", direction_message(5, 1, 0), 162))
+    assert(sim:submit("acc-wall", direction_message(6, 0, 0), 164))
+    for tick = 162, 171 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.pi / 2, snake.heading_rad, EPSILON)
+      assert.is_near(99.5, snake.x_m, EPSILON)
+      assert.is_near(prior.y_m + (tick - 161) / 3, snake.y_m, EPSILON)
+    end
+  end)
+
+  it("沿墙掉头期间改推场内，当拍停止掉头并按新方向转向", function()
+    local sim = Core.Simulation.new({ rng = spawn_rng({ { x_m = 60, y_m = 0, heading_rad = 0 } }) })
+    spawn_snake(sim, "acc-wall", 5)
+    Helpers.step_to(sim, 129)
+    assert(sim:submit("acc-wall", direction_message(3, 0.6, 0.8), 130))
+    Helpers.step_to(sim, 134)
+    local prior = assert(sim:snapshot().snakes[1])
+    assert.is_near(math.rad(-150), prior.heading_rad, EPSILON)
+    assert(sim:submit("acc-wall", direction_message(4, -0.7, -0.7), 135))
+    for tick = 135, 142 do
+      assert.are.equal(tick, sim:step())
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.rad(tick == 135 and -138 or -135), snake.heading_rad, EPSILON)
+      assert.is_true(snake.x_m < prior.x_m)
+      assert.is_near(1 / 3, Helpers.distance_between(snake, prior), EPSILON)
+      prior = snake
+    end
+  end)
+
+  it("逆时针沿墙后持续正推外侧，过角后即使输入恰好反向也不向场内偏航", function()
+    local spawn = { x_m = 80, y_m = 75, heading_rad = math.pi / 4 }
+    local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+    spawn_snake(sim, "acc-wall", 5)
+    Helpers.step_to(sim, 85)
+    assert(sim:submit("acc-wall", direction_message(3, 1, 0), 86))
+    Helpers.step_to(sim, 110)
+    local snake = assert(sim:snapshot().snakes[1])
+    assert.is_near(99.5, snake.y_m, EPSILON)
+    assert.is_near(math.pi, snake.heading_rad, EPSILON)
+    assert.is_near(99.5 - (109 / 3 - 19.5 * math.sqrt(2) - 5), snake.x_m, EPSILON)
+  end)
+
+  it("持续正向外推过角不掉头，改向场内后每拍转 12 度脱离", function()
+    local spawn = { x_m = 80, y_m = -80, heading_rad = 0 }
+    local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+    spawn_snake(sim, "acc-wall", 5)
+    assert(sim:submit("acc-wall", direction_message(3, 1, 0), 2))
+    Helpers.step_to(sim, 117)
+    for tick = 118, 130 do
+      sim:step()
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(-99.5, snake.y_m, EPSILON)
+      assert.is_near(99.5 - (tick - 118) / 3, snake.x_m, EPSILON)
+      assert.is_near(math.pi, snake.heading_rad, EPSILON)
+    end
+    assert(sim:submit("acc-wall", direction_message(4, 0.8, 0.6), 131))
+    local prior = sim:snapshot().snakes[1]
+    for turn = 1, 13 do
+      sim:step()
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(math.max(math.rad(180 - 12 * turn), math.atan(0.6, 0.8)), snake.heading_rad, EPSILON)
+      assert.is_true(snake.y_m > prior.y_m)
+      assert.is_near(1 / 3, Helpers.distance_between(snake, prior), EPSILON)
+      prior = snake
+    end
+  end)
+
+  it("贴墙吸入体型道具的当拍即内缩至新半径，并继续全速跟随", function()
+    local spawn = { account_id = "acc-wall", x_m = 90, y_m = 0, heading_rad = 0 }
+    local sim = Core.Simulation.new({
+      rng = Helpers.build_rng({ spawn }, {
+        [10] = { roll = SIZE_PICKUP_ROLL, x_m = 97, y_m = -14 },
+      }, { unit_default = 0 }),
+    })
+    Helpers.submit_spawns(sim, { spawn }, { ["acc-wall"] = { MAGNET = 12 } })
+    Helpers.step_to(sim, 60)
+    for _ = 1, 10 do
+      sim:step()
+      local snake = assert(sim:snapshot().snakes[1])
+      if snake.attributes.size_tier == 1 then
+        assert.is_near(99.45, snake.x_m, EPSILON)
+        Helpers.step_to(sim, 80)
+        local later = assert(sim:snapshot().snakes[1])
+        assert.is_near(99.45, later.x_m, EPSILON)
+        assert.is_near(1.1, later.segments[1].y_m - later.y_m, EPSILON)
+        return
+      end
+    end
+    error("未吸入体型道具")
+  end)
+
+  it("普通蛇正面触及四边时向右拐，余程与后续各拍全速沿墙推进", function()
+    for _, face in ipairs({
+      { x = 60, y = 0, angle = 0, turn = -90, end_x = 99.5, end_y = -0.5 },
+      { x = 0, y = -60, angle = -90, turn = 180, end_x = -0.5, end_y = -99.5 },
+      { x = -60, y = 0, angle = 180, turn = 90, end_x = -99.5, end_y = 0.5 },
+      { x = 0, y = 60, angle = 90, turn = 0, end_x = 0.5, end_y = 99.5 },
+    }) do
+      local spawn = { x_m = face.x, y_m = face.y, heading_rad = math.rad(face.angle) }
+      local sim = Core.Simulation.new({ rng = spawn_rng({ spawn }) })
+      spawn_snake(sim, "acc-wall", 5)
+      sim:step()
+      sim:drain_events()
+      Helpers.step_to(sim, 121) -- 120 拍行进 40 m，触边后余下 0.5 m。
+      local snake = assert(sim:snapshot().snakes[1])
+      assert.are.equal(0, snake.buffs.protection_ticks)
+      assert.is_near(math.rad(face.turn), snake.heading_rad, EPSILON)
+      assert.is_near(face.end_x, snake.x_m, EPSILON)
+      assert.is_near(face.end_y, snake.y_m, EPSILON)
+      assert.are.same({}, sim:drain_events())
+    end
+  end)
+
+  it("沿墙蛇在保护期结束当拍仍参与双头相撞与蛇身击杀", function()
+    for _, offset_m in ipairs({ 0, 1.5 }) do
+      local spawns = {
+        { account_id = "runner", x_m = 80, y_m = 0, heading_rad = 0 },
+        { account_id = "other", x_m = 69.5, y_m = -10.5 + offset_m, heading_rad = 0 },
+      }
+      local sim = Core.Simulation.new({ rng = spawn_rng(spawns) })
+      Helpers.submit_spawns(sim, spawns)
+      Helpers.step_to(sim, 90)
+      local runner = assert(Helpers.find_snake(sim:snapshot(), "runner"))
+      assert.is_near(99.5, runner.x_m, EPSILON)
+      assert.are.equal(1, runner.buffs.protection_ticks)
+      sim:drain_events()
+      sim:step()
+      local deaths = events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
+      if offset_m == 0 then
+        assert.are.equal(2, #deaths)
+        assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, deaths[1].cause)
+        assert.are.equal(Protocol.DEATH_CAUSES.HEAD_ON_HEAD, deaths[2].cause)
+      else
+        assert.are.equal(1, #deaths)
+        assert.are.equal(Protocol.DEATH_CAUSES.SNAKE_BODY, deaths[1].cause)
+        assert.are.equal(runner.entity_id, deaths[1].killer_id)
+      end
+    end
   end)
 
   it("保护期可穿过他人蛇身，保护到期后撞蛇身死亡并归属蛇身所有者", function()
@@ -440,7 +659,7 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
   end)
 
   it("公开碰撞几何随体型与巨大化缩放，自身蛇身不参与判定", function()
-    local function run_wall_death_x(size_level, cast_giantize)
+    local function run_wall_x(size_level, cast_giantize)
       local spawn = { account_id = "acc-wall", x_m = 80, y_m = 0, heading_rad = 0 }
       local pickups = cast_giantize
         and { [1] = { roll = GIANTIZE_ROLL, at_spawn = spawn } }
@@ -462,28 +681,20 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
           assert.is_true(Helpers.submit_cast(sim, "acc-wall", 3, Protocol.SKILLS.GIANTIZE, tick))
         end
         assert.are.equal(tick, sim:step())
-        local events = sim:drain_events()
-        for _, event in ipairs(events) do
-          if event.event_type == Protocol.EVENT_TYPES.DEATH then
-            assert.are.equal(Protocol.DEATH_CAUSES.WALL, event.cause)
-            return event.x_m
-          end
+        local snake = assert(sim:snapshot().snakes[1])
+        if tick == SPAWN_PROTECTION_TICKS and cast_giantize then
+          assert.is_near(98.5, snake.x_m, EPSILON)
+          assert.is_true(snake.buffs.giantize_ticks > 0)
         end
-        local snake = sim:snapshot().snakes[1]
-        assert.is_not_nil(snake)
       end
-      error("未在预期步数内发生撞墙死亡")
+      assert.are.same({}, events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH))
+      return sim:snapshot().snakes[1].x_m
     end
 
-    -- 1. 撞墙半径随体型等级与巨大化叠加缩放（基础 0.5m / SIZE=10 1.0m / SIZE=10+巨大化 1.5m）。
-    local step_m = Formulas.effectiveSpeedMps(0, 0, false, false, false) / Config.TICK_RATE
-    local base_death_x = run_wall_death_x(0, false)
-    local large_death_x = run_wall_death_x(10, false)
-    local giant_death_x = run_wall_death_x(10, true)
-    assert.is_true(base_death_x >= HALF_WIDTH_M - 0.5 - EPSILON)
-    assert.is_true(base_death_x < HALF_WIDTH_M - 0.5 + step_m + EPSILON)
-    assert.is_true(large_death_x >= HALF_WIDTH_M - 1.0 - EPSILON and large_death_x < HALF_WIDTH_M - 0.5)
-    assert.is_true(giant_death_x >= HALF_WIDTH_M - 1.5 - EPSILON and giant_death_x < HALF_WIDTH_M - 1.0)
+    -- 内缘按基础、10 档体型与贴边后巨大化的有效半径内缩。
+    assert.is_near(99.5, run_wall_x(0, false), EPSILON)
+    assert.is_near(99.0, run_wall_x(10, false), EPSILON)
+    assert.is_near(98.5, run_wall_x(10, true), EPSILON)
 
     -- 2. 平行相向距离 1.25m：基础 vs 基础（半径和 1.0m）安全错身；SIZE=10 vs 基础（半径和 1.5m）双亡。
     local function run_parallel_pass(first_size_level)
@@ -756,16 +967,16 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     end
   end)
 
-  it("无保护判墙遵循等边界致死与近内缘存活，并覆盖正 X 与负 Y 轴体型缩放", function()
+  it("无保护时触及内缘当拍转向与距内缘 1 cm 直行，并覆盖正 X 与负 Y 轴体型缩放", function()
     local observe_tick = 95
     local travel_m = (observe_tick - 1) * 0.5
     local cases = {
-      { label = "基础东墙 99.50 等边界致死", axis = "+X", size = 0, target = 99.5, expect_die = true },
-      { label = "基础东墙 99.49 内侧存活", axis = "+X", size = 0, target = 99.49, expect_die = false },
-      { label = "SIZE=10 东墙 99.00 等边界致死", axis = "+X", size = 10, target = 99.0, expect_die = true },
-      { label = "SIZE=10 东墙 98.99 内侧存活", axis = "+X", size = 10, target = 98.99, expect_die = false },
-      { label = "SIZE=10 南墙 -99.00 等边界致死", axis = "-Y", size = 10, target = -99.0, expect_die = true },
-      { label = "SIZE=10 南墙 -98.99 内侧存活", axis = "-Y", size = 10, target = -98.99, expect_die = false },
+      { label = "基础东墙 99.50 触边转向", axis = "+X", size = 0, target = 99.5, touching = true },
+      { label = "基础东墙 99.49 内侧存活", axis = "+X", size = 0, target = 99.49, touching = false },
+      { label = "SIZE=10 东墙 99.00 触边转向", axis = "+X", size = 10, target = 99.0, touching = true },
+      { label = "SIZE=10 东墙 98.99 内侧存活", axis = "+X", size = 10, target = 98.99, touching = false },
+      { label = "SIZE=10 南墙 -99.00 触边转向", axis = "-Y", size = 10, target = -99.0, touching = true },
+      { label = "SIZE=10 南墙 -98.99 内侧存活", axis = "-Y", size = 10, target = -98.99, touching = false },
     }
 
     for _, case in ipairs(cases) do
@@ -792,23 +1003,17 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
       assert.are.equal(observe_tick, sim:step())
       local death_events = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
       local snake_at_observe = Helpers.find_snake(sim:snapshot(), "acc-wall")
-      if case.expect_die then
-        assert.is_nil(snake_at_observe, case.label)
-        assert.are.equal(1, #death_events, case.label)
-        assert.are.equal(Protocol.DEATH_CAUSES.WALL, death_events[1].cause, case.label)
-        assert.is_nil(death_events[1].killer_id, case.label)
-        local coord = case.axis == "+X" and death_events[1].x_m or death_events[1].y_m
-        assert.are.equal(case.target, coord, case.label)
-      else
-        assert.is_not_nil(snake_at_observe, case.label .. " 近内缘当拍应存活")
-        assert.are.equal(0, #death_events, case.label)
-        local coord = case.axis == "+X" and snake_at_observe.x_m or snake_at_observe.y_m
-        assert.is_near(case.target, coord, EPSILON, case.label)
-        assert.are.equal(observe_tick + 1, sim:step())
-        local next_deaths = Helpers.events_of_type(sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
-        assert.are.equal(1, #next_deaths, case.label .. " 下一拍越界应以 WALL 死亡")
-        assert.are.equal(Protocol.DEATH_CAUSES.WALL, next_deaths[1].cause, case.label)
-      end
+      assert.are.same({}, death_events, case.label)
+      assert.is_not_nil(snake_at_observe, case.label)
+      local coord = case.axis == "+X" and snake_at_observe.x_m or snake_at_observe.y_m
+      local turned = case.axis == "+X" and -math.pi / 2 or math.pi
+      assert.is_near(case.target, coord, EPSILON, case.label)
+      assert.is_near(case.touching and turned or heading_rad, snake_at_observe.heading_rad, EPSILON)
+      sim:step()
+      local next_snake = assert(sim:snapshot().snakes[1])
+      assert.is_near(turned, next_snake.heading_rad, EPSILON)
+      local tangent = case.axis == "+X" and next_snake.y_m or next_snake.x_m
+      assert.is_near(case.touching and -0.5 or -0.49, tangent, EPSILON)
     end
   end)
 
@@ -856,7 +1061,7 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
   end)
 
   it("统一无敌矩阵覆盖金钟罩与出生保护，双方均无敌时双头安全穿过", function()
-    -- 1. 出生保护期内贴墙不死亡，保护到期立即撞墙阵亡。
+    -- 1. 出生保护结束前后都沿墙全速推进。
     local wall_sim = Core.Simulation.new({
       rng = spawn_rng({ { x_m = HALF_WIDTH_M - Config.SPAWN.BOUNDARY_MARGIN_M, y_m = 0, heading_rad = 0 } }),
     })
@@ -870,9 +1075,10 @@ describe("server.arena 公开门面：碰撞、边界与击杀归属", function(
     assert.is_true(wall_sim:snapshot().snakes[1].x_m >= HALF_WIDTH_M - Config.SNAKE.BASE_COLLISION_RADIUS_M - EPSILON)
     assert.are.same({}, wall_sim:drain_events())
     assert.are.equal(SPAWN_PROTECTION_TICKS + 1, wall_sim:step())
-    local wall_deaths = Helpers.events_of_type(wall_sim:drain_events(), Protocol.EVENT_TYPES.DEATH)
-    assert.are.equal(1, #wall_deaths)
-    assert.are.equal(Protocol.DEATH_CAUSES.WALL, wall_deaths[1].cause)
+    local unprotected = assert(wall_sim:snapshot().snakes[1])
+    assert.are.equal(0, unprotected.buffs.protection_ticks)
+    assert.is_near(-20.5, unprotected.y_m, EPSILON)
+    assert.are.same({}, wall_sim:drain_events())
 
     -- 2. 双方均处于出生保护时迎面对撞安全穿过。
     local first_spawn = { x_m = -4, y_m = 0, heading_rad = 0 }

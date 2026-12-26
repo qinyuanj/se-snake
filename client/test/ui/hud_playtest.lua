@@ -22,7 +22,7 @@ local steps = {
     TF.safeClick(r, "color_3_button")
   end },
   { name = "wait_enter", delay = 2.0, fn = function(r)
-    -- 开发构建下续无敌，避免无操控蛇在 HUD 校验与截图期间撞墙进入复活态。
+    -- 开发构建下续无敌，避免无操控蛇在 HUD 校验与截图期间阵亡进入复活态。
     PH.ensure_dev_immortal(120)
     local bg = TF.findNode("color_modal_bg")
     local hud = TF.findNode("hud_card_bg")
