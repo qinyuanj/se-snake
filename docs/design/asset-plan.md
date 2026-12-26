@@ -67,7 +67,7 @@
 
 1. **美术基调**：蛋仔潮玩糖果派对风，官方资产复用最大化；v1 不做外部定制。
 2. **12 色 SnakeSegment**：高饱和糖果双层果冻，默认双层、低端档单层，统一由`CustomAppearanceService`预注册`12`份外观。
-3. **Food 体系**：官方四档剪影：发光果 → 甜甜圈 → 布丁 → 奶油蛋糕；`DisguiseMine`与`Food5`完全同源。
+3. **Food 体系**：发光果、甜甜圈、布丁和奶油蛋糕均与默认蛇身节等大，靠造型和配色区分。`DisguiseMine` 与 `Food5` 共用外观。
 4. **外部定制预算**：v1 为零外包、零上传；严格碗装`Food5`、手术刀写实道具、吸尘器与泥巴沼泽的精确造型、AutoTurret 精确图标列入 Tier 1 backlog，不执行。
 5. **音效风格**：官方轻快卡通派对风，0 定制。
 
@@ -149,12 +149,14 @@ API 支持度：`EggyAPI.lua`与云端`game-api`文档确认`CustomAppearance`�
 
 ### 6.3 Food 与 StatPickup
 
+四种 Food 的目标直径固定为默认蛇身节的 `1.0 m`，逻辑中心高度为 `0.5 m`，不随蛇体成长或巨大化缩放。宿主按实测完整包围盒的最大边等比缩放，底部轴心贴地（`Y = 0`）。保留官方默认多槽皮肤，装载后不写 `ModelColor1`。
+
 | 槽位 | 候选 URI 与 type | 供应优先级 | 几何对齐 | 授权依赖 | 硬性规则 |
 | --- | --- | --- | --- | --- | --- |
-| Food1 | `official://mesh/55702`，`Mesh`；预设`official://preset/100077` | 官方直用 | 文档包围盒半长`(1,1,1)`，中心`Y=0.5`；轴心落地，目标直径`0.7 m`时`Scale≈0.35` | 官方目录直用 | 自然刷新权重`350`；小体积果子剪影 |
-| Food3 | `official://mesh/58178`，`Mesh`；预设`official://preset/103996` | 官方直用 | 文档中心`Y=1.75`，目标直径`1.2 m`时按包围盒半长等比缩放，底部贴地 | 官方目录直用 | 自然刷新权重`200`；中等体积甜甜圈剪影 |
-| Food5 | `official://mesh/58149`，`Mesh`；文档名`s24赛季_布丁` | 官方直用 | 目标直径`1.8 m`；底部贴地；布丁顶部不超过`55°`可读性阈值 | 官方目录直用 | 自然刷新权重`100`；DisguiseMine 必须复用同一 Mesh + Skin + Scale + 材质 |
-| Food10 | `official://mesh/58068`，`Mesh`；预设`official://preset/103804` | 官方直用 | 文档包围盒半长`(1.5,1.54,1.5)`，中心`Y≈0.78`；目标直径与蛇体等大，底部贴地 | 官方目录直用 | 仅由阵亡/技能爆出；不进自然池 |
+| Food1 | `official://mesh/55702`，`Mesh`；预设`official://preset/100077` | 官方直用 | 发光果，目标直径 `1.0 m`，`Scale = 1` | 官方目录直用 | 自然刷新权重`350` |
+| Food3 | `official://mesh/58178`，`Mesh`；预设`official://preset/103996` | 官方直用 | 甜甜圈，目标直径 `1.0 m`，`Scale = 1 / 10` | 官方目录直用 | 自然刷新权重`200` |
+| Food5 | `official://mesh/58149`，`Mesh`；文档名`s24赛季_布丁` | 官方直用 | 布丁，目标直径 `1.0 m`，`Scale = 1 / 6.5`，顶部不超过 `55°` 可读性阈值 | 官方目录直用 | 自然刷新权重`100`；DisguiseMine 必须复用同一 Mesh + Skin + Scale + 材质 |
+| Food10 | `official://mesh/58068`，`Mesh`；预设`official://preset/103804` | 官方直用 | 奶油蛋糕，目标直径 `1.0 m`，`Scale = 1 / 1.54` | 官方目录直用 | 仅由阵亡/技能爆出；不进自然池 |
 | Food10 爆出提示 | `official://effect/3414`，`Effect`；`official://audio/5061`，`Audio` | 官方直用 | 爆出点`Y=0.05`短促播放，不遮挡拾取物 | 官方目录直用 | 与 DropPool 生成事件同步 |
 | SpeedPickup | `official://mesh/55989`，`Mesh`；`official://effect/2423`，`Effect`；`official://image/20306`，`Image` | 官方直用 | 与蛇球等大；蓝色光效只做外圈，不盖住拾取物轮廓 | 官方目录直用 | 速度`+10%`，基础上限`400%` |
 | SizePickup | `official://mesh/54527`、`official://mesh/400895`，`Mesh`；`official://effect/4134`，`Effect`；`official://image/14202`，`Image` | 官方直用 | 与蛇球等大；绿色成长光效贴地外圈 | 官方目录直用 | 体型与间距`+10%`，基础上限`400%` |
@@ -175,7 +177,7 @@ API 支持度：`EggyAPI.lua`与云端`game-api`文档确认`CustomAppearance`�
 | Vacuum | `official://effect/6079`，`Effect`；`official://effect/5349`，`Effect` | `official://mesh/7000250`，`Mesh`；`official://image/14122`，`Image` | `official://audio/5095`，`Audio` | 官方基底改地图皮肤或材质；严格吸尘器造型`待制作` | 前方`180°`扇形`R=25 m`上限；地表`Y=0.06`，不吸附 DisguiseMine | 官方目录直用；严格吸尘器造型`待制作` | 持续`30 s`；半径额外`+10 m` |
 | SpeedBoots | `official://effect/1648`，`Effect` | `official://mesh/400807`，`Mesh`；`official://image/14050`，`Image` | `official://effect/2423`，`Effect`；`official://audio/5067`，`Audio` | 官方直用 | 头顶鞋模`Y≥直径+0.6`；加速箭头贴地不盖蛇体 | 官方目录直用 | 持续`30 s`；`+100%`速度；MudSwamp 仍锁速`5 m/s` |
 | Giantize | `official://effect/4134`、`official://effect/4345`，`Effect` | `official://mesh/400895`，`Mesh`；`official://image/14202`，`Image` | `official://audio/10763`，`Audio` | 官方直用 | 体型变化后蛇头与所有节段同步`Scale`，碰撞半径同步更新 | 官方目录直用 | 持续`30 s`；`+100%`体型；与基础上限共用 |
-| DisguiseMine | **无独立地表模型**：复用`Food5`的`official://mesh/58149` | 无头顶模型，放置后从蛇头移除 | `official://effect/326`，`Effect`；`official://audio/10739`，`Audio` | 官方直用 | 蛇头身后`2 m`，底部贴地；Mesh/Skin/Scale/材质与 Food5 完全一致 | 官方目录直用 | 持续`60 s`；单人上限`5`；只敌方 SnakeHead 触碰引爆；不受吸附 |
+| DisguiseMine | 未拾取和放置时复用 `Food5` 的 `official://mesh/58149` | 持有时复用 `Food5`，底面距蛇头顶部 `0.6 m`，放置后从蛇头移除 | `official://effect/326`，`Effect`；`official://audio/10739`，`Audio` | 官方直用 | 放置在蛇头身后 `2 m`，底部贴地。三种状态均与 Food5 共用 Mesh、Skin、Scale 和材质，目标直径 `1.0 m` | 官方目录直用 | 持续`60 s`；单人上限`5`；只敌方 SnakeHead 触碰引爆；不受吸附 |
 
 AutoTurret 实机测量：`Scale=(1,1,1)` 时，`Size=(2.5,4,4) m`（XYZ 完整包围盒）。轴心在底部，默认皮肤 `official://skin/57287_0` 可正常加载，`ModelColor1` 默认 RGB 为 `(210,170,123)`。
 

@@ -102,6 +102,12 @@ local APPEARANCE_FIELDS = {
   "ground_m",
 }
 
+local function assert_uniform_scale(descriptor, diameter_m)
+  assert.are.equal(diameter_m, descriptor.scale_x_m, descriptor.appearance_key)
+  assert.are.equal(diameter_m, descriptor.scale_y_m, descriptor.appearance_key)
+  assert.are.equal(diameter_m, descriptor.scale_z_m, descriptor.appearance_key)
+end
+
 local function assert_same_appearance(expected, actual)
   for _, field in ipairs(APPEARANCE_FIELDS) do
     assert.are.same(copy_table(expected[field]), copy_table(actual[field]), field)
@@ -189,6 +195,47 @@ describe("client 视觉反馈配置与外观映射", function()
 end)
 
 describe("client 基础世界实体占位模型", function()
+  it("同一镜头下四种食物与默认蛇身节等大，体型成长和巨大化只放大蛇体", function()
+    local factory = FakeVisualFactory.new()
+    local view = new_visual_view(factory)
+    local snake = snapshot_snake(7, 0, 0, 8, 0, 0)
+    view:set_local_account_id(snake.account_id)
+    local camera = view:view().camera
+    local distance_m = camera.distance_m
+    local stages = {
+      { size_tier = 0, giantize_ticks = 0, diameter_m = 1.0 },
+      { size_tier = 5, giantize_ticks = 0, diameter_m = 1.5 },
+      { size_tier = 5, giantize_ticks = 30, diameter_m = 2.5 },
+    }
+    for seq, stage in ipairs(stages) do
+      snake.attributes.size_tier = stage.size_tier
+      snake.buffs.giantize_ticks = stage.giantize_ticks
+      receive_visual(view, snapshot_message(seq, seq * Protocol.SNAPSHOT.INTERVAL_TICKS, {
+        snakes = { snake },
+        pickups = VisualSnapshots.food_row(),
+      }))
+      assert.are.equal(7, camera.entity_id)
+      assert.are.equal(distance_m, camera.distance_m)
+      for _, kind in ipairs({ "SnakeHead", "SnakeSegment" }) do
+        assert_uniform_scale(factory:find_active(kind).descriptor, stage.diameter_m)
+      end
+
+      local foods = {}
+      for _, record in ipairs(factory:active_records("Pickup")) do
+        local food = record.descriptor
+        foods[food.appearance_key] = food
+      end
+      for _, kind in ipairs({ "Food1", "Food3", "Food5", "Food10" }) do
+        local food = assert(foods[kind], kind)
+        assert.are.equal(1.0, food.diameter_m, kind)
+        assert_uniform_scale(food, 1.0)
+        assert.are.equal(0.5, food.height_m, kind)
+        assert.are.equal(0, food.ground_m, kind)
+      end
+    end
+    view:dispose()
+  end)
+
   it("蛇头、蛇节、拾取物与头顶技能输出稳定描述并在消失时销毁", function()
     local factory = FakeVisualFactory.new()
     local arena_view = new_visual_view(factory)
@@ -227,8 +274,8 @@ describe("client 基础世界实体占位模型", function()
 
     local pickup = factory:find_active("Pickup")
     assert.are.equal(Protocol.PICKUP_KINDS.FOOD1, pickup.descriptor.appearance_key)
-    assert.are.equal(0.7, pickup.descriptor.diameter_m)
-    assert.are.equal(0.35, pickup.descriptor.height_m)
+    assert.are.equal(1.0, pickup.descriptor.diameter_m)
+    assert.are.equal(0.5, pickup.descriptor.height_m)
 
     receive_visual(arena_view, snapshot_message(2, 63))
     assert.are.equal(0, factory.active_count)
@@ -679,30 +726,25 @@ describe("client 视觉反馈生命周期", function()
     }))
     local food5 = food_factory:find_active("Pickup").descriptor
 
-    assert.is_true(receive_visual(arena_view, snapshot_message(1, 70, {
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    })))
+    local fields = VisualSnapshots.mine_states(snapshot_snake(7, 4, 5, 8, 0, 0))
+    receive_visual(arena_view, snapshot_message(1, 70, fields))
     local mine = factory:find_active("DisguiseMine")
-    assert.are.equal("Food5", mine.descriptor.appearance_key)
     assert.are.equal("Food5", mine.descriptor.disguised_as)
-    assert_same_appearance(food5, mine.descriptor)
-    assert.are.equal("sphere", mine.descriptor.shape)
-    assert.are.equal(1.8, mine.descriptor.diameter_m)
-    assert.are.equal(food5.shape, mine.descriptor.shape)
-    assert.are.equal(food5.mesh_id, mine.descriptor.mesh_id)
-    assert.are.equal(food5.fallback_mesh_id, mine.descriptor.fallback_mesh_id)
-    assert.are.equal(food5.material_key, mine.descriptor.material_key)
-    assert.are.equal(food5.skin_mode, mine.descriptor.skin_mode)
-    assert.are.equal(food5.alpha, mine.descriptor.alpha)
-    assert.are.equal(food5.diameter_m, mine.descriptor.scale_x_m)
-    assert.are.equal(food5.center_height_m, mine.descriptor.height_m)
-    assert.are.same(copy_table(food5.color), copy_table(mine.descriptor.color))
+    assert.are.equal("Food5", food5.appearance_key)
+    assert.are.equal("sphere", food5.shape)
+    for _, kind in ipairs({ "Pickup", "HeldSkill", "DisguiseMine" }) do
+      local descriptor = factory:find_active(kind).descriptor
+      assert_same_appearance(food5, descriptor)
+      assert.are.equal(1.0, descriptor.diameter_m, kind)
+      assert_uniform_scale(descriptor, 1.0)
+    end
+    assert.are.equal(0.5, mine.descriptor.height_m)
+    assert.are.equal(0.5, factory:find_active("Pickup").descriptor.height_m)
+    assert.is_near(2.1, factory:find_active("HeldSkill").descriptor.height_m, 1e-9)
 
     assert.is_true(receive_visual(arena_view, snapshot_message(2, 71)))
     assert.are.equal(0, factory.active_count)
-    assert.is_true(factory.records[mine.id].destroyed)
+    assert.is_true(mine.destroyed)
   end)
 end)
 
@@ -965,67 +1007,41 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     assert.are.equal(0, turret.secondary_slot_writes)
   end)
 
-  it("食物按包围盒归一并贴地保留自然槽色且伪装地雷与 Food5 完全一致", function()
+  it("未拾取、头顶持有和放置的伪装地雷与 Food5 共用模型、默认皮肤和缩放", function()
     local world
     world, restore_world = FakeWorld.install(fake)
     assert.is_true(ClientApp.Bootstrap.init())
     local factory = assert(ClientApp.Bootstrap.create_visual_factory())
     assert.is_true(ClientApp.Bootstrap.attach_visual_factory(factory))
 
-    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, {
-      pickups = {
-        {
-          entity_id = 11,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD3,
-          x_m = 1,
-          y_m = 2,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
-        {
-          entity_id = 12,
-          pickup_kind = Protocol.PICKUP_KINDS.FOOD5,
-          x_m = 5,
-          y_m = 6,
-          pool = Protocol.PICKUP_POOLS.NATURAL,
-        },
-      },
-      placed = {
-        VisualSnapshots.disguise_mine(),
-      },
-    }))))
-    assert.are.equal(3, #world.created)
-    local donut, food5, mine
-    for i = 1, #world.created do
-      local unit = world.created[i]
-      if unit.Position.x == 1 and unit.Position.z == 2 then
-        donut = unit
-      elseif unit.Position.x == 5 and unit.Position.z == 6 then
-        food5 = unit
-      else
-        mine = unit
+    local fields = VisualSnapshots.mine_states(snapshot_snake(7, 4, 5, 8, 0, 0))
+    local food = VisualSnapshots.food5_pickup()
+    food.x_m = 10
+    fields.pickups[2] = food
+    fake:remote(Protocol.CHANNELS.SNAPSHOT):FireAllClients(assert(Protocol.encode(snapshot_message(1, 70, fields))))
+    assert.are.equal(6, #world.created)
+    local by_x = {}
+    for _, unit in ipairs(world.created) do
+      if unit.mesh_id == "official://mesh/58149" then
+        by_x[unit.Position.x] = unit
       end
     end
-    assert.is_not_nil(donut)
-    assert.is_not_nil(food5)
-    assert.is_not_nil(mine)
-
-    assert.are.equal("official://mesh/58178", donut.mesh_id)
-    assert.is_near(0, donut.Position.y, 1e-9, "甜甜圈底部轴心必须贴地而非悬浮 0.6m")
-    assert.is_near(1.2, donut.Size.x, 1e-6)
-    assert.is_near(1.2 * 3.5 / 10, donut.Size.y, 1e-6, "甜甜圈必须保持自然扁平比例而非拉成 1.2m 高柱")
-    assert.is_near(1.2, donut.Size.z, 1e-6)
-    assert.are.same({ r = 229, g = 119, b = 169 }, donut.rendered_color1, "不得把默认槽 1 以外的自然配色洗掉")
-    assert.are.equal(0, donut.secondary_slot_writes)
-
-    assert.are.equal("official://mesh/58149", food5.mesh_id)
-    assert.is_near(1.8, food5.Size.x, 1e-6)
-    assert.is_near(1.8, food5.Size.z, 1e-6)
-    assert.is_near(1.8, mine.Size.x, 1e-6)
-    assert.are.equal(food5.mesh_id, mine.mesh_id)
-    assert.are.same(food5.Scale, mine.Scale)
-    assert.are.equal(food5.Position.y, mine.Position.y)
-    assert.are.same(food5.rendered_color1, mine.rendered_color1)
-    assert.are.equal(food5.rendered_alpha, mine.rendered_alpha)
+    local food5 = assert(by_x[10])
+    assert.is_near(1.0, food5.Size.x, 1e-6)
+    assert.is_near(1.0, food5.Size.z, 1e-6)
+    assert.is_near(0, food5.Position.y, 1e-9)
+    local placed, pickup, held = assert(by_x[6]), assert(by_x[8]), assert(by_x[4])
+    assert.are.equal(food5.Position.y, placed.Position.y)
+    assert.are.equal(food5.Position.y, pickup.Position.y)
+    assert.is_near(1.6, held.Position.y, 1e-9, "底面悬在默认蛇头上方 0.6 m")
+    for _, mine in ipairs({ placed, pickup, held }) do
+      assert.are.equal(food5.SkinId, mine.SkinId)
+      assert.are.same(food5.Scale, mine.Scale)
+      assert.are.same(food5.rendered_color1, mine.rendered_color1)
+      assert.are.equal(food5.rendered_alpha, mine.rendered_alpha)
+      assert.are.equal(0, mine.model_color1_writes)
+      assert.are.equal(0, mine.secondary_slot_writes)
+    end
   end)
 
   it("三种属性道具为 1 米蓝绿紫球且出生保护为可透视半透明球壳", function()
@@ -1649,30 +1665,40 @@ describe("client.gate Bootstrap 视觉反馈宿主适配", function()
     handle:destroy()
   end)
 
-  it("Food5 与 Food10 按独立实测基准尺寸等比缩放且底面贴地", function()
+  it("四种食物按实测包围盒最大边等比缩放至 1 m，贴地并保留默认多槽配色", function()
     local world
     world, restore_world = FakeWorld.install(fake)
     local factory = assert(ClientApp.Bootstrap.create_visual_factory({ meters_to_units = 1 }))
-    local view = assert(ArenaViewApi.ArenaView.new({ factory = factory }))
-    receive_visual(view, snapshot_message(1, 10, {
-      pickups = {
-        { entity_id = 1, pickup_kind = Protocol.PICKUP_KINDS.FOOD5, x_m = 3, y_m = 4, pool = Protocol.PICKUP_POOLS.NATURAL },
-        { entity_id = 2, pickup_kind = Protocol.PICKUP_KINDS.FOOD10, x_m = 8, y_m = 9, pool = Protocol.PICKUP_POOLS.DROP },
-      },
-    }))
-    assert.are.equal(2, #world.created)
-    local food5, food10 = world.created[1], world.created[2]
-    assert.are.equal("official://mesh/58149", food5.mesh_id)
-    assert.is_near(1.8 / 6.5, food5.Scale.x, 1e-9, "Food5 实测包围盒最大边 6.5m，目标 1.8m")
-    assert.is_near(1.8 / 6.5, food5.Scale.y, 1e-9)
-    assert.is_near(1.8 / 6.5, food5.Scale.z, 1e-9)
-    assert.is_near(0, food5.Position.y, 1e-9, "Food5 底面必须贴地 y=0")
-
-    assert.are.equal("official://mesh/58068", food10.mesh_id)
-    assert.is_near(1.0 / 1.54, food10.Scale.x, 1e-9, "Food10 实测包围盒最大边 1.54m，目标 1.0m")
-    assert.is_near(1.0 / 1.54, food10.Scale.y, 1e-9)
-    assert.is_near(1.0 / 1.54, food10.Scale.z, 1e-9)
-    assert.is_near(0, food10.Position.y, 1e-9, "Food10 底面必须贴地 y=0")
+    local view = new_visual_view(factory)
+    receive_visual(view, snapshot_message(1, 10, { pickups = VisualSnapshots.food_row() }))
+    assert.are.equal(4, #world.created)
+    local by_x = {}
+    for _, unit in ipairs(world.created) do
+      by_x[unit.Position.x] = unit
+    end
+    local foods = {
+      { x = 2, mesh = "55702", scale = 1.0 },
+      { x = 4, mesh = "58178", scale = 0.1 },
+      { x = 6, mesh = "58149", scale = 1 / 6.5 },
+      { x = 8, mesh = "58068", scale = 1 / 1.54 },
+    }
+    for _, food in ipairs(foods) do
+      local unit = assert(by_x[food.x], food.mesh)
+      assert.are.equal("official://mesh/" .. food.mesh, unit.mesh_id)
+      assert.are.equal("official://skin/" .. food.mesh .. "_0", unit.SkinId)
+      assert.are.equal(0, unit.model_color1_writes)
+      assert.are.equal(0, unit.secondary_slot_writes)
+      assert.is_near(0, unit.Position.y, 1e-9)
+      assert.is_near(food.scale, unit.Scale.x, 1e-9)
+      assert.is_near(food.scale, unit.Scale.y, 1e-9)
+      assert.is_near(food.scale, unit.Scale.z, 1e-9)
+      assert.is_near(1.0, math.max(unit.Size.x, unit.Size.y, unit.Size.z), 1e-6)
+    end
+    local donut = by_x[4]
+    assert.is_near(1.0, donut.Size.x, 1e-6)
+    assert.is_near(0.35, donut.Size.y, 1e-6, "甜甜圈必须保持自然扁平比例")
+    assert.is_near(1.0, donut.Size.z, 1e-6)
+    assert.are.same({ r = 229, g = 119, b = 169 }, donut.rendered_color1)
     view:dispose()
   end)
 end)
